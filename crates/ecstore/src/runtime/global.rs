@@ -21,6 +21,7 @@ use crate::{
     services::tier::tier::TierConfigMgr,
     store::ECStore,
 };
+use arc_swap::ArcSwapOption;
 use lazy_static::lazy_static;
 use rustfs_lock::client::LockClient;
 use std::{
@@ -50,7 +51,7 @@ pub(crate) fn get_metadata_read_version_coalescing_service_ready() -> bool {
     GET_METADATA_READ_VERSION_COALESCING_SERVICE_READY.load(Ordering::Acquire)
 }
 
-// Global singletons for backward compatibility with MinIO port.
+// Shared storage state for callers that use the global accessors.
 // These should be migrated to AppContext over time.
 // See issue #730 for migration plan.
 //
@@ -64,7 +65,7 @@ pub(crate) fn get_metadata_read_version_coalescing_service_ready() -> bool {
 // forward to the current instance's context.
 lazy_static! {
     static ref GLOBAL_RUSTFS_PORT: OnceLock<u16> = OnceLock::new();
-    pub static ref GLOBAL_OBJECT_API: OnceLock<Arc<ECStore>> = OnceLock::new();
+    pub static ref GLOBAL_OBJECT_API: ArcSwapOption<ECStore> = ArcSwapOption::empty();
     pub static ref GLOBAL_ROOT_DISK_THRESHOLD: RwLock<u64> = RwLock::new(0);
     pub static ref GLOBAL_LIFECYCLE_SYS: Arc<LifecycleSys> = LifecycleSys::new();
     pub static ref GLOBAL_BOOT_TIME: OnceCell<SystemTime> = OnceCell::new();
@@ -72,7 +73,7 @@ lazy_static! {
     pub static ref GLOBAL_LOCAL_NODE_NAME_HEX_FALLBACK: String =
         rustfs_utils::crypto::hex(GLOBAL_LOCAL_NODE_NAME_FALLBACK.as_bytes());
     pub static ref GLOBAL_LOCAL_LOCK_CLIENT: OnceLock<Arc<dyn LockClient>> = OnceLock::new();
-    pub static ref GLOBAL_LOCK_CLIENTS: OnceLock<HashMap<String, Arc<dyn LockClient>>> = OnceLock::new();
+    pub static ref GLOBAL_LOCK_CLIENTS: ArcSwapOption<HashMap<String, Arc<dyn LockClient>>> = ArcSwapOption::empty();
 }
 
 pub fn init_global_bucket_monitor(num_nodes: u64) {
@@ -176,7 +177,7 @@ pub fn get_global_tier_config_mgr() -> Arc<RwLock<TierConfigMgr>> {
 /// * `Option<Arc<ECStore>>` - The global object layer instance, if set
 ///
 pub fn new_object_layer_fn() -> Option<Arc<ECStore>> {
-    GLOBAL_OBJECT_API.get().cloned()
+    GLOBAL_OBJECT_API.load_full()
 }
 
 pub type ObjectStoreResolver = dyn Fn() -> Option<Arc<ECStore>> + Send + Sync + 'static;
@@ -201,7 +202,7 @@ pub fn resolve_object_store_handle() -> Option<Arc<ECStore>> {
 /// to the process-level [`bootstrap_ctx`]. Because `ECStore::new` adopts the
 /// bootstrap `Arc`, single-instance callers always observe one and the same
 /// context — behavior is unchanged from the previous process-global bools.
-pub(crate) fn current_ctx() -> Arc<InstanceContext> {
+pub fn current_ctx() -> Arc<InstanceContext> {
     resolve_object_store_handle()
         .map(|store| store.ctx.clone())
         .unwrap_or_else(bootstrap_ctx)
@@ -215,9 +216,17 @@ pub(crate) fn current_ctx() -> Arc<InstanceContext> {
 /// # Returns
 /// * None
 pub async fn set_object_layer(o: Arc<ECStore>) {
-    if GLOBAL_OBJECT_API.set(o).is_err() {
+    if GLOBAL_OBJECT_API.load().is_some() {
         warn!("global object layer already initialized, ignoring re-initialization");
+        return;
     }
+    GLOBAL_OBJECT_API.store(Some(o));
+}
+
+/// Atomically replace the process-global object store during a live topology
+/// hot-reload, returning the previous generation if one was published.
+pub fn replace_object_layer(o: Arc<ECStore>) -> Option<Arc<ECStore>> {
+    GLOBAL_OBJECT_API.swap(Some(o))
 }
 
 /// Check if the setup type is distributed erasure coding
@@ -275,16 +284,16 @@ pub(crate) type TypeLocalDiskSetDrives = Vec<Vec<Vec<Option<DiskStore>>>>;
 ///
 /// # Returns
 /// * None
-pub fn set_global_region(region: s3s::region::Region) {
+pub fn set_global_region(region: rustfs_s3_types::Region) {
     current_ctx().set_region(region);
 }
 
 /// Get the global region
 ///
 /// # Returns
-/// * `Option<s3s::region::Region>` - The global region, if set
+/// * `Option<rustfs_s3_types::Region>` - The global region, if set
 ///
-pub fn get_global_region() -> Option<s3s::region::Region> {
+pub fn get_global_region() -> Option<rustfs_s3_types::Region> {
     current_ctx().region()
 }
 
@@ -348,14 +357,25 @@ pub fn get_global_lock_client() -> Option<Arc<dyn LockClient>> {
 pub fn set_global_lock_clients(
     clients: HashMap<String, Arc<dyn LockClient>>,
 ) -> Result<(), HashMap<String, Arc<dyn LockClient>>> {
-    GLOBAL_LOCK_CLIENTS.set(clients)
+    if GLOBAL_LOCK_CLIENTS.load().is_some() {
+        return Err(clients);
+    }
+    GLOBAL_LOCK_CLIENTS.store(Some(Arc::new(clients)));
+    Ok(())
+}
+
+/// Atomically replace the global lock clients map during a live topology reload.
+pub fn replace_global_lock_clients(
+    clients: HashMap<String, Arc<dyn LockClient>>,
+) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    GLOBAL_LOCK_CLIENTS.swap(Some(Arc::new(clients)))
 }
 
 /// Get the global lock clients map
 ///
 /// # Returns
-/// * `Option<&HashMap<String, Arc<dyn LockClient>>>` - The global lock clients map, if set
+/// * `Option<Arc<HashMap<String, Arc<dyn LockClient>>>>` - The global lock clients map, if set
 ///
-pub fn get_global_lock_clients() -> Option<&'static HashMap<String, Arc<dyn LockClient>>> {
-    GLOBAL_LOCK_CLIENTS.get()
+pub fn get_global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    GLOBAL_LOCK_CLIENTS.load_full()
 }

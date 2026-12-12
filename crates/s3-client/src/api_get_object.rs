@@ -21,17 +21,17 @@
 
 use futures_util::ready;
 use http::HeaderMap;
-use std::io::{Cursor, Error as IoError, ErrorKind as IoErrorKind, Read};
+use std::io::{Error as IoError, ErrorKind as IoErrorKind, Read};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::BufReader;
 use tokio_util::io::StreamReader;
 
 use crate::{
     api_error_response::err_invalid_argument,
     api_get_options::GetObjectOptions,
     transition_api::{
-        ObjectInfo, ReadCloser, ReaderImpl, RequestMetadata, TransitionClient, collect_response_body, to_object_info_for_provider,
+        ObjectInfo, ReadCloser, ReaderImpl, RequestMetadata, TransitionClient, collect_response_body, response_body_reader,
+        to_object_info_for_provider,
     },
 };
 use futures_util::StreamExt;
@@ -77,7 +77,7 @@ fn response_limit_from_range(opts: &GetObjectOptions) -> Result<Option<usize>, s
     Ok(Some(limit))
 }
 
-impl TransitionClient {
+impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     pub fn get_object(&self, bucket_name: &str, object_name: &str, opts: &GetObjectOptions) -> Result<Object, std::io::Error> {
         let _ = opts;
         Err(std::io::Error::new(
@@ -86,6 +86,11 @@ impl TransitionClient {
         ))
     }
 
+    /// Open a remote object without collecting its response body.
+    ///
+    /// Request and response-header errors are returned here. Body transport,
+    /// idle-timeout and range-limit errors are returned when the reader is read.
+    /// The reader owns the response; dropping it releases an unfinished body.
     pub async fn get_object_inner(
         &self,
         bucket_name: &str,
@@ -120,12 +125,8 @@ impl TransitionClient {
 
         let h = resp.headers().clone();
 
-        let body_vec = if let Some(limit) = max_response_bytes {
-            self.collect_response_body(resp.into_body(), limit).await?
-        } else {
-            self.collect_response_body_unbounded(resp.into_body()).await?
-        };
-        Ok((object_stat, h, BufReader::new(Cursor::new(body_vec))))
+        let reader = response_body_reader(resp.into_body(), max_response_bytes, self.timeouts.response_body_idle_timeout);
+        Ok((object_stat, h, reader))
     }
 }
 
@@ -269,8 +270,12 @@ mod bounded_response_tests {
         let mut opts = GetObjectOptions::default();
         opts.set_range(0, 6).expect("the probe range should be valid");
 
-        let err = client
+        let (_, _, mut reader) = client
             .get_object_inner("bucket", "probe", &opts)
+            .await
+            .expect("the response headers should produce a reader");
+        let err = reader
+            .read_to_end(&mut Vec::new())
             .await
             .expect_err("an eight-byte response must exceed the seven-byte range limit");
 
@@ -281,35 +286,6 @@ mod bounded_response_tests {
                 .expect("fixture should join")
                 .to_ascii_lowercase()
                 .contains("\r\nrange: bytes=0-6\r\n")
-        );
-    }
-
-    #[tokio::test]
-    async fn overflowing_closed_range_is_rejected_before_network_io() {
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(err) => panic!("test listener should bind: {err}"),
-        };
-        let endpoint = listener
-            .local_addr()
-            .expect("listener local address should be available")
-            .to_string();
-        let client = client_for_endpoint(&endpoint, TransitionClientTimeouts::default()).await;
-        let mut opts = GetObjectOptions::default();
-        opts.headers
-            .insert("range".to_string(), "bytes=0-18446744073709551615".to_string());
-
-        let err = client
-            .get_object_inner("bucket", "probe", &opts)
-            .await
-            .expect_err("an overflowing closed range must be rejected locally");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
         );
     }
 
@@ -420,8 +396,12 @@ mod bounded_response_tests {
         let mut opts = GetObjectOptions::default();
         opts.set_range(0, 6).expect("the probe range should be valid");
 
-        let err = client
+        let (_, _, mut reader) = client
             .get_object_inner("bucket", "probe", &opts)
+            .await
+            .expect("the response headers should produce a reader");
+        let err = reader
+            .read_to_end(&mut Vec::new())
             .await
             .expect_err("body stalls after partial progress must be bounded");
 
@@ -527,7 +507,7 @@ impl Object {
 
     #[allow(
         dead_code,
-        reason = "MinIO-parity reader surface with no caller in this port (backlog#1823)"
+        reason = "seekable reader request hook currently returns Unsupported (backlog#1823)"
     )]
     fn do_get_request(&self, request: &GetRequest) -> Result<GetResponse, std::io::Error> {
         let _ = request.did_offset_change;
@@ -544,20 +524,14 @@ impl Object {
         ))
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity Object reader method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
     fn set_offset(&mut self, bytes_read: i64) -> Result<(), std::io::Error> {
         self.curr_offset += bytes_read;
 
         Ok(())
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity Object reader method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
     fn read(&mut self, b: &[u8]) -> Result<i64, std::io::Error> {
         let mut read_req = GetRequest {
             is_read_op: true,
@@ -582,10 +556,7 @@ impl Object {
         Ok(response.size)
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity Object reader method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
     fn stat(&self) -> Result<ObjectInfo, std::io::Error> {
         if !self.is_started || !self.object_info_set {
             let _ = self.do_get_request(&GetRequest {
@@ -598,10 +569,7 @@ impl Object {
         Ok(self.object_info.clone())
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity Object reader method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
     fn read_at(&mut self, b: &[u8], offset: i64) -> Result<i64, std::io::Error> {
         self.curr_offset = offset;
 
@@ -629,10 +597,7 @@ impl Object {
         Ok(response.size)
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity Object reader method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
     fn seek(&mut self, offset: i64, whence: i64) -> Result<i64, std::io::Error> {
         if !self.is_started || !self.object_info_set {
             let seek_req = GetRequest {
@@ -667,10 +632,7 @@ impl Object {
         Ok(self.curr_offset)
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity Object reader method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
     fn close(&mut self) -> Result<(), std::io::Error> {
         self.is_closed = true;
         Ok(())

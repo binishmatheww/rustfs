@@ -18,6 +18,28 @@ use rustfs_config::server_config::{Config as ServerConfig, KVS};
 use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY};
 
 #[test]
+#[serial_test::serial]
+fn console_session_duration_follows_the_environment() {
+    for (configured, expected) in [
+        (None, DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS),
+        (Some("1"), 1),
+        (Some("7200"), 7200),
+        (Some("604800"), CONSOLE_OIDC_SESSION_DURATION_MAX_SECS),
+        (Some("604801"), CONSOLE_OIDC_SESSION_DURATION_MAX_SECS),
+        (Some("999999999"), CONSOLE_OIDC_SESSION_DURATION_MAX_SECS),
+        (Some("18446744073709551615"), CONSOLE_OIDC_SESSION_DURATION_MAX_SECS),
+        (Some("18446744073709551616"), DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS),
+        (Some("0"), DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS),
+        (Some("-1"), DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS),
+        (Some("60s"), DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS),
+        (Some(""), DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS),
+    ] {
+        let observed = temp_env::with_var(ENV_CONSOLE_OIDC_SESSION_DURATION, configured, console_session_duration_secs);
+        assert_eq!(observed, expected, "Console OIDC session duration for {configured:?}");
+    }
+}
+
+#[test]
 fn test_parse_single_provider_no_config_url() {
     let config = parse_single_provider("_TEST_EMPTY", "test_empty");
     assert!(config.is_none());
@@ -338,6 +360,17 @@ fn config_input_preserves_secret_and_defaults() {
     )
     .expect("a nonempty client secret should be accepted");
     assert_eq!(raw_secret.client_secret.as_deref(), Some(" raw secret "));
+
+    let input = OidcProviderConfigInput {
+        config_url: "https://example.com/.well-known/openid-configuration".to_string(),
+        client_id: "client-id".to_string(),
+        client_secret: Some("".to_string()),
+        ..Default::default()
+    };
+    let config =
+        build_upsert_provider_config("default", input, Some("existing-secret".to_string())).expect("config should build");
+    assert_eq!(config.client_secret.as_deref(), Some("existing-secret"));
+    assert_eq!(config.roles_claim, OIDC_DEFAULT_ROLES_CLAIM);
 }
 
 #[test]
@@ -365,10 +398,77 @@ fn config_input_rejects_invalid_fields() {
 
     assert!(serde_json::from_str::<OidcProviderConfigInput>(r#"{"unexpected_field":true}"#).is_err());
     assert!(serde_json::from_str::<OidcProviderValidationInput>(r#"{"unexpected_field":true}"#).is_err());
+
+    let err = serde_json::from_str::<OidcProviderConfigInput>(
+        r#"{"config_url":"https://example.com/.well-known/openid-configuration","client_id":"client","unexpected_field":true}"#,
+    )
+    .err()
+    .expect("unknown upsert field should fail");
+    assert!(err.to_string().contains("unknown field"));
+
+    let err = serde_json::from_str::<OidcProviderValidationInput>(
+        r#"{"provider_id":"default","config_url":"https://example.com/.well-known/openid-configuration","client_id":"client","unexpected_field":true}"#,
+    )
+    .err()
+    .expect("unknown validate field should fail");
+    assert!(err.to_string().contains("unknown field"));
+
     assert!(matches!(
         validate_mutable_provider_id("../escape"),
         Err(OidcConfigError::InvalidProviderId)
     ));
+}
+
+#[test]
+#[serial_test::serial]
+fn config_input_rejects_plaintext_http_for_non_loopback_unless_opted_in() {
+    temp_env::with_var(ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT, None::<&str>, || {
+        let http_config = OidcProviderConfigInput {
+            config_url: "http://idp.example.com/.well-known/openid-configuration".to_string(),
+            client_id: "client".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_upsert_provider_config("default", http_config, None),
+            Err(OidcConfigError::InsecureHttpNotAllowed { field: "config_url" })
+        ));
+
+        let http_issuer = OidcProviderConfigInput {
+            config_url: "https://idp.example.com/.well-known/openid-configuration".to_string(),
+            issuer: Some("http://issuer.example.com".to_string()),
+            client_id: "client".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_upsert_provider_config("default", http_issuer, None),
+            Err(OidcConfigError::InsecureHttpNotAllowed { field: "issuer" })
+        ));
+
+        let http_redirect = OidcProviderConfigInput {
+            config_url: "https://idp.example.com/.well-known/openid-configuration".to_string(),
+            redirect_uri: Some("http://console.example.com/rustfs/admin/v3/oidc/callback/default".to_string()),
+            redirect_uri_dynamic: false,
+            client_id: "client".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_upsert_provider_config("default", http_redirect, None),
+            Err(OidcConfigError::InsecureHttpNotAllowed { field: "redirect_uri" })
+        ));
+    });
+
+    temp_env::with_var(ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT, Some("true"), || {
+        let opted_in = OidcProviderConfigInput {
+            config_url: "http://idp.example.com/.well-known/openid-configuration".to_string(),
+            issuer: Some("http://issuer.example.com".to_string()),
+            redirect_uri: Some("http://console.example.com/rustfs/admin/v3/oidc/callback/default".to_string()),
+            redirect_uri_dynamic: false,
+            client_id: "client".to_string(),
+            ..Default::default()
+        };
+        build_upsert_provider_config("default", opted_in, None)
+            .expect("explicit insecure transport opt-in should allow http:// URLs");
+    });
 }
 
 #[test]
@@ -385,6 +485,9 @@ fn validation_input_defaults_to_default_provider() {
 
 #[test]
 fn persisted_config_codec_keeps_instance_keys_and_fields() {
+    assert_eq!(provider_instance_key("default"), "_");
+    assert_eq!(provider_instance_key("okta"), "okta");
+
     let mut config = ServerConfig::new();
     let mut provider = build_upsert_provider_config(
         "default",
@@ -424,6 +527,29 @@ fn persisted_config_codec_keeps_instance_keys_and_fields() {
         delete_persisted_provider_config(&mut config, "default"),
         Err(OidcConfigError::ProviderNotFound)
     ));
+
+    let mut named_provider = OidcProviderConfig {
+        issuer: Some("https://app.local/realms/app".to_string()),
+        hide_from_ui: true,
+        ..test_config("kubernetes")
+    };
+    upsert_persisted_provider_config(&mut config, &named_provider);
+    let kvs = config
+        .0
+        .get(IDENTITY_OPENID_SUB_SYS)
+        .and_then(|providers| providers.get("kubernetes"))
+        .expect("provider KVS should exist");
+    assert_eq!(kvs.get(OIDC_HIDE_FROM_UI), EnableState::On.to_string());
+    assert_eq!(kvs.get(OIDC_ISSUER), "https://app.local/realms/app");
+
+    named_provider.hide_from_ui = false;
+    upsert_persisted_provider_config(&mut config, &named_provider);
+    let kvs = config
+        .0
+        .get(IDENTITY_OPENID_SUB_SYS)
+        .and_then(|providers| providers.get("kubernetes"))
+        .expect("provider KVS should exist");
+    assert_eq!(kvs.get(OIDC_HIDE_FROM_UI), EnableState::Off.to_string());
 }
 
 #[test]

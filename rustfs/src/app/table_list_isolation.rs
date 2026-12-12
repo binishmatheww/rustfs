@@ -18,8 +18,8 @@ use crate::app::storage_api::bucket_usecase::access::{
 use crate::app::storage_api::bucket_usecase::contract::list::{ListObjectVersionsInfo, ListObjectsV2Info, ListOperations as _};
 use crate::app::storage_api::bucket_usecase::{ECStore, StorageObjectInfo as ObjectInfo};
 use crate::app::storage_api::multipart_usecase::contract::multipart::{ListMultipartsInfo, MultipartInfo};
-use crate::app::storage_api::s3::{S3Error, S3ErrorCode, S3Result};
 use crate::error::ApiError;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -70,12 +70,12 @@ pub(crate) struct ListMultipartUploadsRequest<'a> {
 fn table_list_scan_limit_error() -> S3Error {
     S3Error::with_message(
         S3ErrorCode::SlowDown,
-        "Table listing exceeded the protected scan limit; retry with a narrower prefix".to_string(),
+        "Table listing exceeded the protected scan limit; retry with a narrower prefix",
     )
 }
 
 fn invalid_table_list_cursor() -> S3Error {
-    S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid table listing continuation token".to_string())
+    S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid table listing continuation token")
 }
 
 fn list_objects_v2_operation(incl_deleted: bool) -> &'static str {
@@ -185,16 +185,17 @@ pub(crate) async fn list_objects_v2(
     }
 
     for page_index in 0..TABLE_LIST_MAX_RAW_PAGES {
+        // Table cursors store literal object names, not ecstore continuation tokens.
         let raw = store
             .clone()
             .list_objects_v2(
                 bucket,
                 prefix,
-                marker.clone(),
+                None,
                 None,
                 TABLE_LIST_RAW_PAGE_SIZE,
                 false,
-                raw_start_after.take(),
+                marker.clone().or_else(|| raw_start_after.take()),
                 incl_deleted,
             )
             .await
@@ -633,6 +634,66 @@ mod tests {
     use super::{MultipartListEntry, ObjectListEntry, multipart_list_entry, object_list_entry};
     use crate::app::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
     use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartInfo;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_table_list_resumes_after_a_literal_cache_shaped_key() {
+        use super::{ListObjectsV2Request, list_objects_v2};
+        use crate::app::storage_api::bucket_usecase::access::TableDataPlaneListAccess;
+        use crate::app::storage_api::test::StoragePutObjReader;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::object::ObjectIO as _;
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("table-marker-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        // A literal key shaped like a cache marker. Windows hosts reject ':' in
+        // object keys, so no such key can exist there; the Windows spelling keeps
+        // the same sort position so the protected listing still resumes across it.
+        #[cfg(not(windows))]
+        let cache_shaped_key = "tables/table-id/a[rustfs_cache:v2,return:]";
+        #[cfg(windows)]
+        let cache_shaped_key = "tables/table-id/a[rustfs_cache-v2,return-]";
+        let keys = [
+            "tables/table-id/a0",
+            "tables/table-id/a1",
+            cache_shaped_key,
+            "tables/table-id/z",
+        ];
+        for key in keys.into_iter().chain(["tables/zz-denied/hidden"]) {
+            store
+                .put_object(&bucket, key, &mut StoragePutObjReader::from_vec(vec![1]), &Default::default())
+                .await
+                .expect("seed object");
+        }
+        let access = TableDataPlaneListAccess::test_listing_fixture(&bucket);
+        let mut token = None;
+        for (index, key) in keys.into_iter().enumerate() {
+            let page = list_objects_v2(
+                store.clone(),
+                &access,
+                ListObjectsV2Request {
+                    bucket: &bucket,
+                    prefix: "",
+                    continuation_token: token.as_deref(),
+                    delimiter: None,
+                    max_keys: 1,
+                    start_after: None,
+                    incl_deleted: false,
+                    opaque_cursor_supported: true,
+                },
+            )
+            .await
+            .expect("list next protected page");
+            assert_eq!(page.objects.iter().map(|object| object.name.as_str()).collect::<Vec<_>>(), [key]);
+            assert_eq!(page.is_truncated, index + 1 < keys.len());
+            token = page.next_continuation_token;
+        }
+        assert!(token.is_none());
+    }
 
     #[test]
     fn object_list_entry_keeps_an_object_without_a_delimiter() {

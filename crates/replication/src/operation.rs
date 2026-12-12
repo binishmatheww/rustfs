@@ -16,9 +16,9 @@ use std::collections::HashMap;
 
 use crate::http::{
     AMZ_BUCKET_REPLICATION_STATUS, AMZ_OBJECT_TAGGING, SSEC_ALGORITHM_HEADER, SSEC_KEY_HEADER, SSEC_KEY_MD5_HEADER,
-    SUFFIX_REPLICATION_RESET_STATUS, SUFFIX_REPLICATION_STATUS, get_consistent_internal_metadata, get_header_metadata,
+    SUFFIX_REPLICATION_STATUS, get_consistent_internal_metadata, legacy_reset_status,
 };
-use s3s::dto::ReplicationConfiguration;
+use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -31,7 +31,9 @@ use crate::{
 
 #[derive(Debug, Clone, Default)]
 pub struct MustReplicateOptions {
-    meta: HashMap<String, String>,
+    header_status: ReplicationStatusType,
+    user_tags: String,
+    target_statuses: Option<String>,
     status: ReplicationStatusType,
     op_type: ReplicationType,
     replication_request: bool,
@@ -39,13 +41,25 @@ pub struct MustReplicateOptions {
 
 impl MustReplicateOptions {
     pub fn new(meta: &HashMap<String, String>, user_tags: String, op_type: ReplicationType, replication_request: bool) -> Self {
-        let mut meta = meta.clone();
-        if !user_tags.is_empty() {
-            meta.insert(AMZ_OBJECT_TAGGING.to_string(), user_tags);
-        }
+        let header_status = meta
+            .get(AMZ_BUCKET_REPLICATION_STATUS)
+            .map(|status| ReplicationStatusType::from(status.as_str()))
+            .unwrap_or_default();
+        let user_tags = if user_tags.is_empty() {
+            meta.get(AMZ_OBJECT_TAGGING).cloned().unwrap_or_default()
+        } else {
+            user_tags
+        };
+        let target_statuses = if op_type == ReplicationType::Metadata {
+            get_consistent_internal_metadata(meta, SUFFIX_REPLICATION_STATUS).map(str::to_owned)
+        } else {
+            None
+        };
 
         Self {
-            meta,
+            header_status,
+            user_tags,
+            target_statuses,
             status: ReplicationStatusType::default(),
             op_type,
             replication_request,
@@ -57,14 +71,18 @@ impl MustReplicateOptions {
         self
     }
 
+    /// Treats a version as a source candidate when evaluating existing-object rules.
+    pub fn without_replication_status_header(mut self) -> Self {
+        self.header_status = ReplicationStatusType::default();
+        self
+    }
+
     pub fn replication_status(&self) -> ReplicationStatusType {
-        if let Some(rs) = self.meta.get(AMZ_BUCKET_REPLICATION_STATUS) {
-            let status = ReplicationStatusType::from(rs.as_str());
-            if !status.is_empty() {
-                return status;
-            }
+        if self.header_status.is_empty() {
+            self.status.clone()
+        } else {
+            self.header_status.clone()
         }
-        self.status.clone()
     }
 
     pub fn is_existing_object_replication(&self) -> bool {
@@ -80,7 +98,7 @@ impl MustReplicateOptions {
     }
 
     pub fn user_tags(&self) -> &str {
-        self.meta.get(AMZ_OBJECT_TAGGING).map(String::as_str).unwrap_or_default()
+        &self.user_tags
     }
 
     pub fn metadata_target_is_eligible(&self, arn: &str) -> bool {
@@ -99,7 +117,7 @@ impl MustReplicateOptions {
             return true;
         }
 
-        let Some(statuses) = get_consistent_internal_metadata(&self.meta, SUFFIX_REPLICATION_STATUS) else {
+        let Some(statuses) = self.target_statuses.as_deref() else {
             return false;
         };
         let mut admitted = None;
@@ -167,7 +185,7 @@ pub struct ReplicationDeleteStateSource {
 }
 
 pub fn delete_replication_state_from_config(
-    config: &ReplicationConfiguration,
+    config: &PersistedReplicationConfiguration,
     source: &ReplicationDeleteStateSource,
 ) -> Option<ReplicationState> {
     let opts = ObjectOpts {
@@ -298,51 +316,33 @@ pub fn resync_target_for_object(
     reset_before_date: Option<OffsetDateTime>,
     status: ReplicationStatusType,
 ) -> ResyncTargetDecision {
-    let rs = object
+    // Without a reset, only an untracked version can need an existing-object copy.
+    if reset_id.is_empty() && !status.is_empty() {
+        return ResyncTargetDecision::default();
+    }
+
+    let stamp = object
         .user_defined
         .get(target_reset_header(arn).as_str())
-        .cloned()
-        .or_else(|| get_header_metadata(object.user_defined, SUFFIX_REPLICATION_RESET_STATUS));
-
-    let mut dec = ResyncTargetDecision::default();
-
+        .map(String::as_str)
+        .or_else(|| legacy_reset_status(object.user_defined));
     let mod_time = object.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH);
 
-    let Some(rs) = rs else {
-        let reset_before_date = reset_before_date.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        if !reset_id.is_empty() && mod_time <= reset_before_date {
-            dec.replicate = true;
-            return dec;
+    let replicate = match stamp {
+        None => {
+            status.is_empty() || (!reset_id.is_empty() && mod_time <= reset_before_date.unwrap_or(OffsetDateTime::UNIX_EPOCH))
         }
-
-        dec.replicate = status == ReplicationStatusType::Empty;
-
-        return dec;
+        Some(stamp) => {
+            !reset_id.is_empty()
+                && reset_before_date.is_some_and(|cutoff| mod_time <= cutoff)
+                && stamp.split_once(';').is_some_and(|(_, previous_id)| previous_id != reset_id)
+        }
     };
 
-    let Some(reset_before_date) = reset_before_date else {
-        return dec;
-    };
-
-    if reset_id.is_empty() {
-        return dec;
+    ResyncTargetDecision {
+        replicate,
+        ..Default::default()
     }
-
-    let parts: Vec<&str> = rs.splitn(2, ';').collect();
-
-    if parts.len() != 2 {
-        return dec;
-    }
-
-    let new_reset = parts[1] != reset_id;
-
-    if !new_reset && status == ReplicationStatusType::Completed {
-        return dec;
-    }
-
-    dec.replicate = new_reset && mod_time <= reset_before_date;
-
-    dec
 }
 
 #[cfg(test)]
@@ -355,14 +355,15 @@ mod tests {
         should_use_existing_delete_replication_info, should_use_existing_delete_replication_source,
     };
     use crate::http::{
-        AMZ_BUCKET_REPLICATION_STATUS, SSEC_ALGORITHM_HEADER, SUFFIX_REPLICATION_STATUS, insert_internal_metadata,
+        AMZ_BUCKET_REPLICATION_STATUS, AMZ_OBJECT_TAGGING, SSEC_ALGORITHM_HEADER, SUFFIX_REPLICATION_STATUS,
+        insert_internal_metadata,
     };
     use crate::storage_api::ObjectToDelete;
     use crate::{ReplicationStatusType, ReplicationType, VersionPurgeStatusType, target_reset_header};
-    use s3s::dto::{
-        DeleteMarkerReplication, DeleteMarkerReplicationStatus, DeleteReplication, DeleteReplicationStatus, Destination,
-        ExistingObjectReplication, ExistingObjectReplicationStatus, ReplicaModifications, ReplicaModificationsStatus,
-        ReplicationConfiguration, ReplicationRule, ReplicationRuleStatus, SourceSelectionCriteria,
+    use rustfs_gateway_types::dto::Status;
+    use rustfs_gateway_types::persistence::{
+        PersistedOptionalReplicationStatus, PersistedReplicationConfiguration, PersistedReplicationDestination,
+        PersistedReplicationRule, PersistedReplicationStatus, PersistedSourceSelectionCriteria,
     };
     use std::collections::HashMap;
     use time::{Duration, OffsetDateTime};
@@ -392,6 +393,19 @@ mod tests {
             .with_replication_status(ReplicationStatusType::Replica);
 
         assert_eq!(options.replication_status(), ReplicationStatusType::Replica);
+    }
+
+    #[test]
+    fn existing_object_options_preserve_tags_when_ignoring_the_replica_header() {
+        let meta = HashMap::from([
+            (AMZ_BUCKET_REPLICATION_STATUS.to_owned(), "REPLICA".to_owned()),
+            (AMZ_OBJECT_TAGGING.to_owned(), "env=prod".to_owned()),
+        ]);
+        let options = MustReplicateOptions::new(&meta, String::new(), ReplicationType::ExistingObject, false);
+        assert_eq!(options.replication_status(), ReplicationStatusType::Replica);
+        let options = options.without_replication_status_header();
+        assert!(options.replication_status().is_empty());
+        assert_eq!(options.user_tags(), "env=prod");
     }
 
     #[test]
@@ -546,37 +560,37 @@ mod tests {
         assert_eq!(opts.op_type, ReplicationType::Delete);
     }
 
-    fn delete_replication_rule(arn: &str, replica_modifications: bool) -> ReplicationRule {
-        ReplicationRule {
-            delete_marker_replication: Some(DeleteMarkerReplication {
-                status: Some(DeleteMarkerReplicationStatus::from_static(DeleteMarkerReplicationStatus::ENABLED)),
+    fn delete_replication_rule(arn: &str, replica_modifications: bool) -> PersistedReplicationRule {
+        PersistedReplicationRule {
+            delete_marker_replication: Some(PersistedOptionalReplicationStatus {
+                status: Some(Status::ENABLED.to_string()),
             }),
             delete_replication: None,
-            destination: Destination {
+            destination: PersistedReplicationDestination {
                 bucket: arn.to_string(),
                 ..Default::default()
             },
-            existing_object_replication: Some(ExistingObjectReplication {
-                status: ExistingObjectReplicationStatus::from_static(ExistingObjectReplicationStatus::ENABLED),
+            existing_object_replication: Some(PersistedReplicationStatus {
+                status: Status::ENABLED.to_string(),
             }),
             filter: None,
             id: Some("rule-1".to_string()),
             prefix: Some("test/".to_string()),
             priority: Some(1),
-            source_selection_criteria: replica_modifications.then_some(SourceSelectionCriteria {
-                replica_modifications: Some(ReplicaModifications {
-                    status: ReplicaModificationsStatus::from_static(ReplicaModificationsStatus::ENABLED),
+            source_selection_criteria: replica_modifications.then_some(PersistedSourceSelectionCriteria {
+                replica_modifications: Some(PersistedReplicationStatus {
+                    status: Status::ENABLED.to_string(),
                 }),
                 sse_kms_encrypted_objects: None,
             }),
-            status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+            status: Status::ENABLED.to_string(),
         }
     }
 
     #[test]
     fn delete_replication_state_tracks_downstream_delete_marker_targets() {
         let arn = "arn:aws:s3:::target-bucket";
-        let config = ReplicationConfiguration {
+        let config = PersistedReplicationConfiguration {
             role: arn.to_string(),
             rules: vec![delete_replication_rule(arn, true)],
         };
@@ -600,7 +614,7 @@ mod tests {
     #[test]
     fn delete_replication_state_skips_replica_delete_without_replica_modifications() {
         let arn = "arn:aws:s3:::target-bucket";
-        let config = ReplicationConfiguration {
+        let config = PersistedReplicationConfiguration {
             role: arn.to_string(),
             rules: vec![delete_replication_rule(arn, false)],
         };
@@ -619,10 +633,10 @@ mod tests {
     fn delete_replication_state_uses_delete_switch_for_marker_version_purges() {
         let arn = "arn:aws:s3:::target-bucket";
         let mut rule = delete_replication_rule(arn, false);
-        rule.delete_replication = Some(DeleteReplication {
-            status: DeleteReplicationStatus::from_static(DeleteReplicationStatus::DISABLED),
+        rule.delete_replication = Some(PersistedReplicationStatus {
+            status: Status::DISABLED.to_string(),
         });
-        let mut config = ReplicationConfiguration {
+        let mut config = PersistedReplicationConfiguration {
             role: arn.to_string(),
             rules: vec![rule],
         };
@@ -639,8 +653,8 @@ mod tests {
             "delete-marker version purge must not use the enabled marker-creation switch"
         );
 
-        config.rules[0].delete_replication = Some(DeleteReplication {
-            status: DeleteReplicationStatus::from_static(DeleteReplicationStatus::ENABLED),
+        config.rules[0].delete_replication = Some(PersistedReplicationStatus {
+            status: Status::ENABLED.to_string(),
         });
         let state = delete_replication_state_from_config(&config, &source)
             .expect("delete-marker version purge should honor the enabled permanent-delete switch");
@@ -782,6 +796,25 @@ mod tests {
             resync_target_for_object(&object, "arn:target", "new-reset", Some(reset_before), ReplicationStatusType::Completed);
 
         assert!(decision.replicate);
+    }
+
+    #[test]
+    fn resync_target_preserves_stamp_precedence_and_rejects_a_malformed_stamp() {
+        let arn = "arn:target";
+        let cutoff = OffsetDateTime::UNIX_EPOCH + Duration::seconds(30);
+        for (target_stamp, expected) in [(None, true), (Some("stamp;current"), false), (Some("malformed"), false)] {
+            let mut metadata = HashMap::from([("x-minio-replication-reset-status".to_owned(), "stamp;older".to_owned())]);
+            if let Some(stamp) = target_stamp {
+                metadata.insert(target_reset_header(arn), stamp.to_owned());
+            }
+
+            let object = ReplicationResyncTargetObject {
+                mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+                user_defined: &metadata,
+            };
+            let decision = resync_target_for_object(&object, arn, "current", Some(cutoff), ReplicationStatusType::Failed);
+            assert_eq!(decision.replicate, expected, "per-target stamp {target_stamp:?}");
+        }
     }
 
     #[test]

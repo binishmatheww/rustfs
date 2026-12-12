@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::data_usage_define::clone_cache_value;
 use crate::data_usage_define::{DATA_USAGE_CACHE_KEY_FORMAT, DataUsageCacheRevisions};
-use crate::scanner_budget::ScannerCycleBudget;
+use crate::scanner_budget::{ScannerCycleBudget, ScannerCycleBudgetConfig};
 use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped};
 use crate::sleeper::SCANNER_SLEEPER;
 use crate::{
-    DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, DataUsageCache, DataUsageCacheInfo, DataUsageCachePrepareOutcome,
-    DataUsageCacheSource, DataUsageEntry, DataUsageEntryInfo, DataUsageInfo, DataUsageScanPlanDigest, DataUsageSnapshotSetState,
-    ScannerError, SizeSummary, TierStats,
+    DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, DataUsageBucketServiceLedger, DataUsageCache, DataUsageCacheInfo,
+    DataUsageCachePrepareOutcome, DataUsageCacheSource, DataUsageEntry, DataUsageEntryInfo, DataUsageInfo,
+    DataUsageScanPlanDigest, DataUsageSnapshotSetState, ScannerError, SizeSummary, TierStats,
 };
 use bytes::Bytes;
 use futures::future::join_all;
@@ -29,17 +30,20 @@ use rand::seq::SliceRandom as _;
 use rustfs_config::{ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_WALKERS_PER_DISK};
 use rustfs_data_usage::{BucketTargetUsageInfo, BucketUsageInfo, observed_data_usage_is_newer};
 use rustfs_filemeta::FileMeta;
+use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration as BucketLifecycleConfiguration;
+use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
+use rustfs_gateway_types::persistence::{
+    PersistedObjectLockConfiguration as ObjectLockConfiguration, PersistedVersioningConfiguration as VersioningConfiguration,
+};
 use rustfs_heal_contracts::heal_channel::HealScanMode;
 use rustfs_lock::{LockError, NamespaceLockGuard};
 use rustfs_scanner_metrics::metrics::{
     Metric, Metrics, emit_scan_bucket_drive_complete, emit_scan_bucket_drive_partial, global_metrics,
 };
+use rustfs_scanner_metrics::scan_observation::{PREFIX_REUSE_BLOCKERS, ScannerBaselineRejection, ScannerPrefixReuseStage};
 use rustfs_utils::path::path_join_buf;
-use s3s::dto::{
-    BucketLifecycleConfiguration, ObjectLockConfiguration, ObjectLockEnabled, ReplicationConfiguration, VersioningConfiguration,
-};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -58,19 +62,16 @@ use crate::ScannerObjectInfo as ObjectInfo;
 use crate::storage_api::EcstoreScannerPeerDirtyUsageSnapshot;
 use crate::storage_api::ScannerStorage;
 use crate::storage_api::scan::NamespaceLocking as _;
-use crate::storage_api::scanner_io::{BucketInfo, BucketOptions};
+use crate::storage_api::scanner_io::{BucketInfo, BucketOptions, NsScannerCapabilities};
 use crate::{
-    BucketTargetSys, BucketVersioningSys, Disk, DiskError, ECStore, EcstoreError as Error, EcstoreResult as Result,
-    RUSTFS_META_BUCKET, ReplicationConfig, STORAGE_FORMAT_FILE, ScannerDiskExt as _, ScannerLifecycleConfigExt as _,
+    BucketTargetSys, BucketVersioningSys, Disk, ECStore, EcstoreError as Error, EcstoreResult as Result, RUSTFS_META_BUCKET,
+    ReplicationConfig, STORAGE_FORMAT_FILE, ScannerDiskExt as _, ScannerLifecycleConfigExt as _,
     ScannerReplicationConfigExt as _, ScannerVersioningConfigExt as _, SetDisks, StorageError, begin_tier_registry_cycle,
     complete_tier_registry_cycle, enqueue_runtime_free_version, get_lifecycle_config, get_object_lock_config,
     get_replication_config, runtime_tier_names, runtime_tier_registry_for_cycle, scanner_publication_admission_for_epoch,
     scanner_publication_epoch, storageclass,
 };
 
-pub(crate) const SCANNER_SKIP_FILE_ERROR: &str = "skip file";
-pub(crate) const SCANNER_METADATA_CORRUPT_ERROR: &str = "scanner metadata corrupt";
-pub(crate) const SCANNER_METADATA_TRANSIENT_ERROR: &str = "scanner metadata transient";
 const LOG_COMPONENT_SCANNER: &str = "scanner";
 const LOG_SUBSYSTEM_IO: &str = "io";
 // Mirrors `scanner_folder.rs` so the versioning-lookup fallback warn keeps its
@@ -109,16 +110,7 @@ pub(crate) const SCANNER_SEGMENT_ACTIVATION_PROOF_INPUTS: [&str; 9] = [
     "durable_dirty_producer_journal",
     "ack_generation_guard",
 ];
-pub(crate) const SCANNER_SEGMENT_ACTIVATION_FAIL_CLOSED_CHECKS: [&str; 8] = [
-    "missing_producer_identity",
-    "missing_durable_journal_replay",
-    "restart_gap",
-    "generation_gap",
-    "overflow",
-    "stale_ack_generation",
-    "missing_cold_zero_walk_oracle",
-    "distributed_without_peer_invalidation",
-];
+pub(crate) const SCANNER_SEGMENT_ACTIVATION_FAIL_CLOSED_CHECKS: [&str; 8] = PREFIX_REUSE_BLOCKERS;
 
 pub type DirtyUsageBuckets = HashMap<String, u64>;
 
@@ -127,7 +119,11 @@ struct DirtyUsageSnapshot {
     buckets: Arc<DirtyUsageBuckets>,
     scopes: Arc<DirtyUsageBucketScopes>,
     generation: u64,
+    /// Nothing moved in the dirty map during the bucket listing.
     covers_all_pending: bool,
+    /// Every pending bucket this cycle listed is in the snapshot; see
+    /// `snapshot_dirty_usage_buckets_after_listing`. Admits a scoped walk.
+    covers_listed_pending: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,6 +186,7 @@ struct VerifiedRemoteDirtyUsage {
 }
 
 struct ScannerBucketScopeResolutionResult {
+    segment_reuse_activation_preflight: Option<ScannerSegmentReuseActivationPreflight>,
     scope: ScannerBucketScanScope,
     remote_dirty_usage_acknowledgements: Vec<crate::scanner::ScannerDirtyUsageAcknowledgement>,
     distributed_segment_invalidation_evidence: Option<DistributedSegmentInvalidationEvidence>,
@@ -229,6 +226,13 @@ pub(crate) struct ScannerSegmentReuseActivationPreflight {
 }
 
 impl ScannerSegmentReuseActivationPreflight {
+    fn record_observation(&self, stage: ScannerPrefixReuseStage) {
+        global_metrics().scan_observation().record_prefix_reuse(
+            stage,
+            self.scanner_segment_reuse_activated,
+            &self.fail_closed_blockers,
+        );
+    }
     #[cfg(test)]
     pub(crate) fn fail_closed_blockers(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.fail_closed_blockers.iter().filter_map(|blocker| *blocker)
@@ -312,6 +316,7 @@ fn resolve_remote_dirty_usage_scope(
     baseline_proof: ScannerCacheBaselineProof<'_>,
 ) -> ScannerBucketScopeResolutionResult {
     let default_result = |scope: ScannerBucketScanScope| ScannerBucketScopeResolutionResult {
+        segment_reuse_activation_preflight: None,
         scope,
         remote_dirty_usage_acknowledgements: Vec::new(),
         distributed_segment_invalidation_evidence: None,
@@ -403,78 +408,178 @@ fn resolve_remote_dirty_usage_scope(
     };
 
     ScannerBucketScopeResolutionResult {
+        segment_reuse_activation_preflight: Some(segment_reuse_activation_preflight),
         scope,
         remote_dirty_usage_acknowledgements: scoped_acknowledgements,
         distributed_segment_invalidation_evidence,
     }
 }
 
+/// `expected_converged` is `None` for the authoritative object: a `Complete`
+/// cycle with pending buckets publishes there unconverged and is still a
+/// structural baseline, because the buckets it could not certify stay in the
+/// dirty map and are rescanned rather than reused. The convergence marker
+/// must still be present; a snapshot without one was not written by a
+/// certifying scanner.
 fn complete_scanner_cache_snapshot_plan_digest(
     snapshot: &DataUsageInfo,
     proof: ScannerCacheBaselineProof<'_>,
-    expected_converged: bool,
+    expected_converged: Option<bool>,
 ) -> Option<DataUsageScanPlanDigest> {
-    if !snapshot.is_complete_bucket_usage_snapshot()
-        || snapshot.usage_snapshot_partial
-        || snapshot.usage_snapshot_converged != Some(expected_converged)
-        || snapshot.scanner_epoch != Some(proof.leader_epoch)
-        || snapshot.usage_snapshot_set_states.len() != proof.expected_sources.len()
-    {
-        return None;
+    validate_scanner_cache_snapshot_plan_digest(snapshot, proof, expected_converged).ok()
+}
+
+fn validate_scanner_cache_snapshot_plan_digest(
+    snapshot: &DataUsageInfo,
+    proof: ScannerCacheBaselineProof<'_>,
+    expected_converged: Option<bool>,
+) -> std::result::Result<DataUsageScanPlanDigest, ScannerBaselineRejection> {
+    // The observational mark disqualifies only the authoritative slot: an
+    // observed candidate carries it by construction.
+    let marks_accepted = match expected_converged {
+        Some(expected) => snapshot.usage_snapshot_converged == Some(expected),
+        None => snapshot.usage_snapshot_converged.is_some() && !snapshot.usage_snapshot_observational,
+    };
+    if !snapshot.is_complete_bucket_usage_snapshot() {
+        return Err(ScannerBaselineRejection::Incomplete);
+    }
+    if snapshot.usage_snapshot_partial {
+        return Err(ScannerBaselineRejection::Partial);
+    }
+    if !marks_accepted {
+        return Err(ScannerBaselineRejection::Marks);
+    }
+    if snapshot.scanner_epoch != Some(proof.leader_epoch) {
+        return Err(ScannerBaselineRejection::Epoch);
+    }
+    if snapshot.usage_snapshot_set_states.len() != proof.expected_sources.len() {
+        return Err(ScannerBaselineRejection::SourceCount);
     }
 
     // Completed maintenance also covers ordinary usage. Keep its exact stored
     // proof for cache reuse, and reject mixtures of different set work proofs.
-    let baseline_plan_digest = DataUsageScanPlanDigest(snapshot.usage_snapshot_set_states.first()?.scan_plan_digest?);
-    if ![
-        proof.scan_plan_digest,
-        scanner_bucket_work_digest(proof.scan_plan_digest, HealScanMode::Normal, true),
-        scanner_bucket_work_digest(proof.scan_plan_digest, HealScanMode::Deep, true),
-    ]
-    .contains(&baseline_plan_digest)
-    {
-        return None;
+    let baseline_plan_digest = DataUsageScanPlanDigest(
+        snapshot
+            .usage_snapshot_set_states
+            .first()
+            .and_then(|state| state.scan_plan_digest)
+            .ok_or(ScannerBaselineRejection::PlanMissing)?,
+    );
+    if !scanner_plan_digest_is_work_variant(proof.scan_plan_digest, baseline_plan_digest) {
+        return Err(ScannerBaselineRejection::PlanMismatch);
     }
     let mut states = HashSet::with_capacity(snapshot.usage_snapshot_set_states.len());
     for state in &snapshot.usage_snapshot_set_states {
-        let source = DataUsageCacheSource::new(usize::try_from(state.pool_index).ok()?, usize::try_from(state.set_index).ok()?);
-        if !proof.expected_sources.contains(&source)
-            || !states.insert(source)
-            || !state.complete
-            || state.tombstone
-            || state.scanner_epoch != Some(proof.leader_epoch)
-            || state.scanner_cycle.is_none_or(|cycle| cycle > proof.want_cycle)
-            || state.scan_plan_digest != Some(baseline_plan_digest.0)
-        {
-            return None;
+        let source = DataUsageCacheSource::new(
+            usize::try_from(state.pool_index).map_err(|_| ScannerBaselineRejection::SourceIndex)?,
+            usize::try_from(state.set_index).map_err(|_| ScannerBaselineRejection::SourceIndex)?,
+        );
+        if !proof.expected_sources.contains(&source) {
+            return Err(ScannerBaselineRejection::SourceMembership);
+        }
+        if !states.insert(source) {
+            return Err(ScannerBaselineRejection::SourceDuplicate);
+        }
+        if !state.complete || state.observation_only {
+            return Err(ScannerBaselineRejection::SetIncomplete);
+        }
+        if state.tombstone {
+            return Err(ScannerBaselineRejection::SetTombstone);
+        }
+        if state.scanner_epoch != Some(proof.leader_epoch) {
+            return Err(ScannerBaselineRejection::SetEpoch);
+        }
+        if state.scanner_cycle.is_none_or(|cycle| cycle > proof.want_cycle) {
+            return Err(ScannerBaselineRejection::SetCycle);
+        }
+        if state.scan_plan_digest != Some(baseline_plan_digest.0) {
+            return Err(ScannerBaselineRejection::SetPlan);
         }
     }
 
-    (states == *proof.expected_sources).then_some(baseline_plan_digest)
+    if states != *proof.expected_sources {
+        return Err(ScannerBaselineRejection::SourceCoverage);
+    }
+    Ok(baseline_plan_digest)
+}
+
+/// Whether `digest` is `structural` under any work flag: the same bucket
+/// list, topology and movement state walked as a scoped, full or Deep sweep.
+/// The flag changes what a walk must visit, not the namespace it describes.
+fn scanner_plan_digest_is_work_variant(structural: DataUsageScanPlanDigest, digest: DataUsageScanPlanDigest) -> bool {
+    [
+        structural,
+        scanner_bucket_work_digest(structural, HealScanMode::Normal, true),
+        scanner_bucket_work_digest(structural, HealScanMode::Deep, true),
+    ]
+    .contains(&digest)
+}
+
+/// Buckets the last authoritative publication left pending. A `Complete`
+/// cycle names every bucket whose value it could not certify, including a
+/// partial walk that published the bucket's last certified value, so the
+/// next scoped cycle must walk them even when the dirty map no longer names
+/// them. Over-inclusion only costs a walk; a missing baseline contributes
+/// nothing and the dirty map decides alone.
+fn scanner_baseline_pending_buckets(proof: &ScannerCacheBaselineProof<'_>) -> Vec<String> {
+    proof
+        .authoritative_data
+        .and_then(|data| serde_json::from_slice::<DataUsageInfo>(data).ok())
+        .map(|snapshot| snapshot.usage_snapshot_pending_buckets)
+        .unwrap_or_default()
 }
 
 fn complete_scanner_cache_baseline_plan_digest(proof: ScannerCacheBaselineProof<'_>) -> Option<DataUsageScanPlanDigest> {
-    let authoritative = serde_json::from_slice::<DataUsageInfo>(proof.authoritative_data?).ok()?;
-    if let Some(validated_digest) = complete_scanner_cache_snapshot_plan_digest(&authoritative, proof, true) {
-        return Some(validated_digest);
-    }
+    validate_scanner_cache_baseline_plan_digest(proof).ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScannerBaselineValidationFailure {
+    authoritative: ScannerBaselineRejection,
+    observed: Option<ScannerBaselineRejection>,
+}
+
+fn validate_scanner_cache_baseline_plan_digest(
+    proof: ScannerCacheBaselineProof<'_>,
+) -> std::result::Result<DataUsageScanPlanDigest, ScannerBaselineValidationFailure> {
+    let authoritative_error = |authoritative| ScannerBaselineValidationFailure {
+        authoritative,
+        observed: None,
+    };
+    let authoritative_data = proof
+        .authoritative_data
+        .ok_or_else(|| authoritative_error(ScannerBaselineRejection::Missing))?;
+    let authoritative = serde_json::from_slice::<DataUsageInfo>(authoritative_data)
+        .map_err(|_| authoritative_error(ScannerBaselineRejection::Decode))?;
+    let authoritative_rejection = match validate_scanner_cache_snapshot_plan_digest(&authoritative, proof, None) {
+        Ok(validated_digest) => return Ok(validated_digest),
+        Err(reason) => reason,
+    };
+    let observed_error = |observed| ScannerBaselineValidationFailure {
+        authoritative: authoritative_rejection,
+        observed: Some(observed),
+    };
 
     // A complete but superseded observation may reuse its per-set cache only
     // when it was explicitly tied to the durable authoritative baseline. It
     // remains observational: this proof grants bucket-scope reuse only and
     // never changes authoritative usage publication or dirty acknowledgement.
     let authoritative_has_identity = (crate::scanner::data_usage_info_has_persisted_baseline_identity(&authoritative)
-        && authoritative.usage_snapshot_converged != Some(false))
+        && !authoritative.usage_snapshot_observational)
         || crate::scanner::data_usage_info_is_bootstrap_pending(&authoritative);
     if !authoritative_has_identity {
-        return None;
+        return Err(observed_error(ScannerBaselineRejection::AuthoritativeIdentity));
     }
-    let observed = serde_json::from_slice::<DataUsageInfo>(proof.observed_candidate_data?).ok()?;
+    let observed_data = proof
+        .observed_candidate_data
+        .ok_or_else(|| observed_error(ScannerBaselineRejection::Missing))?;
+    let observed =
+        serde_json::from_slice::<DataUsageInfo>(observed_data).map_err(|_| observed_error(ScannerBaselineRejection::Decode))?;
     if !observed_data_usage_is_newer(&observed, &authoritative) {
-        return None;
+        return Err(observed_error(ScannerBaselineRejection::NotNewer));
     }
 
-    complete_scanner_cache_snapshot_plan_digest(&observed, proof, false)
+    validate_scanner_cache_snapshot_plan_digest(&observed, proof, Some(false)).map_err(observed_error)
 }
 
 fn scanner_segment_reuse_baseline_producer_evidence(
@@ -492,7 +597,9 @@ fn scanner_segment_reuse_baseline_producer_evidence(
     let Ok(authoritative) = serde_json::from_slice::<DataUsageInfo>(authoritative_data) else {
         return (evidence, false);
     };
-    if complete_scanner_cache_snapshot_plan_digest(&authoritative, baseline_proof, true).is_none() {
+    // Segment (prefix) reuse keeps requiring a converged baseline: its
+    // producer evidence is proven against a dirty snapshot that was current.
+    if complete_scanner_cache_snapshot_plan_digest(&authoritative, baseline_proof, Some(true)).is_none() {
         return (evidence, false);
     }
     let Some(cold_zero_walk_oracle) =
@@ -550,6 +657,7 @@ fn scoped_scan_scope_from_dirty_buckets(
     let current_buckets = all_buckets.iter().map(|bucket| bucket.name.as_str()).collect::<HashSet<_>>();
     let selected_buckets = dirty_buckets
         .into_iter()
+        .chain(scanner_baseline_pending_buckets(&baseline_proof))
         .filter(|bucket| current_buckets.contains(bucket.as_str()))
         .collect::<HashSet<_>>();
     if selected_buckets.is_empty() {
@@ -580,6 +688,98 @@ fn scoped_scan_scope_from_dirty_buckets(
     };
 
     ScannerBucketScanScope::from_dirty_buckets(selected_buckets, selected_bucket_prefixes, baseline_scan_plan_digest)
+}
+
+/// Why a cycle eligible for a dirty-bucket scope walked the whole namespace.
+///
+/// Only cycles that were not required to walk everything are classified, so
+/// scheduled maintenance, deep scans, and the startup cycle never report one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScannerScopeFallbackReason {
+    /// A dirty entry was removed or replaced during the bucket listing.
+    DirtySnapshotIncomplete,
+    /// The dirty-usage generation is exhausted and cannot be verified.
+    DirtyGenerationExhausted,
+    /// More buckets are dirty than one scoped cycle may select.
+    DirtyBucketOverflow,
+    /// No dirty bucket is in the listing, so there is nothing to scope to.
+    NoListedDirtyBuckets,
+    /// No complete authoritative or observed baseline matches the plan.
+    BaselineUnavailable,
+    /// Peer dirty usage could not be verified or scoped acknowledgements
+    /// were rejected.
+    PeerScopeUnavailable,
+}
+
+impl ScannerScopeFallbackReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::DirtySnapshotIncomplete => "dirty_snapshot_incomplete",
+            Self::DirtyGenerationExhausted => "dirty_generation_exhausted",
+            Self::DirtyBucketOverflow => "dirty_bucket_overflow",
+            Self::NoListedDirtyBuckets => "no_listed_dirty_buckets",
+            Self::BaselineUnavailable => "baseline_unavailable",
+            Self::PeerScopeUnavailable => "peer_scope_unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScannerScopeFallback {
+    reason: ScannerScopeFallbackReason,
+    baseline_rejection: Option<ScannerBaselineValidationFailure>,
+}
+
+/// Classify a resolved full-namespace scope against the preconditions
+/// `resolve_scanner_bucket_scan_scope` checks, in the same order. Returns
+/// `None` when the cycle was required to walk everything or was scoped.
+fn scanner_scope_fallback_reason(
+    scope_eligible: bool,
+    resolved_scope: &ScannerBucketScanScope,
+    dirty_usage_snapshot: &DirtyUsageSnapshot,
+    all_buckets: &[BucketInfo],
+    baseline_proof: ScannerCacheBaselineProof<'_>,
+    distributed: bool,
+) -> Option<ScannerScopeFallback> {
+    let fallback = |reason| {
+        Some(ScannerScopeFallback {
+            reason,
+            baseline_rejection: None,
+        })
+    };
+    if !scope_eligible || !resolved_scope.is_default() {
+        return None;
+    }
+    if dirty_usage_snapshot.generation == u64::MAX {
+        return fallback(ScannerScopeFallbackReason::DirtyGenerationExhausted);
+    }
+    if !dirty_usage_snapshot.covers_listed_pending {
+        return fallback(ScannerScopeFallbackReason::DirtySnapshotIncomplete);
+    }
+    if dirty_usage_snapshot.buckets.len() > crate::SCANNER_DIRTY_USAGE_SNAPSHOT_MAX_ENTRIES {
+        return fallback(ScannerScopeFallbackReason::DirtyBucketOverflow);
+    }
+    // Peers may contribute dirty buckets the local snapshot does not hold.
+    if !distributed {
+        let listed = all_buckets.iter().map(|bucket| bucket.name.as_str()).collect::<HashSet<_>>();
+        if !dirty_usage_snapshot
+            .buckets
+            .keys()
+            .any(|bucket| listed.contains(bucket.as_str()))
+        {
+            return fallback(ScannerScopeFallbackReason::NoListedDirtyBuckets);
+        }
+    }
+    if let Err(failure) = validate_scanner_cache_baseline_plan_digest(baseline_proof) {
+        return Some(ScannerScopeFallback {
+            reason: ScannerScopeFallbackReason::BaselineUnavailable,
+            baseline_rejection: Some(failure),
+        });
+    }
+    distributed.then_some(ScannerScopeFallback {
+        reason: ScannerScopeFallbackReason::PeerScopeUnavailable,
+        baseline_rejection: None,
+    })
 }
 
 fn scanner_segment_reuse_activation_preflight() -> ScannerSegmentReuseActivationPreflight {
@@ -751,7 +951,7 @@ fn scanner_completed_set_segment_invalidation_proof(
     proof: &Option<crate::DataUsageSegmentInvalidationProof>,
     cold_zero_walk_reuse_candidate: bool,
 ) -> Option<crate::DataUsageSegmentInvalidationProof> {
-    proof.clone().map(|mut proof| {
+    clone_cache_value(proof).map(|mut proof| {
         proof.cold_zero_walk_oracle = cold_zero_walk_reuse_candidate;
         proof
     })
@@ -762,24 +962,38 @@ fn scanner_segment_reuse_activated() -> bool {
     scanner_segment_reuse_activation_preflight().scanner_segment_reuse_activated
 }
 
-pub(crate) fn is_scanner_metadata_corrupt_error(err: &StorageError) -> bool {
-    matches!(err, StorageError::Io(io) if io.to_string().starts_with(SCANNER_METADATA_CORRUPT_ERROR))
-}
+const SCANNER_METADATA_TRANSIENT_ERROR: &str = "scanner metadata transient";
 
-pub(crate) fn is_scanner_metadata_transient_error(err: &StorageError) -> bool {
+#[cfg(test)]
+fn is_scanner_metadata_transient_error(err: &StorageError) -> bool {
     matches!(err, StorageError::Io(io) if io.to_string().starts_with(SCANNER_METADATA_TRANSIENT_ERROR))
-}
-
-fn scanner_metadata_corrupt_error(reason: impl std::fmt::Display, bucket: &str, object_path: &str) -> StorageError {
-    StorageError::other(format!(
-        "{SCANNER_METADATA_CORRUPT_ERROR}: {reason}, bucket={bucket}, object_path={object_path}"
-    ))
 }
 
 fn scanner_metadata_transient_error(reason: impl std::fmt::Display, bucket: &str, object_path: &str) -> StorageError {
     StorageError::other(format!(
         "{SCANNER_METADATA_TRANSIENT_ERROR}: {reason}, bucket={bucket}, object_path={object_path}"
     ))
+}
+
+pub(crate) fn is_scanner_source_unavailable(err: &StorageError) -> bool {
+    matches!(
+        err,
+        StorageError::DiskNotFound
+            | StorageError::FaultyDisk
+            | StorageError::FaultyRemoteDisk
+            | StorageError::UnformattedDisk
+            | StorageError::InconsistentDisk
+            | StorageError::CorruptedFormat
+            | StorageError::CorruptedBackend
+            | StorageError::RemoteClientUnavailable(_)
+    )
+}
+
+pub(crate) fn check_local_scanner_handle(disk: &Disk) -> Result<()> {
+    if let Disk::Local(local) = disk {
+        local.check_scanner_handle()?;
+    }
+    Ok(())
 }
 
 async fn object_lock_config_for_scanner_item(item: &ScannerItem) -> Option<Arc<ObjectLockConfiguration>> {
@@ -797,16 +1011,25 @@ fn object_lock_config_enabled(config: &ObjectLockConfiguration) -> bool {
     config
         .object_lock_enabled
         .as_ref()
-        .is_some_and(|enabled| enabled.as_str() == ObjectLockEnabled::ENABLED)
+        .is_some_and(|enabled| enabled == "Enabled")
 }
 
 pub struct ScannerBucketScanPlan {
+    owner_ctx: CancellationToken,
+    usage_watch_store: Option<Arc<ECStore>>,
     buckets: Vec<BucketInfo>,
     all_buckets: Arc<Vec<BucketInfo>>,
     scope: ScannerBucketScanScope,
     digest: DataUsageScanPlanDigest,
     /// Includes mutation generations even when the set planner uses a structural digest.
     bucket_coverage_digest: DataUsageScanPlanDigest,
+    /// The plan a bucket sweep is started and resumed under: the coverage
+    /// identity (`scanner_activity_coverage_digest`) for one bucket.
+    /// It leaves out what `bucket_coverage_digest` binds for reuse, so a
+    /// coordinator restart or a maintenance publication does not turn a
+    /// resumed sweep into mixed coverage.
+    checkpoint_coverage_digest: DataUsageScanPlanDigest,
+    completed_checkpoint_cycle_floor: Option<u64>,
     requires_full_scan: bool,
     service_cohort: Option<Arc<StdMutex<ScannerServiceCohort>>>,
     // Cache work must invalidate on namespace completion even when its scoped baseline remains reusable.
@@ -819,20 +1042,33 @@ pub struct ScannerBucketScanPlan {
     publication_epoch: Option<u64>,
     dirty_usage_buckets: Arc<DirtyUsageBuckets>,
     bucket_failures: ScannerBucketFailureState,
+    bucket_completions: Option<Arc<Mutex<ScannerBucketCompletions>>>,
     pending_maintenance_work: Arc<AtomicBool>,
     cache_cycle_floor: Arc<AtomicU64>,
     cold_zero_walk_reuse_observed: Arc<AtomicBool>,
     segment_invalidation_proof: Option<crate::DataUsageSegmentInvalidationProof>,
 }
 
+#[derive(Default)]
+struct ScannerTierRegistryReplan {
+    mismatched_buckets: HashSet<String>,
+    /// Every omitted bucket returned a mismatch or reported unfinished work.
+    gaps_accounted: bool,
+}
+
 #[derive(Clone, Default)]
 struct ScannerBucketFailureState {
+    registry_replan: Arc<Mutex<ScannerTierRegistryReplan>>,
+    usage_watch_completions: Arc<Mutex<HashMap<DataUsageCacheSource, HashMap<String, ScannerUsageWatchProof>>>>,
     hard: Arc<Mutex<HashSet<String>>>,
     partial: Arc<Mutex<HashSet<String>>>,
+    /// Partial buckets whose set scan published the bucket's last certified
+    /// value in place of the unfinished walk; a subset of `partial`.
+    partial_carried: Arc<Mutex<HashSet<String>>>,
     namespace_not_found: Arc<Mutex<HashSet<String>>>,
 }
 
-fn scanner_bucket_plan_digest(buckets: &[BucketInfo], activity_digest: [u8; 32]) -> DataUsageScanPlanDigest {
+pub(crate) fn scanner_bucket_plan_digest(buckets: &[BucketInfo], activity_digest: [u8; 32]) -> DataUsageScanPlanDigest {
     let mut buckets = buckets.iter().collect::<Vec<_>>();
     buckets.sort_unstable_by(|left, right| left.name.cmp(&right.name));
 
@@ -850,6 +1086,38 @@ fn scanner_bucket_plan_digest(buckets: &[BucketInfo], activity_digest: [u8; 32])
             }
             None => hasher.update([0]),
         }
+    }
+    DataUsageScanPlanDigest(hasher.finalize().into())
+}
+
+pub(crate) fn scanner_single_bucket_coverage_digest(
+    bucket: &BucketInfo,
+    source: DataUsageCacheSource,
+    identity: Option<crate::DataUsageScanIdentity>,
+    activity: DataUsageScanPlanDigest,
+) -> DataUsageScanPlanDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"scanner-single-bucket-coverage-v3");
+    hasher.update(scanner_bucket_plan_digest(std::slice::from_ref(bucket), activity.0).0);
+    hasher.update(u64::try_from(source.pool_index).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(u64::try_from(source.set_index).unwrap_or(u64::MAX).to_be_bytes());
+    if let Some(identity) = identity {
+        hasher.update([1]);
+        // Match the stable scope used to admit a durable checkpoint. The
+        // process-local publication epoch still fences cache commits, but
+        // cannot make a safely adopted traversal require another full sweep.
+        hasher.update(identity.version.to_be_bytes());
+        hasher.update(identity.bucket_incarnation.as_bytes());
+        hasher.update(identity.set_layout.0);
+        hasher.update(identity.tier_registry_generation.to_be_bytes());
+        hasher.update([match identity.scan_mode {
+            HealScanMode::Unknown => 0,
+            HealScanMode::Normal => 1,
+            HealScanMode::Deep => 2,
+        }]);
+    } else {
+        // The legacy scan path still rebuilds when no durable identity exists.
+        hasher.update([0]);
     }
     DataUsageScanPlanDigest(hasher.finalize().into())
 }
@@ -915,6 +1183,32 @@ fn scanner_bucket_cache_digest(
     DataUsageScanPlanDigest(hasher.finalize().into())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScannerBucketPlanDigests {
+    pub(crate) reuse: DataUsageScanPlanDigest,
+    pub(crate) coverage: DataUsageScanPlanDigest,
+}
+
+impl ScannerBucketPlanDigests {
+    pub(crate) fn from_work_plans(
+        reuse: DataUsageScanPlanDigest,
+        coverage: DataUsageScanPlanDigest,
+        dirty_generation: Option<u64>,
+        producer_watch_active: bool,
+    ) -> Self {
+        Self {
+            reuse: scanner_bucket_cache_digest(reuse, dirty_generation),
+            // Coverage under a renewed producer watch already binds every
+            // producer revision. Only reuse depends on coordinator-local dirtiness.
+            coverage: if producer_watch_active {
+                coverage
+            } else {
+                scanner_bucket_cache_digest(coverage, dirty_generation)
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn checkpoint_fixture_bucket_digest(
     scan_plan_digest: DataUsageScanPlanDigest,
@@ -939,17 +1233,31 @@ fn finalize_nsscanner_result(results: &[DataUsageCache], first_err: Option<Error
 enum ScannerBucketScanStatus {
     Complete,
     Failed,
+    /// At least one bucket walk stopped early and no certified value could
+    /// stand in for it on some set.
     Partial,
+    /// Every bucket walk that stopped early was covered by that bucket's
+    /// last certified set value, so the cycle may complete with those
+    /// buckets pending. Necessary, not sufficient: `completed_all_sets`
+    /// still proves that every set published.
+    PartialCarried,
     NamespaceNotFound,
 }
 
-fn scanner_bucket_scan_status(has_failed: bool, has_partial: bool, has_namespace_not_found: bool) -> ScannerBucketScanStatus {
+fn scanner_bucket_scan_status(
+    has_failed: bool,
+    has_uncarried_partial: bool,
+    has_namespace_not_found: bool,
+    has_carried_partial: bool,
+) -> ScannerBucketScanStatus {
     if has_failed {
         ScannerBucketScanStatus::Failed
-    } else if has_partial {
+    } else if has_uncarried_partial {
         ScannerBucketScanStatus::Partial
     } else if has_namespace_not_found {
         ScannerBucketScanStatus::NamespaceNotFound
+    } else if has_carried_partial {
+        ScannerBucketScanStatus::PartialCarried
     } else {
         ScannerBucketScanStatus::Complete
     }
@@ -964,7 +1272,7 @@ fn scanner_partial_progress_is_usable(
 ) -> bool {
     bucket_plan_complete
         && scan_scope_matches
-        && bucket_status == ScannerBucketScanStatus::Partial
+        && matches!(bucket_status, ScannerBucketScanStatus::Partial | ScannerBucketScanStatus::PartialCarried)
         && !has_set_failure
         && !has_missing_namespace
 }
@@ -990,7 +1298,6 @@ fn scanner_cycle_cold_zero_walk_oracle(
 
 fn classify_nsscanner_cycle(
     completed_all_sets: bool,
-    budget_elapsed: bool,
     cancelled: bool,
     bucket_scan_status: ScannerBucketScanStatus,
     dirty_usage_status: DirtyUsageSnapshotStatus,
@@ -1003,9 +1310,17 @@ fn classify_nsscanner_cycle(
     if activity_status == ScannerCycleActivityStatus::Unverified {
         return ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable);
     }
-    if budget_elapsed
-        || cancelled
-        || !matches!(bucket_scan_status, ScannerBucketScanStatus::Complete)
+    // Budget exhaustion ends walking, not ownership. Publication is decided
+    // from validated contributions; the coordinator records a Partial cycle.
+    // A bucket walk that stopped early keeps the cycle incomplete only when
+    // no certified value stands in for it (`Partial`). `PartialCarried`
+    // means every such bucket published its last certified value and is
+    // reported pending; `completed_all_sets` proves the sets agreed.
+    if cancelled
+        || !matches!(
+            bucket_scan_status,
+            ScannerBucketScanStatus::Complete | ScannerBucketScanStatus::PartialCarried
+        )
         || dirty_usage_status == DirtyUsageSnapshotStatus::Unverified
     {
         return ScannerCycleStatus::Incomplete;
@@ -1014,9 +1329,14 @@ fn classify_nsscanner_cycle(
         return ScannerCycleStatus::Incomplete;
     }
 
-    match (activity_status, dirty_usage_status) {
-        (ScannerCycleActivityStatus::Unchanged, DirtyUsageSnapshotStatus::Current) => ScannerCycleStatus::Complete,
-        _ => ScannerCycleStatus::Superseded,
+    // Termination is snapshot-at-the-beginning: a structurally complete walk
+    // that the guardrail did not veto is `Complete`. Buckets whose dirty
+    // generation moved during the walk, and buckets whose walk stopped early
+    // behind a certified value, stay pending for the next cycle and are
+    // reported in the publication; they no longer supersede the cycle.
+    match activity_status {
+        ScannerCycleActivityStatus::Unchanged => ScannerCycleStatus::Complete,
+        ScannerCycleActivityStatus::Changed | ScannerCycleActivityStatus::Unverified => ScannerCycleStatus::Superseded,
     }
 }
 
@@ -1028,24 +1348,52 @@ fn should_publish_observational_snapshot(status: ScannerCycleStatus) -> bool {
     matches!(status, ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable))
 }
 
+/// Pending buckets of a cycle, sorted so the publication is deterministic.
+pub(crate) type ScannerCyclePendingBuckets = BTreeSet<String>;
+
+/// Stamp the certification outcome of a cycle on its usage snapshot. A
+/// `Complete` cycle publishes an authoritative snapshot that is converged
+/// only when no bucket is pending; any other publishable status is an
+/// observational snapshot routed to the observed object. The marks are part
+/// of the bytes the publication expectation digests, so every writer applies
+/// exactly this function.
+fn apply_scanner_cycle_publication_marks(
+    data_usage_info: &mut DataUsageInfo,
+    status: ScannerCycleStatus,
+    pending_buckets: &ScannerCyclePendingBuckets,
+) {
+    let complete = status == ScannerCycleStatus::Complete;
+    data_usage_info.usage_snapshot_observational = !complete;
+    data_usage_info.usage_snapshot_converged = Some(complete && pending_buckets.is_empty());
+    if complete {
+        data_usage_info.usage_snapshot_pending_buckets = pending_buckets.iter().cloned().collect();
+        data_usage_info.usage_snapshot_pending_bucket_count = u64::try_from(pending_buckets.len()).unwrap_or(u64::MAX);
+    } else {
+        data_usage_info.usage_snapshot_pending_buckets.clear();
+        data_usage_info.usage_snapshot_pending_bucket_count = 0;
+    }
+}
+
 fn prepare_usage_snapshot_for_publication(
     status: ScannerCycleStatus,
+    pending_buckets: &ScannerCyclePendingBuckets,
     mut data_usage_info: DataUsageInfo,
 ) -> Option<DataUsageInfo> {
     if !should_publish_usage_snapshot(status) {
         return None;
     }
 
-    data_usage_info.usage_snapshot_converged = Some(status == ScannerCycleStatus::Complete);
+    apply_scanner_cycle_publication_marks(&mut data_usage_info, status, pending_buckets);
     Some(data_usage_info)
 }
 
 async fn publish_usage_snapshot(
     updates: &mpsc::Sender<DataUsageInfo>,
     status: ScannerCycleStatus,
+    pending_buckets: &ScannerCyclePendingBuckets,
     data_usage_info: DataUsageInfo,
 ) -> Result<bool> {
-    let Some(data_usage_info) = prepare_usage_snapshot_for_publication(status, data_usage_info) else {
+    let Some(data_usage_info) = prepare_usage_snapshot_for_publication(status, pending_buckets, data_usage_info) else {
         return Ok(false);
     };
     send_data_usage_update(updates, data_usage_info).await?;
@@ -1059,10 +1407,17 @@ async fn publish_observational_snapshot(
     data_usage_info.usage_snapshot_complete = false;
     data_usage_info.usage_snapshot_partial = true;
     data_usage_info.usage_snapshot_converged = Some(false);
+    data_usage_info.usage_snapshot_observational = true;
+    data_usage_info.usage_snapshot_pending_buckets.clear();
+    data_usage_info.usage_snapshot_pending_bucket_count = 0;
     send_data_usage_update(updates, data_usage_info).await?;
     Ok(true)
 }
 
+/// Post-walk verdict of the cluster activity guardrail. `Changed` is an
+/// attributed veto (or, for peers, the phase-2 dirty-usage fallback); local
+/// namespace and dirty-usage generation movement is not a veto and is
+/// certified per bucket instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScannerCycleActivityStatus {
     Unchanged,
@@ -1070,23 +1425,61 @@ enum ScannerCycleActivityStatus {
     Unverified,
 }
 
-async fn scanner_cycle_activity_status<S>(
-    store: &S,
-    distributed: bool,
+fn scanner_cycle_activity_status(
     before: &crate::scanner::ScannerActivitySnapshot,
-) -> (ScannerCycleActivityStatus, Vec<(String, String, u64)>)
-where
-    S: ScannerStorage,
-{
-    // Read the pending-commit barrier before sampling its completion generation.
-    // A tail that drains during this await must invalidate the earlier baseline.
-    let publication_blocked = store.scanner_data_usage_publication_blocked().await;
-    match crate::scanner::probe_scanner_activity(store, distributed).await {
+    observed: std::result::Result<crate::scanner::ScannerActivitySnapshot, String>,
+    publication_blocked: bool,
+    certification: Option<&ScannerRemoteDirtyUsageCertification>,
+    certification_required: bool,
+) -> (ScannerCycleActivityStatus, Vec<(String, String, u64)>) {
+    match observed {
         Ok(after) => {
-            let status = if !publication_blocked && after == *before {
-                ScannerCycleActivityStatus::Unchanged
+            let veto = if publication_blocked {
+                Some(crate::scanner::ScannerActivityGuardrailVeto::new(
+                    crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE,
+                    "publication_blocked",
+                ))
             } else {
+                crate::scanner::scanner_activity_guardrail_veto(before, &after)
+            };
+            let status = if let Some(veto) = veto {
+                warn!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "cycle_guardrail_veto",
+                    stage = "post_scan_probe",
+                    field = veto.field,
+                    host = %veto.host,
+                    "Scanner cycle publication vetoed by the cluster activity guardrail"
+                );
+                global_metrics().record_scanner_guardrail_veto(veto.reason());
                 ScannerCycleActivityStatus::Changed
+            } else if certification_required && certification.is_none()
+                || certification.is_some_and(|proof| !proof.matches_activity(&after))
+            {
+                ScannerCycleActivityStatus::Unverified
+            } else if let Some(moved) =
+                crate::scanner::scanner_peer_dirty_usage_moved(before, &after).filter(|_| certification.is_none())
+            {
+                // Without a complete producer proof, retain the original
+                // whole-cycle fallback for a moving peer.
+                tracing::info!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "cycle_peer_dirty_usage_moved",
+                    stage = "post_scan_probe",
+                    field = moved.field,
+                    host = %moved.host,
+                    "Scanner cycle superseded because a peer's dirty usage moved during the walk"
+                );
+                global_metrics().record_scanner_guardrail_veto(moved.reason());
+                ScannerCycleActivityStatus::Changed
+            } else {
+                ScannerCycleActivityStatus::Unchanged
             };
             (status, crate::scanner::scanner_activity_publication_lease_targets(&after))
         }
@@ -1120,7 +1513,7 @@ fn record_bucket_pending_maintenance_work(cache: &DataUsageCache, pending: &Atom
     }
 }
 
-fn is_xl_meta_path(path: &str) -> bool {
+pub(crate) fn is_xl_meta_path(path: &str) -> bool {
     Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -1136,7 +1529,7 @@ pub(crate) fn cache_root_entry_info(cache: &DataUsageCache) -> std::result::Resu
         .ok_or_else(|| ScannerError::Other(format!("scanner cache root is missing or corrupt: {}", cache.info.name)))?;
 
     Ok(DataUsageEntryInfo {
-        name: cache.info.name.clone(),
+        name: clone_cache_value(&cache.info.name),
         parent: DATA_USAGE_ROOT.to_string(),
         entry,
         bucket_incarnation: cache
@@ -1145,42 +1538,76 @@ pub(crate) fn cache_root_entry_info(cache: &DataUsageCache) -> std::result::Resu
             .map(|identity| identity.bucket_incarnation)
             .filter(|incarnation| !incarnation.is_nil()),
         tier_registry_generation: cache.info.tier_registry_generation,
+        value_origin: cache.info.last_update.map(|completed_at| crate::DataUsageBucketValueOrigin {
+            epoch: cache.info.leader_epoch,
+            cycle: cache.info.next_cycle,
+            completed_at,
+            carried: false,
+        }),
     })
 }
 
-fn apply_bucket_result_to_cache(cache: &mut DataUsageCache, result: DataUsageEntryInfo, update_time: SystemTime) -> bool {
+fn apply_bucket_result_to_cache(
+    cache: &mut DataUsageCache,
+    result: DataUsageEntryInfo,
+    update_time: SystemTime,
+) -> Option<String> {
     if cache.info.tier_registry_generation != result.tier_registry_generation {
         // A result from another registry generation must never be folded into
         // this cycle. Leaving it unapplied makes the cycle incomplete and
         // forces the caller to re-account it under one frozen registry.
-        return false;
+        warn!(
+            target: "rustfs::scanner::io",
+            event = EVENT_SCANNER_CACHE_PERSIST_STATE,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_IO,
+            state = "bucket_result_rejected",
+            bucket = %result.name,
+            pool = cache.info.source.map(|source| source.pool_index),
+            set = cache.info.source.map(|source| source.set_index),
+            cycle = cache.info.next_cycle,
+            expected_tier_registry_generation = cache.info.tier_registry_generation,
+            result_tier_registry_generation = result.tier_registry_generation,
+            "Scanner bucket result rejected because the tier registry generation differs"
+        );
+        return None;
     }
     match result.bucket_incarnation {
         Some(incarnation) if !incarnation.is_nil() => {
-            cache.info.scan_bucket_incarnations.insert(result.name.clone(), incarnation);
+            cache
+                .info
+                .scan_bucket_incarnations
+                .insert(clone_cache_value(&result.name), incarnation);
         }
         _ => {
             cache.info.scan_bucket_incarnations.remove(&result.name);
         }
     }
+    if let Some(origin) = result.value_origin {
+        cache.info.scan_bucket_value_origins.insert(result.name.clone(), origin);
+    } else {
+        cache.info.scan_bucket_value_origins.remove(&result.name);
+    }
+    cache.info.scan_bucket_observations.remove(&result.name);
     cache.replace(&result.name, &result.parent, result.entry);
     cache.info.last_update = Some(update_time);
-    true
+    Some(result.name)
 }
 
-fn should_publish_completed_snapshot(completed_count: usize, total_count: usize, budget_elapsed: bool, cancelled: bool) -> bool {
-    completed_count == total_count && !budget_elapsed && !cancelled
+fn should_publish_completed_snapshot(completed_count: usize, total_count: usize, cancelled: bool) -> bool {
+    completed_count == total_count && !cancelled
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NamespaceScannerWorkerMode {
     Coordinator,
-    RemoteV4(uuid::Uuid),
+    RemoteV4(NsScannerCapabilities),
 }
 
 fn namespace_scanner_workers<T>(
     coordinator_disks: Vec<T>,
-    remote_disks: Vec<(T, uuid::Uuid)>,
+    remote_disks: Vec<(T, NsScannerCapabilities)>,
+    budget: &ScannerCycleBudgetConfig,
 ) -> Vec<(T, NamespaceScannerWorkerMode)> {
     let mut workers = Vec::with_capacity(coordinator_disks.len() + remote_disks.len());
     workers.extend(
@@ -1188,12 +1615,22 @@ fn namespace_scanner_workers<T>(
             .into_iter()
             .map(|disk| (disk, NamespaceScannerWorkerMode::Coordinator)),
     );
-    workers.extend(
-        remote_disks
-            .into_iter()
-            .map(|(disk, server_epoch)| (disk, NamespaceScannerWorkerMode::RemoteV4(server_epoch))),
-    );
+    workers.extend(remote_disks.into_iter().map(|(disk, capabilities)| {
+        let mode = if remote_namespace_scanner_supports_budget(budget) {
+            NamespaceScannerWorkerMode::RemoteV4(capabilities)
+        } else {
+            NamespaceScannerWorkerMode::Coordinator
+        };
+        (disk, mode)
+    }));
     workers
+}
+
+/// The current remote request and progress wire account for time, objects,
+/// and directories only. Keep raw-entry/name-byte limits on the coordinator,
+/// where the existing RemoteDisk traversal charges every owning budget.
+fn remote_namespace_scanner_supports_budget(budget: &ScannerCycleBudgetConfig) -> bool {
+    budget.max_entries.is_none() && budget.max_entry_name_bytes.is_none()
 }
 
 struct NamespaceScannerWalker<T> {
@@ -1270,7 +1707,7 @@ fn scanner_results_form_complete_snapshot(results: &[DataUsageCache], expected_s
         && scanner_results_match_scan_scope(results, expected_sources)
 }
 
-fn checked_bucket_usage_info(entry: &DataUsageEntry) -> Option<BucketUsageInfo> {
+fn checked_bucket_usage_info(entry: DataUsageEntry) -> Option<BucketUsageInfo> {
     let mut usage = BucketUsageInfo {
         size: u64::try_from(entry.size).ok()?,
         versions_count: u64::try_from(entry.versions).ok()?,
@@ -1281,12 +1718,12 @@ fn checked_bucket_usage_info(entry: &DataUsageEntry) -> Option<BucketUsageInfo> 
         ..Default::default()
     };
 
-    if let Some(replication) = &entry.replication_stats {
+    if let Some(replication) = entry.replication_stats {
         usage.replica_size = replication.replica_size;
         usage.replica_count = replication.replica_count;
-        for (target, stats) in &replication.targets {
+        for (target, stats) in replication.targets {
             usage.replication_info.insert(
-                target.clone(),
+                target,
                 BucketTargetUsageInfo {
                     replication_pending_size: stats.pending_size,
                     replicated_size: stats.replicated_size,
@@ -1337,7 +1774,48 @@ pub trait ScannerIOCache: Send + Sync + Debug + 'static {
         updates: mpsc::Sender<DataUsageCache>,
         want_cycle: u64,
         scan_mode: HealScanMode,
-    ) -> Result<()>;
+    ) -> Result<()> {
+        self.nsscanner_cache_turn(
+            ctx,
+            budget,
+            ScannerSourceTurnRequest {
+                scan_plan,
+                continuation: None,
+            },
+            updates,
+            want_cycle,
+            scan_mode,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn nsscanner_cache_turn(
+        self: Arc<Self>,
+        ctx: CancellationToken,
+        budget: Arc<ScannerCycleBudget>,
+        request: ScannerSourceTurnRequest,
+        updates: mpsc::Sender<DataUsageCache>,
+        want_cycle: u64,
+        scan_mode: HealScanMode,
+    ) -> Result<ScannerSourceTurnReceipt>;
+}
+
+pub struct ScannerSourceTurnRequest {
+    scan_plan: ScannerBucketScanPlan,
+    continuation: Option<ScannerSourceTurnContinuation>,
+}
+
+/// Transient roots already completed during this exact cycle and source plan.
+/// This is scheduling state, never persisted usage or ACK authority.
+pub struct ScannerSourceTurnContinuation {
+    cache: DataUsageCache,
+    completed_buckets: HashSet<String>,
+}
+
+#[derive(Default)]
+pub struct ScannerSourceTurnReceipt {
+    continuation: Option<ScannerSourceTurnContinuation>,
 }
 
 #[derive(Debug)]
@@ -1345,6 +1823,8 @@ pub struct ScannerDiskScanOptions {
     pub scan_mode: HealScanMode,
     pub prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
     pub checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    /// Local interruption state shared with the coordinator; not part of RPC or cache formats.
+    pub local_stop: Option<Arc<ScannerLocalStop>>,
 }
 
 #[async_trait::async_trait]
@@ -1394,8 +1874,10 @@ pub(crate) async fn scanner_bucket_checkpoint_identity(
     publication_epoch: u64,
     tier_registry_generation: u64,
     scan_mode: HealScanMode,
-) -> Result<crate::DataUsageScanIdentity> {
-    let bucket_incarnation = set.bucket_incarnation_id_from_disk(bucket).await?;
+) -> Result<Option<crate::DataUsageScanIdentity>> {
+    let Some(bucket_incarnation) = set.find_bucket_incarnation_id_from_disk(bucket).await? else {
+        return Ok(None);
+    };
     let disks = set
         .format
         .erasure
@@ -1411,14 +1893,23 @@ pub(crate) async fn scanner_bucket_checkpoint_identity(
     for disk in disks {
         digest.update(disk.as_bytes());
     }
-    Ok(crate::DataUsageScanIdentity {
+    Ok(Some(crate::DataUsageScanIdentity {
         version: 1,
         bucket_incarnation,
         set_layout: crate::DataUsageScanPlanDigest(digest.finalize().into()),
         publication_epoch,
         tier_registry_generation,
         scan_mode,
-    })
+    }))
+}
+
+pub(crate) async fn scanner_bucket_generation_is_retired(set: &SetDisks, bucket: &str, incarnation: Option<uuid::Uuid>) -> bool {
+    let Some(incarnation) = incarnation.filter(|incarnation| !incarnation.is_nil()) else {
+        return false;
+    };
+    set.is_bucket_generation_retired(bucket, incarnation)
+        .await
+        .is_ok_and(|retired| retired)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1473,46 +1964,87 @@ fn scanner_activity_preflight(
 
 #[derive(Debug)]
 pub(crate) struct ScannerCycleResult {
+    certified_bucket_update: bool,
+    usage_watch_proofs: Vec<ScannerUsageWatchProof>,
+    usage_watch_retirements: Vec<ScannerUsageWatchProof>,
     pub(crate) status: ScannerCycleStatus,
+    pub(crate) partial_stage: Option<&'static str>,
     publication_epoch: Option<u64>,
     activity_digest: Option<[u8; 32]>,
+    activity_baseline: Option<Arc<crate::scanner::ScannerActivitySnapshot>>,
+    pending_dirty_usage_buckets: usize,
     usage_update_emitted: bool,
     partial_bucket_progress: bool,
     dirty_usage_clear: Option<DirtyUsageBuckets>,
     remote_dirty_usage_acknowledgements: Vec<crate::scanner::ScannerDirtyUsageAcknowledgement>,
+    remote_dirty_usage_certification: Option<ScannerRemoteDirtyUsageCertification>,
+    remote_dirty_usage_pending: bool,
     distributed_segment_invalidation_evidence: Option<DistributedSegmentInvalidationEvidence>,
     segment_reuse_activation_preflight: ScannerSegmentReuseActivationPreflight,
     remote_publication_lease_targets: Vec<(String, String, u64)>,
     failed_dirty_usage: bool,
     pending_maintenance_work: bool,
     required_cycle_floor: Option<u64>,
+    scope_fallback: Option<ScannerScopeFallbackReason>,
     publication_expectation: Option<ScannerPublicationExpectation>,
 }
 
 impl ScannerCycleResult {
     pub(crate) fn new(status: ScannerCycleStatus, dirty_usage_clear: Option<DirtyUsageBuckets>) -> Self {
         Self {
+            certified_bucket_update: false,
+            usage_watch_proofs: Vec::new(),
+            usage_watch_retirements: Vec::new(),
             status,
+            partial_stage: None,
             publication_epoch: None,
             activity_digest: None,
+            activity_baseline: None,
+            pending_dirty_usage_buckets: 0,
             usage_update_emitted: false,
             partial_bucket_progress: false,
             dirty_usage_clear,
             remote_dirty_usage_acknowledgements: Vec::new(),
+            remote_dirty_usage_certification: None,
+            remote_dirty_usage_pending: false,
             distributed_segment_invalidation_evidence: None,
             segment_reuse_activation_preflight: scanner_segment_reuse_activation_preflight(),
             remote_publication_lease_targets: Vec::new(),
             failed_dirty_usage: false,
             pending_maintenance_work: false,
             required_cycle_floor: None,
+            scope_fallback: None,
             publication_expectation: None,
         }
+    }
+
+    fn with_partial_stage(mut self, stage: Option<&'static str>) -> Self {
+        self.partial_stage = stage;
+        self
     }
 
     pub(crate) fn with_publication_epoch(mut self, publication_epoch: Option<u64>) -> Self {
         self.publication_expectation = None;
         self.publication_epoch = publication_epoch;
         self
+    }
+
+    pub(crate) fn with_usage_watch_proofs(mut self, proofs: Vec<ScannerUsageWatchProof>) -> Self {
+        self.usage_watch_proofs = proofs;
+        self
+    }
+
+    pub(crate) fn usage_watch_proofs(&self) -> &[ScannerUsageWatchProof] {
+        &self.usage_watch_proofs
+    }
+
+    pub(crate) fn with_usage_watch_retirements(mut self, proofs: Vec<ScannerUsageWatchProof>) -> Self {
+        self.usage_watch_retirements = proofs;
+        self
+    }
+
+    pub(crate) fn usage_watch_retirements(&self) -> &[ScannerUsageWatchProof] {
+        &self.usage_watch_retirements
     }
 
     pub(crate) fn publication_epoch(&self) -> Option<u64> {
@@ -1525,14 +2057,47 @@ impl ScannerCycleResult {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn activity_digest(&self) -> Option<[u8; 32]> {
         self.activity_digest
+    }
+
+    fn with_activity_baseline(mut self, baseline: Arc<crate::scanner::ScannerActivitySnapshot>) -> Self {
+        self.publication_expectation = None;
+        self.activity_baseline = Some(baseline);
+        self
+    }
+
+    /// The pre-walk activity probe the post-lease guardrail recheck compares
+    /// against.
+    pub(crate) fn activity_baseline(&self) -> Option<&crate::scanner::ScannerActivitySnapshot> {
+        self.activity_baseline.as_deref()
+    }
+
+    fn with_pending_dirty_usage_buckets(mut self, pending: usize) -> Self {
+        self.publication_expectation = None;
+        self.pending_dirty_usage_buckets = pending;
+        self
+    }
+
+    /// Buckets a `Complete` cycle left pending for the next cycle.
+    pub(crate) fn pending_dirty_usage_buckets(&self) -> usize {
+        self.pending_dirty_usage_buckets
     }
 
     pub(crate) fn with_usage_update_emitted(mut self, emitted: bool) -> Self {
         self.publication_expectation = None;
         self.usage_update_emitted = emitted;
         self
+    }
+
+    fn with_certified_bucket_update(mut self, certified: bool) -> Self {
+        self.certified_bucket_update = certified;
+        self
+    }
+
+    pub(crate) fn has_certified_bucket_update(&self) -> bool {
+        self.certified_bucket_update
     }
 
     pub(crate) fn has_usage_update(&self) -> bool {
@@ -1561,6 +2126,27 @@ impl ScannerCycleResult {
         self
     }
 
+    fn with_scope_fallback(mut self, scope_fallback: Option<ScannerScopeFallbackReason>) -> Self {
+        self.publication_expectation = None;
+        self.scope_fallback = scope_fallback;
+        self
+    }
+
+    /// Why this cycle walked the whole namespace although a dirty-bucket
+    /// scope was eligible.
+    #[cfg(test)]
+    pub(crate) fn scope_fallback(&self) -> Option<ScannerScopeFallbackReason> {
+        self.scope_fallback
+    }
+
+    /// A `Complete` full-namespace fallback: while dirty buckets remain, the
+    /// next cycle must not run under the scoped cycle's immediate wake.
+    pub(crate) fn completed_scope_fallback(&self) -> Option<ScannerScopeFallbackReason> {
+        (self.status == ScannerCycleStatus::Complete)
+            .then_some(self.scope_fallback)
+            .flatten()
+    }
+
     fn with_required_cycle_floor(mut self, required_cycle_floor: Option<u64>) -> Self {
         self.publication_expectation = None;
         self.required_cycle_floor = required_cycle_floor;
@@ -1574,6 +2160,26 @@ impl ScannerCycleResult {
         self.publication_expectation = None;
         self.remote_dirty_usage_acknowledgements = acknowledgements;
         self
+    }
+
+    fn with_remote_dirty_usage_certification(mut self, certification: Option<ScannerRemoteDirtyUsageCertification>) -> Self {
+        self.publication_expectation = None;
+        self.remote_dirty_usage_certification = certification;
+        self
+    }
+
+    pub(crate) fn remote_dirty_usage_certification(&self) -> Option<&ScannerRemoteDirtyUsageCertification> {
+        self.remote_dirty_usage_certification.as_ref()
+    }
+
+    pub(crate) fn with_remote_dirty_usage_pending(mut self, pending: bool) -> Self {
+        self.publication_expectation = None;
+        self.remote_dirty_usage_pending = pending;
+        self
+    }
+
+    pub(crate) fn has_remote_dirty_usage_pending(&self) -> bool {
+        self.remote_dirty_usage_pending
     }
 
     fn with_distributed_segment_invalidation_evidence(
@@ -1657,14 +2263,25 @@ mod guards;
 pub(crate) use guards::ScannerServiceCohort;
 mod io_cache;
 mod io_cycle;
+mod peer_certification;
+mod usage_watch;
 #[cfg(test)]
 use io_cache::{ScannerSetCacheGeneration, prepare_scoped_set_scan};
 pub(crate) use io_cycle::{ScannerCycleRequest, nsscanner_with_storage_status_scoped};
+pub(crate) use peer_certification::ScannerRemoteDirtyUsageCertification;
+use peer_certification::{ScannerBucketCompletions, ScannerRemoteDirtyUsageWindow};
+pub use usage_watch::ScannerUsageWatchProof;
+pub(crate) use usage_watch::ScannerUsageWatchReleaseGuard;
+use usage_watch::{ScannerUsageWatchCohort, admit_scanner_usage_watch, record_completed_usage_watch};
+pub(crate) use usage_watch::{bind_usage_watch_to_checkpoint, invalidate_completed_usage_watch_cache};
 mod io_disk;
+mod local_drive;
+use local_drive::*;
+pub use local_drive::{ScannerLocalStop, ScannerLocalStopReason};
 #[cfg(test)]
 mod publish_gate_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use cache::ScannerPublicationExpectation;
 use cache::*;
@@ -1673,18 +2290,21 @@ use guards::*;
 
 pub(crate) use cache::{
     DataUsageCacheReuseOptions, DataUsageCacheScanState, ScannerCheckpointPersistContext, ScannerCheckpointPersistResult,
-    acquire_scanner_cache_locks, current_cache_root_or_prepare_with_generation, persist_scanner_checkpoint,
+    acquire_scanner_cache_locks, completed_checkpoint_cycle_floor, current_cache_root_or_prepare_with_generation,
+    log_saved_partial_bucket_cache, persist_scanner_checkpoint,
 };
 pub use dirty_usage::{
     ScannerDirtyUsageAckError, ScannerDirtyUsageBucket, ScannerDirtyUsageClearObserver, ScannerDirtyUsageMutationObserver,
     ScannerDirtyUsageSnapshot, ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayEntry, ScannerDurableDirtyUsageReplayError,
     ScannerDurableDirtyUsageReplayRecord, ScannerDurableDirtyUsageReplayScope, acknowledge_dirty_usage_generation,
     acknowledge_scoped_dirty_usage, clear_dirty_usage_bucket, encode_durable_dirty_usage_producer_replay_record,
-    record_dirty_usage_bucket, record_dirty_usage_bucket_from_producer, record_dirty_usage_bucket_from_producers,
-    record_dirty_usage_object, record_dirty_usage_object_from_producer, record_scanner_maintenance_change,
-    record_status_class_mutation, replay_durable_dirty_usage_producer_record, scanner_activity_epoch,
+    probe_scoped_dirty_usage, record_dirty_usage_bucket, record_dirty_usage_bucket_from_producer,
+    record_dirty_usage_bucket_from_producers, record_dirty_usage_object, record_dirty_usage_object_from_producer,
+    record_scanner_maintenance_change, record_status_class_mutation, replay_durable_dirty_usage_producer_record,
+    restore_scanner_checkpoint_instance_id, scanner_activity_epoch, scanner_checkpoint_instance_id,
     scanner_dirty_usage_bucket_generation, scanner_dirty_usage_snapshot, scanner_dirty_usage_state,
-    scanner_maintenance_generation, set_scanner_dirty_usage_clear_observer, set_scanner_dirty_usage_mutation_observer,
+    scanner_maintenance_generation, scanner_process_was_read_only, set_scanner_dirty_usage_clear_observer,
+    set_scanner_dirty_usage_mutation_observer,
 };
 #[cfg(test)]
 pub(crate) use dirty_usage::{clear_dirty_usage_buckets_for_tests, dirty_usage_buckets_for_tests};

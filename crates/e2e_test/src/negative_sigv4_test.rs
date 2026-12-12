@@ -230,6 +230,534 @@ fn encode_unsigned_aws_chunked_with_sha256_trailer(decoded: &[u8]) -> Vec<u8> {
     encoded
 }
 
+/// Sign multiple chunks and the terminating 0-length chunk independently of the
+/// server decoder, returning each framed chunk separately so tests can reorder
+/// or truncate individual frames.
+fn encode_signed_aws_chunked_frames(signer: &SigV4, headers: &SignedHeaders, chunks: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut previous = headers
+        .authorization
+        .rsplit_once("Signature=")
+        .expect("seed signature")
+        .1
+        .to_string();
+    let mut frames = Vec::with_capacity(chunks.len() + 1);
+    for chunk in chunks.iter().copied().chain(std::iter::once(b"".as_slice())) {
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}\n{previous}\n{}\n{}",
+            headers.amz_date,
+            get_scope(REGION, signer.time, "s3"),
+            sha256_hex(b""),
+            sha256_hex(chunk),
+        );
+        previous = get_signature(get_signing_key(&signer.secret_key, REGION, signer.time, "s3"), &string_to_sign);
+        let mut frame = format!("{:x};chunk-signature={previous}\r\n", chunk.len()).into_bytes();
+        frame.extend_from_slice(chunk);
+        frame.extend_from_slice(b"\r\n");
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Sign the data and terminating chunks independently of the server decoder.
+fn encode_signed_aws_chunked(signer: &SigV4, headers: &SignedHeaders, decoded: &[u8], trailer: bool) -> Vec<u8> {
+    let mut previous = headers
+        .authorization
+        .rsplit_once("Signature=")
+        .expect("seed signature")
+        .1
+        .to_string();
+    let mut encoded = Vec::new();
+    for chunk in [decoded, b"".as_slice()] {
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}\n{previous}\n{}\n{}",
+            headers.amz_date,
+            get_scope(REGION, signer.time, "s3"),
+            sha256_hex(b""),
+            sha256_hex(chunk),
+        );
+        previous = get_signature(get_signing_key(&signer.secret_key, REGION, signer.time, "s3"), &string_to_sign);
+        encoded.extend_from_slice(format!("{:x};chunk-signature={previous}\r\n", chunk.len()).as_bytes());
+        encoded.extend_from_slice(chunk);
+        encoded.extend_from_slice(b"\r\n");
+    }
+    if trailer {
+        let checksum = sha256_base64(decoded);
+        let canonical = format!("x-amz-checksum-sha256:{checksum}\n");
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{previous}\n{}",
+            headers.amz_date,
+            get_scope(REGION, signer.time, "s3"),
+            sha256_hex(canonical.as_bytes()),
+        );
+        let signature = get_signature(get_signing_key(&signer.secret_key, REGION, signer.time, "s3"), &string_to_sign);
+        encoded.extend_from_slice(
+            format!("x-amz-checksum-sha256:{checksum}\r\nx-amz-trailer-signature:{signature}\r\n\r\n").as_bytes(),
+        );
+    }
+    encoded
+}
+
+async fn assert_signature_refusal_preserves_part(
+    client: &aws_sdk_s3::Client,
+    key: &str,
+    upload_id: &str,
+    overwrite: reqwest::RequestBuilder,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let original = b"abc";
+    let uploaded = client
+        .upload_part()
+        .bucket(BUCKET)
+        .key(key)
+        .upload_id(upload_id)
+        .part_number(1)
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(original))
+        .send()
+        .await?;
+    let etag = uploaded.e_tag().ok_or("successful UploadPart omitted ETag")?;
+    assert_eq!(etag.trim_matches('"'), "900150983cd24fb0d6963f7d28e17f72");
+
+    let response = overwrite.send().await?;
+    assert_eq!(response.status().as_u16(), 403);
+    assert_error_code(&response.text().await?, "SignatureDoesNotMatch");
+
+    let listed = client
+        .list_parts()
+        .bucket(BUCKET)
+        .key(key)
+        .upload_id(upload_id)
+        .send()
+        .await?;
+    let [part] = listed.parts() else {
+        panic!("the original part must be the only listed part");
+    };
+    assert_eq!((part.part_number(), part.size(), part.e_tag()), (Some(1), Some(3), Some(etag)));
+    let part = aws_sdk_s3::types::CompletedPart::builder().part_number(1).e_tag(etag).build();
+    client
+        .complete_multipart_upload()
+        .bucket(BUCKET)
+        .key(key)
+        .upload_id(upload_id)
+        .multipart_upload(aws_sdk_s3::types::CompletedMultipartUpload::builder().parts(part).build())
+        .send()
+        .await?;
+    let object = client.get_object().bucket(BUCKET).key(key).send().await?;
+    assert_eq!(object.body.collect().await?.into_bytes().as_ref(), original);
+    Ok(())
+}
+
+/// Exercise decoder failures through both storage publication boundaries.
+#[tokio::test]
+async fn aws_chunked_named_errors_reject_put_and_upload_part() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+    let client = env.create_s3_client();
+    let decoded = b"private-chunked-fixture-body";
+    let mut failures = Vec::new();
+    for multipart in [false, true] {
+        for (case, expected_status, expected_code) in [
+            ("signature", 403, "SignatureDoesNotMatch"),
+            ("final-signature", 403, "SignatureDoesNotMatch"),
+            ("format", 400, "IncompleteBody"),
+            ("metadata-at-limit", 400, "IncompleteBody"),
+            ("metadata-over-limit", 400, "EntityTooLarge"),
+            ("chunk-over-limit", 400, "EntityTooLarge"),
+            ("trailers-over-limit", 400, "IncompleteBody"),
+            ("too-many-trailers", 400, "IncompleteBody"),
+        ] {
+            let key = format!("chunked-{case}-{multipart}.bin");
+            let upload_id = if multipart {
+                Some(
+                    client
+                        .create_multipart_upload()
+                        .bucket(BUCKET)
+                        .key(&key)
+                        .send()
+                        .await?
+                        .upload_id()
+                        .ok_or("missing upload ID")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let query = upload_id
+                .as_ref()
+                .map(|id| format!("partNumber=1&uploadId={}", urlencoding::encode(id)))
+                .unwrap_or_default();
+            let path = format!("/{BUCKET}/{key}");
+            let target = if query.is_empty() {
+                path.clone()
+            } else {
+                format!("{path}?{query}")
+            };
+            let signer = SigV4::new(&env);
+            let unsigned = matches!(case, "trailers-over-limit" | "too-many-trailers");
+            let mode = if unsigned {
+                UNSIGNED_PAYLOAD_TRAILER
+            } else {
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+            };
+            let length = decoded.len().to_string();
+            let mut extra = vec![
+                ("content-encoding", "aws-chunked"),
+                ("x-amz-decoded-content-length", length.as_str()),
+            ];
+            if unsigned {
+                extra.push(("x-amz-trailer", "x-amz-checksum-sha256"));
+            }
+            let headers = signer.sign_with_extra_headers("PUT", &path, &query, mode, &extra);
+            let encoded = match case {
+                "signature" | "final-signature" => {
+                    let mut body = encode_signed_aws_chunked(&signer, &headers, decoded, false);
+                    let offset = if case == "signature" {
+                        body.windows(2).position(|w| w == b"\r\n").expect("chunk header") + 2
+                    } else {
+                        body.len() - 5
+                    };
+                    body[offset] = if body[offset] == b'a' { b'b' } else { b'a' };
+                    body
+                }
+                "format" => b"invalid-chunk-size\r\n".to_vec(),
+                "metadata-at-limit" | "metadata-over-limit" => {
+                    let size = if case == "metadata-at-limit" { 1024 } else { 1025 };
+                    let mut body = vec![b'z'; size - 2];
+                    body.extend_from_slice(b"\r\n");
+                    body
+                }
+                "chunk-over-limit" => format!("10000001;chunk-signature={}\r\n", "0".repeat(64)).into_bytes(),
+                "trailers-over-limit" | "too-many-trailers" => {
+                    let mut body = format!("{:x}\r\n", decoded.len()).into_bytes();
+                    body.extend_from_slice(decoded);
+                    body.extend_from_slice(b"\r\n0\r\n");
+                    if case == "trailers-over-limit" {
+                        body.extend_from_slice(format!("x-private:{}\r\n\r\n", "v".repeat(16385 - 14)).as_bytes());
+                    } else {
+                        body.extend_from_slice("x-private:v\r\n".repeat(101).as_bytes());
+                        body.extend_from_slice(b"\r\n");
+                    }
+                    body
+                }
+                _ => unreachable!("all fixtures are enumerated"),
+            };
+            let mut request = local_http_client()
+                .put(format!("{}{target}", env.url))
+                .header("authorization", &headers.authorization)
+                .header("x-amz-content-sha256", &headers.content_sha256)
+                .header("x-amz-date", &headers.amz_date);
+            for (name, value) in extra {
+                request = request.header(name, value);
+            }
+            let request = request.body(encoded).timeout(std::time::Duration::from_secs(20));
+            let overwrite = (multipart && matches!(case, "signature" | "final-signature"))
+                .then(|| request.try_clone().expect("the request body is held in memory"));
+            let response = request.send().await?;
+            let status = response.status().as_u16();
+            let body = response.text().await?;
+            eprintln!("aws-chunked {case} multipart={multipart}: HTTP {status}, {body}");
+            if status != expected_status || !body.contains(&format!("<Code>{expected_code}</Code>")) {
+                failures.push(format!(
+                    "{case} multipart={multipart}: expected {expected_status} {expected_code}, got {status} {body}"
+                ));
+            }
+            for private in [
+                "private-chunked-fixture-body",
+                "chunk-signature=",
+                "AwsChunkedStreamError",
+                "x-private",
+            ] {
+                if body.contains(private) {
+                    failures.push(format!("{case}: response exposed {private}"));
+                }
+            }
+            let absent = client
+                .get_object()
+                .bucket(BUCKET)
+                .key(&key)
+                .send()
+                .await
+                .expect_err("a rejected body must not publish an object");
+            assert_eq!(absent.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey"));
+            if let Some(id) = upload_id {
+                let parts = client.list_parts().bucket(BUCKET).key(&key).upload_id(&id).send().await?;
+                assert!(parts.parts().is_empty(), "{case}: rejected UploadPart published a part");
+                if let Some(overwrite) = overwrite {
+                    assert_signature_refusal_preserves_part(&client, &key, &id, overwrite).await?;
+                    continue;
+                }
+                client
+                    .abort_multipart_upload()
+                    .bucket(BUCKET)
+                    .key(&key)
+                    .upload_id(id)
+                    .send()
+                    .await?;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// Covers the remaining two `backlog#1151` `sec-3` streaming signed-chunk negative
+/// cases across both `PutObject` and `UploadPart`:
+/// 1. Truncated terminating 0-length chunk (stream ends after data chunks with no
+///    terminating `0;chunk-signature=...` frame, or cuts off mid-terminator).
+/// 2. Reordered signed chunks (two validly signed chunks swapped on the wire so
+///    the `previous_signature` HMAC chain breaks -> `403 SignatureDoesNotMatch`).
+#[tokio::test]
+async fn aws_chunked_signed_truncated_terminator_and_reordered_chunks_are_rejected()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+    let client = env.create_s3_client();
+    let chunk_a = b"sec3-signed-chunk-alpha|";
+    let chunk_b = b"sec3-signed-chunk-beta!";
+    let mut combined = Vec::with_capacity(chunk_a.len() + chunk_b.len());
+    combined.extend_from_slice(chunk_a);
+    combined.extend_from_slice(chunk_b);
+    let decoded_len = combined.len().to_string();
+
+    // Positive multi-chunk control: validly ordered signed chunks + terminator succeed.
+    {
+        let key = "sec3-signed-multichunk-valid.bin";
+        let path = format!("/{BUCKET}/{key}");
+        let signer = SigV4::new(&env);
+        let extra = [
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", decoded_len.as_str()),
+        ];
+        let headers = signer.sign_with_extra_headers("PUT", &path, "", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", &extra);
+        let body: Vec<u8> = encode_signed_aws_chunked_frames(&signer, &headers, &[chunk_a, chunk_b])
+            .into_iter()
+            .flatten()
+            .collect();
+        let resp = local_http_client()
+            .put(format!("{}{path}", env.url))
+            .header("authorization", &headers.authorization)
+            .header("x-amz-content-sha256", &headers.content_sha256)
+            .header("x-amz-date", &headers.amz_date)
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", &decoded_len)
+            .body(body)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await?;
+        assert_eq!(resp.status().as_u16(), 200, "valid 2-chunk signed control must succeed");
+        let stored = client.get_object().bucket(BUCKET).key(key).send().await?;
+        assert_eq!(stored.body.collect().await?.into_bytes().as_ref(), combined.as_slice());
+    }
+
+    for multipart in [false, true] {
+        for case in ["truncated-terminator", "partial-terminator", "reordered-chunks"] {
+            let key = format!("sec3-{case}-{multipart}.bin");
+            let upload_id = if multipart {
+                Some(
+                    client
+                        .create_multipart_upload()
+                        .bucket(BUCKET)
+                        .key(&key)
+                        .send()
+                        .await?
+                        .upload_id()
+                        .ok_or("missing upload ID")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let query = upload_id
+                .as_ref()
+                .map(|id| format!("partNumber=1&uploadId={}", urlencoding::encode(id)))
+                .unwrap_or_default();
+            let path = format!("/{BUCKET}/{key}");
+            let target = if query.is_empty() {
+                path.clone()
+            } else {
+                format!("{path}?{query}")
+            };
+            let signer = SigV4::new(&env);
+            let extra = [
+                ("content-encoding", "aws-chunked"),
+                ("x-amz-decoded-content-length", decoded_len.as_str()),
+            ];
+            let headers = signer.sign_with_extra_headers("PUT", &path, &query, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", &extra);
+            let frames = encode_signed_aws_chunked_frames(&signer, &headers, &[chunk_a, chunk_b]);
+            assert_eq!(frames.len(), 3, "expected 2 data frames + 1 terminating 0-length frame");
+
+            let body = match case {
+                // Omit the terminating 0-length signed chunk completely.
+                "truncated-terminator" => [frames[0].as_slice(), frames[1].as_slice()].concat(),
+                // Cut off halfway through the terminating 0-length chunk header.
+                "partial-terminator" => [frames[0].as_slice(), frames[1].as_slice(), b"0;chunk-signature=deadbeef"].concat(),
+                // Swap chunk 1 and chunk 2 while keeping each chunk's original signature.
+                "reordered-chunks" => [frames[1].as_slice(), frames[0].as_slice(), frames[2].as_slice()].concat(),
+                _ => unreachable!("enumerated sec-3 negative cases"),
+            };
+
+            let resp = local_http_client()
+                .put(format!("{}{target}", env.url))
+                .header("authorization", &headers.authorization)
+                .header("x-amz-content-sha256", &headers.content_sha256)
+                .header("x-amz-date", &headers.amz_date)
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", &decoded_len)
+                .body(body)
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await?;
+            match case {
+                "reordered-chunks" => {
+                    assert_eq!(
+                        status, 403,
+                        "reordered signed chunks (multipart={multipart}) must return 403, got {status}: {text}"
+                    );
+                    assert_error_code(&text, "SignatureDoesNotMatch");
+                }
+                "truncated-terminator" | "partial-terminator" => {
+                    assert_eq!(
+                        status, 400,
+                        "{case} (multipart={multipart}) must return 400 client error, got {status}: {text}"
+                    );
+                    assert_error_code(&text, "IncompleteBody");
+                }
+                _ => unreachable!(),
+            }
+
+            let absent = client
+                .get_object()
+                .bucket(BUCKET)
+                .key(&key)
+                .send()
+                .await
+                .expect_err("rejected signed-chunk request must not publish an object");
+            assert_eq!(absent.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey"));
+            if let Some(id) = upload_id {
+                let parts = client.list_parts().bucket(BUCKET).key(&key).upload_id(&id).send().await?;
+                assert!(parts.parts().is_empty(), "{case}: rejected UploadPart published a part");
+                client
+                    .abort_multipart_upload()
+                    .bucket(BUCKET)
+                    .key(&key)
+                    .upload_id(id)
+                    .send()
+                    .await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn aws_chunked_valid_signed_and_trailer_boundaries_succeed() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+    let client = env.create_s3_client();
+    let decoded = b"valid-chunked-control";
+    for (case, multipart) in ["signed", "signed-trailer", "trailer-size-limit", "trailer-count-limit"]
+        .into_iter()
+        .flat_map(|case| [false, true].map(|multipart| (case, multipart)))
+    {
+        let key = format!("{case}-{multipart}");
+        let upload_id = if multipart {
+            Some(
+                client
+                    .create_multipart_upload()
+                    .bucket(BUCKET)
+                    .key(&key)
+                    .send()
+                    .await?
+                    .upload_id()
+                    .ok_or("missing upload ID")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let query = upload_id
+            .as_ref()
+            .map(|id| format!("partNumber=1&uploadId={}", urlencoding::encode(id)))
+            .unwrap_or_default();
+        let signer = SigV4::new(&env);
+        let path = format!("/{BUCKET}/{key}");
+        let target = if query.is_empty() {
+            path.clone()
+        } else {
+            format!("{path}?{query}")
+        };
+        let length = decoded.len().to_string();
+        let mode = match case {
+            "signed" => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            "signed-trailer" => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+            _ => UNSIGNED_PAYLOAD_TRAILER,
+        };
+        let mut extra = vec![
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", length.as_str()),
+        ];
+        if case != "signed" {
+            extra.push(("x-amz-trailer", "x-amz-checksum-sha256"));
+        }
+        let headers = signer.sign_with_extra_headers("PUT", &path, &query, mode, &extra);
+        let mut encoded = if case.starts_with("signed") {
+            encode_signed_aws_chunked(&signer, &headers, decoded, case == "signed-trailer")
+        } else {
+            encode_unsigned_aws_chunked_with_sha256_trailer(decoded)
+        };
+        if !case.starts_with("signed") {
+            encoded.truncate(encoded.len() - 2);
+            if case == "trailer-size-limit" {
+                let checksum_line_size = format!("x-amz-checksum-sha256:{}\r\n", sha256_base64(decoded)).len();
+                encoded.extend_from_slice(format!("x-padding:{}\r\n", "v".repeat(16384 - checksum_line_size - 14)).as_bytes());
+            } else {
+                encoded.extend_from_slice("x-padding:v\r\n".repeat(99).as_bytes());
+            }
+            encoded.extend_from_slice(b"\r\n");
+        }
+        let mut request = local_http_client()
+            .put(format!("{}{target}", env.url))
+            .header("authorization", &headers.authorization)
+            .header("x-amz-content-sha256", &headers.content_sha256)
+            .header("x-amz-date", &headers.amz_date);
+        for (name, value) in extra {
+            request = request.header(name, value);
+        }
+        let response = request
+            .body(encoded)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await?;
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = response.text().await?;
+        assert_eq!(status.as_u16(), 200, "{case}: {body}");
+        if let Some(id) = upload_id {
+            let part = aws_sdk_s3::types::CompletedPart::builder()
+                .part_number(1)
+                .e_tag(etag.ok_or("successful UploadPart omitted ETag")?)
+                .build();
+            client
+                .complete_multipart_upload()
+                .bucket(BUCKET)
+                .key(&key)
+                .upload_id(id)
+                .multipart_upload(aws_sdk_s3::types::CompletedMultipartUpload::builder().parts(part).build())
+                .send()
+                .await?;
+        }
+        let object = client.get_object().bucket(BUCKET).key(&key).send().await?;
+        assert_eq!(object.body.collect().await?.into_bytes().as_ref(), decoded, "{case}");
+    }
+    Ok(())
+}
+
 /// Positive control: a correctly hand-signed request must succeed. Without
 /// this, every negative assertion below could pass for the wrong reason (a
 /// broken signer that never produces a valid signature).
@@ -257,7 +785,153 @@ async fn valid_header_sigv4_request_succeeds() -> Result<(), Box<dyn std::error:
     assert_eq!(resp.status().as_u16(), 200, "correctly signed GET should succeed");
     let bytes = resp.bytes().await?;
     assert_eq!(bytes.as_ref(), expected, "GET body must match stored object");
+
+    let no_proxy_http = aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+        let mut builder =
+            aws_smithy_http_client::Connector::builder().proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
+        builder.set_connector_settings(settings.cloned());
+        builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
+        builder.build_http()
+    });
+    let vector_client = aws_sdk_s3vectors::Client::from_conf(
+        aws_sdk_s3vectors::Config::builder()
+            .behavior_version(aws_sdk_s3vectors::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3vectors::config::Region::new(REGION))
+            .endpoint_url(&env.url)
+            .credentials_provider(aws_sdk_s3vectors::config::Credentials::new(
+                &env.access_key,
+                &env.secret_key,
+                None,
+                None,
+                "live-e2e-active-vector",
+            ))
+            .http_client(no_proxy_http)
+            .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+            .build(),
+    );
+    let vec_bucket = "live-e2e-vector-bucket";
+    let initial_vec_list = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert!(
+        initial_vec_list.vector_buckets().is_empty(),
+        "fresh live server must have no {vec_bucket} Vector bucket"
+    );
+    let created_vec = vector_client
+        .create_vector_bucket()
+        .vector_bucket_name(vec_bucket)
+        .send()
+        .await?;
+    let expected_arn = format!("arn:aws:s3vectors:{REGION}::bucket/{vec_bucket}");
+    assert_eq!(created_vec.vector_bucket_arn(), Some(expected_arn.as_str()));
+
+    let listed_vec = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert_eq!(listed_vec.vector_buckets().len(), 1);
+    assert_eq!(listed_vec.vector_buckets()[0].vector_bucket_name(), vec_bucket);
+
+    let s3_buckets = env.create_s3_client().list_buckets().send().await?;
+    assert!(s3_buckets.buckets().iter().any(|b| b.name() == Some(BUCKET)));
+    assert!(
+        !s3_buckets.buckets().iter().any(|b| b.name() == Some(vec_bucket)),
+        "Vector buckets must stay isolated from ordinary S3 ListBuckets"
+    );
+
+    vector_client
+        .delete_vector_bucket()
+        .vector_bucket_name(vec_bucket)
+        .send()
+        .await?;
+    let after_delete_vec = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert!(after_delete_vec.vector_buckets().is_empty());
+
+    let post_vector_resp = send_signed(&env, reqwest::Method::GET, &path, &headers, None).await?;
+    assert_eq!(
+        post_vector_resp.status().as_u16(),
+        200,
+        "ordinary S3 GET must remain healthy alongside active Vector calls"
+    );
+    assert_eq!(post_vector_resp.bytes().await?.as_ref(), expected);
+
     info!("valid header SigV4 control passed");
+    Ok(())
+}
+
+/// A client that percent-encodes a semicolon in the key signs the encoded
+/// canonical URI. Veeam block-set keys such as `[0;499999]` depend on the
+/// server verifying the URI it received rather than a rewritten spelling.
+#[tokio::test]
+async fn header_sigv4_verifies_the_percent_encoded_semicolon_key() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+
+    let key = "semicolon;key.txt";
+    let expected = b"semicolon-key-body";
+    env.create_s3_client()
+        .put_object()
+        .bucket(BUCKET)
+        .key(key)
+        .body(ByteStream::from_static(expected))
+        .send()
+        .await?;
+
+    let signer = SigV4::new(&env);
+    let encoded = format!("/{BUCKET}/semicolon%3Bkey.txt");
+    let encoded_headers = signer.sign("GET", &encoded, "", UNSIGNED_PAYLOAD);
+    let response = send_signed(&env, reqwest::Method::GET, &encoded, &encoded_headers, None).await?;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "a signature over the percent-encoded canonical URI must verify"
+    );
+    assert_eq!(response.bytes().await?.as_ref(), expected);
+
+    // Signing the literal `;` while the wire URI carries `%3B` is a mismatch.
+    let literal = format!("/{BUCKET}/semicolon;key.txt");
+    let literal_headers = signer.sign("GET", &literal, "", UNSIGNED_PAYLOAD);
+    let mismatch = send_signed(&env, reqwest::Method::GET, &encoded, &literal_headers, None).await?;
+    assert_eq!(
+        mismatch.status().as_u16(),
+        403,
+        "a signature over the literal semicolon must not verify the encoded URI"
+    );
+    assert_error_code(&mismatch.text().await?, "SignatureDoesNotMatch");
+    Ok(())
+}
+
+/// A request whose query string is present but empty (`?`) canonicalizes to
+/// the empty query. The signer and verifier must agree without panicking on an
+/// empty query map.
+#[tokio::test]
+async fn header_sigv4_accepts_an_empty_canonical_query() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+
+    let signer = SigV4::new(&env);
+    let canonical_uri = format!("/{BUCKET}");
+    let headers = signer.sign("GET", &canonical_uri, "", UNSIGNED_PAYLOAD);
+
+    let empty_query = format!("/{BUCKET}?");
+    let response = send_signed(&env, reqwest::Method::GET, &empty_query, &headers, None).await?;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "an empty query with an empty canonical query must verify"
+    );
+
+    // A signature over the empty query must not verify a non-empty one.
+    let with_query = format!("/{BUCKET}?max-keys=1");
+    let mismatch = send_signed(&env, reqwest::Method::GET, &with_query, &headers, None).await?;
+    assert_eq!(
+        mismatch.status().as_u16(),
+        403,
+        "an empty canonical query must not verify a non-empty query"
+    );
+    assert_error_code(&mismatch.text().await?, "SignatureDoesNotMatch");
+
+    // Positive control for the same request with the query signed.
+    let signed_query = signer.sign("GET", &canonical_uri, "max-keys=1", UNSIGNED_PAYLOAD);
+    let accepted = send_signed(&env, reqwest::Method::GET, &with_query, &signed_query, None).await?;
+    assert_eq!(accepted.status().as_u16(), 200, "a signed non-empty query must verify");
     Ok(())
 }
 
@@ -566,47 +1240,54 @@ async fn tampered_payload_is_rejected() -> Result<(), Box<dyn std::error::Error 
     let mut env = RustFSTestEnvironment::new().await?;
     setup(&mut env).await?;
 
-    let key = "tampered-payload.txt";
-    let path = format!("/{BUCKET}/{key}");
-    let claimed_body = b"the-body-i-claim-to-send";
-    let actual_body = b"the-body-i-really-send!!";
-    assert_eq!(claimed_body.len(), actual_body.len(), "keep content-length stable for the mismatch");
+    use md5::{Digest, Md5};
 
     let signer = SigV4::new(&env);
-    // Sign over the hash of the CLAIMED body (single-chunk payload hash), then
-    // send a different body of equal length.
-    let headers = signer.sign("PUT", &path, "", &sha256_hex(claimed_body));
-
-    let result = send_signed(&env, reqwest::Method::PUT, &path, &headers, Some(actual_body.to_vec())).await;
-    match result {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+    let client = env.create_s3_client();
+    // Empty, small-eager, zero-copy, and streaming PUTs must share the error contract.
+    for size in [0, 24, 2 * 1024 * 1024, 17 * 1024 * 1024] {
+        let actual_body = vec![b'a'; size];
+        let wrong_hash = sha256_hex(b"a different payload");
+        let content_md5 = base64_simd::STANDARD.encode_to_string(Md5::digest(&actual_body));
+        for with_md5 in [false, true] {
+            let key = format!("tampered-payload-{size}-{with_md5}.txt");
+            let path = format!("/{BUCKET}/{key}");
+            let extra = if with_md5 {
+                vec![("content-md5", content_md5.as_str())]
+            } else {
+                vec![]
+            };
+            let headers = signer.sign_with_extra_headers("PUT", &path, "", &wrong_hash, &extra);
+            let mut request = local_http_client()
+                .put(format!("{}{}", env.url, path))
+                .header("x-amz-date", &headers.amz_date)
+                .header("x-amz-content-sha256", &headers.content_sha256)
+                .header("authorization", &headers.authorization);
+            for (name, value) in extra {
+                request = request.header(name, value);
+            }
+            let response = request.body(actual_body.clone()).send().await?;
+            let status = response.status();
+            let body = response.text().await?;
+            assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "payload mismatch: {body}");
+            assert_error_code(&body, "XAmzContentSHA256Mismatch");
             assert!(
-                status.is_client_error(),
-                "payload mismatch must be rejected with a client error, got {status}, body:\n{body}"
+                body.replace("&apos;", "'")
+                    .contains("<Message>The provided 'x-amz-content-sha256' header does not match what was computed.</Message>"),
+                "wrong message: {body}"
             );
-            info!(%status, "tampered payload rejected with error status");
-        }
-        // A mid-stream hash-mismatch abort surfacing as a transport error is
-        // also a valid rejection (definitely not a 200 success).
-        Err(err) => {
-            assert!(!err.is_connect(), "connection failure is not proof of payload rejection: {err}");
-            assert!(!err.is_timeout(), "request timeout is not proof of payload rejection: {err}");
-            info!(%err, "tampered payload rejected via mid-stream transport error");
+
+            let absent = client
+                .get_object()
+                .bucket(BUCKET)
+                .key(&key)
+                .send()
+                .await
+                .expect_err("a tampered payload must not publish an object");
+            assert_eq!(absent.raw_response().map(|response| response.status().as_u16()), Some(404));
+            assert_eq!(absent.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey"));
         }
     }
-
-    let absent = env
-        .create_s3_client()
-        .get_object()
-        .bucket(BUCKET)
-        .key(key)
-        .send()
-        .await
-        .expect_err("a tampered payload must not publish an object");
-    assert_eq!(absent.raw_response().map(|response| response.status().as_u16()), Some(404));
-    assert_eq!(absent.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey"));
     Ok(())
 }
 
@@ -638,9 +1319,9 @@ async fn tampered_upload_part_payload_is_rejected() -> Result<(), Box<dyn std::e
     assert_eq!(
         status,
         reqwest::StatusCode::BAD_REQUEST,
-        "multipart payload mismatch must be rejected as BadDigest, body:\n{body}"
+        "multipart payload mismatch must be rejected as XAmzContentSHA256Mismatch, body:\n{body}"
     );
-    assert_error_code(&body, "BadDigest");
+    assert_error_code(&body, "XAmzContentSHA256Mismatch");
 
     let parts = client
         .list_parts()

@@ -103,11 +103,19 @@ impl DiskMetric {
         self.healing += other.healing;
 
         for (k, v) in other.life_time_ops.iter() {
-            *self.life_time_ops.entry(k.clone()).or_insert(0) += v;
+            if let Some(existing) = self.life_time_ops.get_mut(k.as_str()) {
+                *existing += v;
+            } else {
+                self.life_time_ops.insert(k.clone(), *v);
+            }
         }
 
         for (k, v) in other.last_minute.operations.iter() {
-            self.last_minute.operations.entry(k.clone()).or_default().merge(v);
+            if let Some(existing) = self.last_minute.operations.get_mut(k.as_str()) {
+                existing.merge(v);
+            } else {
+                self.last_minute.operations.insert(k.clone(), v.clone());
+            }
         }
     }
 }
@@ -318,6 +326,27 @@ pub struct ScannerUsageFreshnessSnapshot {
     pub last_deferred_unix_secs: u64,
     #[serde(rename = "last_deferred_reason", default)]
     pub last_deferred_reason: String,
+    /// Cluster-activity guardrail vetoes, attributed as `<field>@<host>`.
+    #[serde(rename = "guardrail_veto_total", default)]
+    pub guardrail_veto_total: u64,
+    #[serde(rename = "last_guardrail_veto_unix_secs", default)]
+    pub last_guardrail_veto_unix_secs: u64,
+    #[serde(rename = "last_guardrail_veto_reason", default)]
+    pub last_guardrail_veto_reason: String,
+    /// Cycles eligible for a dirty-bucket scope that walked the whole
+    /// namespace instead; the reason names the scope precondition that failed.
+    #[serde(rename = "scope_fallback_total", default)]
+    pub scope_fallback_total: u64,
+    #[serde(rename = "last_scope_fallback_unix_secs", default)]
+    pub last_scope_fallback_unix_secs: u64,
+    #[serde(rename = "last_scope_fallback_reason", default)]
+    pub last_scope_fallback_reason: String,
+    #[serde(rename = "disk_io_budget_wait_events", default)]
+    pub disk_io_budget_wait_events: u64,
+    #[serde(rename = "disk_io_budget_wait_millis", default)]
+    pub disk_io_budget_wait_millis: u64,
+    #[serde(rename = "last_disk_io_budget_wait_unix_secs", default)]
+    pub last_disk_io_budget_wait_unix_secs: u64,
 }
 
 impl ScannerUsageFreshnessSnapshot {
@@ -343,6 +372,25 @@ impl ScannerUsageFreshnessSnapshot {
             self.last_publication_reason = other.last_publication_reason.clone();
         }
         self.deferred_total = self.deferred_total.saturating_add(other.deferred_total);
+        self.guardrail_veto_total = self.guardrail_veto_total.saturating_add(other.guardrail_veto_total);
+        self.disk_io_budget_wait_events = self
+            .disk_io_budget_wait_events
+            .saturating_add(other.disk_io_budget_wait_events);
+        self.disk_io_budget_wait_millis = self
+            .disk_io_budget_wait_millis
+            .saturating_add(other.disk_io_budget_wait_millis);
+        self.last_disk_io_budget_wait_unix_secs = self
+            .last_disk_io_budget_wait_unix_secs
+            .max(other.last_disk_io_budget_wait_unix_secs);
+        if other.last_guardrail_veto_unix_secs > self.last_guardrail_veto_unix_secs {
+            self.last_guardrail_veto_unix_secs = other.last_guardrail_veto_unix_secs;
+            self.last_guardrail_veto_reason = other.last_guardrail_veto_reason.clone();
+        }
+        self.scope_fallback_total = self.scope_fallback_total.saturating_add(other.scope_fallback_total);
+        if other.last_scope_fallback_unix_secs > self.last_scope_fallback_unix_secs {
+            self.last_scope_fallback_unix_secs = other.last_scope_fallback_unix_secs;
+            self.last_scope_fallback_reason = other.last_scope_fallback_reason.clone();
+        }
         if other_deferred_state_at > self_deferred_state_at {
             self.deferred_pending = other.deferred_pending;
         } else if other_deferred_state_at == self_deferred_state_at {
@@ -431,6 +479,8 @@ pub struct ScannerPacingPressureSnapshot {
     pub last_cycle_pause_observed: bool,
     #[serde(rename = "last_cycle_throttle_sleep_ratio", default)]
     pub last_cycle_throttle_sleep_ratio: f64,
+    #[serde(rename = "last_cycle_disk_io_budget_wait_ratio", default)]
+    pub last_cycle_disk_io_budget_wait_ratio: f64,
     #[serde(rename = "last_cycle_yield_ratio", default)]
     pub last_cycle_yield_ratio: f64,
     #[serde(rename = "last_cycle_total_pause_ratio", default)]
@@ -446,6 +496,7 @@ impl Default for ScannerPacingPressureSnapshot {
             last_cycle_budget_limited: false,
             last_cycle_pause_observed: false,
             last_cycle_throttle_sleep_ratio: 0.0,
+            last_cycle_disk_io_budget_wait_ratio: 0.0,
             last_cycle_yield_ratio: 0.0,
             last_cycle_total_pause_ratio: 0.0,
         }
@@ -458,6 +509,8 @@ impl ScannerPacingPressureSnapshot {
             "queued_scans"
         } else if self.last_cycle_budget_limited {
             "cycle_budget"
+        } else if self.last_cycle_disk_io_budget_wait_ratio > 0.0 {
+            "disk_io_budget"
         } else if self.last_cycle_pause_observed {
             "throttle_pause"
         } else if self.current_active_scans > 0 {
@@ -480,6 +533,9 @@ impl ScannerPacingPressureSnapshot {
         self.last_cycle_throttle_sleep_ratio = self
             .last_cycle_throttle_sleep_ratio
             .max(other.last_cycle_throttle_sleep_ratio);
+        self.last_cycle_disk_io_budget_wait_ratio = self
+            .last_cycle_disk_io_budget_wait_ratio
+            .max(other.last_cycle_disk_io_budget_wait_ratio);
         self.last_cycle_yield_ratio = self.last_cycle_yield_ratio.max(other.last_cycle_yield_ratio);
         self.last_cycle_total_pause_ratio = self.last_cycle_total_pause_ratio.max(other.last_cycle_total_pause_ratio);
         self.refresh_primary_pressure();
@@ -629,6 +685,10 @@ pub struct ScannerMetrics {
     pub current_cycle_throttle_sleep_events: u64,
     #[serde(rename = "current_cycle_throttle_sleep_duration_seconds", default)]
     pub current_cycle_throttle_sleep_duration_seconds: f64,
+    #[serde(rename = "current_cycle_disk_io_budget_wait_events", default)]
+    pub current_cycle_disk_io_budget_wait_events: u64,
+    #[serde(rename = "current_cycle_disk_io_budget_wait_duration_seconds", default)]
+    pub current_cycle_disk_io_budget_wait_duration_seconds: f64,
     #[serde(rename = "current_cycle_ilm_actions", default)]
     pub current_cycle_ilm_actions: u64,
     #[serde(rename = "current_cycle_lifecycle_expiry_actions", default)]
@@ -657,6 +717,8 @@ pub struct ScannerMetrics {
     pub last_cycle_partial_source: String,
     #[serde(rename = "last_cycle_partial_source_code", default)]
     pub last_cycle_partial_source_code: u64,
+    #[serde(rename = "last_cycle_partial_stage", default, skip_serializing_if = "Option::is_none")]
+    pub last_cycle_partial_stage: Option<String>,
     #[serde(rename = "last_cycle_duration_seconds", default)]
     pub last_cycle_duration_seconds: f64,
     #[serde(rename = "last_cycle_objects_scanned", default)]
@@ -675,6 +737,10 @@ pub struct ScannerMetrics {
     pub last_cycle_throttle_sleep_events: u64,
     #[serde(rename = "last_cycle_throttle_sleep_duration_seconds", default)]
     pub last_cycle_throttle_sleep_duration_seconds: f64,
+    #[serde(rename = "last_cycle_disk_io_budget_wait_events", default)]
+    pub last_cycle_disk_io_budget_wait_events: u64,
+    #[serde(rename = "last_cycle_disk_io_budget_wait_duration_seconds", default)]
+    pub last_cycle_disk_io_budget_wait_duration_seconds: f64,
     #[serde(rename = "last_cycle_ilm_actions", default)]
     pub last_cycle_ilm_actions: u64,
     #[serde(rename = "last_cycle_heal_objects", default)]
@@ -695,6 +761,14 @@ pub struct ScannerMetrics {
     pub partial_cycles_objects: u64,
     #[serde(rename = "partial_cycles_directories", default)]
     pub partial_cycles_directories: u64,
+    #[serde(rename = "partial_cycles_cache_cycle_ahead", default)]
+    pub partial_cycles_cache_cycle_ahead: u64,
+    #[serde(rename = "partial_cycles_activity_unverified", default)]
+    pub partial_cycles_activity_unverified: u64,
+    #[serde(rename = "partial_cycles_incomplete_coverage", default)]
+    pub partial_cycles_incomplete_coverage: u64,
+    #[serde(rename = "partial_cycles_cancelled", default)]
+    pub partial_cycles_cancelled: u64,
     #[serde(rename = "partial_cycles_by_source", default)]
     pub partial_cycles_by_source: Vec<ScannerSourceCycleSnapshot>,
     #[serde(rename = "pacing_pressure", default)]
@@ -787,17 +861,22 @@ impl ScannerMetrics {
             other.current_started,
         );
         let other_cycle_is_authoritative = self_cycle_authority < other_cycle_authority;
+        let self_cycle_is_authoritative = other_cycle_authority < self_cycle_authority;
         let other_is_newer = self.collected_at < other.collected_at;
+        let self_has_last_cycle = self.last_cycle_result_code != 0
+            || self.last_cycle_partial_reason_code != 0
+            || self.last_cycle_partial_source_code != 0
+            || self.last_cycle_partial_stage.is_some();
+        let other_has_last_cycle = other.last_cycle_result_code != 0
+            || other.last_cycle_partial_reason_code != 0
+            || other.last_cycle_partial_source_code != 0
+            || other.last_cycle_partial_stage.is_some();
+        let adopt_other_last_cycle = (other_has_last_cycle
+            && (!self_has_last_cycle || other_cycle_is_authoritative || (!self_cycle_is_authoritative && other_is_newer)))
+            || (!self_has_last_cycle && !other_has_last_cycle && other_is_newer);
         if other_is_newer {
             self.collected_at = other.collected_at;
             self.current_scan_mode = other.current_scan_mode.clone();
-            self.last_cycle_result = other.last_cycle_result.clone();
-            self.last_cycle_result_code = other.last_cycle_result_code;
-            self.last_cycle_partial_reason = other.last_cycle_partial_reason.clone();
-            self.last_cycle_partial_reason_code = other.last_cycle_partial_reason_code;
-            self.last_cycle_partial_source = other.last_cycle_partial_source.clone();
-            self.last_cycle_partial_source_code = other.last_cycle_partial_source_code;
-            self.last_cycle_duration_seconds = other.last_cycle_duration_seconds;
             self.throttle_idle_mode_enabled = other.throttle_idle_mode_enabled;
             self.throttle_sleep_factor = other.throttle_sleep_factor;
             self.throttle_max_sleep_seconds = other.throttle_max_sleep_seconds;
@@ -810,6 +889,16 @@ impl ScannerMetrics {
             self.leader_lease_without_progress = other.leader_lease_without_progress;
             self.bitrot_cycle_enabled = other.bitrot_cycle_enabled;
             self.bitrot_cycle_seconds = other.bitrot_cycle_seconds;
+        }
+        if adopt_other_last_cycle {
+            self.last_cycle_result = other.last_cycle_result.clone();
+            self.last_cycle_result_code = other.last_cycle_result_code;
+            self.last_cycle_partial_reason = other.last_cycle_partial_reason.clone();
+            self.last_cycle_partial_reason_code = other.last_cycle_partial_reason_code;
+            self.last_cycle_partial_source = other.last_cycle_partial_source.clone();
+            self.last_cycle_partial_source_code = other.last_cycle_partial_source_code;
+            self.last_cycle_partial_stage.clone_from(&other.last_cycle_partial_stage);
+            self.last_cycle_duration_seconds = other.last_cycle_duration_seconds;
         }
         if other.scan_checkpoint.is_some() && (other_is_newer || self.scan_checkpoint.is_none()) {
             self.scan_checkpoint = other.scan_checkpoint.clone();
@@ -856,6 +945,10 @@ impl ScannerMetrics {
             .current_cycle_throttle_sleep_events
             .saturating_add(other.current_cycle_throttle_sleep_events);
         self.current_cycle_throttle_sleep_duration_seconds += other.current_cycle_throttle_sleep_duration_seconds;
+        self.current_cycle_disk_io_budget_wait_events = self
+            .current_cycle_disk_io_budget_wait_events
+            .saturating_add(other.current_cycle_disk_io_budget_wait_events);
+        self.current_cycle_disk_io_budget_wait_duration_seconds += other.current_cycle_disk_io_budget_wait_duration_seconds;
         self.current_cycle_ilm_actions = self.current_cycle_ilm_actions.saturating_add(other.current_cycle_ilm_actions);
         self.current_cycle_lifecycle_expiry_actions = self
             .current_cycle_lifecycle_expiry_actions
@@ -888,6 +981,10 @@ impl ScannerMetrics {
             .last_cycle_throttle_sleep_events
             .saturating_add(other.last_cycle_throttle_sleep_events);
         self.last_cycle_throttle_sleep_duration_seconds += other.last_cycle_throttle_sleep_duration_seconds;
+        self.last_cycle_disk_io_budget_wait_events = self
+            .last_cycle_disk_io_budget_wait_events
+            .saturating_add(other.last_cycle_disk_io_budget_wait_events);
+        self.last_cycle_disk_io_budget_wait_duration_seconds += other.last_cycle_disk_io_budget_wait_duration_seconds;
         self.last_cycle_ilm_actions = self.last_cycle_ilm_actions.saturating_add(other.last_cycle_ilm_actions);
         self.last_cycle_lifecycle_expiry_actions = self
             .last_cycle_lifecycle_expiry_actions
@@ -914,6 +1011,16 @@ impl ScannerMetrics {
         self.partial_cycles_directories = self
             .partial_cycles_directories
             .saturating_add(other.partial_cycles_directories);
+        self.partial_cycles_cache_cycle_ahead = self
+            .partial_cycles_cache_cycle_ahead
+            .saturating_add(other.partial_cycles_cache_cycle_ahead);
+        self.partial_cycles_activity_unverified = self
+            .partial_cycles_activity_unverified
+            .saturating_add(other.partial_cycles_activity_unverified);
+        self.partial_cycles_incomplete_coverage = self
+            .partial_cycles_incomplete_coverage
+            .saturating_add(other.partial_cycles_incomplete_coverage);
+        self.partial_cycles_cancelled = self.partial_cycles_cancelled.saturating_add(other.partial_cycles_cancelled);
         self.scan_checkpoint_used = self.scan_checkpoint_used.saturating_add(other.scan_checkpoint_used);
         self.scan_checkpoint_cleared = self.scan_checkpoint_cleared.saturating_add(other.scan_checkpoint_cleared);
         self.scan_checkpoint_ignored = self.scan_checkpoint_ignored.saturating_add(other.scan_checkpoint_ignored);
@@ -942,19 +1049,35 @@ impl ScannerMetrics {
         }
 
         for (k, v) in other.life_time_ops.iter() {
-            *self.life_time_ops.entry(k.clone()).or_default() += v;
+            if let Some(existing) = self.life_time_ops.get_mut(k.as_str()) {
+                *existing += v;
+            } else {
+                self.life_time_ops.insert(k.clone(), *v);
+            }
         }
 
         for (k, v) in other.last_minute.actions.iter() {
-            self.last_minute.actions.entry(k.clone()).or_default().merge(v);
+            if let Some(existing) = self.last_minute.actions.get_mut(k.as_str()) {
+                existing.merge(v);
+            } else {
+                self.last_minute.actions.insert(k.clone(), v.clone());
+            }
         }
 
         for (k, v) in other.life_time_ilm.iter() {
-            *self.life_time_ilm.entry(k.clone()).or_default() += v;
+            if let Some(existing) = self.life_time_ilm.get_mut(k.as_str()) {
+                *existing += v;
+            } else {
+                self.life_time_ilm.insert(k.clone(), *v);
+            }
         }
 
         for (k, v) in other.last_minute.ilm.iter() {
-            self.last_minute.ilm.entry(k.clone()).or_default().merge(v);
+            if let Some(existing) = self.last_minute.ilm.get_mut(k.as_str()) {
+                existing.merge(v);
+            } else {
+                self.last_minute.ilm.insert(k.clone(), v.clone());
+            }
         }
 
         for source in other.partial_cycles_by_source.iter() {
@@ -971,7 +1094,7 @@ impl ScannerMetrics {
         self.partial_cycles_by_source
             .sort_by(|left, right| left.source.cmp(&right.source));
 
-        self.active_paths.extend(other.active_paths.clone());
+        self.active_paths.extend(other.active_paths.iter().cloned());
 
         self.active_paths.sort();
     }
@@ -1189,10 +1312,11 @@ impl RPCMetrics {
             match self.by_destination.as_mut() {
                 Some(s_by_de) => {
                     for (key, value) in by_destination {
-                        s_by_de
-                            .entry(key.to_string())
-                            .and_modify(|v| v.merge(value))
-                            .or_insert_with(|| value.clone());
+                        if let Some(existing) = s_by_de.get_mut(key.as_str()) {
+                            existing.merge(value);
+                        } else {
+                            s_by_de.insert(key.clone(), value.clone());
+                        }
                     }
                 }
                 None => self.by_destination = Some(by_destination.clone()),
@@ -1203,10 +1327,11 @@ impl RPCMetrics {
             match self.by_caller.as_mut() {
                 Some(s_by_caller) => {
                     for (key, value) in by_caller {
-                        s_by_caller
-                            .entry(key.to_string())
-                            .and_modify(|v| v.merge(value))
-                            .or_insert_with(|| value.clone());
+                        if let Some(existing) = s_by_caller.get_mut(key.as_str()) {
+                            existing.merge(value);
+                        } else {
+                            s_by_caller.insert(key.clone(), value.clone());
+                        }
                     }
                 }
                 None => self.by_caller = Some(by_caller.clone()),
@@ -1373,8 +1498,8 @@ impl BatchJobMetrics {
             self.collected_at = other.collected_at;
         }
 
-        for (k, v) in other.jobs.clone().into_iter() {
-            self.jobs.insert(k, v);
+        for (k, v) in &other.jobs {
+            self.jobs.insert(k.clone(), v.clone());
         }
     }
 }
@@ -1442,6 +1567,27 @@ pub struct KeyRotationInfo {
     pub objects_failed: i64,
 }
 
+/// A single configured node's scanner observation. The epoch fences concurrent coordinator samples.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScannerNodeSample {
+    pub active: bool,
+    pub leader: bool,
+    pub cycle: u64,
+    pub epoch: Option<u64>,
+    pub started_at: Option<Timestamp>,
+    pub objects_scanned: u64,
+    pub last_attempt: Option<ScannerAttemptSample>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScannerAttemptSample {
+    pub epoch: u64,
+    pub cycle: u64,
+    pub result: String,
+    pub partial_reason: Option<String>,
+    pub duration_seconds: f64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RealtimeMetrics {
     #[serde(rename = "errors")]
@@ -1456,6 +1602,9 @@ pub struct RealtimeMetrics {
     pub by_disk: HashMap<String, DiskMetric>,
     #[serde(rename = "final")]
     pub finally: bool,
+    /// Internal GetMetrics reply to a scanner summary probe. Absent on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_node: Option<ScannerNodeSample>,
 }
 
 impl RealtimeMetrics {
@@ -1473,7 +1622,7 @@ impl RealtimeMetrics {
         self.hosts.sort();
 
         for (k, v) in other.by_disk.into_iter() {
-            self.by_disk.entry(k.to_string()).and_modify(|h| *h = v.clone()).or_insert(v);
+            self.by_disk.entry(k).and_modify(|h| *h = v.clone()).or_insert(v);
         }
     }
 }
@@ -1517,6 +1666,35 @@ mod tests {
 
     fn fixed_timestamp() -> Timestamp {
         Timestamp::constant(1_700_000_000, 123_456_000)
+    }
+
+    #[test]
+    fn cluster_scanner_node_sample_is_additive_on_the_peer_metrics_wire() {
+        let ordinary = serde_json::to_value(RealtimeMetrics::default()).expect("ordinary response");
+        assert!(ordinary.get("scanner_node").is_none());
+        let old = rmp_serde::to_vec_named(&ordinary).expect("previous map reply");
+        assert!(
+            rmp_serde::from_slice::<RealtimeMetrics>(&old)
+                .expect("old peers remain readable")
+                .scanner_node
+                .is_none()
+        );
+        let reply = RealtimeMetrics {
+            scanner_node: Some(ScannerNodeSample {
+                active: true,
+                leader: true,
+                epoch: Some(8),
+                cycle: 40,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let encoded = rmp_serde::to_vec_named(&reply).expect("scoped peer sample");
+        let sample = rmp_serde::from_slice::<RealtimeMetrics>(&encoded)
+            .expect("round trip")
+            .scanner_node
+            .expect("new capability field");
+        assert_eq!((sample.active, sample.leader, sample.epoch, sample.cycle), (true, true, Some(8), 40));
     }
 
     #[test]
@@ -1719,6 +1897,46 @@ mod tests {
         .expect("legacy usage freshness should decode");
         assert!(!legacy.deferred_pending);
         assert_eq!(legacy.deferred_total, 0);
+        assert_eq!(legacy.guardrail_veto_total, 0);
+        assert_eq!(legacy.last_guardrail_veto_unix_secs, 0);
+        assert!(legacy.last_guardrail_veto_reason.is_empty());
+        assert_eq!(legacy.scope_fallback_total, 0);
+        assert_eq!(legacy.last_scope_fallback_unix_secs, 0);
+        assert!(legacy.last_scope_fallback_reason.is_empty());
+
+        let mut fallbacks = ScannerUsageFreshnessSnapshot::default();
+        fallbacks.merge(&ScannerUsageFreshnessSnapshot {
+            scope_fallback_total: 3,
+            last_scope_fallback_unix_secs: 40,
+            last_scope_fallback_reason: "dirty_bucket_overflow".to_string(),
+            ..Default::default()
+        });
+        fallbacks.merge(&ScannerUsageFreshnessSnapshot {
+            scope_fallback_total: 1,
+            last_scope_fallback_unix_secs: 25,
+            last_scope_fallback_reason: "baseline_unavailable".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(fallbacks.scope_fallback_total, 4);
+        assert_eq!(fallbacks.last_scope_fallback_unix_secs, 40);
+        assert_eq!(fallbacks.last_scope_fallback_reason, "dirty_bucket_overflow");
+
+        let mut vetoes = ScannerUsageFreshnessSnapshot::default();
+        vetoes.merge(&ScannerUsageFreshnessSnapshot {
+            guardrail_veto_total: 2,
+            last_guardrail_veto_unix_secs: 30,
+            last_guardrail_veto_reason: "publication_blocked@<local>".to_string(),
+            ..Default::default()
+        });
+        vetoes.merge(&ScannerUsageFreshnessSnapshot {
+            guardrail_veto_total: 1,
+            last_guardrail_veto_unix_secs: 20,
+            last_guardrail_veto_reason: "movement_generation@node-2".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(vetoes.guardrail_veto_total, 3);
+        assert_eq!(vetoes.last_guardrail_veto_unix_secs, 30);
+        assert_eq!(vetoes.last_guardrail_veto_reason, "publication_blocked@<local>");
 
         let mut merged = ScannerUsageFreshnessSnapshot::default();
         merged.merge(&ScannerUsageFreshnessSnapshot {
@@ -2034,6 +2252,7 @@ mod tests {
             collected_at: collected_at + SignedDuration::from_secs(1),
             last_cycle_partial_source: "lifecycle".to_string(),
             last_cycle_partial_source_code: 2,
+            last_cycle_partial_stage: Some("object_budget".into()),
             pacing_pressure: ScannerPacingPressureSnapshot {
                 primary_pressure: "queued_scans".to_string(),
                 current_queued_scans: 4,
@@ -2058,6 +2277,7 @@ mod tests {
 
         assert_eq!(scanner.last_cycle_partial_source, "lifecycle");
         assert_eq!(scanner.last_cycle_partial_source_code, 2);
+        assert_eq!(scanner.last_cycle_partial_stage.as_deref(), Some("object_budget"));
         assert_eq!(scanner.pacing_pressure.primary_pressure, "queued_scans");
         assert_eq!(scanner.pacing_pressure.current_queued_scans, 4);
         assert_eq!(scanner.pacing_pressure.current_active_scans, 3);
@@ -2079,6 +2299,76 @@ mod tests {
                 },
             ]
         );
+
+        let mut enum_order = ScannerMetrics {
+            collected_at,
+            partial_cycles_by_source: vec![
+                ScannerSourceCycleSnapshot {
+                    source: "usage".to_string(),
+                    cycles: 2,
+                },
+                ScannerSourceCycleSnapshot {
+                    source: "lifecycle".to_string(),
+                    cycles: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        enum_order.merge(&ScannerMetrics::default());
+        assert_eq!(
+            enum_order.partial_cycles_by_source,
+            vec![
+                ScannerSourceCycleSnapshot {
+                    source: "lifecycle".to_string(),
+                    cycles: 1,
+                },
+                ScannerSourceCycleSnapshot {
+                    source: "usage".to_string(),
+                    cycles: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_9629_merge_preserves_leader_last_cycle_over_newer_follower_unknown() {
+        let collected_at = Timestamp::now();
+        let mut leader = ScannerMetrics {
+            collected_at,
+            current_cycle: 1623,
+            last_cycle_result: "partial".to_string(),
+            last_cycle_result_code: 3,
+            last_cycle_partial_reason: "runtime".to_string(),
+            last_cycle_partial_reason_code: 1,
+            last_cycle_partial_source: "usage".to_string(),
+            last_cycle_partial_source_code: 1,
+            last_cycle_partial_stage: Some("runtime_budget".to_string()),
+            last_cycle_duration_seconds: 120.0,
+            ..Default::default()
+        };
+        let follower = ScannerMetrics {
+            collected_at: collected_at + SignedDuration::from_secs(2),
+            current_cycle: 0,
+            last_cycle_result: "unknown".to_string(),
+            last_cycle_result_code: 0,
+            last_cycle_partial_reason: "unknown".to_string(),
+            last_cycle_partial_reason_code: 0,
+            last_cycle_partial_source: "unknown".to_string(),
+            last_cycle_partial_source_code: 0,
+            last_cycle_partial_stage: None,
+            last_cycle_duration_seconds: 0.0,
+            ..Default::default()
+        };
+
+        leader.merge(&follower);
+        assert_eq!(leader.last_cycle_result, "partial");
+        assert_eq!(leader.last_cycle_result_code, 3);
+        assert_eq!(leader.last_cycle_partial_reason, "runtime");
+        assert_eq!(leader.last_cycle_partial_reason_code, 1);
+        assert_eq!(leader.last_cycle_partial_source, "usage");
+        assert_eq!(leader.last_cycle_partial_source_code, 1);
+        assert_eq!(leader.last_cycle_partial_stage.as_deref(), Some("runtime_budget"));
+        assert_eq!(leader.last_cycle_duration_seconds, 120.0);
     }
 
     #[test]
@@ -2505,6 +2795,10 @@ mod tests {
             partial_cycles_runtime: 3,
             partial_cycles_objects: 4,
             partial_cycles_directories: 5,
+            partial_cycles_cache_cycle_ahead: 1,
+            partial_cycles_activity_unverified: 2,
+            partial_cycles_incomplete_coverage: 3,
+            partial_cycles_cancelled: 4,
             scan_checkpoint: Some(ScannerCheckpointReport {
                 version: 1,
                 resume_after: "bucket-a/prefix-a".to_string(),
@@ -2577,6 +2871,10 @@ mod tests {
             partial_cycles_runtime: 30,
             partial_cycles_objects: 40,
             partial_cycles_directories: 50,
+            partial_cycles_cache_cycle_ahead: 10,
+            partial_cycles_activity_unverified: 20,
+            partial_cycles_incomplete_coverage: 30,
+            partial_cycles_cancelled: 40,
             scan_checkpoint: Some(ScannerCheckpointReport {
                 version: 1,
                 resume_after: "bucket-b/prefix-b".to_string(),
@@ -2659,6 +2957,10 @@ mod tests {
         assert_eq!(scanner.partial_cycles_runtime, 33);
         assert_eq!(scanner.partial_cycles_objects, 44);
         assert_eq!(scanner.partial_cycles_directories, 55);
+        assert_eq!(scanner.partial_cycles_cache_cycle_ahead, 11);
+        assert_eq!(scanner.partial_cycles_activity_unverified, 22);
+        assert_eq!(scanner.partial_cycles_incomplete_coverage, 33);
+        assert_eq!(scanner.partial_cycles_cancelled, 44);
         let checkpoint = scanner.scan_checkpoint.expect("newest checkpoint should be preserved");
         assert_eq!(checkpoint.resume_after, "bucket-b/prefix-b");
         assert_eq!(scanner.scan_checkpoint_used, 11);

@@ -17,7 +17,7 @@ const PUT_OBJECT: &str = include_str!("../src/app/object/put.rs");
 const SELECT_OBJECT: &str = include_str!("../src/app/object/mod.rs");
 
 fn assert_async_method_is_measured(source: &str, method: &str) {
-    let method_marker = format!("pub async fn {method}");
+    let method_marker = format!("async fn {method}(");
     let method_start = source
         .find(&method_marker)
         .unwrap_or_else(|| panic!("missing method {method}"));
@@ -37,11 +37,23 @@ fn assert_async_method_is_measured(source: &str, method: &str) {
         "{method} must retain CPU symbol attribution",
     );
     assert!(attribute.contains("future = true"), "{method} must expose async future lifecycle metrics",);
+    assert!(!attribute.contains("label ="), "{method} must use its type-qualified name");
 }
 
 #[test]
 fn object_request_profiling_is_attached_to_the_matching_operation() {
     assert_async_method_is_measured(GET_OBJECT, "execute_get_object");
+    let put_handler = include_str!("../src/server/gateway_handlers/object_write.rs")
+        .split_once("impl Served for dto::PutObject {")
+        .expect("registered PUT handler")
+        .1
+        .split("\nimpl ")
+        .next()
+        .unwrap();
+    assert!(
+        put_handler.contains(".execute_put_object(envelope, input)"),
+        "the gateway must call the measured PUT"
+    );
     assert_async_method_is_measured(PUT_OBJECT, "execute_put_object");
     assert_async_method_is_measured(SELECT_OBJECT, "execute_select_object_content");
 }

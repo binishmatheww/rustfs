@@ -20,14 +20,15 @@ use crate::heal::{
 };
 use crate::{Error, Result};
 use rustfs_heal_contracts::heal_channel::{
-    HealAdmissionReceipt, HealAdmissionResult, HealChannelCommand, HealChannelPriority, HealChannelReceiver, HealChannelRequest,
-    HealChannelResponse, HealOpts, HealReceiptCommand, HealReceiptReceiver, HealRequestSource, HealScanMode,
-    publish_heal_response,
+    BestEffortHealCommand, BestEffortHealReceiver, HealAdmissionReceipt, HealAdmissionResult, HealChannelCommand,
+    HealChannelPriority, HealChannelReceiver, HealChannelRequest, HealChannelResponse, HealOpts, HealReceiptCommand,
+    HealReceiptReceiver, HealRequestSource, HealScanMode, publish_heal_response,
 };
 use rustfs_madmin::heal_commands::HealResultItem;
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 const LOG_COMPONENT_HEAL: &str = "heal";
@@ -60,6 +61,8 @@ pub struct HealChannelProcessor {
     response_sender: mpsc::UnboundedSender<HealChannelResponse>,
     /// Response receiver
     response_receiver: mpsc::UnboundedReceiver<HealChannelResponse>,
+    #[cfg(test)]
+    command_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[derive(Serialize)]
@@ -161,6 +164,8 @@ impl HealChannelProcessor {
             heal_manager,
             response_sender: response_tx,
             response_receiver: response_rx,
+            #[cfg(test)]
+            command_pause: None,
         }
     }
 
@@ -196,6 +201,20 @@ impl HealChannelProcessor {
             .map_err(Error::other)
     }
 
+    /// Query a local automatic task; other tokens require coordinator routing.
+    pub async fn execute_local_automatic_query(
+        &self,
+        heal_path: &str,
+        client_token: &str,
+        since_seq: Option<u64>,
+    ) -> Result<Option<HealChannelResponse>> {
+        self.heal_manager
+            .get_local_automatic_task_report(heal_path, client_token, since_seq)
+            .await?
+            .map(|report| Self::query_report_response(client_token.to_owned(), Ok(report)))
+            .transpose()
+    }
+
     /// Execute cancellation directly against the manager.
     pub async fn execute_cancel_request(&self, heal_path: String, client_token: String) -> Result<HealChannelResponse> {
         let (response_tx, response_rx) = oneshot::channel();
@@ -216,8 +235,19 @@ impl HealChannelProcessor {
     /// Start processing legacy and canonical-receipt heal channel requests.
     pub async fn start_with_receipts(
         &mut self,
+        receiver: HealChannelReceiver,
+        receipt_receiver: HealReceiptReceiver,
+    ) -> Result<()> {
+        self.start_with_shutdown(receiver, receipt_receiver, None, CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn start_with_shutdown(
+        &mut self,
         mut receiver: HealChannelReceiver,
         mut receipt_receiver: HealReceiptReceiver,
+        mut best_effort_receiver: Option<BestEffortHealReceiver>,
+        stop: CancellationToken,
     ) -> Result<()> {
         info!(
             target: "rustfs::heal::channel",
@@ -230,10 +260,31 @@ impl HealChannelProcessor {
 
         let mut receipt_channel_open = true;
         loop {
+            if stop.is_cancelled() {
+                receiver.close();
+                receipt_receiver.close();
+                drop(best_effort_receiver.take());
+                while let Some(command) = receiver.recv().await {
+                    Self::reject_stopped_command(command);
+                }
+                while let Some(HealReceiptCommand { response_tx, .. }) = receipt_receiver.recv().await {
+                    let _ = response_tx.send(Err(Error::other("Heal channel is stopping").to_string()));
+                }
+                self.response_receiver.close();
+                while self.response_receiver.try_recv().is_ok() {}
+                break;
+            }
             tokio::select! {
+                _ = stop.cancelled() => {}
                 command = receiver.recv() => {
                     match command {
                         Some(command) => {
+                            if stop.is_cancelled() {
+                                Self::reject_stopped_command(command);
+                                continue;
+                            }
+                            #[cfg(test)]
+                            self.pause_selected_command().await;
                             if let Err(e) = self.process_command(command).await {
                                 error!(
                                     target: "rustfs::heal::channel",
@@ -264,6 +315,12 @@ impl HealChannelProcessor {
                         receipt_channel_open = false;
                         continue;
                     };
+                    if stop.is_cancelled() {
+                        let _ = response_tx.send(Err(Error::other("Heal channel is stopping").to_string()));
+                        continue;
+                    }
+                    #[cfg(test)]
+                    self.pause_selected_command().await;
                     if let Err(e) = self.process_start_request(request, false, true, response_tx).await {
                         error!(
                             target: "rustfs::heal::channel",
@@ -274,6 +331,18 @@ impl HealChannelProcessor {
                             error = %e,
                             "Heal receipt request processing failed"
                         );
+                    }
+                }
+                command = async {
+                    match best_effort_receiver.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match command {
+                        Some(command) if !stop.is_cancelled() => self.process_best_effort(command).await,
+                        Some(_) => {}
+                        None => best_effort_receiver = None,
                     }
                 }
                 response = self.response_receiver.recv() => {
@@ -305,6 +374,26 @@ impl HealChannelProcessor {
         Ok(())
     }
 
+    fn reject_stopped_command(command: HealChannelCommand) {
+        let error = Error::other("Heal channel is stopping").to_string();
+        match command {
+            HealChannelCommand::Start { response_tx, .. } => {
+                let _ = response_tx.send(Err(error));
+            }
+            HealChannelCommand::Query { response_tx, .. } | HealChannelCommand::Cancel { response_tx, .. } => {
+                let _ = response_tx.send(Err(error));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn pause_selected_command(&mut self) {
+        if let Some((started, release)) = self.command_pause.take() {
+            let _ = started.send(());
+            let _ = release.await;
+        }
+    }
+
     /// Process heal command
     async fn process_command(&self, command: HealChannelCommand) -> Result<()> {
         match command {
@@ -323,6 +412,16 @@ impl HealChannelProcessor {
                 client_token,
                 response_tx,
             } => self.process_cancel_request(heal_path, client_token, response_tx).await,
+        }
+    }
+
+    async fn process_best_effort(&self, BestEffortHealCommand { request, response_tx }: BestEffortHealCommand) {
+        let admission = match self.convert_to_heal_request(request) {
+            Ok(request) => self.heal_manager.submit_heal_request_with_receipt(request).await,
+            Err(error) => Err(error),
+        };
+        if let Some(response_tx) = response_tx {
+            let _ = response_tx.send(admission.map(|receipt| receipt.result).map_err(std::io::Error::other));
         }
     }
 
@@ -463,6 +562,13 @@ impl HealChannelProcessor {
                 .await
         };
 
+        let response = Self::query_report_response(client_token, report)?;
+        let _ = response_tx.send(Ok(response.clone()));
+        self.publish_response(response);
+        Ok(())
+    }
+
+    fn query_report_response(client_token: String, report: Result<HealTaskReport>) -> Result<HealChannelResponse> {
         let outcome = report.as_ref().ok().and_then(|report| report.outcome.clone());
         let settings = report
             .as_ref()
@@ -581,27 +687,21 @@ impl HealChannelProcessor {
                 0,
             ),
             Err(crate::Error::InvalidClientToken) => {
-                let response = HealChannelResponse {
+                return Ok(HealChannelResponse {
                     request_id: client_token,
                     success: false,
                     data: None,
                     error: Some("invalid heal client token".to_string()),
-                };
-                let _ = response_tx.send(Ok(response.clone()));
-                self.publish_response(response);
-                return Ok(());
+                });
             }
             Err(err) => {
                 let error_text = err.to_string();
-                let response = HealChannelResponse {
+                return Ok(HealChannelResponse {
                     request_id: client_token,
                     success: false,
                     data: None,
                     error: Some(error_text),
-                };
-                let _ = response_tx.send(Ok(response.clone()));
-                self.publish_response(response);
-                return Ok(());
+                });
             }
         };
 
@@ -618,17 +718,12 @@ impl HealChannelProcessor {
             },
         )?;
 
-        let response = HealChannelResponse {
+        Ok(HealChannelResponse {
             request_id: client_token,
             success: true,
             data: Some(data),
             error: detail,
-        };
-
-        let _ = response_tx.send(Ok(response.clone()));
-        self.publish_response(response);
-
-        Ok(())
+        })
     }
 
     /// Process cancel request
@@ -703,29 +798,21 @@ impl HealChannelProcessor {
             }
         } else if request.bucket.is_empty() {
             HealType::Cluster
-        } else if let Some(prefix) = &request.object_prefix {
-            if !prefix.is_empty() {
-                if recursive {
-                    HealType::Prefix {
-                        bucket: request.bucket.clone(),
-                        prefix: prefix.clone(),
-                    }
-                } else {
-                    HealType::Object {
-                        bucket: request.bucket.clone(),
-                        object: prefix.clone(),
-                        version_id: request.object_version_id.clone(),
-                    }
+        } else if let Some(prefix) = request.object_prefix.filter(|prefix| !prefix.is_empty()) {
+            if recursive {
+                HealType::Prefix {
+                    bucket: request.bucket,
+                    prefix,
                 }
             } else {
-                HealType::Bucket {
-                    bucket: request.bucket.clone(),
+                HealType::Object {
+                    bucket: request.bucket,
+                    object: prefix,
+                    version_id: request.object_version_id,
                 }
             }
         } else {
-            HealType::Bucket {
-                bucket: request.bucket.clone(),
-            }
+            HealType::Bucket { bucket: request.bucket }
         };
 
         let priority = match request.priority {
@@ -735,6 +822,9 @@ impl HealChannelProcessor {
             HealChannelPriority::Critical => HealPriority::Urgent,
         };
 
+        // `recreate_missing` only reaches storage as the bucket-volume
+        // recreation flag. Whether a missing object is absent is decided by the
+        // locked storage read, never by this per-source default (backlog#2900).
         let recreate_missing = request.recreate_missing.unwrap_or(match request.source {
             HealRequestSource::Scanner => false,
             HealRequestSource::Admin
@@ -763,8 +853,7 @@ impl HealChannelProcessor {
             set_index: request.set_index.or_else(|| inferred_set_scope.map(|(_, set)| set)),
         };
 
-        let mut heal_request = HealRequest::new(heal_type, options, priority);
-        heal_request.id = request.id;
+        let mut heal_request = HealRequest::with_id(request.id, heal_type, options, priority);
         heal_request.source = request.source;
         if request.source == HealRequestSource::Mrf {
             heal_request.expected_mrf_bucket_incarnation_id = request.expected_bucket_incarnation_id;
@@ -987,6 +1076,8 @@ mod tests {
                     HealObjectDisposition::Failed(HealFailureClass::RetryExhausted)
                 };
                 outcome.record(HealObjectOutcome {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
                     identity: HealObjectIdentity {
                         kind: HealObjectKind::Object,
                         bucket: "bucket".into(),
@@ -1071,6 +1162,8 @@ mod tests {
         outcome.start();
         for index in 0..256 {
             outcome.record(HealObjectOutcome {
+                deep_check_observed: false,
+                quorum_selected_data_dir: None,
                 identity: HealObjectIdentity {
                     kind: HealObjectKind::Object,
                     bucket: "bucket".into(),
@@ -2455,5 +2548,174 @@ mod tests {
         assert!(!response.success);
         assert_eq!(response.request_id, "missing-token");
         assert!(response.error.unwrap_or_default().contains("Heal task not found"));
+    }
+    #[tokio::test]
+    async fn best_effort_processor_admits_cleanup_and_replies_to_fallback() {
+        let manager = create_test_heal_manager();
+        let mut processor = HealChannelProcessor::new(manager);
+        let (_legacy_tx, legacy_rx) = mpsc::unbounded_channel();
+        let (_canonical_tx, canonical_rx) = mpsc::unbounded_channel();
+        let (background_tx, background_rx) = mpsc::channel(2);
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let worker = tokio::spawn(async move {
+            processor
+                .start_with_shutdown(legacy_rx, canonical_rx, Some(background_rx), worker_stop)
+                .await
+        });
+        let request = HealChannelRequest {
+            id: "cleanup-admission".to_owned(),
+            bucket: "bucket".to_owned(),
+            object_prefix: Some("object".to_owned()),
+            source: HealRequestSource::Internal,
+            ..Default::default()
+        };
+        background_tx
+            .try_send(BestEffortHealCommand {
+                request: request.clone(),
+                response_tx: None,
+            })
+            .expect("enqueue cleanup");
+        let (response_tx, response_rx) = oneshot::channel();
+        background_tx
+            .try_send(BestEffortHealCommand {
+                request: HealChannelRequest {
+                    id: "fallback-admission".to_owned(),
+                    ..request
+                },
+                response_tx: Some(response_tx),
+            })
+            .expect("enqueue fallback");
+        let admission = tokio::time::timeout(Duration::from_secs(2), response_rx)
+            .await
+            .expect("processor responds")
+            .expect("admission receipt remains open")
+            .expect("manager accepts work");
+        assert_eq!(admission, HealAdmissionResult::Merged, "cleanup reached the manager before the duplicate");
+        stop.cancel();
+        worker.await.expect("processor task exits").expect("processor shuts down");
+    }
+
+    async fn stop_after_selected_start(canonical: bool) {
+        let manager = create_test_heal_manager();
+        let mut processor = HealChannelProcessor::new(manager.clone());
+        let (selected_tx, selected_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        processor.command_pause = Some((selected_tx, release_rx));
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let worker = tokio::spawn(async move { processor.start_with_shutdown(command_rx, receipt_rx, None, worker_stop).await });
+        let request = HealChannelRequest {
+            id: "active-shutdown-command".to_string(),
+            bucket: "bucket".to_string(),
+            object_prefix: Some("active".to_string()),
+            source: HealRequestSource::Admin,
+            ..Default::default()
+        };
+        let mut legacy_response = None;
+        let mut canonical_response = None;
+        if canonical {
+            let (response_tx, response_rx) = oneshot::channel();
+            receipt_tx.send(HealReceiptCommand { request, response_tx }).unwrap();
+            canonical_response = Some(response_rx);
+        } else {
+            let (response_tx, response_rx) = oneshot::channel();
+            command_tx.send(HealChannelCommand::Start { request, response_tx }).unwrap();
+            legacy_response = Some(response_rx);
+        }
+        tokio::time::timeout(Duration::from_secs(1), selected_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let pending = HealChannelRequest {
+            id: "queued-shutdown-command".to_string(),
+            bucket: "bucket".to_string(),
+            object_prefix: Some("pending".to_string()),
+            source: HealRequestSource::Admin,
+            ..Default::default()
+        };
+        let (start_tx, start_rx) = oneshot::channel();
+        command_tx
+            .send(HealChannelCommand::Start {
+                request: pending.clone(),
+                response_tx: start_tx,
+            })
+            .unwrap();
+        let (query_tx, query_rx) = oneshot::channel();
+        command_tx
+            .send(HealChannelCommand::Query {
+                heal_path: "bucket/active".to_string(),
+                client_token: "active-shutdown-command".to_string(),
+                since_seq: None,
+                response_tx: query_tx,
+            })
+            .unwrap();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        command_tx
+            .send(HealChannelCommand::Cancel {
+                heal_path: "bucket/active".to_string(),
+                client_token: "active-shutdown-command".to_string(),
+                response_tx: cancel_tx,
+            })
+            .unwrap();
+        let (receipt_response_tx, receipt_response_rx) = oneshot::channel();
+        receipt_tx
+            .send(HealReceiptCommand {
+                request: pending,
+                response_tx: receipt_response_tx,
+            })
+            .unwrap();
+        stop.cancel();
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished(), "stop cannot cancel the selected command");
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(response) = legacy_response {
+            assert_eq!(response.await.unwrap().unwrap(), HealAdmissionResult::Accepted);
+        }
+        if let Some(response) = canonical_response {
+            let receipt = response.await.unwrap().unwrap();
+            assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+            assert_eq!(receipt.task_id, "active-shutdown-command");
+        }
+        let expected = Error::other("Heal channel is stopping").to_string();
+        assert_eq!(start_rx.await.unwrap().unwrap_err(), expected);
+        assert_eq!(query_rx.await.unwrap().unwrap_err(), expected);
+        assert_eq!(cancel_rx.await.unwrap().unwrap_err(), expected);
+        assert_eq!(receipt_response_rx.await.unwrap().unwrap_err(), expected);
+        assert!(command_tx.is_closed());
+        assert!(receipt_tx.is_closed());
+        assert_eq!(
+            manager
+                .get_task_status_for_path("bucket/active", "active-shutdown-command")
+                .await
+                .unwrap(),
+            HealTaskStatus::Pending,
+            "queued Cancel must not execute"
+        );
+        assert!(
+            manager
+                .get_task_status_for_path("bucket/pending", "queued-shutdown-command")
+                .await
+                .is_err(),
+            "queued starts must not be admitted"
+        );
+        manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_channel_stop_finishes_legacy_command_and_rejects_all_queued_variants() {
+        stop_after_selected_start(false).await;
+    }
+
+    #[tokio::test]
+    async fn owned_channel_stop_finishes_receipt_command_and_rejects_all_queued_variants() {
+        stop_after_selected_start(true).await;
     }
 }

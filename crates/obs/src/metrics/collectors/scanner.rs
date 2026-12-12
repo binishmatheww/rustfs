@@ -23,6 +23,7 @@ use crate::metrics::schema::scanner::*;
 /// Scanner statistics.
 #[derive(Debug, Clone, Default)]
 pub struct ScannerStats {
+    pub startup: rustfs_scanner_metrics::startup::ScannerStartupStatus,
     /// Number of bucket-drive scans finished
     pub bucket_scans_finished: u64,
     /// Number of bucket-drive scans started
@@ -113,7 +114,8 @@ pub struct ScannerStats {
     pub current_scan_mode: u64,
     /// Last scanner cycle result: 0 unknown, 1 success, 2 error, 3 partial, 4 superseded, 5 deferred
     pub last_cycle_result: u64,
-    /// Last scanner partial cycle reason: 0 unknown, 1 runtime, 2 objects, 3 directories
+    /// Last scanner partial cycle reason: 0 unknown, 1 runtime, 2 objects, 3 directories,
+    /// 4 cache_cycle_ahead, 5 activity_unverified, 6 incomplete_coverage, 7 cancelled
     pub last_cycle_partial_reason: u64,
     /// Duration in seconds of the last finished scanner cycle
     pub last_cycle_duration_seconds: f64,
@@ -161,6 +163,14 @@ pub struct ScannerStats {
     pub partial_cycles_objects: u64,
     /// Number of scanner cycles stopped by directory budget
     pub partial_cycles_directories: u64,
+    /// Number of scanner cycles stopped to recover a newer durable cache generation
+    pub partial_cycles_cache_cycle_ahead: u64,
+    /// Number of scanner cycles that persisted observational usage while activity baseline was unverified
+    pub partial_cycles_activity_unverified: u64,
+    /// Number of scanner cycles that ended partial due to incomplete coverage
+    pub partial_cycles_incomplete_coverage: u64,
+    /// Number of scanner cycles stopped by owner cancellation before certifying coverage
+    pub partial_cycles_cancelled: u64,
     /// Number of buckets with pending scanner dirty-usage acknowledgements
     pub dirty_usage_pending_buckets: u64,
     /// Unix timestamp of the last scanner dirty-usage mark
@@ -316,6 +326,23 @@ fn collect_scanner_metrics_with_runtime(stats: &ScannerStats, runtime: Option<&S
     }
 
     let mut metrics = vec![
+        PrometheusMetric::from_descriptor(&SCANNER_RUNTIME_ACTIVE_MD, if stats.startup.runtime_active { 1.0 } else { 0.0 }),
+        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_PHASE_MD, stats.startup.phase.code() as f64),
+        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_STARTED_UNIX_SECONDS_MD, stats.startup.started_at_unix_secs as f64),
+        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_PHASE_AGE_SECONDS_MD, stats.startup.phase_age_seconds as f64),
+        PrometheusMetric::from_descriptor(
+            &SCANNER_STARTUP_PLANNED_ATTEMPT_UNIX_SECONDS_MD,
+            stats.startup.planned_attempt_at_unix_secs.unwrap_or_default() as f64,
+        ),
+        PrometheusMetric::from_descriptor(
+            &SCANNER_STARTUP_WAIT_REMAINING_SECONDS_MD,
+            stats.startup.wait_remaining_seconds as f64,
+        ),
+        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_WAIT_OVERDUE_SECONDS_MD, stats.startup.wait_overdue_seconds as f64),
+        PrometheusMetric::from_descriptor(
+            &SCANNER_STARTUP_FIRST_ATTEMPT_UNIX_SECONDS_MD,
+            stats.startup.first_attempt_at_unix_secs.unwrap_or_default() as f64,
+        ),
         PrometheusMetric::from_descriptor(&SCANNER_BUCKET_SCANS_FINISHED_MD, stats.bucket_scans_finished as f64),
         PrometheusMetric::from_descriptor(&SCANNER_BUCKET_SCANS_STARTED_MD, stats.bucket_scans_started as f64),
         PrometheusMetric::from_descriptor(&SCANNER_BUCKET_SCANS_FAILED_MD, stats.bucket_scans_failed as f64),
@@ -449,6 +476,14 @@ fn collect_scanner_metrics_with_runtime(stats: &ScannerStats, runtime: Option<&S
             .with_label("reason", "objects"),
         PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_directories as f64)
             .with_label("reason", "directories"),
+        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_cache_cycle_ahead as f64)
+            .with_label("reason", "cache_cycle_ahead"),
+        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_activity_unverified as f64)
+            .with_label("reason", "activity_unverified"),
+        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_incomplete_coverage as f64)
+            .with_label("reason", "incomplete_coverage"),
+        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_cancelled as f64)
+            .with_label("reason", "cancelled"),
         PrometheusMetric::from_descriptor(&SCANNER_DIRTY_USAGE_PENDING_BUCKETS_MD, stats.dirty_usage_pending_buckets as f64),
         PrometheusMetric::from_descriptor(
             &SCANNER_DIRTY_USAGE_LAST_MARK_UNIX_SECONDS_MD,
@@ -661,6 +696,7 @@ mod tests {
                 age_seconds: 7,
             }],
             stats: ScannerStats {
+                startup: Default::default(),
                 bucket_scans_finished: 100,
                 bucket_scans_started: 100,
                 bucket_scans_failed: 2,
@@ -730,6 +766,10 @@ mod tests {
                 partial_cycles_runtime: 2,
                 partial_cycles_objects: 3,
                 partial_cycles_directories: 4,
+                partial_cycles_cache_cycle_ahead: 5,
+                partial_cycles_activity_unverified: 6,
+                partial_cycles_incomplete_coverage: 7,
+                partial_cycles_cancelled: 8,
                 dirty_usage_pending_buckets: 5,
                 dirty_usage_last_mark_unix_seconds: 1_700_000_001,
                 dirty_usage_last_clear_unix_seconds: 1_700_000_002,
@@ -749,7 +789,7 @@ mod tests {
         let metrics = collect_scanner_runtime_metrics(&stats);
         report_metrics(&metrics);
 
-        assert_eq!(metrics.len(), 105);
+        assert_eq!(metrics.len(), 117);
 
         let objects = metrics.iter().find(|m| m.value == 1000000.0);
         assert!(objects.is_some());
@@ -1131,6 +1171,21 @@ mod tests {
         });
         assert_eq!(partial_cycles_directories.map(|m| m.value), Some(4.0));
 
+        for (label, expected) in [
+            ("cache_cycle_ahead", 5.0),
+            ("activity_unverified", 6.0),
+            ("incomplete_coverage", 7.0),
+            ("cancelled", 8.0),
+        ] {
+            let metric = metrics.iter().find(|m| {
+                m.name == SCANNER_PARTIAL_CYCLES_BY_REASON_MD.get_full_metric_name()
+                    && m.labels
+                        .iter()
+                        .any(|(name, value)| *name == "reason" && value.as_ref() == label)
+            });
+            assert_eq!(metric.map(|m| m.value), Some(expected), "reason label {label}");
+        }
+
         let lifecycle_failed = metrics.iter().find(|m| {
             m.name == SCANNER_SOURCE_WORK_TOTAL_MD.get_full_metric_name()
                 && m.labels
@@ -1164,17 +1219,63 @@ mod tests {
     }
 
     #[test]
+    fn startup_metrics_use_one_bounded_snapshot() {
+        use rustfs_scanner_metrics::startup::{ScannerStartupPhase, ScannerStartupStatus};
+        let stats = ScannerStats {
+            startup: ScannerStartupStatus {
+                runtime_active: true,
+                phase: ScannerStartupPhase::Waiting,
+                started_at_unix_secs: 1_700_000_000,
+                phase_age_seconds: 12,
+                planned_attempt_at_unix_secs: Some(1_700_000_120),
+                wait_remaining_seconds: 108,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let metrics = collect_scanner_metrics(&stats);
+        for (descriptor, expected) in [
+            (&*SCANNER_RUNTIME_ACTIVE_MD, 1.0),
+            (&*SCANNER_STARTUP_PHASE_MD, 3.0),
+            (&*SCANNER_STARTUP_STARTED_UNIX_SECONDS_MD, 1_700_000_000.0),
+            (&*SCANNER_STARTUP_PHASE_AGE_SECONDS_MD, 12.0),
+            (&*SCANNER_STARTUP_PLANNED_ATTEMPT_UNIX_SECONDS_MD, 1_700_000_120.0),
+            (&*SCANNER_STARTUP_WAIT_REMAINING_SECONDS_MD, 108.0),
+            (&*SCANNER_STARTUP_WAIT_OVERDUE_SECONDS_MD, 0.0),
+            (&*SCANNER_STARTUP_FIRST_ATTEMPT_UNIX_SECONDS_MD, 0.0),
+        ] {
+            let selected: Vec<_> = metrics
+                .iter()
+                .filter(|metric| metric.name == descriptor.get_full_metric_name())
+                .collect();
+            assert_eq!(selected.len(), 1, "one producer per startup gauge");
+            assert_eq!(selected[0].value, expected);
+            assert!(selected[0].labels.is_empty(), "startup gauges must not add per-object labels");
+        }
+    }
+
+    #[test]
     fn test_collect_scanner_metrics_default() {
         let stats = ScannerStats::default();
         let metrics = collect_scanner_metrics(&stats);
 
-        assert_eq!(metrics.len(), 82);
+        assert_eq!(metrics.len(), 94);
         for metric in &metrics {
             assert_eq!(metric.value, 0.0);
             if metric.name == SCANNER_PARTIAL_CYCLES_BY_REASON_MD.get_full_metric_name() {
                 assert_eq!(metric.labels.len(), 1);
                 assert_eq!(metric.labels[0].0, "reason");
-                assert!(matches!(metric.labels[0].1.as_ref(), "unknown" | "runtime" | "objects" | "directories"));
+                assert!(matches!(
+                    metric.labels[0].1.as_ref(),
+                    "unknown"
+                        | "runtime"
+                        | "objects"
+                        | "directories"
+                        | "cache_cycle_ahead"
+                        | "activity_unverified"
+                        | "incomplete_coverage"
+                        | "cancelled"
+                ));
             } else {
                 assert!(metric.labels.is_empty());
             }

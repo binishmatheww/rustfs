@@ -27,10 +27,10 @@ use rustfs_io_metrics::{PerformanceMetrics, internode_metrics::InternodeMetrics}
 use rustfs_kms::KmsServiceManager;
 use rustfs_lock::LockClient;
 use rustfs_notify::{EventArgs, NotificationError};
+use rustfs_s3select_api::request::SelectObjectContentInput;
 use rustfs_s3select_api::{QueryResult, server::dbms::DatabaseManagerSystem};
 use rustfs_targets::{EventName, arn::TargetID};
 use rustfs_tls_runtime::{GlobalPublishedOutboundTlsState, TlsGeneration};
-use s3s::dto::SelectObjectContentInput;
 use std::{collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::sync::RwLock;
 
@@ -90,15 +90,6 @@ pub trait NotifyInterface: Send + Sync {
         region: &str,
         event_rules: &[(Vec<EventName>, String, String, Vec<TargetID>)],
     ) -> Result<(), NotificationError>;
-
-    async fn add_event_specific_rules(
-        &self,
-        bucket_name: &str,
-        region: &str,
-        event_rules: &[(Vec<EventName>, String, String, Vec<TargetID>)],
-    ) -> Result<(), NotificationError>;
-
-    async fn clear_bucket_notification_rules(&self, bucket_name: &str) -> Result<(), NotificationError>;
 }
 
 /// Notification system handle interface for admin peer orchestration.
@@ -160,6 +151,11 @@ pub trait LockClientInterface: Send + Sync {
 /// Lock clients interface for runtime readiness integration.
 pub trait LockClientsInterface: Send + Sync {
     fn handle(&self) -> Option<HashMap<String, Arc<dyn LockClient>>>;
+
+    /// Return an immutable snapshot of the clients provided by this interface.
+    fn snapshot(&self) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+        self.handle().map(Arc::new)
+    }
 }
 
 /// Performance metrics interface for storage runtime integration.
@@ -192,6 +188,16 @@ pub trait LocalNodeNameInterface: Send + Sync {
 pub trait ActionCredentialInterface: Send + Sync {
     fn get(&self) -> Option<Credentials>;
 
+    /// Return a shared reference to the current action credentials.
+    ///
+    /// Implementations backed by a stable `Arc<Credentials>` (such as
+    /// [`crate::app::context::ActionCredentialHandle`]) must allocate a new `Arc`
+    /// whenever credentials rotate so callers can fast-path unchanged snapshots
+    /// via `Arc::ptr_eq` and fall back to constant-time key comparison otherwise.
+    fn get_shared(&self) -> Option<Arc<Credentials>> {
+        self.get().map(Arc::new)
+    }
+
     /// Publish this context's action credentials (backlog#1052 S3).
     ///
     /// Returns `false` if the process global was already initialized *and*
@@ -204,7 +210,14 @@ pub trait ActionCredentialInterface: Send + Sync {
 
 /// Region interface for application-layer use-cases.
 pub trait RegionInterface: Send + Sync {
-    fn get(&self) -> Option<s3s::region::Region>;
+    fn get(&self) -> Option<rustfs_s3_types::Region>;
+
+    /// Further regions accepted as a bucket `LocationConstraint` besides
+    /// [`Self::get`]; none unless the instance was started with a
+    /// comma-separated region list.
+    fn additional(&self) -> Vec<rustfs_s3_types::Region> {
+        Vec::new()
+    }
 }
 
 /// Tier config interface for application-layer and admin handlers.

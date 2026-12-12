@@ -46,6 +46,10 @@ pub const SUFFIX_COMPRESSION_SIZE: &str = "compression-size";
 pub const SUFFIX_ACTUAL_SIZE: &str = "actual-size";
 /// Maximum logical object size for a capability-bound multipart upload.
 pub const SUFFIX_MAX_TOTAL_OBJECT_SIZE: &str = "max-total-object-size";
+/// ETag algorithm pinned for a multipart upload at its creation (`xxh3`
+/// when the bucket uses XXH3 ETags), so every part of one upload hashes the
+/// same way even if the bucket setting changes mid-upload.
+pub const SUFFIX_ETAG_ALGORITHM: &str = "etag-algorithm";
 pub const SUFFIX_ACTUAL_OBJECT_SIZE: &str = "actual-object-size";
 /// Used by replication; key stored with capital A
 pub const SUFFIX_ACTUAL_OBJECT_SIZE_CAP: &str = "Actual-Object-Size";
@@ -69,6 +73,9 @@ pub const SUFFIX_RESTORE_OPERATION_ID: &str = "restore-operation-id";
 /// liveness lock for the duration of the asynchronous copy-back.
 pub const SUFFIX_RESTORE_WORKER_LOCK: &str = "restore-worker-lock";
 pub const RESTORE_WORKER_LOCK_PROTOCOL_V1: &str = "v1";
+/// Marks a restore generation after its local copy-back payload has committed.
+pub const SUFFIX_RESTORE_COPYBACK: &str = "restore-copyback";
+pub const RESTORE_COPYBACK_PROTOCOL_V1: &str = "v1";
 pub const SUFFIX_BUCKET_INCARNATION_ID: &str = "bucket-incarnation-id";
 /// Upload ID of the multipart completion that published this object version.
 /// A retried CompleteMultipartUpload matches it after the staging directory is gone.
@@ -99,6 +106,7 @@ pub const SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX: &str = "replicati
 /// Per-target data-version ids, one key per target ARN: the version a
 /// replication target that mints its own ids assigned to this object version
 /// (rustfs/backlog#2340). Absent on targets that adopt the source id.
+pub const SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX: &str = "replication-expired-retention-";
 pub const SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX: &str = "replication-target-version-";
 
 // On-demand migration provenance. Written by the migration write-back onto
@@ -116,11 +124,143 @@ pub const SUFFIX_ODM_SOURCE_VERSION_ID: &str = "odm-source-version-id";
 /// When the object was pulled from the source, RFC 3339.
 pub const SUFFIX_ODM_PULLED_AT: &str = "odm-pulled-at";
 
+#[derive(Clone, Copy)]
+struct AsciiCaseMaskU64 {
+    mask: u64,
+    lower: u64,
+}
+
+impl AsciiCaseMaskU64 {
+    const fn new(target: &[u8; 8]) -> Self {
+        let mut mask = [0u8; 8];
+        let mut lower = [0u8; 8];
+        let mut i = 0;
+        while i < 8 {
+            if target[i].is_ascii_alphabetic() {
+                mask[i] = 0x20;
+                lower[i] = target[i] | 0x20;
+            } else {
+                lower[i] = target[i];
+            }
+            i += 1;
+        }
+        Self {
+            mask: u64::from_ne_bytes(mask),
+            lower: u64::from_ne_bytes(lower),
+        }
+    }
+
+    #[inline(always)]
+    const fn matches(self, word: u64) -> bool {
+        (word | self.mask) == self.lower
+    }
+}
+
+const RUSTFS_PREFIX_W0: AsciiCaseMaskU64 = AsciiCaseMaskU64::new(b"x-rustfs");
+const RUSTFS_PREFIX_W1: AsciiCaseMaskU64 = AsciiCaseMaskU64::new(b"-interna");
+const MINIO_PREFIX_W0: AsciiCaseMaskU64 = AsciiCaseMaskU64::new(b"x-minio-");
+const MINIO_PREFIX_W1: AsciiCaseMaskU64 = AsciiCaseMaskU64::new(b"internal");
+
+#[inline(always)]
+fn read_u64_ne(bytes: &[u8], offset: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_ne_bytes(buf)
+}
+
+#[inline(always)]
+fn read_u32_ne(bytes: &[u8], offset: usize) -> u32 {
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_ne_bytes(buf)
+}
+
+#[inline(always)]
+fn starts_with_rustfs_internal_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= RUSTFS_INTERNAL_PREFIX.len()
+        && bytes[17] == b'-'
+        && (bytes[16] | 0x20) == b'l'
+        && RUSTFS_PREFIX_W0.matches(read_u64_ne(bytes, 0))
+        && RUSTFS_PREFIX_W1.matches(read_u64_ne(bytes, 8))
+}
+
+#[inline(always)]
+fn starts_with_minio_internal_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= MINIO_INTERNAL_PREFIX.len()
+        && bytes[16] == b'-'
+        && MINIO_PREFIX_W0.matches(read_u64_ne(bytes, 0))
+        && MINIO_PREFIX_W1.matches(read_u64_ne(bytes, 8))
+}
+
+#[inline(always)]
+const fn eq_u64_ignore_ascii_case(wa: u64, wb: u64) -> bool {
+    let diff = wa ^ wb;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020_2020_2020_2020) != 0 {
+        return false;
+    }
+    let l = (wa | 0x2020_2020_2020_2020) & 0x7f7f_7f7f_7f7f_7f7f;
+    let alpha_20 =
+        (((l.wrapping_add(0x1f1f_1f1f_1f1f_1f1f)) ^ (l.wrapping_add(0x0505_0505_0505_0505))) & !wa & 0x8080_8080_8080_8080) >> 2;
+    (diff & alpha_20) == diff
+}
+
+#[inline(always)]
+const fn eq_u32_ignore_ascii_case(wa: u32, wb: u32) -> bool {
+    let diff = wa ^ wb;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020_2020) != 0 {
+        return false;
+    }
+    let l = (wa | 0x2020_2020) & 0x7f7f_7f7f;
+    let alpha_20 = (((l.wrapping_add(0x1f1f_1f1f)) ^ (l.wrapping_add(0x0505_0505))) & !wa & 0x8080_8080) >> 2;
+    (diff & alpha_20) == diff
+}
+
+/// SWAR-accelerated ASCII case-insensitive byte-slice equality.
+/// Compares 8 bytes at a time using 64-bit word operations instead of scalar per-byte loops.
+#[inline]
+pub fn eq_slice_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len >= 8 {
+        if !eq_u64_ignore_ascii_case(read_u64_ne(a, 0), read_u64_ne(b, 0)) {
+            return false;
+        }
+        let mut i = 8;
+        while i + 8 < len {
+            if !eq_u64_ignore_ascii_case(read_u64_ne(a, i), read_u64_ne(b, i)) {
+                return false;
+            }
+            i += 8;
+        }
+        return len == 8 || eq_u64_ignore_ascii_case(read_u64_ne(a, len - 8), read_u64_ne(b, len - 8));
+    }
+    if len >= 4 {
+        return eq_u32_ignore_ascii_case(read_u32_ne(a, 0), read_u32_ne(b, 0))
+            && (len == 4 || eq_u32_ignore_ascii_case(read_u32_ne(a, len - 4), read_u32_ne(b, len - 4)));
+    }
+    match (a, b) {
+        ([], []) => true,
+        ([a0], [b0]) => a0.eq_ignore_ascii_case(b0),
+        ([a0, a1], [b0, b1]) => a0.eq_ignore_ascii_case(b0) && a1.eq_ignore_ascii_case(b1),
+        ([a0, a1, a2], [b0, b1, b2]) => a0.eq_ignore_ascii_case(b0) && a1.eq_ignore_ascii_case(b1) && a2.eq_ignore_ascii_case(b2),
+        _ => false,
+    }
+}
+
 /// Case-insensitive (ASCII) check that `s` begins with `prefix`. Equivalent to
 /// `s.to_lowercase().starts_with(prefix)` when `prefix` is ASCII (as both internal prefixes are),
 /// but without allocating.
+#[inline]
 pub fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    s.len() >= prefix.len() && eq_slice_ignore_ascii_case(&s.as_bytes()[..prefix.len()], prefix.as_bytes())
 }
 
 /// Allocation-free equivalent of `key.to_lowercase() == format!("{prefix}{suffix}")`.
@@ -136,40 +276,40 @@ fn internal_key_eq(key: &str, prefix: &str, suffix: &str) -> bool {
         return false;
     }
     let (key_prefix, key_suffix) = key.split_at(prefix.len());
-    key_prefix.eq_ignore_ascii_case(prefix.as_bytes())
-        && key_suffix
-            .iter()
-            .zip(suffix.as_bytes())
-            .all(|(k, s)| k.to_ascii_lowercase() == *s)
+    eq_slice_ignore_ascii_case(key_prefix, prefix.as_bytes())
+        && eq_slice_ignore_ascii_case(key_suffix, suffix.as_bytes())
+        && !suffix.as_bytes().iter().any(u8::is_ascii_uppercase)
 }
 
 /// Returns true if the key is an internal metadata key (x-rustfs-internal-* or x-minio-internal-*)
 /// for xl.meta compatibility. Case-insensitive.
+#[inline]
 pub fn is_internal_key(key: &str) -> bool {
-    starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_PREFIX) || starts_with_ignore_ascii_case(key, MINIO_INTERNAL_PREFIX)
+    let bytes = key.as_bytes();
+    starts_with_rustfs_internal_prefix(bytes) || starts_with_minio_internal_prefix(bytes)
 }
 
 /// Returns true if the key matches the given suffix for either x-rustfs-internal-* or x-minio-internal-*.
+#[inline]
 pub fn has_internal_suffix(key: &str, suffix: &str) -> bool {
-    internal_key_eq(key, RUSTFS_INTERNAL_PREFIX, suffix) || internal_key_eq(key, MINIO_INTERNAL_PREFIX, suffix)
+    if !key.is_ascii() {
+        return internal_key_eq(key, RUSTFS_INTERNAL_PREFIX, suffix) || internal_key_eq(key, MINIO_INTERNAL_PREFIX, suffix);
+    }
+    matches_either_internal_key_ignore_ascii_case(key, suffix) && !suffix.as_bytes().iter().any(u8::is_ascii_uppercase)
 }
 
 /// Strips x-rustfs-internal- or x-minio-internal- prefix from key. Returns the suffix part.
 /// Case-insensitive. Returns None if key is not an internal key.
 pub fn strip_internal_prefix(key: &str) -> Option<String> {
-    let rest = if starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_PREFIX) {
-        &key[RUSTFS_INTERNAL_PREFIX.len()..]
-    } else if starts_with_ignore_ascii_case(key, MINIO_INTERNAL_PREFIX) {
-        &key[MINIO_INTERNAL_PREFIX.len()..]
-    } else {
-        return None;
-    };
-    Some(rest.to_lowercase())
+    strip_internal_prefix_preserving_case(key).map(str::to_lowercase)
 }
 
 /// Returns true if key is internal and its suffix part starts with the given suffix_prefix.
 /// E.g. internal_key_starts_with("x-rustfs-internal-replication-reset-arn1", "replication-reset") == true.
 pub fn internal_key_starts_with(key: &str, suffix_prefix: &str) -> bool {
+    if key.is_ascii() && suffix_prefix.is_ascii() && !suffix_prefix.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        return strip_internal_prefix_preserving_case(key).is_some_and(|s| starts_with_ignore_ascii_case(s, suffix_prefix));
+    }
     strip_internal_prefix(key).is_some_and(|s| s.starts_with(suffix_prefix))
 }
 
@@ -177,13 +317,48 @@ pub fn internal_key_starts_with(key: &str, suffix_prefix: &str) -> bool {
 /// returning the remainder (e.g. "arn1"). Returns None if key does not match.
 pub fn internal_key_strip_suffix_prefix(key: &str, suffix_prefix: &str) -> Option<String> {
     let rest = strip_internal_prefix_preserving_case(key)?;
-    rest.get(..suffix_prefix.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(suffix_prefix))
-        .then(|| rest[suffix_prefix.len()..].to_string())
+    (rest.len() >= suffix_prefix.len()
+        && eq_slice_ignore_ascii_case(&rest.as_bytes()[..suffix_prefix.len()], suffix_prefix.as_bytes()))
+    .then(|| rest[suffix_prefix.len()..].to_string())
+}
+
+/// MinIO's reserved prefix in the casing MinIO itself persists for the keys
+/// listed in [`writes_canonical_case_twin`].
+const MINIO_INTERNAL_PREFIX_CANONICAL: &str = "X-Minio-Internal-";
+
+/// Keys MinIO looks up as `ReservedMetadataPrefix + suffix`, an exact-case map
+/// access (`cmd/object-api-utils.go`, `IsCompressed` / `GetActualSize`). The
+/// lowercase twin is invisible to it: a compressed object is then served as its
+/// raw stored stream and sized by its stored length.
+///
+/// Only an `m-compatible` build claims MinIO can read what it wrote, so only
+/// it spells these twins that way. This is the one place in this module that
+/// names the build.
+fn writes_canonical_case_twin(suffix: &str) -> bool {
+    cfg!(feature = "m-compatible") && matches!(suffix, SUFFIX_COMPRESSION | SUFFIX_ACTUAL_SIZE)
+}
+
+/// The MinIO-branded twin written for `suffix`.
+///
+/// Lowercase in every build except for the keys an `m-compatible` build must spell the
+/// way MinIO reads them. RustFS readers match either casing.
+fn minio_key(suffix: &str) -> String {
+    let prefix = if writes_canonical_case_twin(suffix) {
+        MINIO_INTERNAL_PREFIX_CANONICAL
+    } else {
+        MINIO_INTERNAL_PREFIX
+    };
+    let mut key = String::with_capacity(prefix.len() + suffix.len());
+    key.push_str(prefix);
+    key.push_str(suffix);
+    key
 }
 
 fn both_keys(suffix: &str) -> (String, String) {
-    (format!("{RUSTFS_INTERNAL_PREFIX}{suffix}"), format!("{MINIO_INTERNAL_PREFIX}{suffix}"))
+    let mut k1 = String::with_capacity(RUSTFS_INTERNAL_PREFIX.len() + suffix.len());
+    k1.push_str(RUSTFS_INTERNAL_PREFIX);
+    k1.push_str(suffix);
+    (k1, minio_key(suffix))
 }
 
 /// Longest known suffix ("objectlock-retention-timestamp", 30 bytes) plus the 18-byte prefix fits
@@ -223,59 +398,154 @@ pub fn insert_str(map: &mut HashMap<String, String>, suffix: &str, value: String
     map.insert(k2, value);
 }
 
+#[inline]
+pub(super) fn matches_either_internal_key_ignore_ascii_case(key: &str, suffix: &str) -> bool {
+    let key_bytes = key.as_bytes();
+    let suffix_bytes = suffix.as_bytes();
+    let prefix_matched = if key_bytes.len() == RUSTFS_INTERNAL_PREFIX.len() + suffix_bytes.len() {
+        starts_with_rustfs_internal_prefix(key_bytes)
+    } else if key_bytes.len() == MINIO_INTERNAL_PREFIX.len() + suffix_bytes.len() {
+        starts_with_minio_internal_prefix(key_bytes)
+    } else {
+        return false;
+    };
+    prefix_matched && eq_slice_ignore_ascii_case(&key_bytes[key_bytes.len() - suffix_bytes.len()..], suffix_bytes)
+}
+
 pub fn get_str(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
-    if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).cloned()) {
+    get_str_ref(map, suffix).map(str::to_owned)
+}
+
+/// Borrow a compatibility value, preferring the canonical RustFS key, then MinIO.
+pub fn get_str_ref<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
+    if map.is_empty() {
+        return None;
+    }
+    if map.len() <= 8 && suffix.is_ascii() {
+        let rustfs_len = RUSTFS_INTERNAL_PREFIX.len() + suffix.len();
+        let minio_len = MINIO_INTERNAL_PREFIX.len() + suffix.len();
+        let mut exact_minio = None;
+        let mut icase_fallback = None;
+        for (key, value) in map {
+            let key_len = key.len();
+            if key_len != rustfs_len && key_len != minio_len {
+                continue;
+            }
+            if key_len == rustfs_len && key.starts_with(RUSTFS_INTERNAL_PREFIX) && &key[RUSTFS_INTERNAL_PREFIX.len()..] == suffix
+            {
+                return Some(value.as_str());
+            }
+            if key_len == minio_len && key.starts_with(MINIO_INTERNAL_PREFIX) && &key[MINIO_INTERNAL_PREFIX.len()..] == suffix {
+                exact_minio = Some(value.as_str());
+                continue;
+            }
+            if icase_fallback.is_none() && matches_either_internal_key_ignore_ascii_case(key, suffix) {
+                icase_fallback = Some(value.as_str());
+            }
+        }
+        return exact_minio.or(icase_fallback);
+    }
+    if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).map(String::as_str)) {
         return Some(v);
     }
-    if let Some(v) = with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.get(k2).cloned()) {
+    if let Some(v) = with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.get(k2).map(String::as_str)) {
         return Some(v);
     }
     // Rare fallback: case-insensitive scan for non-canonical key casing.
-    let (k1, k2) = both_keys(suffix);
     map.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(&k1) || key.eq_ignore_ascii_case(&k2))
-        .map(|(_, value)| value.clone())
+        .find(|(key, _)| matches_either_internal_key_ignore_ascii_case(key, suffix))
+        .map(|(_, value)| value.as_str())
 }
 
-fn get_consistent_value<'a, V: AsRef<[u8]>>(map: &'a HashMap<String, V>, suffix: &str) -> Option<&'a V> {
-    let (rustfs_key, minio_key) = both_keys(suffix);
+/// One or more internal metadata aliases have empty or conflicting values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InconsistentMetadataAliases;
+
+impl std::fmt::Display for InconsistentMetadataAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internal metadata aliases are empty or disagree")
+    }
+}
+
+impl std::error::Error for InconsistentMetadataAliases {}
+
+fn get_consistent_value<'a, V: AsRef<[u8]>>(
+    map: &'a HashMap<String, V>,
+    suffix: &str,
+) -> Result<Option<&'a V>, InconsistentMetadataAliases> {
+    if map.is_empty() {
+        return Ok(None);
+    }
     let mut value = None;
     for (key, candidate) in map {
-        if !key.eq_ignore_ascii_case(&rustfs_key) && !key.eq_ignore_ascii_case(&minio_key) {
+        if !matches_either_internal_key_ignore_ascii_case(key, suffix) {
             continue;
         }
         if candidate.as_ref().is_empty() || value.is_some_and(|current: &V| current.as_ref() != candidate.as_ref()) {
-            return None;
+            return Err(InconsistentMetadataAliases);
         }
         value = Some(candidate);
     }
-    value
+    Ok(value)
 }
 
 /// Returns a non-empty value when every compatibility key present for `suffix` agrees.
 /// A single RustFS or MinIO key is accepted for backward compatibility; conflicting or empty
 /// values return `None` so callers at destructive boundaries can fail closed.
 pub fn get_consistent_str<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
-    get_consistent_value(map, suffix).map(String::as_str)
+    try_get_consistent_str(map, suffix).ok().flatten()
+}
+
+/// Read matching non-empty alias values, returning `Ok(None)` for an absent suffix.
+///
+/// # Errors
+/// Returns an error when any matching alias is empty or matching aliases disagree.
+pub fn try_get_consistent_str<'a>(
+    map: &'a HashMap<String, String>,
+    suffix: &str,
+) -> Result<Option<&'a str>, InconsistentMetadataAliases> {
+    get_consistent_value(map, suffix).map(|value| value.map(String::as_str))
 }
 
 pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
+    if map.is_empty() {
+        return false;
+    }
+    if map.len() <= 8 && suffix.is_ascii() {
+        return map
+            .keys()
+            .any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix));
+    }
     if with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.contains_key(k1)) {
         return true;
     }
     if with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.contains_key(k2)) {
         return true;
     }
-    let (k1, k2) = both_keys(suffix);
     map.keys()
-        .any(|key| key.eq_ignore_ascii_case(&k1) || key.eq_ignore_ascii_case(&k2))
+        .any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix))
+}
+
+/// Remove all case-insensitive aliases and return their value if they agree and are non-empty.
+pub fn take_consistent_str(map: &mut HashMap<String, String>, suffix: &str) -> Option<String> {
+    let mut aliases = map.extract_if(|key, _| matches_either_internal_key_ignore_ascii_case(key, suffix));
+    let (_, value) = aliases.next()?;
+    let mut consistent = !value.is_empty();
+    for (_, alias) in aliases {
+        consistent &= alias == value;
+    }
+    consistent.then_some(value)
 }
 
 pub fn remove_str(map: &mut HashMap<String, String>, suffix: &str) {
-    with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.remove(k1));
-    with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.remove(k2));
-    let (k1, k2) = both_keys(suffix);
-    map.retain(|key, _| !key.eq_ignore_ascii_case(&k1) && !key.eq_ignore_ascii_case(&k2));
+    if map.is_empty() {
+        return;
+    }
+    if !suffix.is_ascii() {
+        with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.remove(k1));
+        with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.remove(k2));
+    }
+    map.retain(|key, _| !matches_either_internal_key_ignore_ascii_case(key, suffix));
 }
 
 // === Vec<u8> type (meta_sys) ===
@@ -294,7 +564,7 @@ pub fn get_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> Option<Vec<u8>
 
 /// Byte-valued counterpart of [`get_consistent_str`].
 pub fn get_consistent_bytes<'a>(map: &'a HashMap<String, Vec<u8>>, suffix: &str) -> Option<&'a [u8]> {
-    get_consistent_value(map, suffix).map(Vec::as_slice)
+    get_consistent_value(map, suffix).ok().flatten().map(Vec::as_slice)
 }
 
 pub fn contains_key_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> bool {
@@ -305,14 +575,21 @@ pub fn contains_key_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> bool 
 pub fn remove_bytes(map: &mut HashMap<String, Vec<u8>>, suffix: &str) {
     with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.remove(k1));
     with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.remove(k2));
+    if writes_canonical_case_twin(suffix) {
+        map.remove(&minio_key(suffix));
+    }
 }
 
 /// Strips an internal metadata prefix while preserving the suffix casing.
+#[inline]
 pub fn strip_internal_prefix_preserving_case(key: &str) -> Option<&str> {
-    if starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_PREFIX) {
-        key.get(RUSTFS_INTERNAL_PREFIX.len()..)
-    } else if starts_with_ignore_ascii_case(key, MINIO_INTERNAL_PREFIX) {
-        key.get(MINIO_INTERNAL_PREFIX.len()..)
+    let bytes = key.as_bytes();
+    if starts_with_rustfs_internal_prefix(bytes) {
+        // The matched prefix is 18 ASCII bytes, so index 18 is always a UTF-8 char boundary.
+        Some(&key[RUSTFS_INTERNAL_PREFIX.len()..])
+    } else if starts_with_minio_internal_prefix(bytes) {
+        // The matched prefix is 17 ASCII bytes, so index 17 is always a UTF-8 char boundary.
+        Some(&key[MINIO_INTERNAL_PREFIX.len()..])
     } else {
         None
     }
@@ -345,7 +622,7 @@ fn internal_versions_by_arn(map: &HashMap<String, String>, arn_prefix: &str) -> 
         let Some(prefix) = suffix.get(..arn_prefix.len()) else {
             continue;
         };
-        if !prefix.eq_ignore_ascii_case(arn_prefix) {
+        if !eq_slice_ignore_ascii_case(prefix.as_bytes(), arn_prefix.as_bytes()) {
             continue;
         }
         let arn = &suffix[arn_prefix.len()..];
@@ -404,6 +681,36 @@ mod tests {
     }
 
     #[test]
+    fn small_and_large_map_lookup_preserves_exact_and_icase_precedence() {
+        for pad_count in [0usize, 3, 12] {
+            let mut map = HashMap::new();
+            for idx in 0..pad_count {
+                map.insert(format!("x-amz-meta-pad-{idx}"), "p".to_owned());
+            }
+            assert!(!contains_key_str(&map, SUFFIX_ACTUAL_SIZE));
+            assert_eq!(get_str_ref(&map, SUFFIX_ACTUAL_SIZE), None);
+
+            map.insert("X-Rustfs-Internal-Actual-Size".to_owned(), "icase".to_owned());
+            assert!(contains_key_str(&map, SUFFIX_ACTUAL_SIZE));
+            assert_eq!(get_str_ref(&map, SUFFIX_ACTUAL_SIZE), Some("icase"), "pad={pad_count}");
+
+            map.insert("x-minio-internal-actual-size".to_owned(), "minio-exact".to_owned());
+            assert_eq!(
+                get_str_ref(&map, SUFFIX_ACTUAL_SIZE),
+                Some("minio-exact"),
+                "exact MinIO beats mixed-case alias: pad={pad_count}"
+            );
+
+            map.insert("x-rustfs-internal-actual-size".to_owned(), "rustfs-exact".to_owned());
+            assert_eq!(
+                get_str_ref(&map, SUFFIX_ACTUAL_SIZE),
+                Some("rustfs-exact"),
+                "exact RustFS beats MinIO and mixed-case alias: pad={pad_count}"
+            );
+        }
+    }
+
+    #[test]
     fn test_has_internal_suffix() {
         assert!(has_internal_suffix("x-rustfs-internal-purgestatus", SUFFIX_PURGESTATUS));
         assert!(has_internal_suffix("X-Minio-Internal-purgestatus", SUFFIX_PURGESTATUS));
@@ -432,6 +739,56 @@ mod tests {
     }
 
     #[test]
+    fn insert_str_writes_both_internal_twins() {
+        let mut metadata = HashMap::new();
+        insert_str(&mut metadata, SUFFIX_COMPRESSION, "klauspost/compress/s2".to_string());
+        insert_str(&mut metadata, SUFFIX_ACTUAL_SIZE, "307200".to_string());
+        insert_str(&mut metadata, SUFFIX_TRANSITION_TIER, "tier-a".to_string());
+
+        assert_eq!(metadata.len(), 6, "each suffix is written under both brands");
+        assert_eq!(metadata["x-rustfs-internal-compression"], "klauspost/compress/s2");
+        assert_eq!(metadata["x-rustfs-internal-actual-size"], "307200");
+        assert_eq!(metadata["x-rustfs-internal-transition-tier"], "tier-a");
+        assert_eq!(metadata["x-minio-internal-transition-tier"], "tier-a");
+
+        // MinIO reads these two keys with an exact-case lookup; only an m-compatible
+        // build claims MinIO can read what it wrote, so only it changes casing.
+        let (compression, actual_size) = if cfg!(feature = "m-compatible") {
+            ("X-Minio-Internal-compression", "X-Minio-Internal-actual-size")
+        } else {
+            ("x-minio-internal-compression", "x-minio-internal-actual-size")
+        };
+        assert_eq!(metadata.get(compression).map(String::as_str), Some("klauspost/compress/s2"));
+        assert_eq!(metadata.get(actual_size).map(String::as_str), Some("307200"));
+
+        assert_eq!(get_str(&metadata, SUFFIX_COMPRESSION).as_deref(), Some("klauspost/compress/s2"));
+        assert_eq!(get_consistent_str(&metadata, SUFFIX_ACTUAL_SIZE), Some("307200"));
+        remove_str(&mut metadata, SUFFIX_COMPRESSION);
+        remove_str(&mut metadata, SUFFIX_ACTUAL_SIZE);
+        assert_eq!(metadata.len(), 2, "removal clears both twins in either casing");
+    }
+
+    #[test]
+    fn byte_valued_twins_follow_the_same_casing_and_are_removed_together() {
+        let mut metadata = HashMap::new();
+        insert_bytes(&mut metadata, SUFFIX_COMPRESSION, b"klauspost/compress/s2".to_vec());
+
+        let minio_twin = if cfg!(feature = "m-compatible") {
+            "X-Minio-Internal-compression"
+        } else {
+            "x-minio-internal-compression"
+        };
+        assert!(metadata.contains_key(minio_twin));
+        assert_eq!(
+            get_bytes(&metadata, SUFFIX_COMPRESSION).as_deref(),
+            Some(b"klauspost/compress/s2".as_slice())
+        );
+
+        remove_bytes(&mut metadata, SUFFIX_COMPRESSION);
+        assert!(metadata.is_empty());
+    }
+
+    #[test]
     fn test_str_prefers_rustfs_key_over_minio() {
         let metadata = HashMap::from([
             (internal_key_rustfs(SUFFIX_TRANSITION_TIER), "rustfs-tier".to_string()),
@@ -455,6 +812,30 @@ mod tests {
             format!("{MINIO_INTERNAL_PREFIX}{SUFFIX_TRANSITION_TIER_DESTINATION_ID}"),
             "identity-b".to_string(),
         );
+        assert_eq!(get_consistent_str(&metadata, SUFFIX_TRANSITION_TIER_DESTINATION_ID), None);
+    }
+
+    #[test]
+    fn strict_consistent_str_distinguishes_absent_and_invalid_aliases() {
+        let suffix = SUFFIX_TRANSITION_TIER_DESTINATION_ID;
+        let mut metadata = HashMap::from([("x-amz-meta-transition-tier-destination-id".to_owned(), String::new())]);
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Ok(None));
+        let minio_key = "X-Minio-Internal-Transition-Tier-Destination-Id".to_owned();
+        metadata.insert(minio_key.clone(), String::new());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Err(InconsistentMetadataAliases));
+        metadata.insert(minio_key, "identity-a".to_owned());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Ok(Some("identity-a")));
+        metadata.insert(internal_key_rustfs(suffix), "identity-b".to_owned());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Err(InconsistentMetadataAliases));
+    }
+
+    #[test]
+    fn test_consistent_str_rejects_conflicting_mixed_case_aliases() {
+        let metadata = HashMap::from([
+            ("X-RustFS-Internal-transition-tier-destination-id".to_string(), "identity-a".to_string()),
+            ("X-Minio-Internal-Transition-Tier-Destination-Id".to_string(), "identity-b".to_string()),
+        ]);
+
         assert_eq!(get_consistent_str(&metadata, SUFFIX_TRANSITION_TIER_DESTINATION_ID), None);
     }
 
@@ -702,6 +1083,49 @@ mod tests {
         remove_str(&mut metadata, SUFFIX_ODM_SOURCE);
         assert!(!contains_key_str(&metadata, SUFFIX_ODM_SOURCE));
         assert!(contains_key_str(&metadata, SUFFIX_ODM_SOURCE_ETAG));
+    }
+
+    #[test]
+    fn test_eq_slice_ignore_ascii_case_swar_exhaustive_and_boundaries() {
+        for ab in 0u8..=u8::MAX {
+            for bb in 0u8..=u8::MAX {
+                let expected = ab.eq_ignore_ascii_case(&bb);
+                let mut s8_a = [b'x'; 8];
+                let mut s8_b = [b'X'; 8];
+                s8_a[3] = ab;
+                s8_b[3] = bb;
+                assert_eq!(
+                    eq_slice_ignore_ascii_case(&s8_a, &s8_b),
+                    expected,
+                    "u64 SWAR mismatch for ({ab:#04x}, {bb:#04x})"
+                );
+
+                let mut s4_a = [b'a'; 4];
+                let mut s4_b = [b'A'; 4];
+                s4_a[2] = ab;
+                s4_b[2] = bb;
+                assert_eq!(
+                    eq_slice_ignore_ascii_case(&s4_a, &s4_b),
+                    expected,
+                    "u32 SWAR mismatch for ({ab:#04x}, {bb:#04x})"
+                );
+            }
+        }
+
+        for len in 0usize..=35 {
+            let lower: Vec<u8> = (0..len)
+                .map(|i| b'a' + u8::try_from(i % 26).expect("modulo fits in u8"))
+                .collect();
+            let upper: Vec<u8> = lower.iter().map(u8::to_ascii_uppercase).collect();
+            assert!(eq_slice_ignore_ascii_case(&lower, &upper));
+            for pos in 0..len {
+                let mut mutated = upper.clone();
+                mutated[pos] = b'@';
+                let mut other = lower.clone();
+                other[pos] = b'`';
+                assert!(!eq_slice_ignore_ascii_case(&mutated, &other), "len={len} pos={pos}");
+            }
+        }
     }
 
     #[test]

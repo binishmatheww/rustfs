@@ -1199,7 +1199,7 @@ fn enrollment_opens_no_descriptor_and_is_a_pure_byte_transform() {
         fields.push((
             challenge.challenge_id.clone(),
             challenge.nonce.clone(),
-            challenge.challenge_proof.clone(),
+            challenge.challenge_proof,
             signed_octets(&serde_json::from_slice::<Value>(&response).expect("JSON")),
         ));
     }
@@ -1247,7 +1247,7 @@ fn open_descriptors() -> Vec<String> {
 /// its effects.
 #[test]
 fn enrollment_implementation_names_no_network_api() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/connect/offline/enrollment.rs");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/connect/src/offline/enrollment.rs");
     let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
 
     // Prose is allowed to discuss the invariant it is documenting, so only code

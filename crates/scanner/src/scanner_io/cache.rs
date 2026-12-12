@@ -11,9 +11,31 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-/// scanner cache locks and the cache snapshot persist/publish path.
 use super::*;
+/// scanner cache locks and the cache snapshot persist/publish path.
+use crate::data_usage_define::{DataUsageCacheBaselineRevisions, clone_cache_value};
 use crate::{ScannerConfigObjectDelete, ScannerObjectIO};
+use rustfs_scanner_metrics::usage_candidate::{
+    ScannerUsageCandidateKind as CandidateKind, ScannerUsageCandidateOutcome as CandidateOutcome,
+};
+
+pub(crate) fn log_saved_partial_bucket_cache(cache: &DataUsageCache, cache_name: &str) {
+    debug!(
+        target: "rustfs::scanner::io",
+        event = EVENT_SCANNER_CACHE_PERSIST_STATE,
+        component = LOG_COMPONENT_SCANNER,
+        subsystem = LOG_SUBSYSTEM_IO,
+        state = "partial_saved_not_published",
+        bucket = %cache.info.name,
+        pool = cache.info.source.map(|source| source.pool_index),
+        set = cache.info.source.map(|source| source.set_index),
+        cycle = cache.info.next_cycle,
+        leader_epoch = cache.info.leader_epoch,
+        cache_name,
+        resume_position = cache.has_scan_position(),
+        "Scanner partial bucket cache saved without publishing usage aggregate"
+    );
+}
 
 pub(crate) fn scanner_cache_lock_resource(cache_name: &str, source: DataUsageCacheSource) -> String {
     let lock_name = format!("{SCANNER_CACHE_LOCK_SUFFIX}.pool-{}.set-{}", source.pool_index, source.set_index);
@@ -58,6 +80,15 @@ where
     S: ScannerObjectIO + ScannerConfigObjectDelete,
     F: ScannerObjectIO,
 {
+    // The fault test drives the worker's RetryBucket arm through a real checkpoint
+    // arrival: the select's checkpoint branch reaches this call, and the caller
+    // answers the disposition exactly as a CAS conflict would.
+    #[cfg(test)]
+    if let Some((bucket, _)) = cache_name.split_once('/')
+        && super::tests::checkpoint_retry::take(bucket)
+    {
+        return ScannerCheckpointPersistResult::RetryBucket(StorageError::PreconditionFailed);
+    }
     if crate::remote_scanner::validate_remote_scanner_request_fence_with_store(
         context.cycle,
         context.leader_epoch,
@@ -75,19 +106,26 @@ where
         return ScannerCheckpointPersistResult::FenceChanged;
     }
 
-    let checkpoint_save = crate::storage_api::ecstore_with_background_disk_io(
-        context.ctx.clone(),
-        checkpoint.save_with_revisions_for_epoch(store.clone(), cache_name, revisions, context.expected_publication_epoch),
-    )
-    .await;
-    if let Err(error) = checkpoint_save {
-        record_checkpoint_save_failure(cache_name, checkpoint, &error);
-        return if matches!(error, StorageError::PreconditionFailed) {
-            ScannerCheckpointPersistResult::RetryBucket(error)
-        } else {
-            ScannerCheckpointPersistResult::Skipped
-        };
-    }
+    let checkpoint_save = checkpoint
+        .save_with_revisions_for_epoch(
+            store.clone(),
+            cache_name,
+            revisions,
+            context.expected_publication_epoch,
+            context.ctx.clone(),
+        )
+        .await;
+    let next_revisions = match checkpoint_save {
+        Ok(revisions) => revisions,
+        Err(error) => {
+            record_checkpoint_save_failure(cache_name, checkpoint, &error);
+            return if matches!(error, StorageError::PreconditionFailed) {
+                ScannerCheckpointPersistResult::RetryBucket(error)
+            } else {
+                ScannerCheckpointPersistResult::Skipped
+            };
+        }
+    };
 
     if crate::remote_scanner::validate_remote_scanner_request_fence_with_store(context.cycle, context.leader_epoch, fence_store)
         .await
@@ -99,39 +137,34 @@ where
         return ScannerCheckpointPersistResult::FenceChanged;
     }
 
-    match crate::storage_api::ecstore_with_background_disk_io(
+    let Some(mut next_revisions) = next_revisions else {
+        // The previous token was consumed. A fresh lookup could observe
+        // another writer's checkpoint and give its revision to this walk.
+        let error = StorageError::other("scanner checkpoint commit did not confirm a primary revision");
+        record_checkpoint_save_failure(cache_name, checkpoint, &error);
+        return ScannerCheckpointPersistResult::RetryBucket(error);
+    };
+    crate::storage_api::ecstore_with_background_disk_io(
         context.ctx.clone(),
-        DataUsageCache::read_revisions(store, cache_name),
+        next_revisions.refresh_unknown_backup(store, cache_name),
     )
-    .await
-    {
-        Ok(next_revisions) => {
-            *revisions = next_revisions;
-            if let Some(source) = checkpoint.info.source {
-                let saved = checkpoint.info.scan_checkpoint.as_ref().map(|cursor| {
-                    rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
-                        version: cursor.version,
-                        resume_after: cursor.resume_after.clone(),
-                        reason: cursor.reason.as_str().to_string(),
-                        last_event: "saved".to_string(),
-                    }
+    .await;
+    *revisions = next_revisions;
+    if let Some(source) = checkpoint.info.source {
+        let saved =
+            checkpoint
+                .info
+                .scan_checkpoint
+                .as_ref()
+                .map(|cursor| rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
+                    version: cursor.version,
+                    resume_after: cursor.resume_after.clone(),
+                    reason: cursor.reason.as_str().to_string(),
+                    last_event: "saved".to_string(),
                 });
-                global_metrics().record_scanner_checkpoint_saved(
-                    source.pool_index,
-                    source.set_index,
-                    &checkpoint.info.name,
-                    saved,
-                );
-            }
-            ScannerCheckpointPersistResult::Saved
-        }
-        Err(error) => {
-            // A successful PUT consumed the old CAS revision. Reload the bucket
-            // before another write instead of rebasing this scan over a newer writer.
-            record_checkpoint_save_failure(cache_name, checkpoint, &error);
-            ScannerCheckpointPersistResult::RetryBucket(error)
-        }
+        global_metrics().record_scanner_checkpoint_saved(source.pool_index, source.set_index, &checkpoint.info.name, saved);
     }
+    ScannerCheckpointPersistResult::Saved
 }
 
 fn record_checkpoint_save_failure(cache_name: &str, checkpoint: &DataUsageCache, error: &StorageError) {
@@ -151,12 +184,68 @@ fn record_checkpoint_save_failure(cache_name: &str, checkpoint: &DataUsageCache,
 
 #[derive(Debug)]
 pub(crate) struct ScannerCacheLockGuards {
-    scoped: NamespaceLockGuard,
+    scoped: Option<NamespaceLockGuard>,
 }
 
 impl ScannerCacheLockGuards {
     pub(crate) fn is_lock_lost(&self) -> bool {
-        self.scoped.is_lock_lost()
+        self.scoped.as_ref().is_none_or(NamespaceLockGuard::is_lock_lost)
+    }
+
+    /// Suspend the same traversal while yielding its cache lease. Lock order on
+    /// resumption is physical/node admission -> cache lease -> revision reads.
+    pub(crate) async fn resume_node_operation(
+        &mut self,
+        store: Arc<SetDisks>,
+        cache_name: &str,
+        source: DataUsageCacheSource,
+        revisions: &DataUsageCacheRevisions,
+        request: crate::workload_admission::ScannerNodeRequest,
+    ) -> Result<()> {
+        if self.is_lock_lost() {
+            return Err(Error::other("scanner cache lock was lost before node admission"));
+        }
+        if request.respond.is_closed() {
+            return Ok(());
+        }
+        let crate::workload_admission::ScannerNodeRequest {
+            owner,
+            physical,
+            respond,
+            cancel,
+        } = request;
+        drop(self.scoped.take());
+        let resume = async {
+            use crate::workload_admission::ScannerNodePermit;
+            let permit = match physical {
+                Some(plan) => plan
+                    .acquire(&owner)
+                    .await
+                    .map(|permit| ScannerNodePermit::Physical { permit, plan })
+                    .ok_or(crate::ScannerError::ResourceDeferred),
+                None => Ok(ScannerNodePermit::Node(owner.acquire().await)),
+            };
+            *self = acquire_scanner_cache_locks(store.as_ref(), cache_name, source)
+                .await
+                .map_err(Error::other)?;
+            let revisions_match = crate::storage_api::ecstore_with_background_disk_io(
+                cancel.clone(),
+                revisions.matches_current_for_resume(store, cache_name),
+            )
+            .await?;
+            if self.is_lock_lost() || !revisions_match {
+                return Err(Error::other("scanner cache changed while waiting for node admission"));
+            }
+            // If the walk was dropped, send returns ownership and drops the
+            // permit without recording completed work.
+            let _ = respond.send(permit);
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::other("scanner node admission cancelled")),
+            result = resume => result,
+        }
     }
 }
 
@@ -194,6 +283,15 @@ impl std::fmt::Display for ScannerCacheLockError {
     }
 }
 
+impl std::error::Error for ScannerCacheLockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Create { source, .. } => Some(source),
+            Self::Acquire { source, .. } => Some(source),
+        }
+    }
+}
+
 pub(crate) async fn acquire_scanner_cache_locks(
     store: &SetDisks,
     cache_name: &str,
@@ -216,7 +314,7 @@ pub(crate) async fn acquire_scanner_cache_locks(
             source,
         })?;
 
-    Ok(ScannerCacheLockGuards { scoped })
+    Ok(ScannerCacheLockGuards { scoped: Some(scoped) })
 }
 
 pub(super) async fn await_scanner_disk_shutdown<F>(scan: Pin<&mut F>)
@@ -268,6 +366,43 @@ pub(crate) struct DataUsageCacheReuseOptions {
     pub(crate) require_source: bool,
     pub(crate) tier_registry_generation: Option<u64>,
     pub(crate) checkpoint_identity: Option<crate::DataUsageScanIdentity>,
+    /// The coverage plan a sweep is started and resumed under
+    /// (`scanner_activity_coverage_digest`); `None` resumes under the reuse
+    /// plan itself for requests from older remote coordinators.
+    pub(crate) checkpoint_plan_digest: Option<DataUsageScanPlanDigest>,
+    /// The last authoritative aggregate's cycle. Later completed bucket
+    /// sweeps are still checkpoints of an unpublished aggregate.
+    pub(crate) completed_checkpoint_cycle_floor: Option<u64>,
+}
+
+pub(crate) fn completed_checkpoint_cycle_floor(
+    data: Option<&[u8]>,
+    expected_sources: &HashSet<DataUsageCacheSource>,
+    next_cycle: u64,
+    leader_epoch: u64,
+) -> Option<u64> {
+    let usage: DataUsageInfo = serde_json::from_slice(data?).ok()?;
+    if usage.scanner_epoch.is_some_and(|epoch| epoch > leader_epoch) {
+        return None;
+    }
+    if crate::scanner::data_usage_info_is_bootstrap_pending(&usage) {
+        return Some(0);
+    }
+    let cycle = usage.scanner_cycle.filter(|cycle| *cycle < next_cycle)?;
+    let plan = DataUsageScanPlanDigest(usage.usage_snapshot_set_states.first()?.scan_plan_digest?);
+    complete_scanner_cache_snapshot_plan_digest(
+        &usage,
+        ScannerCacheBaselineProof {
+            authoritative_data: None,
+            observed_candidate_data: None,
+            expected_sources,
+            leader_epoch: usage.scanner_epoch?,
+            want_cycle: cycle,
+            scan_plan_digest: plan,
+        },
+        None,
+    )?;
+    Some(cycle)
 }
 
 #[cfg(test)]
@@ -291,6 +426,8 @@ pub(crate) fn current_cache_root_or_prepare(
             require_source,
             tier_registry_generation: None,
             checkpoint_identity: None,
+            checkpoint_plan_digest: None,
+            completed_checkpoint_cycle_floor: None,
         },
     )
 }
@@ -304,6 +441,39 @@ pub(crate) fn current_cache_root_or_prepare_with_generation(
     scan_plan_digest: DataUsageScanPlanDigest,
     options: DataUsageCacheReuseOptions,
 ) -> DataUsageCacheScanState {
+    let checkpoint_plan_digest = options.checkpoint_plan_digest.unwrap_or(scan_plan_digest);
+    // A new leader must not discard finished progress while other buckets
+    // still need budget. Adopt only completed, unpublished coverage; after
+    // the aggregate is published the cycle floor forces the usual refresh.
+    // Keep the saved cycle unchanged so reuse cannot extend this authority.
+    // The reuse plan still binds every process incarnation: a restart may
+    // lose unflushed dirty hints and must invalidate completed coverage.
+    let unpublished_completion = options.completed_checkpoint_cycle_floor.is_some_and(|floor| {
+        cache.info.next_cycle > floor && cache.info.next_cycle < next_cycle && cache.info.leader_epoch < leader_epoch
+    }) && options.checkpoint_identity.is_some_and(|identity| {
+        identity.is_valid()
+            && cache.info.scan_identity == Some(identity)
+            && cache.info.tier_registry_generation == Some(identity.tier_registry_generation)
+            && options.tier_registry_generation == Some(identity.tier_registry_generation)
+    }) && name != DATA_USAGE_ROOT
+        && cache.info.name == name
+        && cache.info.source == Some(source)
+        && cache.info.cache_key_format == DATA_USAGE_CACHE_KEY_FORMAT
+        && cache.info.snapshot_complete
+        && cache.info.last_update.is_some()
+        && cache.info.scan_progress.is_none()
+        && !cache.has_scan_position()
+        && cache.info.scan_plan_digest == Some(scan_plan_digest)
+        && options.checkpoint_plan_digest.is_some()
+        && cache.info.scan_coverage_digest == Some(checkpoint_plan_digest)
+        && !cache
+            .info
+            .replication
+            .as_ref()
+            .is_some_and(|config| config.has_active_rules("", true));
+    if unpublished_completion && let Ok(root) = cache_root_entry_info(cache) {
+        return DataUsageCacheScanState::Current(Box::new(root));
+    }
     if cache.info.next_cycle <= next_cycle
         && cache.info.leader_epoch <= leader_epoch
         && cache.info.scan_identity != options.checkpoint_identity
@@ -332,8 +502,8 @@ pub(crate) fn current_cache_root_or_prepare_with_generation(
         // Replication writebacks leave namespace generations unchanged. A
         // completed cache must start a fresh coverage sweep, even on retry.
         cache.info.scan_progress = Some(crate::DataUsageScanProgress {
-            started_plan: scan_plan_digest,
-            requested_plan: scan_plan_digest,
+            started_plan: checkpoint_plan_digest,
+            requested_plan: checkpoint_plan_digest,
         });
         cache.info.scan_plan_digest = None;
     }
@@ -350,9 +520,15 @@ pub(crate) fn current_cache_root_or_prepare_with_generation(
         current => DataUsageCacheScanState::Prepared {
             invalid_current: current.err(),
             outcome: match options.checkpoint_identity.filter(crate::DataUsageScanIdentity::is_valid) {
-                Some(identity) => {
-                    cache.prepare_bucket_checkpoint(name, next_cycle, leader_epoch, source, scan_plan_digest, identity)
-                }
+                Some(identity) => cache.prepare_bucket_checkpoint_with_coverage(
+                    name,
+                    next_cycle,
+                    leader_epoch,
+                    source,
+                    scan_plan_digest,
+                    checkpoint_plan_digest,
+                    identity,
+                ),
                 None => cache.prepare_for_scan(name, next_cycle, leader_epoch, source, scan_plan_digest, options.require_source),
             },
         },
@@ -372,6 +548,30 @@ pub(super) fn cache_snapshot_is_current(
         current_cache_root_entry_with_generation(cache, name, source, next_cycle, leader_epoch, scan_plan_digest, None),
         Ok(Some(_))
     )
+}
+
+/// A set cache that stands in for buckets whose walk stopped early is not
+/// the execution a full walk of the same cycle produces. Bind the carried
+/// bucket names so neither snapshot is adopted in place of the other by the
+/// same-execution reuse in `persist_and_publish_cache_snapshot`.
+pub(super) fn scanner_carried_execution_digest(
+    execution_digest: DataUsageScanPlanDigest,
+    carried_buckets: &[String],
+) -> DataUsageScanPlanDigest {
+    if carried_buckets.is_empty() {
+        return execution_digest;
+    }
+    let mut carried = carried_buckets.to_vec();
+    carried.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update(b"scanner-carried-execution-v1");
+    hasher.update(execution_digest.0);
+    hasher.update(u64::try_from(carried.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for bucket in carried {
+        hasher.update(u64::try_from(bucket.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(bucket.as_bytes());
+    }
+    DataUsageScanPlanDigest(hasher.finalize().into())
 }
 
 /// Replication statistics are observational and may change within one
@@ -532,6 +732,11 @@ impl ScannerPublicationExpectation {
         Arc::ptr_eq(&self.candidate, &other.candidate) && self.candidate.1 == other.candidate.1
     }
 
+    #[cfg(feature = "e2e-test-hooks")]
+    pub(crate) fn e2e_digests(&self) -> (String, String) {
+        (crate::e2e_barrier::hex(&self.candidate.0), crate::e2e_barrier::hex(&self.candidate.1.0))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_tests(candidate_digest: [u8; 32], coverage_digest: DataUsageScanPlanDigest) -> Self {
         Self {
@@ -553,33 +758,149 @@ pub(super) fn empty_namespace_usage_candidate(
     buckets_by_source: &HashMap<DataUsageCacheSource, Vec<BucketInfo>>,
     identity: ScannerSnapshotIdentity,
 ) -> Option<ValidatedUsageCandidate> {
-    if !all_buckets.is_empty()
-        || sources.is_empty()
-        || sources.len() != buckets_by_source.len()
-        || sources
-            .iter()
-            .any(|source| buckets_by_source.get(source).is_none_or(|buckets| !buckets.is_empty()))
-    {
-        return None;
-    }
-    let last_update = SystemTime::now();
-    Some(ValidatedUsageCandidate {
-        data: DataUsageInfo {
-            last_update: Some(last_update),
-            scanner_cycle: Some(identity.cycle),
-            scanner_epoch: Some(identity.leader_epoch),
-            usage_snapshot_complete: true,
-            ..Default::default()
+    let candidate: std::result::Result<ValidatedUsageCandidate, CandidateOutcome> = (|| {
+        if !all_buckets.is_empty()
+            || sources.is_empty()
+            || sources.len() != buckets_by_source.len()
+            || sources
+                .iter()
+                .any(|source| buckets_by_source.get(source).is_none_or(|buckets| !buckets.is_empty()))
+        {
+            return Err(CandidateOutcome::EmptyNamespaceGuard);
+        }
+        let last_update = SystemTime::now();
+        Ok(ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(last_update),
+                scanner_cycle: Some(identity.cycle),
+                scanner_epoch: Some(identity.leader_epoch),
+                usage_snapshot_complete: true,
+                ..Default::default()
+            },
+            #[cfg(test)]
+            last_update,
+            coverage_digest: identity.coverage_digest,
+        })
+    })();
+    global_metrics().record_usage_candidate(
+        CandidateKind::Completed,
+        match &candidate {
+            Ok(_) => CandidateOutcome::Accepted,
+            Err(outcome) => *outcome,
         },
-        #[cfg(test)]
-        last_update,
-        coverage_digest: identity.coverage_digest,
-    })
+    );
+    candidate.ok()
 }
 
 impl ValidatedUsageCandidate {
-    pub(super) fn prepare(mut self, status: ScannerCycleStatus) -> (DataUsageInfo, Option<ScannerPublicationExpectation>) {
-        self.data.usage_snapshot_converged = Some(status == ScannerCycleStatus::Complete);
+    pub(super) fn needs_completed_history(&self, pending: &ScannerCyclePendingBuckets) -> bool {
+        !pending.is_empty()
+            || self
+                .data
+                .buckets_usage
+                .values()
+                .any(|usage| usage.usage_value_state == Some(rustfs_data_usage::BucketUsageValueState::Carried))
+    }
+
+    pub(super) fn retain_completed_certifications(
+        &mut self,
+        baseline: &DataUsageInfo,
+        pending: &ScannerCyclePendingBuckets,
+    ) -> bool {
+        self.data.usage_snapshot_noninitial_buckets = baseline.usage_snapshot_noninitial_buckets.clone();
+        self.data.usage_snapshot_rebuild_generation = baseline.usage_snapshot_rebuild_generation.clone();
+        let retained = self
+            .data
+            .buckets_usage
+            .iter()
+            .filter(|(bucket, usage)| {
+                pending.contains(*bucket) || usage.usage_value_state == Some(rustfs_data_usage::BucketUsageValueState::Carried)
+            })
+            .map(|(bucket, _)| bucket.clone())
+            .collect::<Vec<_>>();
+        for bucket in retained {
+            let Some(current) = self.data.buckets_usage.get(&bucket) else { continue };
+            let previous = baseline.buckets_usage.get(&bucket).filter(|previous| {
+                previous.bucket_incarnation.is_some()
+                    && previous.bucket_incarnation == current.bucket_incarnation
+                    && previous.usage_certification.is_some()
+                    && matches!(
+                        previous.usage_value_state,
+                        Some(
+                            rustfs_data_usage::BucketUsageValueState::Certified
+                                | rustfs_data_usage::BucketUsageValueState::Carried
+                        )
+                    )
+            });
+            if let Some(previous) = previous {
+                let mut previous = previous.clone();
+                previous.mark_carried();
+                self.data.buckets_usage.insert(bucket, previous);
+            } else if pending.contains(&bucket) {
+                self.data.buckets_usage.remove(&bucket);
+            } else {
+                return false;
+            }
+        }
+        self.data.bucket_sizes = self
+            .data
+            .buckets_usage
+            .iter()
+            .map(|(name, usage)| (name.clone(), usage.size))
+            .collect();
+        self.data.buckets_count = u64::try_from(self.data.buckets_usage.len()).unwrap_or(u64::MAX);
+        self.data.replication_info.clear();
+        self.data.tier_stats = None;
+        self.data.unknown_tier_stats = None;
+        self.data.checked_calculate_totals()
+    }
+
+    pub(super) fn retain_carried_certifications(&mut self, baseline: &DataUsageInfo) {
+        for (bucket, usage) in &mut self.data.buckets_usage {
+            if usage.usage_value_state != Some(rustfs_data_usage::BucketUsageValueState::Carried) {
+                continue;
+            }
+            let Some(previous) = baseline.buckets_usage.get(bucket) else { continue };
+            let mut left = usage.clone();
+            let mut right = previous.clone();
+            left.usage_value_state = None;
+            left.usage_certification = None;
+            right.usage_value_state = None;
+            right.usage_certification = None;
+            if left == right {
+                usage.usage_certification = previous.usage_certification;
+            }
+        }
+    }
+
+    pub(super) fn prepare(
+        mut self,
+        status: ScannerCycleStatus,
+        pending_buckets: &ScannerCyclePendingBuckets,
+    ) -> (DataUsageInfo, Option<ScannerPublicationExpectation>) {
+        let certified_at = SystemTime::now();
+        if status == ScannerCycleStatus::Complete {
+            self.data.usage_snapshot_initial_view_version = Some(1);
+        }
+        for (bucket, usage) in &mut self.data.buckets_usage {
+            if usage.usage_value_state == Some(rustfs_data_usage::BucketUsageValueState::Certified) {
+                if status == ScannerCycleStatus::Complete && !pending_buckets.contains(bucket) {
+                    usage.certify(rustfs_data_usage::BucketUsageCertification {
+                        epoch: self.data.scanner_epoch.unwrap_or_default(),
+                        cycle: self.data.scanner_cycle.unwrap_or_default(),
+                        certified_at,
+                    });
+                } else {
+                    usage.mark_observed();
+                }
+            }
+        }
+        if status == ScannerCycleStatus::Complete {
+            self.data
+                .usage_snapshot_bucket_observations
+                .retain(|bucket, _| pending_buckets.contains(bucket));
+        }
+        apply_scanner_cycle_publication_marks(&mut self.data, status, pending_buckets);
         let expectation = if status == ScannerCycleStatus::Complete {
             struct DigestWriter(Sha256);
             impl std::io::Write for DigestWriter {
@@ -610,11 +931,20 @@ pub(super) fn completed_data_usage_info(
     scope: &ScannerSnapshotScope<'_>,
     tier_registry_names: &[String],
     bucket_plan_complete: bool,
-    budget_elapsed: bool,
     cancelled: bool,
 ) -> Option<(DataUsageInfo, SystemTime)> {
-    completed_usage_candidate(results, scope, tier_registry_names, bucket_plan_complete, budget_elapsed, cancelled)
+    completed_usage_candidate(results, scope, tier_registry_names, bucket_plan_complete, cancelled)
+        .ok()
         .map(|candidate| (candidate.data, candidate.last_update))
+}
+
+/// Certify an incarnation only when every contributing set reports the same non-nil identity.
+fn certified_bucket_incarnation(results: &[DataUsageCache], bucket: &str) -> Option<uuid::Uuid> {
+    let mut identities = results
+        .iter()
+        .map(|result| result.info.scan_bucket_incarnations.get(bucket).copied());
+    let first = identities.next().flatten().filter(|id| !id.is_nil())?;
+    identities.all(|id| id == Some(first)).then_some(first)
 }
 
 pub(super) fn completed_usage_candidate(
@@ -622,93 +952,245 @@ pub(super) fn completed_usage_candidate(
     scope: &ScannerSnapshotScope<'_>,
     tier_registry_names: &[String],
     bucket_plan_complete: bool,
-    budget_elapsed: bool,
     cancelled: bool,
-) -> Option<ValidatedUsageCandidate> {
-    if !bucket_plan_complete {
-        return None;
-    }
-    let completed_set_count = results.iter().filter(|result| result.info.last_update.is_some()).count();
-    if !should_publish_completed_snapshot(completed_set_count, results.len(), budget_elapsed, cancelled) {
-        return None;
-    }
-    let validated = ValidatedScannerSnapshot::validate(results, scope).ok()?;
-    let results = validated.results;
-    let all_buckets = scope.buckets;
-    let registry_generation = scope.identity.tier_registry_generation;
+) -> std::result::Result<ValidatedUsageCandidate, CandidateOutcome> {
+    let candidate: std::result::Result<ValidatedUsageCandidate, CandidateOutcome> = (|| {
+        if !bucket_plan_complete {
+            return Err(CandidateOutcome::InventoryIncomplete);
+        }
+        let completed_set_count = results.iter().filter(|result| result.info.last_update.is_some()).count();
+        if !should_publish_completed_snapshot(completed_set_count, results.len(), cancelled) {
+            return Err(CandidateOutcome::PublishGate);
+        }
+        let validated = ValidatedScannerSnapshot::validate(results, scope).map_err(|reason| match reason {
+            ScannerSnapshotValidationError::IncompleteSets => CandidateOutcome::IncompleteSets,
+            ScannerSnapshotValidationError::GenerationMismatch => CandidateOutcome::GenerationMismatch,
+            ScannerSnapshotValidationError::InvalidInventory => CandidateOutcome::InvalidInventory,
+            ScannerSnapshotValidationError::InvalidRoot => CandidateOutcome::InvalidRoot,
+        })?;
+        let results = validated.results;
+        let all_buckets = scope.buckets;
+        let registry_generation = scope.identity.tier_registry_generation;
 
-    let mut total = DataUsageEntry::default();
-    let mut bucket_entries = HashMap::with_capacity(all_buckets.len());
-    for bucket in all_buckets {
+        let mut total = DataUsageEntry::default();
+        let mut bucket_entries = HashMap::with_capacity(all_buckets.len());
+        for bucket in all_buckets {
+            let mut merged = DataUsageEntry::default();
+            for result in results {
+                let entry = result.checked_flatten(bucket).ok_or(CandidateOutcome::Flatten)?;
+                if !merged.checked_merge(&entry) {
+                    return Err(CandidateOutcome::Merge);
+                }
+            }
+            if !total.checked_merge(&merged) {
+                return Err(CandidateOutcome::Merge);
+            }
+            if !tier_accounting_proof_is_publishable(&merged, registry_generation, tier_registry_names) {
+                return Err(CandidateOutcome::TierProof);
+            }
+            bucket_entries.insert(bucket.clone(), merged);
+        }
+
+        if !tier_accounting_proof_is_publishable(&total, registry_generation, tier_registry_names) {
+            return Err(CandidateOutcome::TierProof);
+        }
+
+        let merged_last_update = validated.last_update;
+        let buckets_usage = bucket_entries
+            .into_iter()
+            .map(|(bucket, entry)| {
+                let mut usage = checked_bucket_usage_info(entry).ok_or(CandidateOutcome::UsageCounters)?;
+                usage.bucket_incarnation = certified_bucket_incarnation(results, &bucket).map(|id| id.to_string());
+                let origins = results
+                    .iter()
+                    .map(|result| result.info.scan_bucket_value_origins.get(&bucket))
+                    .collect::<Vec<_>>();
+                usage.usage_value_state = if usage.bucket_incarnation.is_some()
+                    && !origins.is_empty()
+                    && origins.iter().all(|origin| {
+                        origin.is_some_and(|origin| {
+                            !origin.carried && origin.epoch == scope.identity.leader_epoch && origin.cycle == scope.identity.cycle
+                        })
+                    }) {
+                    Some(rustfs_data_usage::BucketUsageValueState::Certified)
+                } else if usage.bucket_incarnation.is_some()
+                    && !origins.is_empty()
+                    && origins.iter().all(|origin| origin.is_some_and(|origin| origin.carried))
+                {
+                    Some(rustfs_data_usage::BucketUsageValueState::Carried)
+                } else {
+                    None
+                };
+                Ok((bucket, usage))
+            })
+            .collect::<std::result::Result<HashMap<_, _>, CandidateOutcome>>()?;
+        let bucket_sizes = buckets_usage
+            .iter()
+            .map(|(bucket, usage)| (bucket.clone(), usage.size))
+            .collect();
+        let mut usage_snapshot_set_states = results
+            .iter()
+            .map(|result| {
+                let source = result.info.source.ok_or(CandidateOutcome::MissingSource)?;
+                Ok(DataUsageSnapshotSetState {
+                    pool_index: u64::try_from(source.pool_index).map_err(|_| CandidateOutcome::CountOverflow)?,
+                    set_index: u64::try_from(source.set_index).map_err(|_| CandidateOutcome::CountOverflow)?,
+                    scanner_cycle: Some(result.info.next_cycle),
+                    scanner_epoch: Some(result.info.leader_epoch),
+                    scan_plan_digest: Some(result.info.scan_plan_digest.ok_or(CandidateOutcome::SetState)?.0),
+                    complete: true,
+                    tombstone: false,
+                    observation_only: false,
+                    segment_invalidation_proof: clone_cache_value(&result.info.segment_invalidation_proof),
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, CandidateOutcome>>()?;
+        usage_snapshot_set_states.sort_by_key(|state| (state.pool_index, state.set_index));
+        let mut data_usage_info = DataUsageInfo {
+            last_update: Some(merged_last_update),
+            scanner_cycle: Some(scope.identity.cycle),
+            scanner_epoch: Some(scope.identity.leader_epoch),
+            objects_total_count: u64::try_from(total.objects).map_err(|_| CandidateOutcome::CountOverflow)?,
+            versions_total_count: u64::try_from(total.versions).map_err(|_| CandidateOutcome::CountOverflow)?,
+            delete_markers_total_count: u64::try_from(total.delete_markers).map_err(|_| CandidateOutcome::CountOverflow)?,
+            objects_total_size: u64::try_from(total.size).map_err(|_| CandidateOutcome::CountOverflow)?,
+            tier_stats: total.all_tier_stats.filter(|tiers| !tiers.is_empty()),
+            unknown_tier_stats: total.unknown_tier_stats.filter(|stats| !stats.is_empty()),
+            buckets_count: u64::try_from(all_buckets.len()).map_err(|_| CandidateOutcome::CountOverflow)?,
+            bucket_sizes,
+            buckets_usage,
+            usage_snapshot_complete: true,
+            usage_snapshot_set_states,
+            ..Default::default()
+        };
+        attach_bucket_observations(&mut data_usage_info, results, scope.sources, all_buckets, tier_registry_names, true);
+        Ok(ValidatedUsageCandidate {
+            data: data_usage_info,
+            #[cfg(test)]
+            last_update: merged_last_update,
+            coverage_digest: scope.identity.coverage_digest,
+        })
+    })();
+    global_metrics().record_usage_candidate(
+        CandidateKind::Completed,
+        match &candidate {
+            Ok(_) => CandidateOutcome::Accepted,
+            Err(outcome) => *outcome,
+        },
+    );
+    candidate
+}
+
+/// Complete bucket rows may be published while another bucket is unfinished.
+/// This is a separate object: it cannot certify a whole namespace or clear an
+/// unfinished bucket's dirty responsibility.
+pub(super) struct CertifiedBucketPublicationScope {
+    pub(super) sources: Vec<rustfs_data_usage::CertifiedBucketsSource>,
+    pub(super) movement_generation: u64,
+}
+
+pub(super) fn certified_buckets_candidate(
+    results: &[DataUsageCache],
+    scope: &ScannerSnapshotScope<'_>,
+    completions: &ScannerBucketCompletions,
+    uncertified: &HashSet<String>,
+    baseline: &DataUsageInfo,
+    publication: CertifiedBucketPublicationScope,
+    tier_names: &[String],
+) -> Option<DataUsageInfo> {
+    let CertifiedBucketPublicationScope {
+        sources,
+        movement_generation,
+    } = publication;
+    if results.len() != scope.sources.len()
+        || sources.len() != scope.sources.len()
+        || sources.iter().any(|source| {
+            usize::try_from(source.pool_index)
+                .ok()
+                .zip(usize::try_from(source.set_index).ok())
+                .is_none_or(|(pool, set)| !scope.sources.contains(&DataUsageCacheSource::new(pool, set)))
+        })
+    {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    for result in results {
+        let source = result.info.source?;
+        if !scope.sources.contains(&source)
+            || !seen.insert(source)
+            || result.info.name != DATA_USAGE_ROOT
+            || result.info.cache_key_format != DATA_USAGE_CACHE_KEY_FORMAT
+            || result.info.next_cycle != scope.identity.cycle
+            || result.info.leader_epoch != scope.identity.leader_epoch
+            || result.info.scan_plan_digest != Some(scope.identity.plan_digest)
+            || result.info.scan_coverage_digest != Some(scope.identity.coverage_digest)
+            || result.info.tier_registry_generation != scope.identity.tier_registry_generation
+        {
+            return None;
+        }
+    }
+    let updated_at = SystemTime::now();
+    let mut bucket_incarnations = HashMap::new();
+    let mut buckets_usage = HashMap::new();
+    for bucket in scope.buckets {
+        let Some(incarnation) = certified_bucket_incarnation(results, bucket) else { continue };
+        bucket_incarnations.insert(bucket.clone(), incarnation.to_string());
+        if uncertified.contains(bucket)
+            || peer_certification::bucket_completed_in_all_sources(bucket, scope.sources, completions) != Some(incarnation)
+        {
+            continue;
+        }
         let mut merged = DataUsageEntry::default();
         for result in results {
             let entry = result.checked_flatten(bucket)?;
-            if !merged.checked_merge(&entry) {
+            if entry.failed_objects != 0 || !merged.checked_merge(&entry) {
                 return None;
             }
         }
-        if !total.checked_merge(&merged) {
+        if !tier_accounting_proof_is_publishable(&merged, scope.identity.tier_registry_generation, tier_names) {
             return None;
         }
-        if !tier_accounting_proof_is_publishable(&merged, registry_generation, tier_registry_names) {
-            return None;
-        }
-        bucket_entries.insert(bucket.clone(), merged);
+        let mut usage = checked_bucket_usage_info(merged)?;
+        usage.bucket_incarnation = Some(incarnation.to_string());
+        usage.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: scope.identity.leader_epoch,
+            cycle: scope.identity.cycle,
+            certified_at: updated_at,
+        });
+        buckets_usage.insert(bucket.clone(), usage);
     }
-
-    if !tier_accounting_proof_is_publishable(&total, registry_generation, tier_registry_names) {
+    if buckets_usage.is_empty() {
         return None;
     }
-
-    let merged_last_update = validated.last_update;
-    let buckets_usage = bucket_entries
-        .iter()
-        .map(|(bucket, entry)| Some((bucket.clone(), checked_bucket_usage_info(entry)?)))
-        .collect::<Option<HashMap<_, _>>>()?;
-    let bucket_sizes = buckets_usage
-        .iter()
-        .map(|(bucket, usage)| (bucket.clone(), usage.size))
-        .collect();
-    let mut usage_snapshot_set_states = results
-        .iter()
-        .map(|result| {
-            let source = result.info.source?;
-            Some(DataUsageSnapshotSetState {
-                pool_index: u64::try_from(source.pool_index).ok()?,
-                set_index: u64::try_from(source.set_index).ok()?,
-                scanner_cycle: Some(result.info.next_cycle),
-                scanner_epoch: Some(result.info.leader_epoch),
-                scan_plan_digest: Some(result.info.scan_plan_digest?.0),
-                complete: true,
-                tombstone: false,
-                segment_invalidation_proof: result.info.segment_invalidation_proof.clone(),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    usage_snapshot_set_states.sort_by_key(|state| (state.pool_index, state.set_index));
-    let data_usage_info = DataUsageInfo {
-        last_update: Some(merged_last_update),
-        scanner_cycle: Some(scope.identity.cycle),
+    // Compatible previously complete values stay available with their original
+    // certificate. They do not acquire this cycle's fresh completion.
+    for (bucket, usage) in &baseline.buckets_usage {
+        if usage.usage_certification.is_some() && usage.bucket_incarnation.as_ref() == bucket_incarnations.get(bucket) {
+            buckets_usage.entry(bucket.clone()).or_insert_with(|| usage.clone());
+        }
+    }
+    let mut data = DataUsageInfo {
+        last_update: Some(updated_at),
         scanner_epoch: Some(scope.identity.leader_epoch),
-        objects_total_count: u64::try_from(total.objects).ok()?,
-        versions_total_count: u64::try_from(total.versions).ok()?,
-        delete_markers_total_count: u64::try_from(total.delete_markers).ok()?,
-        objects_total_size: u64::try_from(total.size).ok()?,
-        tier_stats: total.all_tier_stats.filter(|tiers| !tiers.is_empty()),
-        unknown_tier_stats: total.unknown_tier_stats.filter(|stats| !stats.is_empty()),
-        buckets_count: u64::try_from(all_buckets.len()).ok()?,
-        bucket_sizes,
+        scanner_cycle: Some(scope.identity.cycle),
+        buckets_count: u64::try_from(buckets_usage.len()).ok()?,
         buckets_usage,
-        usage_snapshot_complete: true,
-        usage_snapshot_set_states,
+        usage_snapshot_partial: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+        usage_snapshot_certified_buckets: Some(rustfs_data_usage::CertifiedBucketsScope {
+            version: 1,
+            baseline: baseline.snapshot_identity(),
+            baseline_initial_bootstrap: baseline.usage_snapshot_initial_bootstrap,
+            baseline_bootstrap_pending: baseline.usage_snapshot_bootstrap_pending,
+            movement_generation,
+            sources,
+            bucket_incarnations,
+            baseline_rebuild_generation: baseline.usage_snapshot_rebuild_generation.clone(),
+        }),
         ..Default::default()
     };
-    Some(ValidatedUsageCandidate {
-        data: data_usage_info,
-        #[cfg(test)]
-        last_update: merged_last_update,
-        coverage_digest: scope.identity.coverage_digest,
-    })
+    (data.checked_calculate_totals() && data.is_certified_buckets_snapshot()).then_some(data)
 }
 
 fn tier_accounting_proof_is_publishable(
@@ -814,6 +1296,123 @@ fn tier_accounting_proof_is_publishable(
     proof.physical_known == known_tier_physical_total
 }
 
+/// Project full-source observations into an additive field. No companion
+/// enters the canonical counters, cold-cache proof, or dirty ACK eligibility.
+fn attach_bucket_observations(
+    data: &mut DataUsageInfo,
+    results: &[DataUsageCache],
+    expected_sources: &HashSet<DataUsageCacheSource>,
+    buckets: &[String],
+    tier_names: &[String],
+    include_fresh: bool,
+) {
+    let mut sources = expected_sources.iter().copied().collect::<Vec<_>>();
+    sources.sort_unstable_by_key(|source| (source.pool_index, source.set_index));
+    for bucket in buckets {
+        let mut merged = DataUsageEntry::default();
+        let mut provenance = Vec::with_capacity(sources.len());
+        let mut incarnation = None;
+        let mut saw_observation = false;
+        let mut valid = !sources.is_empty();
+        for source in &sources {
+            let Some(result) = results.iter().find(|result| result.info.source == Some(*source)) else {
+                valid = false;
+                break;
+            };
+            let Some(state) = data.usage_snapshot_set_states.iter().find(|state| {
+                usize::try_from(state.pool_index).ok() == Some(source.pool_index)
+                    && usize::try_from(state.set_index).ok() == Some(source.set_index)
+            }) else {
+                valid = false;
+                break;
+            };
+            let Some(plan) = state.scan_plan_digest else {
+                valid = false;
+                break;
+            };
+            let contribution = result.info.scan_bucket_observations.get(bucket).filter(|observation| {
+                observation.matches(*source, observation.identity)
+                    && observation.identity.tier_registry_generation == result.info.tier_registry_generation.unwrap_or_default()
+                    && observation.completed_epoch <= result.info.leader_epoch
+                    && observation.completed_cycle <= result.info.next_cycle
+                    && result.info.scan_bucket_incarnations.get(bucket) == Some(&observation.identity.bucket_incarnation)
+            });
+            let (entry, id, epoch, cycle, completed_at, started, requested) = if let Some(observation) = contribution {
+                saw_observation = true;
+                (
+                    observation.entry.clone(),
+                    observation.identity.bucket_incarnation,
+                    observation.completed_epoch,
+                    observation.completed_cycle,
+                    observation.completed_at,
+                    observation.started_plan.0,
+                    observation.requested_plan.0,
+                )
+            } else {
+                let (Some(entry), Some(id), Some(origin)) = (
+                    result.checked_flatten(bucket),
+                    result.info.scan_bucket_incarnations.get(bucket),
+                    result.info.scan_bucket_value_origins.get(bucket),
+                ) else {
+                    valid = false;
+                    break;
+                };
+                if origin.carried && !result.info.snapshot_complete && !result.info.lkg_snapshot_complete {
+                    valid = false;
+                    break;
+                }
+                (entry, *id, origin.epoch, origin.cycle, origin.completed_at, plan, plan)
+            };
+            if id.is_nil()
+                || incarnation.is_some_and(|previous| previous != id)
+                || !tier_accounting_proof_is_publishable(&entry, result.info.tier_registry_generation, tier_names)
+                || !merged.checked_merge(&entry)
+            {
+                valid = false;
+                break;
+            }
+            incarnation = Some(id);
+            let (Ok(pool_index), Ok(set_index)) = (u64::try_from(source.pool_index), u64::try_from(source.set_index)) else {
+                valid = false;
+                break;
+            };
+            provenance.push(rustfs_data_usage::DataUsageBucketObservationSource {
+                pool_index,
+                set_index,
+                bucket_incarnation: id.to_string(),
+                scanner_epoch: epoch,
+                scanner_cycle: cycle,
+                scan_plan_digest: plan,
+                started_plan: started,
+                requested_plan: requested,
+                completed_at,
+            });
+        }
+        if !valid || (!saw_observation && !include_fresh) {
+            continue;
+        }
+        let (Some(mut usage), Some(incarnation), Some(completed_at)) = (
+            checked_bucket_usage_info(merged),
+            incarnation,
+            provenance.iter().map(|source| source.completed_at).min(),
+        ) else {
+            continue;
+        };
+        usage.bucket_incarnation = Some(incarnation.to_string());
+        usage.mark_observed();
+        let observation = rustfs_data_usage::DataUsageBucketObservation {
+            version: rustfs_data_usage::DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage,
+            snapshot_identity: data.snapshot_identity(),
+            completed_at,
+            sources: provenance,
+        };
+        if observation.matches_snapshot(data, &incarnation.to_string()) {
+            data.usage_snapshot_bucket_observations.insert(bucket.clone(), observation);
+        }
+    }
+}
+
 /// Build a non-authoritative view from the set snapshots that completed this
 /// cycle plus compatible per-set last-known-good caches.  The caller must
 /// persist this result only on the observational object; a missing set is
@@ -828,138 +1427,182 @@ pub(super) fn observational_data_usage_info(
     scanner_cycle: u64,
     leader_epoch: u64,
 ) -> Option<(DataUsageInfo, SystemTime)> {
-    let mut by_source = HashMap::with_capacity(results.len());
-    for result in results {
-        let source = result.info.source?;
-        if !expected_sources.contains(&source) || by_source.insert(source, result).is_some() {
-            return None;
+    let candidate: std::result::Result<(DataUsageInfo, SystemTime), CandidateOutcome> = (|| {
+        let mut by_source = HashMap::with_capacity(results.len());
+        for result in results {
+            let source = result.info.source.ok_or(CandidateOutcome::MissingSource)?;
+            if !expected_sources.contains(&source) || by_source.insert(source, result).is_some() {
+                return Err(CandidateOutcome::SourceMembership);
+            }
         }
-    }
 
-    let mut usable = Vec::new();
-    let mut set_states = Vec::with_capacity(expected_sources.len());
-    let mut sources = expected_sources.iter().copied().collect::<Vec<_>>();
-    sources.sort_by_key(|source| (source.pool_index, source.set_index));
-    for source in sources {
-        let result = by_source.get(&source).copied();
-        let current = result.filter(|result| {
-            result.info.snapshot_complete
-                && result.info.next_cycle == scanner_cycle
-                && result.info.leader_epoch == leader_epoch
-                && result.info.scan_plan_digest == Some(expected_plan_digest)
-        });
-        let lkg = result.filter(|result| {
-            !result.info.snapshot_complete
-                && result.info.lkg_snapshot_complete
-                && result.info.lkg_scan_plan_digest == Some(expected_plan_digest)
-                && result.info.lkg_leader_epoch.is_some_and(|epoch| {
-                    epoch < leader_epoch
-                        || (epoch == leader_epoch && result.info.lkg_next_cycle.is_some_and(|cycle| cycle <= scanner_cycle))
-                })
-        });
-        let current_snapshot = current.is_some();
-        let selected = current.or(lkg);
-        if let Some(selected) = selected {
-            let (cycle, epoch, digest, last_update, complete, segment_invalidation_proof) = if current_snapshot {
-                (
-                    Some(selected.info.next_cycle),
-                    Some(selected.info.leader_epoch),
-                    selected.info.scan_plan_digest.map(|digest| digest.0),
-                    selected.info.last_update,
-                    true,
-                    selected.info.segment_invalidation_proof.clone(),
-                )
+        let mut usable = Vec::new();
+        let mut observed_last_update = None;
+        let mut observed_generation = None;
+        let mut set_states = Vec::with_capacity(expected_sources.len());
+        let mut sources = expected_sources.iter().copied().collect::<Vec<_>>();
+        sources.sort_by_key(|source| (source.pool_index, source.set_index));
+        for source in sources {
+            let result = by_source.get(&source).copied();
+            let current = result.filter(|result| {
+                result.info.snapshot_complete
+                    && result.info.next_cycle == scanner_cycle
+                    && result.info.leader_epoch == leader_epoch
+                    && result.info.scan_plan_digest == Some(expected_plan_digest)
+            });
+            let lkg = result.filter(|result| {
+                !result.info.snapshot_complete
+                    && result.info.lkg_snapshot_complete
+                    && result.info.lkg_scan_plan_digest == Some(expected_plan_digest)
+                    && result.info.lkg_leader_epoch.is_some_and(|epoch| {
+                        epoch < leader_epoch
+                            || (epoch == leader_epoch && result.info.lkg_next_cycle.is_some_and(|cycle| cycle <= scanner_cycle))
+                    })
+            });
+            let observation_source = result.filter(|result| {
+                result.info.next_cycle == scanner_cycle
+                    && result.info.leader_epoch == leader_epoch
+                    && result.info.scan_plan_digest == Some(expected_plan_digest)
+                    && result.info.scan_bucket_observations.iter().any(|(bucket, observation)| {
+                        all_buckets.contains(bucket)
+                            && observation.matches(source, observation.identity)
+                            && result.info.scan_bucket_incarnations.get(bucket) == Some(&observation.identity.bucket_incarnation)
+                            && Some(observation.identity.tier_registry_generation) == result.info.tier_registry_generation
+                            && (observation.completed_epoch, observation.completed_cycle) <= (leader_epoch, scanner_cycle)
+                    })
+            });
+            if let Some(observed) = observation_source {
+                if observed_generation.is_some_and(|generation| Some(generation) != observed.info.tier_registry_generation) {
+                    return Err(CandidateOutcome::TierGeneration);
+                }
+                observed_generation = observed.info.tier_registry_generation;
+                for observation in observed.info.scan_bucket_observations.values() {
+                    observed_last_update = Some(
+                        observed_last_update
+                            .map_or(observation.completed_at, |previous: SystemTime| previous.max(observation.completed_at)),
+                    );
+                }
+            }
+            let current_snapshot = current.is_some();
+            let selected = current.or(lkg);
+            if let Some(selected) = selected {
+                let (cycle, epoch, digest, last_update, complete, segment_invalidation_proof) = if current_snapshot {
+                    (
+                        Some(selected.info.next_cycle),
+                        Some(selected.info.leader_epoch),
+                        selected.info.scan_plan_digest.map(|digest| digest.0),
+                        selected.info.last_update,
+                        true,
+                        clone_cache_value(&selected.info.segment_invalidation_proof),
+                    )
+                } else {
+                    (
+                        selected.info.lkg_next_cycle,
+                        selected.info.lkg_leader_epoch,
+                        selected.info.lkg_scan_plan_digest.map(|digest| digest.0),
+                        selected.info.lkg_last_update,
+                        false,
+                        None,
+                    )
+                };
+                let (cycle, epoch, digest) = if let Some(observed) = observation_source {
+                    (
+                        Some(observed.info.next_cycle),
+                        Some(observed.info.leader_epoch),
+                        Some(expected_plan_digest.0),
+                    )
+                } else {
+                    (cycle, epoch, digest)
+                };
+                set_states.push(DataUsageSnapshotSetState {
+                    pool_index: u64::try_from(source.pool_index).map_err(|_| CandidateOutcome::CountOverflow)?,
+                    set_index: u64::try_from(source.set_index).map_err(|_| CandidateOutcome::CountOverflow)?,
+                    scanner_cycle: cycle,
+                    scanner_epoch: epoch,
+                    scan_plan_digest: digest,
+                    complete,
+                    tombstone: false,
+                    observation_only: false,
+                    segment_invalidation_proof,
+                });
+                usable.push((selected, last_update));
             } else {
-                (
-                    selected.info.lkg_next_cycle,
-                    selected.info.lkg_leader_epoch,
-                    selected.info.lkg_scan_plan_digest.map(|digest| digest.0),
-                    selected.info.lkg_last_update,
-                    false,
-                    None,
-                )
-            };
-            set_states.push(DataUsageSnapshotSetState {
-                pool_index: u64::try_from(source.pool_index).ok()?,
-                set_index: u64::try_from(source.set_index).ok()?,
-                scanner_cycle: cycle,
-                scanner_epoch: epoch,
-                scan_plan_digest: digest,
-                complete,
-                tombstone: false,
-                segment_invalidation_proof,
-            });
-            usable.push((selected, last_update));
-        } else {
-            set_states.push(DataUsageSnapshotSetState {
-                pool_index: u64::try_from(source.pool_index).ok()?,
-                set_index: u64::try_from(source.set_index).ok()?,
-                scanner_cycle: None,
-                scanner_epoch: None,
-                scan_plan_digest: Some(expected_plan_digest.0),
-                complete: false,
-                tombstone: false,
-                segment_invalidation_proof: None,
-            });
+                set_states.push(DataUsageSnapshotSetState {
+                    pool_index: u64::try_from(source.pool_index).map_err(|_| CandidateOutcome::CountOverflow)?,
+                    set_index: u64::try_from(source.set_index).map_err(|_| CandidateOutcome::CountOverflow)?,
+                    scanner_cycle: observation_source.map(|result| result.info.next_cycle),
+                    scanner_epoch: observation_source.map(|result| result.info.leader_epoch),
+                    scan_plan_digest: Some(expected_plan_digest.0),
+                    complete: false,
+                    tombstone: false,
+                    observation_only: observation_source.is_some(),
+                    segment_invalidation_proof: None,
+                });
+            }
         }
-    }
-    if usable.is_empty() {
-        return None;
-    }
-    let registry_generation = usable.first()?.0.info.tier_registry_generation;
-    if usable.iter().any(|(result, _)| match registry_generation {
-        Some(generation) => result.info.tier_registry_generation != Some(generation),
-        None => result.info.tier_registry_generation.is_some(),
-    }) {
-        return None;
-    }
+        if usable.is_empty() && observed_last_update.is_none() {
+            return Err(CandidateOutcome::NoUsableSnapshots);
+        }
+        let has_canonical_sources = !usable.is_empty();
+        let registry_generation = usable
+            .first()
+            .map(|(result, _)| result.info.tier_registry_generation)
+            .unwrap_or(observed_generation);
+        if observed_generation.is_some() && registry_generation != observed_generation {
+            return Err(CandidateOutcome::TierGeneration);
+        }
+        if usable.iter().any(|(result, _)| match registry_generation {
+            Some(generation) => result.info.tier_registry_generation != Some(generation),
+            None => result.info.tier_registry_generation.is_some(),
+        }) {
+            return Err(CandidateOutcome::TierGeneration);
+        }
 
-    let mut total = DataUsageEntry::default();
-    let mut bucket_entries = HashMap::with_capacity(all_buckets.len());
-    let mut merged_last_update = None;
-    for (result, last_update) in usable {
-        if let Some(update) = last_update {
-            merged_last_update = Some(merged_last_update.map_or(update, |current: SystemTime| current.max(update)));
-        }
-        for bucket in all_buckets {
-            let Some(entry) = result.checked_flatten(bucket) else {
-                continue;
-            };
-            let bucket_entry = bucket_entries.entry(bucket.clone()).or_insert_with(DataUsageEntry::default);
-            if !bucket_entry.checked_merge(&entry) {
-                return None;
+        let mut total = DataUsageEntry::default();
+        let mut bucket_entries = HashMap::with_capacity(all_buckets.len());
+        let mut merged_last_update = observed_last_update;
+        for (result, last_update) in usable {
+            if let Some(update) = last_update {
+                merged_last_update = Some(merged_last_update.map_or(update, |current: SystemTime| current.max(update)));
             }
-            if !total.checked_merge(&entry) {
-                return None;
+            for bucket in all_buckets {
+                let Some(entry) = result.checked_flatten(bucket) else {
+                    continue;
+                };
+                let bucket_entry = bucket_entries.entry(bucket.clone()).or_insert_with(DataUsageEntry::default);
+                if !bucket_entry.checked_merge(&entry) {
+                    return Err(CandidateOutcome::Merge);
+                }
+                if !total.checked_merge(&entry) {
+                    return Err(CandidateOutcome::Merge);
+                }
             }
         }
-    }
-    if bucket_entries
-        .values()
-        .any(|entry| !tier_accounting_proof_is_publishable(entry, registry_generation, tier_registry_names))
-    {
-        return None;
-    }
-    if !tier_accounting_proof_is_publishable(&total, registry_generation, tier_registry_names) {
-        return None;
-    }
-    let merged_last_update = merged_last_update?;
-    let buckets_usage = bucket_entries
-        .iter()
-        .map(|(bucket, entry)| Some((bucket.clone(), checked_bucket_usage_info(entry)?)))
-        .collect::<Option<HashMap<_, _>>>()?;
-    Some((
-        DataUsageInfo {
+        if bucket_entries
+            .values()
+            .any(|entry| !tier_accounting_proof_is_publishable(entry, registry_generation, tier_registry_names))
+        {
+            return Err(CandidateOutcome::TierProof);
+        }
+        if has_canonical_sources && !tier_accounting_proof_is_publishable(&total, registry_generation, tier_registry_names) {
+            return Err(CandidateOutcome::TierProof);
+        }
+        let merged_last_update = merged_last_update.ok_or(CandidateOutcome::MissingLastUpdate)?;
+        let buckets_usage = bucket_entries
+            .into_iter()
+            .map(|(bucket, entry)| Ok((bucket, checked_bucket_usage_info(entry).ok_or(CandidateOutcome::UsageCounters)?)))
+            .collect::<std::result::Result<HashMap<_, _>, CandidateOutcome>>()?;
+        let mut data = DataUsageInfo {
             last_update: Some(merged_last_update),
             scanner_cycle: Some(scanner_cycle),
             scanner_epoch: Some(leader_epoch),
-            objects_total_count: u64::try_from(total.objects).ok()?,
-            versions_total_count: u64::try_from(total.versions).ok()?,
-            delete_markers_total_count: u64::try_from(total.delete_markers).ok()?,
-            objects_total_size: u64::try_from(total.size).ok()?,
+            objects_total_count: u64::try_from(total.objects).map_err(|_| CandidateOutcome::CountOverflow)?,
+            versions_total_count: u64::try_from(total.versions).map_err(|_| CandidateOutcome::CountOverflow)?,
+            delete_markers_total_count: u64::try_from(total.delete_markers).map_err(|_| CandidateOutcome::CountOverflow)?,
+            objects_total_size: u64::try_from(total.size).map_err(|_| CandidateOutcome::CountOverflow)?,
             tier_stats: total.all_tier_stats.filter(|tiers| !tiers.is_empty()),
             unknown_tier_stats: total.unknown_tier_stats.filter(|stats| !stats.is_empty()),
-            buckets_count: u64::try_from(buckets_usage.len()).ok()?,
+            buckets_count: u64::try_from(buckets_usage.len()).map_err(|_| CandidateOutcome::CountOverflow)?,
             bucket_sizes: buckets_usage
                 .iter()
                 .map(|(bucket, usage)| (bucket.clone(), usage.size))
@@ -968,11 +1611,24 @@ pub(super) fn observational_data_usage_info(
             usage_snapshot_complete: false,
             usage_snapshot_partial: true,
             usage_snapshot_converged: Some(false),
+            usage_snapshot_observational: true,
             usage_snapshot_set_states: set_states,
             ..Default::default()
+        };
+        attach_bucket_observations(&mut data, results, expected_sources, all_buckets, tier_registry_names, false);
+        if !has_canonical_sources && data.usage_snapshot_bucket_observations.is_empty() {
+            return Err(CandidateOutcome::NoUsableSnapshots);
+        }
+        Ok((data, merged_last_update))
+    })();
+    global_metrics().record_usage_candidate(
+        CandidateKind::Observational,
+        match &candidate {
+            Ok(_) => CandidateOutcome::Accepted,
+            Err(outcome) => *outcome,
         },
-        merged_last_update,
-    ))
+    );
+    candidate.ok()
 }
 
 pub(super) async fn send_cache_root_entry_info(
@@ -997,17 +1653,130 @@ pub(super) async fn send_cache_root_entry(
         .map_err(|err| ScannerError::Other(format!("scanner cache root channel closed: {err}")))
 }
 
+fn log_missing_set_snapshot_metadata(store: &SetDisks, info: &DataUsageCacheInfo, reason: &'static str) {
+    warn!(
+        target: "rustfs::scanner::io",
+        event = EVENT_SCANNER_CACHE_PERSIST_STATE,
+        component = LOG_COMPONENT_SCANNER,
+        subsystem = LOG_SUBSYSTEM_IO,
+        state = "snapshot_metadata_missing",
+        reason,
+        store_pool = store.pool_index,
+        store_set = store.set_index,
+        snapshot_source_pool = info.source.map(|source| source.pool_index),
+        snapshot_source_set = info.source.map(|source| source.set_index),
+        snapshot_cycle = info.next_cycle,
+        snapshot_leader_epoch = info.leader_epoch,
+        "Scanner set snapshot is missing required metadata"
+    );
+}
+
+/// Saves a set's service order over its unchanged cache, which an incomplete
+/// cycle otherwise never writes. Under the set cache lock and its revisions the
+/// save cannot replace newer coverage; a failed save costs fairness only.
+pub(super) async fn persist_scanner_service_ledger(
+    store: Arc<SetDisks>,
+    source: DataUsageCacheSource,
+    mut ledger: DataUsageBucketServiceLedger,
+    cycle: u64,
+    leader_epoch: u64,
+    expected_publication_epoch: u64,
+) -> bool {
+    let log_skipped = |state: &str, error: &dyn std::fmt::Display| {
+        warn!(
+            target: "rustfs::scanner::io",
+            event = EVENT_SCANNER_CACHE_PERSIST_STATE,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_IO,
+            state,
+            pool = source.pool_index,
+            set = source.set_index,
+            cycle,
+            leader_epoch,
+            cache_name = DATA_USAGE_CACHE_NAME,
+            error = %error,
+            "Scanner kept the previous bucket service order"
+        );
+    };
+    let guard = match acquire_scanner_cache_locks(store.as_ref(), DATA_USAGE_CACHE_NAME, source).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            log_skipped(error.state(), &error);
+            return false;
+        }
+    };
+    let mut persisted = DataUsageCache::default();
+    let revisions = match persisted.load_with_revisions(store.clone(), DATA_USAGE_CACHE_NAME).await {
+        Ok(revisions) => revisions,
+        Err(error) => {
+            log_skipped("service_order_load_failed", &error);
+            return false;
+        }
+    };
+    if persisted.info.next_cycle > cycle
+        || persisted.info.leader_epoch > leader_epoch
+        || persisted
+            .info
+            .scan_bucket_service
+            .as_ref()
+            .is_some_and(|saved| saved.leader_epoch > leader_epoch)
+    {
+        log_skipped("service_order_stale", &"a newer scanner owns the set cache");
+        return false;
+    }
+    if guard.is_lock_lost() {
+        log_skipped("service_order_lock_lost", &"set cache lock was lost");
+        return false;
+    }
+    if persisted.info.name.is_empty() {
+        // First incomplete cycle of a set: the order is its only content.
+        persisted.info.name = DATA_USAGE_ROOT.to_string();
+        persisted.info.source = Some(source);
+        persisted.info.leader_epoch = leader_epoch;
+        persisted.info.cache_key_format = DATA_USAGE_CACHE_KEY_FORMAT;
+    }
+    ledger.leader_epoch = leader_epoch;
+    persisted.info.scan_bucket_service = Some(ledger);
+    match persisted
+        .save_with_revisions_for_epoch(
+            store,
+            DATA_USAGE_CACHE_NAME,
+            &revisions,
+            expected_publication_epoch,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            log_skipped("service_order_save_failed", &error);
+            false
+        }
+    }
+}
+
 pub(super) async fn persist_and_publish_cache_snapshot(
     store: Arc<SetDisks>,
     updates: &mpsc::Sender<DataUsageCache>,
     mut cache_snapshot: DataUsageCache,
-    initial_revisions: Option<&DataUsageCacheRevisions>,
+    initial_revisions: Option<&DataUsageCacheBaselineRevisions>,
     cache_cycle_floor: &AtomicU64,
     expected_publication_epoch: u64,
 ) -> Option<SystemTime> {
-    let source = cache_snapshot.info.source?;
-    let coverage_digest = cache_snapshot.info.scan_coverage_digest?;
-    let execution_digest = cache_snapshot.info.scan_execution_digest?;
+    let snapshot_cycle = cache_snapshot.info.next_cycle;
+    let snapshot_leader_epoch = cache_snapshot.info.leader_epoch;
+    let Some(source) = cache_snapshot.info.source else {
+        log_missing_set_snapshot_metadata(&store, &cache_snapshot.info, "source");
+        return None;
+    };
+    let Some(coverage_digest) = cache_snapshot.info.scan_coverage_digest else {
+        log_missing_set_snapshot_metadata(&store, &cache_snapshot.info, "coverage_digest");
+        return None;
+    };
+    let Some(execution_digest) = cache_snapshot.info.scan_execution_digest else {
+        log_missing_set_snapshot_metadata(&store, &cache_snapshot.info, "execution_digest");
+        return None;
+    };
     let guard = match acquire_scanner_cache_locks(store.as_ref(), DATA_USAGE_CACHE_NAME, source).await {
         Ok(guard) => guard,
         Err(err) => {
@@ -1016,8 +1785,14 @@ pub(super) async fn persist_and_publish_cache_snapshot(
                 event = EVENT_SCANNER_CACHE_PERSIST_STATE,
                 component = LOG_COMPONENT_SCANNER,
                 subsystem = LOG_SUBSYSTEM_IO,
-                cache_name = DATA_USAGE_CACHE_NAME,
                 state = err.state(),
+                store_pool = store.pool_index,
+                store_set = store.set_index,
+                snapshot_source_pool = source.pool_index,
+                snapshot_source_set = source.set_index,
+                snapshot_cycle,
+                snapshot_leader_epoch,
+                cache_name = DATA_USAGE_CACHE_NAME,
                 error = %err,
                 "Scanner cache snapshot lock acquisition failed"
             );
@@ -1026,7 +1801,10 @@ pub(super) async fn persist_and_publish_cache_snapshot(
     };
 
     let mut persisted = DataUsageCache::default();
-    let revisions = match persisted.load_with_revisions(store.clone(), DATA_USAGE_CACHE_NAME).await {
+    let current_baseline = match persisted
+        .load_with_baseline_revisions(store.clone(), DATA_USAGE_CACHE_NAME)
+        .await
+    {
         Ok(revisions) => revisions,
         Err(err) => {
             error!(
@@ -1034,15 +1812,25 @@ pub(super) async fn persist_and_publish_cache_snapshot(
                 event = EVENT_SCANNER_CACHE_PERSIST_STATE,
                 component = LOG_COMPONENT_SCANNER,
                 subsystem = LOG_SUBSYSTEM_IO,
-                cache_name = DATA_USAGE_CACHE_NAME,
                 state = "load_or_revision_lookup_failed",
+                store_pool = store.pool_index,
+                store_set = store.set_index,
+                snapshot_source_pool = source.pool_index,
+                snapshot_source_set = source.set_index,
+                snapshot_cycle,
+                snapshot_leader_epoch,
+                cache_name = DATA_USAGE_CACHE_NAME,
                 error = %err,
                 "Scanner cache snapshot load or revision lookup failed"
             );
             return None;
         }
     };
-    let scan_plan_digest = cache_snapshot.info.scan_plan_digest?;
+    let revisions = current_baseline.revisions();
+    let Some(scan_plan_digest) = cache_snapshot.info.scan_plan_digest else {
+        log_missing_set_snapshot_metadata(&store, &cache_snapshot.info, "plan_digest");
+        return None;
+    };
     if persisted.info.next_cycle > cache_snapshot.info.next_cycle {
         cache_cycle_floor.fetch_max(persisted.info.next_cycle, Ordering::AcqRel);
         warn!(
@@ -1050,10 +1838,16 @@ pub(super) async fn persist_and_publish_cache_snapshot(
             event = EVENT_SCANNER_CACHE_PERSIST_STATE,
             component = LOG_COMPONENT_SCANNER,
             subsystem = LOG_SUBSYSTEM_IO,
+            state = "stale_cycle_rejected",
+            store_pool = store.pool_index,
+            store_set = store.set_index,
+            snapshot_source_pool = source.pool_index,
+            snapshot_source_set = source.set_index,
+            snapshot_cycle,
+            snapshot_leader_epoch,
             cache_name = DATA_USAGE_CACHE_NAME,
             requested_cycle = cache_snapshot.info.next_cycle,
             persisted_cycle = persisted.info.next_cycle,
-            state = "stale_cycle_rejected",
             "Scanner rejected a set cache cycle regression"
         );
         return None;
@@ -1064,16 +1858,23 @@ pub(super) async fn persist_and_publish_cache_snapshot(
             event = EVENT_SCANNER_CACHE_PERSIST_STATE,
             component = LOG_COMPONENT_SCANNER,
             subsystem = LOG_SUBSYSTEM_IO,
+            state = "stale_leader_rejected",
+            store_pool = store.pool_index,
+            store_set = store.set_index,
+            snapshot_source_pool = source.pool_index,
+            snapshot_source_set = source.set_index,
+            snapshot_cycle,
+            snapshot_leader_epoch,
             cache_name = DATA_USAGE_CACHE_NAME,
             requested_epoch = cache_snapshot.info.leader_epoch,
             persisted_epoch = persisted.info.leader_epoch,
-            state = "stale_leader_rejected",
             "Scanner rejected a set cache snapshot from an older leader epoch"
         );
         return None;
     }
     if persisted.info.scan_coverage_digest == Some(coverage_digest)
         && persisted.info.scan_execution_digest == Some(execution_digest)
+        && persisted.info.scan_bucket_incarnations == cache_snapshot.info.scan_bucket_incarnations
         && matches!(
             current_cache_root_entry_with_generation(
                 &persisted,
@@ -1089,15 +1890,21 @@ pub(super) async fn persist_and_publish_cache_snapshot(
     {
         cache_snapshot = persisted;
     } else {
-        // A later execution may have completed while this scan was walking.
-        // Only replace the cache revision from which this scan started.
-        if initial_revisions != Some(&revisions) {
+        // Another execution must not advance the baseline. A backup catching
+        // up to the same decoded primary changes no baseline content.
+        if !initial_revisions.is_some_and(|initial| current_baseline.permits_unchanged_baseline_since(initial)) {
             warn!(
                 target: "rustfs::scanner::io",
                 event = EVENT_SCANNER_CACHE_PERSIST_STATE,
                 component = LOG_COMPONENT_SCANNER,
                 subsystem = LOG_SUBSYSTEM_IO,
                 state = "scan_baseline_revision_changed",
+                store_pool = store.pool_index,
+                store_set = store.set_index,
+                snapshot_source_pool = source.pool_index,
+                snapshot_source_set = source.set_index,
+                snapshot_cycle,
+                snapshot_leader_epoch,
                 cache_name = DATA_USAGE_CACHE_NAME,
                 "Scanner skipped set snapshot without an unchanged baseline revision"
             );
@@ -1109,8 +1916,14 @@ pub(super) async fn persist_and_publish_cache_snapshot(
                 event = EVENT_SCANNER_CACHE_PERSIST_STATE,
                 component = LOG_COMPONENT_SCANNER,
                 subsystem = LOG_SUBSYSTEM_IO,
-                cache_name = DATA_USAGE_CACHE_NAME,
                 state = "lock_lost",
+                store_pool = store.pool_index,
+                store_set = store.set_index,
+                snapshot_source_pool = source.pool_index,
+                snapshot_source_set = source.set_index,
+                snapshot_cycle,
+                snapshot_leader_epoch,
+                cache_name = DATA_USAGE_CACHE_NAME,
                 "Scanner cache snapshot save skipped after lock loss"
             );
             return None;
@@ -1118,7 +1931,13 @@ pub(super) async fn persist_and_publish_cache_snapshot(
 
         let done_save = Metrics::time(Metric::SaveUsage);
         if let Err(e) = cache_snapshot
-            .save_with_revisions_for_epoch(store.clone(), DATA_USAGE_CACHE_NAME, &revisions, expected_publication_epoch)
+            .save_with_revisions_for_epoch(
+                store.clone(),
+                DATA_USAGE_CACHE_NAME,
+                revisions,
+                expected_publication_epoch,
+                CancellationToken::new(),
+            )
             .await
         {
             error!(
@@ -1126,8 +1945,14 @@ pub(super) async fn persist_and_publish_cache_snapshot(
                 event = EVENT_SCANNER_CACHE_PERSIST_STATE,
                 component = LOG_COMPONENT_SCANNER,
                 subsystem = LOG_SUBSYSTEM_IO,
-                cache_name = DATA_USAGE_CACHE_NAME,
                 state = "save_failed",
+                store_pool = store.pool_index,
+                store_set = store.set_index,
+                snapshot_source_pool = source.pool_index,
+                snapshot_source_set = source.set_index,
+                snapshot_cycle,
+                snapshot_leader_epoch,
+                cache_name = DATA_USAGE_CACHE_NAME,
                 error = %e,
                 "Scanner cache snapshot persistence failed"
             );
@@ -1142,8 +1967,14 @@ pub(super) async fn persist_and_publish_cache_snapshot(
             event = EVENT_SCANNER_CACHE_PERSIST_STATE,
             component = LOG_COMPONENT_SCANNER,
             subsystem = LOG_SUBSYSTEM_IO,
-            cache_name = DATA_USAGE_CACHE_NAME,
             state = "lock_lost_after_save",
+            store_pool = store.pool_index,
+            store_set = store.set_index,
+            snapshot_source_pool = source.pool_index,
+            snapshot_source_set = source.set_index,
+            snapshot_cycle,
+            snapshot_leader_epoch,
+            cache_name = DATA_USAGE_CACHE_NAME,
             "Scanner cache snapshot publish skipped after lock loss"
         );
         return None;
@@ -1160,8 +1991,14 @@ pub(super) async fn persist_and_publish_cache_snapshot(
             event = EVENT_SCANNER_CACHE_PERSIST_STATE,
             component = LOG_COMPONENT_SCANNER,
             subsystem = LOG_SUBSYSTEM_IO,
-            cache_name = DATA_USAGE_CACHE_NAME,
             state = "publication_epoch_changed_before_publish",
+            store_pool = store.pool_index,
+            store_set = store.set_index,
+            snapshot_source_pool = source.pool_index,
+            snapshot_source_set = source.set_index,
+            snapshot_cycle,
+            snapshot_leader_epoch,
+            cache_name = DATA_USAGE_CACHE_NAME,
             "Scanner cache root publish skipped after movement epoch change"
         );
         return None;
@@ -1175,8 +2012,14 @@ pub(super) async fn persist_and_publish_cache_snapshot(
             event = EVENT_SCANNER_CACHE_PERSIST_STATE,
             component = LOG_COMPONENT_SCANNER,
             subsystem = LOG_SUBSYSTEM_IO,
-            cache_name = DATA_USAGE_CACHE_NAME,
             state = "publish_failed",
+            store_pool = store.pool_index,
+            store_set = store.set_index,
+            snapshot_source_pool = source.pool_index,
+            snapshot_source_set = source.set_index,
+            snapshot_cycle,
+            snapshot_leader_epoch,
+            cache_name = DATA_USAGE_CACHE_NAME,
             error = %e,
             "Scanner cache snapshot publish failed"
         );
@@ -1210,5 +2053,150 @@ pub(super) async fn send_data_usage_update(updates: &mpsc::Sender<DataUsageInfo>
             );
             Err(StorageError::other("scanner data usage update already queued"))
         }
+    }
+}
+
+#[cfg(test)]
+mod certification_history_tests {
+    use super::*;
+
+    #[test]
+    fn completed_snapshot_pending_bucket_keeps_old_counters_and_certificate_before_sealing() {
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let mut old = BucketUsageInfo {
+            objects_count: 10,
+            size: 100,
+            bucket_incarnation: Some(id.clone()),
+            ..Default::default()
+        };
+        old.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 1,
+            certified_at: old_time,
+        });
+        let baseline = DataUsageInfo {
+            buckets_usage: HashMap::from([("bucket".into(), old.clone())]),
+            usage_snapshot_noninitial_buckets: HashMap::from([("bucket".into(), id.clone())]),
+            ..Default::default()
+        };
+        let mut current = BucketUsageInfo {
+            objects_count: 20,
+            size: 200,
+            bucket_incarnation: Some(id),
+            ..Default::default()
+        };
+        current.usage_value_state = Some(rustfs_data_usage::BucketUsageValueState::Certified);
+        let mut candidate = ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(old_time + Duration::from_secs(10)),
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(2),
+                buckets_usage: HashMap::from([("bucket".into(), current)]),
+                ..Default::default()
+            },
+            last_update: old_time,
+            coverage_digest: DataUsageScanPlanDigest([1; 32]),
+        };
+        let pending = ScannerCyclePendingBuckets::from(["bucket".into()]);
+        assert!(candidate.retain_completed_certifications(&baseline, &pending));
+        let (data, expectation) = candidate.prepare(ScannerCycleStatus::Complete, &pending);
+        assert_eq!((data.objects_total_count, data.objects_total_size), (10, 100));
+        assert_eq!(data.buckets_usage["bucket"].usage_certification, old.usage_certification);
+        assert_eq!(data.usage_snapshot_noninitial_buckets, baseline.usage_snapshot_noninitial_buckets);
+        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&data).expect("sealed candidate encoding")).into();
+        assert!(
+            expectation
+                .expect("complete candidate expectation")
+                .matches_encoded_candidate(&digest)
+        );
+    }
+
+    #[test]
+    fn completed_snapshot_pending_new_bucket_without_history_stays_unmeasured() {
+        let time = SystemTime::UNIX_EPOCH;
+        let mut candidate = ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(time),
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(2),
+                buckets_usage: HashMap::from([(
+                    "new".into(),
+                    BucketUsageInfo {
+                        objects_count: 20,
+                        bucket_incarnation: Some(uuid::Uuid::from_u128(1).to_string()),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            last_update: time,
+            coverage_digest: DataUsageScanPlanDigest([1; 32]),
+        };
+        let pending = ScannerCyclePendingBuckets::from(["new".into()]);
+        assert!(candidate.retain_completed_certifications(&DataUsageInfo::default(), &pending));
+        let (data, _) = candidate.prepare(ScannerCycleStatus::Complete, &pending);
+        assert!(data.buckets_usage.is_empty());
+        assert_eq!(data.usage_snapshot_pending_buckets, ["new"]);
+    }
+
+    #[test]
+    fn completed_snapshot_promotes_the_latest_complete_history_for_nonpending_carried_rows() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let mut prior = BucketUsageInfo {
+            objects_count: 15,
+            size: 150,
+            bucket_incarnation: Some(id.clone()),
+            ..Default::default()
+        };
+        prior.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 2,
+            certified_at: time,
+        });
+        let baseline = DataUsageInfo {
+            buckets_usage: HashMap::from([("carried".into(), prior.clone())]),
+            ..Default::default()
+        };
+        let mut carried = BucketUsageInfo {
+            objects_count: 10,
+            size: 100,
+            bucket_incarnation: Some(id),
+            ..Default::default()
+        };
+        carried.mark_carried();
+        let mut fresh = BucketUsageInfo {
+            objects_count: 3,
+            size: 30,
+            bucket_incarnation: Some(uuid::Uuid::from_u128(2).to_string()),
+            ..Default::default()
+        };
+        fresh.usage_value_state = Some(rustfs_data_usage::BucketUsageValueState::Certified);
+        let mut candidate = ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(time),
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                buckets_usage: HashMap::from([("carried".into(), carried), ("fresh".into(), fresh)]),
+                ..Default::default()
+            },
+            last_update: time,
+            coverage_digest: DataUsageScanPlanDigest([1; 32]),
+        };
+        let pending = ScannerCyclePendingBuckets::new();
+        assert!(candidate.needs_completed_history(&pending));
+        assert!(candidate.retain_completed_certifications(&baseline, &pending));
+        let (data, _) = candidate.prepare(ScannerCycleStatus::Complete, &pending);
+        assert_eq!(data.objects_total_count, 18);
+        assert_eq!(data.buckets_usage["carried"].usage_certification, prior.usage_certification);
+        assert_eq!(data.buckets_usage["carried"].objects_count, 15);
+        assert_eq!(
+            data.buckets_usage["fresh"]
+                .usage_certification
+                .expect("fresh certificate")
+                .cycle,
+            3
+        );
     }
 }

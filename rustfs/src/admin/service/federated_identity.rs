@@ -18,13 +18,16 @@ use crate::admin::{
     runtime_sources::{current_action_credentials, current_ready_iam_handle, current_token_signing_key},
 };
 use rustfs_iam::{
-    federation::{FederatedSessionBinding, FederatedSessionBindingError, FederatedSessionTransaction, OIDC_VIRTUAL_PARENT_CLAIM},
+    federation::{
+        FederatedSessionBinding, FederatedSessionBindingError, FederatedSessionTransaction, OIDC_PROFILE_CLAIM,
+        OIDC_VIRTUAL_PARENT_CLAIM,
+    },
     store::{MappedPolicy, object::ObjectStore},
-    sys::{IamSys, is_safe_claim_policy_name},
+    sys::{IamSys, OIDC_EXPLICIT_POLICIES_CLAIM, OIDC_ISSUER_CLAIM, is_safe_claim_policy_name},
 };
 use rustfs_madmin::{SITE_REPL_API_VERSION, SR_IAM_ITEM_STS_ACC, SRIAMItem, SRSTSCredential};
 use rustfs_policy::auth::get_new_credentials_with_metadata;
-use s3s::{S3Error, S3ErrorCode};
+use rustfs_s3_types::{S3Error, S3ErrorCode};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use time::{Duration, OffsetDateTime};
@@ -111,6 +114,9 @@ fn build_oidc_token_claims(transaction: &FederatedSessionTransaction) -> HashMap
     let mut token_claims = HashMap::new();
     token_claims.insert("sub".to_string(), Value::String(authorization.subject().to_string()));
     token_claims.insert("iss".to_string(), Value::String("rustfs-oidc".to_string()));
+    if let Some(issuer) = authorization.issuer() {
+        token_claims.insert(OIDC_ISSUER_CLAIM.to_string(), Value::String(issuer.to_string()));
+    }
     token_claims.insert("oidc_provider".to_string(), Value::String(authorization.provider_id().to_string()));
 
     if !authorization.email().is_empty() {
@@ -118,6 +124,11 @@ fn build_oidc_token_claims(transaction: &FederatedSessionTransaction) -> HashMap
     }
     if !authorization.username().is_empty() {
         token_claims.insert("preferred_username".to_string(), Value::String(authorization.username().to_string()));
+    }
+    // A nested object, so policy condition expansion (string claims only)
+    // never sees display metadata such as a user-editable name.
+    if let Some(profile) = authorization.profile().to_claim_value() {
+        token_claims.insert(OIDC_PROFILE_CLAIM.to_string(), profile);
     }
     if !authorization.mapped_iam_groups().is_empty() {
         token_claims.insert(
@@ -242,6 +253,7 @@ fn parent_user_is_reserved(parent_user: &str, root_access_key: Option<&str>) -> 
 fn issue_credentials(
     transaction: &FederatedSessionTransaction,
     selected_policy_names: &[String],
+    has_identity_mapping: bool,
     secret: Option<&str>,
 ) -> Result<rustfs_credentials::Credentials, FederatedSessionBindingError> {
     let authorization = &transaction.authorization;
@@ -285,6 +297,13 @@ fn issue_credentials(
 
     if !selected_policy_names.is_empty() {
         token_claims.insert("policy".to_string(), Value::String(selected_policy_names.join(",")));
+        let explicit = selected_policy_names
+            .iter()
+            .filter(|name| !has_identity_mapping && authorization.policies().contains(name));
+        token_claims.insert(
+            OIDC_EXPLICIT_POLICIES_CLAIM.to_string(),
+            Value::Array(explicit.cloned().map(Value::String).collect()),
+        );
     } else {
         token_claims.remove("policy");
     }
@@ -329,14 +348,31 @@ impl FederatedSessionBinding for DefaultFederatedSessionBinding {
         let parent_user = authorization.oidc_virtual_parent().ok_or_else(|| {
             FederatedSessionBindingError::InvalidRequest("verified OIDC identity is missing issuer or subject".to_string())
         })?;
-        let (selected_policy_names, ignorable_policy_names) = match iam_store
-            .sts_policy_db_get(&parent_user, &Some(authorization.mapped_iam_groups().to_vec()))
+        let (mapped_policy_names, has_identity_mapping) = iam_store
+            .sts_policy_db_get_with_identity_mapping(&parent_user, &Some(authorization.mapped_iam_groups().to_vec()))
             .await
-            .map_err(|_| FederatedSessionBindingError::Internal("failed to resolve OIDC policy mapping".to_string()))?
-        {
-            mapped_policy_names if !mapped_policy_names.is_empty() => (mapped_policy_names, &[][..]),
-            _ => (authorization.policies().to_vec(), authorization.group_claim_policies()),
+            .map_err(|_| FederatedSessionBindingError::Internal("failed to resolve OIDC policy mapping".to_string()))?;
+        // An explicit identity mapping overrides token policies. Group mappings
+        // are additive and must not discard claim-derived Deny policies.
+        let ignorable_policy_names: Vec<String> = if has_identity_mapping {
+            Vec::new()
+        } else {
+            authorization
+                .group_claim_policies()
+                .iter()
+                .filter(|name| !mapped_policy_names.contains(name))
+                .cloned()
+                .collect()
         };
+        let mut selected_policy_names = mapped_policy_names;
+        if !has_identity_mapping {
+            for name in authorization.policies() {
+                if !selected_policy_names.contains(name) {
+                    selected_policy_names.push(name.clone());
+                }
+            }
+        }
+
         // A name may be skipped only after storage confirms the policy is absent. A failed lookup
         // must not be mistaken for absence, or an unreadable Deny policy would be dropped from the
         // signed session and could not be restored at request time.
@@ -368,7 +404,7 @@ impl FederatedSessionBinding for DefaultFederatedSessionBinding {
         let resolved_policy_names = MappedPolicy::new(&resolved_policy_mapping).to_slice();
         let selection = select_oidc_policies(
             &selected_policy_names,
-            ignorable_policy_names,
+            &ignorable_policy_names,
             &resolved_policy_names,
             &missing_policy_names,
         )
@@ -415,7 +451,7 @@ impl FederatedSessionBinding for DefaultFederatedSessionBinding {
         let selected_policy_names = selection.usable;
 
         let secret = current_token_signing_key();
-        let credentials = issue_credentials(transaction, &selected_policy_names, secret.as_deref())?;
+        let credentials = issue_credentials(transaction, &selected_policy_names, has_identity_mapping, secret.as_deref())?;
         if tracing::enabled!(tracing::Level::DEBUG) {
             log_oidc_policy_diagnostics(
                 &iam_store,
@@ -445,7 +481,7 @@ mod tests {
     use super::*;
     use crate::admin::runtime_sources::{AppContext, current_object_store_handle, publish_test_app_context};
     use hmac::{Hmac, KeyInit, Mac};
-    use rustfs_iam::federation::FederatedAuthorizationFixture;
+    use rustfs_iam::federation::{FederatedAuthorizationFixture, FederatedProfile};
     use rustfs_iam::store::{
         Store, UserType,
         object::{IAM_CONFIG_POLICIES_PREFIX, IAM_CONFIG_PREFIX},
@@ -471,6 +507,7 @@ mod tests {
                 ("iss".to_string(), serde_json::json!("https://idp.example.test")),
                 ("raw_poison".to_string(), serde_json::json!("must-not-leak")),
             ]),
+            profile: FederatedProfile::default(),
             policies: vec!["readwrite".to_string()],
             group_claim_policies: Vec::new(),
             mapped_iam_groups: vec!["devs".to_string()],
@@ -543,6 +580,7 @@ mod tests {
             HashMap::from([
                 ("sub".to_string(), serde_json::json!("subject")),
                 ("iss".to_string(), serde_json::json!("rustfs-oidc")),
+                (OIDC_ISSUER_CLAIM.to_string(), serde_json::json!("https://idp.example.test")),
                 ("oidc_provider".to_string(), serde_json::json!("default")),
                 ("email".to_string(), serde_json::json!("user@example.com")),
                 ("preferred_username".to_string(), serde_json::json!("user")),
@@ -550,6 +588,33 @@ mod tests {
                 ("roles".to_string(), serde_json::json!(["admin", "reader"])),
             ])
         );
+    }
+
+    #[test]
+    fn token_claims_store_display_profile_as_nested_object() {
+        let mut authorization = authorization_fixture();
+        authorization.profile = FederatedProfile::from_claim_value(&serde_json::json!({
+            "username": "jane",
+            "name": "Jane Doe",
+            "picture": "https://idp.example.test/jane.png",
+        }));
+        let transaction = transaction_from_fixture(authorization);
+
+        let claims = build_oidc_token_claims(&transaction);
+
+        assert_eq!(
+            claims.get(OIDC_PROFILE_CLAIM),
+            Some(&serde_json::json!({
+                "username": "jane",
+                "name": "Jane Doe",
+                "picture": "https://idp.example.test/jane.png",
+            }))
+        );
+        // The ID token claims that policies read stay exactly as before.
+        assert_eq!(claims.get("preferred_username"), Some(&serde_json::json!("user")));
+        assert_eq!(claims.get("email"), Some(&serde_json::json!("user@example.com")));
+        assert!(!claims.contains_key("name"));
+        assert!(!claims.contains_key("picture"));
     }
 
     #[test]
@@ -566,9 +631,40 @@ mod tests {
             HashMap::from([
                 ("sub".to_string(), serde_json::json!("subject")),
                 ("iss".to_string(), serde_json::json!("rustfs-oidc")),
+                (OIDC_ISSUER_CLAIM.to_string(), serde_json::json!("https://idp.example.test")),
                 ("oidc_provider".to_string(), serde_json::json!("default")),
             ])
         );
+    }
+
+    #[test]
+    #[serial]
+    fn console_session_duration_bounds_signed_credential_expiration() {
+        let secret = "console-session-expiration-test-secret";
+        for (configured, expected_seconds) in [(None, 3600), (Some("7200"), 7200), (Some("604801"), 604_800)] {
+            temp_env::with_var(rustfs_config::ENV_CONSOLE_OIDC_SESSION_DURATION, configured, || {
+                let mut transaction = transaction();
+                transaction.duration_seconds = rustfs_iam::oidc::console_session_duration_secs();
+                let before = OffsetDateTime::now_utc().unix_timestamp();
+                let credentials = issue_credentials(&transaction, &["readonly".to_string()], false, Some(secret))
+                    .expect("configured Console session should issue credentials");
+                let after = OffsetDateTime::now_utc().unix_timestamp();
+                let claims = rustfs_iam::sys::get_claims_from_token_with_secret(&credentials.session_token, secret)
+                    .expect("Console credential signature should verify");
+                let expiration = claims["exp"].as_i64().expect("signed expiration should be an integer");
+                assert!(
+                    (before + expected_seconds..=after + expected_seconds).contains(&expiration),
+                    "signed expiration must reflect the bounded Console session for {configured:?}"
+                );
+                assert_eq!(
+                    credentials
+                        .expiration
+                        .expect("Console credential must expire")
+                        .unix_timestamp(),
+                    expiration
+                );
+            });
+        }
     }
 
     #[test]
@@ -581,8 +677,8 @@ mod tests {
         let secret = "federated-session-test-signing-secret";
         let selected_policy_names = vec!["readonly".to_string()];
 
-        let credentials =
-            issue_credentials(&transaction, &selected_policy_names, Some(secret)).expect("credential issuance should succeed");
+        let credentials = issue_credentials(&transaction, &selected_policy_names, false, Some(secret))
+            .expect("credential issuance should succeed");
         assert_eq!(credentials.parent_user, expected_parent);
         assert_eq!(credentials.groups, Some(vec!["devs".to_string()]));
         assert_eq!(credentials.status, "on");
@@ -611,6 +707,7 @@ mod tests {
             HashMap::from([
                 ("sub".to_string(), serde_json::json!("subject")),
                 ("iss".to_string(), serde_json::json!("rustfs-oidc")),
+                (OIDC_ISSUER_CLAIM.to_string(), serde_json::json!("https://idp.example.test")),
                 ("oidc_provider".to_string(), serde_json::json!("default")),
                 ("email".to_string(), serde_json::json!("user@example.com")),
                 ("preferred_username".to_string(), serde_json::json!("user")),
@@ -618,6 +715,7 @@ mod tests {
                 ("roles".to_string(), serde_json::json!(["admin", "reader"])),
                 ("parent".to_string(), serde_json::json!(expected_parent)),
                 (OIDC_VIRTUAL_PARENT_CLAIM.to_string(), serde_json::json!(expected_parent)),
+                (OIDC_EXPLICIT_POLICIES_CLAIM.to_string(), serde_json::json!([])),
                 ("policy".to_string(), serde_json::json!("readonly")),
             ])
         );
@@ -656,6 +754,163 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn binding_group_policies_preserve_claim_denies() {
+        let iam = ready_test_iam().await;
+        let deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{
+            "Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::payroll/*"
+        }]}"#,
+        )
+        .expect("parse payroll Deny");
+        iam.set_policy("claim-deny-payroll", deny).await.expect("store claim Deny");
+        iam.add_users_to_group("claim-policy-group", Vec::new())
+            .await
+            .expect("create mapped group");
+        iam.policy_db_set("claim-policy-group", UserType::Reg, true, "readwrite,writeonly")
+            .await
+            .expect("attach group Allow");
+        let authorization = || {
+            let mut fixture = authorization_fixture();
+            fixture.sub = "claim-deny-subject".to_string();
+            fixture.policies = vec!["readwrite".to_string(), "claim-deny-payroll".to_string()];
+            fixture.mapped_iam_groups = vec!["claim-policy-group".to_string()];
+            fixture
+        };
+        let credentials = DefaultFederatedSessionBinding
+            .bind(&transaction_from_fixture(authorization()))
+            .await
+            .expect("bind group plus claim policies");
+        let claims = get_claims_for_test(&credentials);
+        let selected = MappedPolicy::new(claims.get("policy").and_then(Value::as_str).expect("policy claim")).to_slice();
+        assert!(selected.contains(&"claim-deny-payroll".to_string()));
+        assert!(selected.contains(&"writeonly".to_string()));
+        let explicit = claims[OIDC_EXPLICIT_POLICIES_CLAIM]
+            .as_array()
+            .expect("signed explicit policy names");
+        assert!(
+            explicit.contains(&Value::from("readwrite")),
+            "overlapping grants retain explicit provenance"
+        );
+        assert!(explicit.contains(&Value::from("claim-deny-payroll")));
+        assert!(!explicit.contains(&Value::from("writeonly")), "group-only names remain revocable");
+        let conditions = HashMap::new();
+        let args = Args {
+            account: &credentials.access_key,
+            groups: &credentials.groups,
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "payroll",
+            object: "salary.csv",
+            conditions: &conditions,
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        assert!(!iam.is_allowed(&args).await, "group Allow must not discard claim Deny");
+        let mut authorization = authorization();
+        authorization.policies.push("missing-required-policy".to_string());
+        assert!(
+            DefaultFederatedSessionBinding
+                .bind(&transaction_from_fixture(authorization))
+                .await
+                .is_err(),
+            "group mappings must not hide unresolved required claim policies"
+        );
+    }
+
+    fn get_claims_for_test(credentials: &rustfs_credentials::Credentials) -> HashMap<String, Value> {
+        let signing_key = current_token_signing_key().expect("test signing key");
+        rustfs_iam::sys::get_claims_from_token_with_secret(&credentials.session_token, &signing_key)
+            .expect("verify issued session token")
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_conditions_follow_live_parent_membership_for_all_credentials() {
+        let iam = ready_test_iam().await;
+        let user = "live-group-condition-user";
+        let group = "live-restricted-group";
+        iam.create_user(
+            user,
+            &AddOrUpdateUserReq {
+                secret_key: "live-group-user-secret".to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create group condition user");
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"},
+            {"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*",
+             "Condition":{"StringEquals":{"aws:groups":"live-restricted-group"}}}
+        ]}"#,
+        )
+        .expect("parse group condition policy");
+        for member in [true, false, true] {
+            if member {
+                iam.add_users_to_group(group, vec![user.to_string()])
+                    .await
+                    .expect("add membership");
+            } else {
+                iam.remove_users_from_group(group, vec![user.to_string()])
+                    .await
+                    .expect("remove membership");
+            }
+            for kind in ["regular", "sts", "service"] {
+                let mut credentials = rustfs_credentials::Credentials {
+                    access_key: if kind == "regular" {
+                        user
+                    } else {
+                        "derived-group-condition-key"
+                    }
+                    .to_string(),
+                    secret_key: "valid-derived-secret".to_string(),
+                    status: "on".to_string(),
+                    groups: Some(vec!["credential-group".to_string()]),
+                    ..Default::default()
+                };
+                if kind != "regular" {
+                    credentials.parent_user = user.to_string();
+                    credentials.session_token = "signed-token".to_string();
+                }
+                credentials.claims = Some(HashMap::from([("groups".to_string(), serde_json::json!(["token-group"]))]));
+                if kind == "service" {
+                    credentials
+                        .claims
+                        .as_mut()
+                        .expect("claims")
+                        .insert("sa-policy".to_string(), serde_json::json!("inherited-policy"));
+                }
+                let conditions = crate::auth::get_condition_values(&http::HeaderMap::new(), &credentials, None, None, None);
+                let groups = conditions.get("groups").expect("credential and token groups");
+                assert!(groups.contains(&"token-group".to_string()));
+                assert!(groups.contains(&"credential-group".to_string()));
+                assert_eq!(groups.contains(&group.to_string()), member, "{kind}");
+                let claims = HashMap::new();
+                assert_eq!(
+                    policy
+                        .is_allowed(&Args {
+                            account: &credentials.access_key,
+                            groups: &credentials.groups,
+                            action: Action::S3Action(S3Action::GetObjectAction),
+                            bucket: "bucket",
+                            object: "object",
+                            conditions: &conditions,
+                            claims: &claims,
+                            is_owner: false,
+                            deny_only: false,
+                        })
+                        .await,
+                    !member,
+                    "{kind}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn binding_uses_sts_policy_when_regular_mapping_collides() {
         let iam = ready_test_iam().await;
         let mut authorization = authorization_fixture();
@@ -666,16 +921,8 @@ mod tests {
             .authorization
             .oidc_virtual_parent()
             .expect("test authorization should have a virtual parent");
-        iam.create_user(
-            &parent,
-            &AddOrUpdateUserReq {
-                secret_key: "regular-user-secret".to_string(),
-                policy: None,
-                status: AccountStatus::Enabled,
-            },
-        )
-        .await
-        .expect("create colliding regular user");
+
+        // Virtual parent IDs cannot be registered as users, but a legacy mapping can still exist.
         iam.policy_db_set(&parent, UserType::Reg, false, "readonly")
             .await
             .expect("store colliding regular policy mapping");
@@ -775,7 +1022,7 @@ mod tests {
         let mut transaction = transaction();
         transaction.session_policy = Some("not-json".to_string());
 
-        let error = issue_credentials(&transaction, transaction.authorization.policies(), None)
+        let error = issue_credentials(&transaction, transaction.authorization.policies(), false, None)
             .expect_err("invalid policy should fail first");
         assert!(matches!(error, FederatedSessionBindingError::InvalidRequest(_)));
     }
@@ -811,7 +1058,7 @@ mod tests {
         authorization.attributes.clear();
         let transaction = transaction_from_fixture(authorization);
 
-        let error = issue_credentials(&transaction, transaction.authorization.policies(), Some("signing-secret"))
+        let error = issue_credentials(&transaction, transaction.authorization.policies(), false, Some("signing-secret"))
             .expect_err("credential issuance should reject a missing issuer");
         assert!(matches!(error, FederatedSessionBindingError::InvalidRequest(_)));
     }

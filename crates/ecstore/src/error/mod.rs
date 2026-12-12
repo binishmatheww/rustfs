@@ -17,11 +17,18 @@
 use crate::bucket::error::BucketMetadataError;
 use crate::disk::error::DiskError;
 use crate::storage_api_contracts::{error::StorageErrorCode, range::HTTPRangeError};
+use rustfs_s3_types::S3ErrorCode;
 use rustfs_utils::path::decode_dir_object;
-use s3s::S3ErrorCode;
 
 pub type Error = StorageError;
 pub type Result<T> = core::result::Result<T, Error>;
+
+/// A part did not supply the checksum algorithm recorded on its upload.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("This multipart upload requires a checksum in {header}.")]
+pub(crate) struct MultipartPartChecksumRequired {
+    pub header: &'static str,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolMetadataFailure {
@@ -209,6 +216,8 @@ pub enum StorageError {
     ObjectExistsAsDirectory(String, String),
     #[error("Version not found: {0}/{1}-{2}")]
     VersionNotFound(String, String, String),
+    #[error("The selected object version was permanently deleted")]
+    ObjectVersionPurged { explicit_version: bool },
     #[error("Invalid version id: {0}/{1}-{2}")]
     InvalidVersionID(String, String, String),
     #[error("invalid data movement operation, source and destination pool are the same for : {0}/{1}-{2}")]
@@ -264,6 +273,22 @@ pub enum StorageError {
     StorageFull,
     #[error("Please reduce your request rate")]
     SlowDown,
+    /// Delete recovery found a legacy residue it cannot classify. This is a
+    /// deterministic ambiguity that retrying cannot resolve; the object is
+    /// retained for operator inspection.
+    #[error("delete recovery found an ambiguous legacy residue; operator inspection is required")]
+    DeleteRecoveryLegacyAmbiguous,
+    #[error("delete recovery blocked for {bucket}/{object}: transaction {transaction} conflicts with the live object generation")]
+    DeleteRecoveryGenerationConflict {
+        bucket: String,
+        object: String,
+        transaction: uuid::Uuid,
+    },
+    /// Delete recovery exhausted the per-request work budget before it could
+    /// classify every residue. Retrying later makes progress, so callers treat
+    /// it like `SlowDown`; it stays distinct so the disk error round-trips.
+    #[error("delete recovery work limit reached; please retry")]
+    DeleteRecoveryWorkLimit,
     #[error("Decommission not started")]
     DecommissionNotStarted,
     #[error("Decommission already running")]
@@ -272,6 +297,8 @@ pub enum StorageError {
     DecommissionCapacity(String),
     #[error("decommission_capacity_blocked: Storage reached its minimum free drive threshold.: {message}")]
     DecommissionCapacityBlocked { message: String },
+    #[error("decommission_capacity_gate_busy: target pool {target_pool_index} capacity mutation gate is busy")]
+    DecommissionCapacityGateBusy { target_pool_index: usize },
     #[error("Rebalance already running")]
     RebalanceAlreadyRunning,
     #[error("{operation}: stale pool metadata update rejected for pool {pool_index}; {reason}")]
@@ -346,6 +373,17 @@ impl From<crate::erasure::coding::ErasureConstructionError> for StorageError {
 }
 
 impl StorageError {
+    /// Returns the required part checksum header when the upload's declared algorithm was not supplied.
+    pub fn multipart_part_required_checksum_header(&self) -> Option<&'static str> {
+        let Self::Io(error) = self else {
+            return None;
+        };
+        error
+            .get_ref()?
+            .downcast_ref::<MultipartPartChecksumRequired>()
+            .map(|required| required.header)
+    }
+
     pub fn pool_metadata_failure(&self) -> Option<&PoolMetadataError> {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(error) = current {
@@ -383,6 +421,7 @@ impl StorageError {
                 | StorageError::ObjectNotFound(_, _)
                 | StorageError::FileVersionNotFound
                 | StorageError::VersionNotFound(_, _, _)
+                | StorageError::ObjectVersionPurged { .. }
                 | StorageError::VolumeNotFound
                 | StorageError::DiskNotFound
                 | StorageError::BucketNotFound(_)
@@ -475,6 +514,7 @@ impl From<DiskError> for StorageError {
             DiskError::InvalidPath => StorageError::InvalidPath,
             DiskError::ConditionalDeleteConflict => StorageError::ConditionalDeleteConflict,
             DiskError::GuardedDeleteUnsupported => StorageError::GuardedDeleteUnsupported,
+            DiskError::DeleteRecoveryWorkLimit => StorageError::DeleteRecoveryWorkLimit,
             DiskError::RemoteClientUnavailable(detail) => StorageError::RemoteClientUnavailable(detail),
         }
     }
@@ -502,6 +542,7 @@ impl StorageError {
             StorageError::MethodNotAllowed => DiskError::MethodNotAllowed,
             StorageError::StorageFull => DiskError::DiskFull,
             StorageError::SlowDown => DiskError::TooManyOpenFiles,
+            StorageError::DeleteRecoveryWorkLimit => DiskError::DeleteRecoveryWorkLimit,
             StorageError::MaxVersionsExceeded => DiskError::MaxVersionsExceeded,
             StorageError::InconsistentDisk => DiskError::InconsistentDisk,
             StorageError::UnsupportedDisk => DiskError::UnsupportedDisk,
@@ -631,6 +672,9 @@ impl Clone for StorageError {
     fn clone(&self) -> Self {
         match self {
             StorageError::Io(e) => {
+                if let Some(header) = self.multipart_part_required_checksum_header() {
+                    return Self::other(MultipartPartChecksumRequired { header });
+                }
                 if let Some(error) = DiskError::clone_rpc_status_io_error(e)
                     .or_else(|| DiskError::clone_dangling_delete_grace(e))
                     .or_else(|| DiskError::clone_retired_marker_deferred(e))
@@ -704,6 +748,17 @@ impl Clone for StorageError {
             StorageError::BucketExists(a) => StorageError::BucketExists(a.clone()),
             StorageError::StorageFull => StorageError::StorageFull,
             StorageError::SlowDown => StorageError::SlowDown,
+            StorageError::DeleteRecoveryLegacyAmbiguous => StorageError::DeleteRecoveryLegacyAmbiguous,
+            StorageError::DeleteRecoveryGenerationConflict {
+                bucket,
+                object,
+                transaction,
+            } => StorageError::DeleteRecoveryGenerationConflict {
+                bucket: bucket.clone(),
+                object: object.clone(),
+                transaction: *transaction,
+            },
+            StorageError::DeleteRecoveryWorkLimit => StorageError::DeleteRecoveryWorkLimit,
             StorageError::PrefixAccessDenied(a, b) => StorageError::PrefixAccessDenied(a.clone(), b.clone()),
             StorageError::InvalidUploadIDKeyCombination(a, b) => {
                 StorageError::InvalidUploadIDKeyCombination(a.clone(), b.clone())
@@ -713,6 +768,9 @@ impl Clone for StorageError {
             StorageError::ObjectNamePrefixAsSlash(a, b) => StorageError::ObjectNamePrefixAsSlash(a.clone(), b.clone()),
             StorageError::ObjectNotFound(a, b) => StorageError::ObjectNotFound(a.clone(), b.clone()),
             StorageError::VersionNotFound(a, b, c) => StorageError::VersionNotFound(a.clone(), b.clone(), c.clone()),
+            StorageError::ObjectVersionPurged { explicit_version } => StorageError::ObjectVersionPurged {
+                explicit_version: *explicit_version,
+            },
             StorageError::InvalidUploadID(a, b, c) => StorageError::InvalidUploadID(a.clone(), b.clone(), c.clone()),
             StorageError::InvalidVersionID(a, b, c) => StorageError::InvalidVersionID(a.clone(), b.clone(), c.clone()),
             StorageError::DataMovementOverwriteErr(a, b, c) => {
@@ -730,6 +788,9 @@ impl Clone for StorageError {
             StorageError::DecommissionCapacity(message) => StorageError::DecommissionCapacity(message.clone()),
             StorageError::DecommissionCapacityBlocked { message } => StorageError::DecommissionCapacityBlocked {
                 message: message.clone(),
+            },
+            StorageError::DecommissionCapacityGateBusy { target_pool_index } => StorageError::DecommissionCapacityGateBusy {
+                target_pool_index: *target_pool_index,
             },
             StorageError::RebalanceAlreadyRunning => StorageError::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate {
@@ -845,6 +906,10 @@ impl StorageError {
             StorageError::BucketExists(_) => StorageErrorCode::BucketExists,
             StorageError::StorageFull => StorageErrorCode::StorageFull,
             StorageError::SlowDown => StorageErrorCode::SlowDown,
+            StorageError::DeleteRecoveryLegacyAmbiguous => StorageErrorCode::DeleteRecoveryLegacyAmbiguous,
+            // Only the inspecting coordinator has the evidence to park a specific responsibility.
+            StorageError::DeleteRecoveryGenerationConflict { .. } => StorageErrorCode::OutdatedXLMeta,
+            StorageError::DeleteRecoveryWorkLimit => StorageErrorCode::DeleteRecoveryWorkLimit,
             StorageError::PrefixAccessDenied(_, _) => StorageErrorCode::PrefixAccessDenied,
             StorageError::InvalidUploadIDKeyCombination(_, _) => StorageErrorCode::InvalidUploadIDKeyCombination,
             StorageError::MalformedUploadID(_) => StorageErrorCode::MalformedUploadID,
@@ -852,6 +917,8 @@ impl StorageError {
             StorageError::ObjectNamePrefixAsSlash(_, _) => StorageErrorCode::ObjectNamePrefixAsSlash,
             StorageError::ObjectNotFound(_, _) => StorageErrorCode::ObjectNotFound,
             StorageError::VersionNotFound(_, _, _) => StorageErrorCode::VersionNotFound,
+            StorageError::ObjectVersionPurged { explicit_version: true } => StorageErrorCode::VersionNotFound,
+            StorageError::ObjectVersionPurged { explicit_version: false } => StorageErrorCode::ObjectNotFound,
             StorageError::InvalidUploadID(_, _, _) => StorageErrorCode::InvalidUploadID,
             StorageError::InvalidVersionID(_, _, _) => StorageErrorCode::InvalidVersionID,
             StorageError::DataMovementOverwriteErr(_, _, _) => StorageErrorCode::DataMovementOverwriteErr,
@@ -862,6 +929,7 @@ impl StorageError {
             StorageError::DecommissionAlreadyRunning => StorageErrorCode::DecommissionAlreadyRunning,
             StorageError::DecommissionCapacity(_) => StorageErrorCode::InvalidArgument,
             StorageError::DecommissionCapacityBlocked { .. } => StorageErrorCode::StorageFull,
+            StorageError::DecommissionCapacityGateBusy { .. } => StorageErrorCode::StorageFull,
             StorageError::RebalanceAlreadyRunning => StorageErrorCode::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate { .. } => StorageErrorCode::InvalidArgument,
             StorageError::OperationCanceled => StorageErrorCode::OperationCanceled,
@@ -950,6 +1018,8 @@ impl StorageError {
             StorageErrorCode::BucketExists => Some(StorageError::BucketExists(Default::default())),
             StorageErrorCode::StorageFull => Some(StorageError::StorageFull),
             StorageErrorCode::SlowDown => Some(StorageError::SlowDown),
+            StorageErrorCode::DeleteRecoveryLegacyAmbiguous => Some(StorageError::DeleteRecoveryLegacyAmbiguous),
+            StorageErrorCode::DeleteRecoveryWorkLimit => Some(StorageError::DeleteRecoveryWorkLimit),
             StorageErrorCode::PrefixAccessDenied => {
                 Some(StorageError::PrefixAccessDenied(Default::default(), Default::default()))
             }
@@ -1078,14 +1148,8 @@ impl From<rmp_serde::decode::Error> for Error {
     }
 }
 
-impl From<s3s::xml::SerError> for Error {
-    fn from(e: s3s::xml::SerError) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<s3s::xml::DeError> for Error {
-    fn from(e: s3s::xml::DeError) -> Self {
+impl From<crate::bucket::utils::BucketConfigXmlError> for Error {
+    fn from(e: crate::bucket::utils::BucketConfigXmlError) -> Self {
         Error::other(e)
     }
 }
@@ -1113,11 +1177,17 @@ impl From<time::error::ComponentRange> for Error {
 }
 
 pub fn is_err_object_not_found(err: &Error) -> bool {
-    matches!(err, &Error::FileNotFound) || matches!(err, &Error::ObjectNotFound(_, _))
+    matches!(
+        err,
+        Error::FileNotFound | Error::ObjectNotFound(_, _) | Error::ObjectVersionPurged { explicit_version: false }
+    )
 }
 
 pub fn is_err_version_not_found(err: &Error) -> bool {
-    matches!(err, &Error::FileVersionNotFound) || matches!(err, &Error::VersionNotFound(_, _, _))
+    matches!(
+        err,
+        Error::FileVersionNotFound | Error::VersionNotFound(_, _, _) | Error::ObjectVersionPurged { explicit_version: true }
+    )
 }
 
 pub fn is_err_bucket_exists(err: &Error) -> bool {
@@ -1692,8 +1762,8 @@ mod tests {
         // covers every variant and picks up newly appended ones automatically.
         let all_variants: Vec<DiskError> = (1u32..).map_while(DiskError::from_u32).collect();
         assert!(
-            all_variants.len() >= 42,
-            "DiskError variant enumeration shrank: got {}, expected at least 42",
+            all_variants.len() >= 46,
+            "DiskError variant enumeration shrank: got {}, expected at least 46",
             all_variants.len()
         );
 
@@ -1984,7 +2054,7 @@ mod tests {
 
         for storage_error in storage_errors {
             let original_message = storage_error.to_string();
-            let io_error: std::io::Error = storage_error.clone().into();
+            let io_error: std::io::Error = storage_error.into();
 
             // The io::Error should contain the original error message or info
             assert!(io_error.to_string().contains(&original_message));

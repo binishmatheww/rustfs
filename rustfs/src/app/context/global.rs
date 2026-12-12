@@ -20,10 +20,10 @@ use super::handles::{
     default_endpoints_interface, default_expiry_state_interface, default_federated_identity_interface,
     default_internode_metrics_interface, default_local_node_name_interface, default_lock_client_interface,
     default_lock_clients_interface, default_notification_system_interface, default_notify_interface,
-    default_outbound_tls_runtime_interface, default_performance_metrics_interface, default_region_interface,
-    default_replication_pool_interface, default_replication_stats_interface, default_runtime_port_interface,
-    default_s3select_db_interface, default_scanner_metrics_interface, default_server_config_interface,
-    default_storage_class_interface, default_tier_config_interface, default_transition_state_interface,
+    default_outbound_tls_runtime_interface, default_performance_metrics_interface, default_replication_pool_interface,
+    default_replication_stats_interface, default_runtime_port_interface, default_s3select_db_interface,
+    default_scanner_metrics_interface, default_server_config_interface, default_storage_class_interface,
+    default_tier_config_interface, default_transition_state_interface,
 };
 use super::interfaces::{
     ActionCredentialInterface, BootTimeInterface, BucketMetadataInterface, BucketMonitorInterface, BufferConfigInterface,
@@ -35,9 +35,19 @@ use super::interfaces::{
 };
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
+use arc_swap::ArcSwapOption;
+use rustfs_concurrency::adaptive::AdaptiveAdmission;
 use rustfs_iam::{federation::FederatedIdentityService, oidc::OidcConfigQuery, store::object::ObjectStore, sys::IamSys};
 use rustfs_kms::KmsServiceManager;
-use std::sync::{Arc, OnceLock};
+use std::num::NonZeroU16;
+use std::sync::Arc;
+
+fn object_retention_admission_from_env() -> Option<Arc<AdaptiveAdmission>> {
+    let default = rustfs_config::DEFAULT_OBJECT_RETENTION_MAX_IN_FLIGHT;
+    let configured = rustfs_utils::get_env_usize(rustfs_config::ENV_OBJECT_RETENTION_MAX_IN_FLIGHT, usize::from(default));
+    NonZeroU16::new(u16::try_from(configured).unwrap_or(default))
+        .map(|limit| AdaptiveAdmission::new(limit, u32::from(limit.get())))
+}
 
 /// Application-layer context with explicit dependencies.
 #[derive(Clone)]
@@ -75,11 +85,14 @@ pub struct AppContext {
     buffer_config: Arc<dyn BufferConfigInterface>,
     object_data_cache: Arc<ObjectDataCacheAdapter>,
     object_traffic_health: Arc<ObjectTrafficHealth>,
-    table_catalog_strong_runtime: crate::table_catalog::StrongTableCatalogRuntime,
+    object_retention_admission: Option<Arc<AdaptiveAdmission>>,
+    table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
+    vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
 }
 
 impl AppContext {
     pub fn new(object_store: Arc<ECStore>, iam: Arc<dyn IamInterface>, kms: Arc<dyn KmsInterface>) -> Self {
+        let region: Arc<dyn RegionInterface> = object_store.clone();
         let object_data_cache = ObjectDataCacheAdapter::from_env_or_disabled();
         let kms_runtime = Arc::new(crate::app::context::handles::KmsRuntimeHandle::new(kms.handle()));
         // Let ecstore probe this cache inside get_object_reader, after
@@ -116,7 +129,7 @@ impl AppContext {
             s3select_db: default_s3select_db_interface(),
             local_node_name: default_local_node_name_interface(),
             action_credentials: default_action_credential_interface(),
-            region: default_region_interface(),
+            region,
             tier_config: default_tier_config_interface(),
             expiry_state: default_expiry_state_interface(),
             transition_state: default_transition_state_interface(),
@@ -125,7 +138,9 @@ impl AppContext {
             buffer_config: default_buffer_config_interface(),
             object_data_cache,
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
-            table_catalog_strong_runtime: crate::table_catalog::StrongTableCatalogRuntime::default(),
+            object_retention_admission: object_retention_admission_from_env(),
+            table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
+            vector_numeric_proof_cache: Arc::default(),
         }
     }
 
@@ -137,6 +152,20 @@ impl AppContext {
         Self::new(object_store, Arc::new(IamHandle::new(iam)), Arc::new(KmsHandle::new(kms)))
     }
 
+    /// Return a cloned `AppContext` bound to a live hot-reloaded `ECStore`.
+    ///
+    /// Rebinds the IAM object store handle in place so credential and policy
+    /// lookups observe the new pool topology without restarting the server.
+    pub fn with_swapped_store(&self, object_store: Arc<ECStore>) -> Self {
+        let mut next = self.clone();
+        next.region = object_store.clone();
+        next.object_store = object_store.clone();
+        if next.iam.is_ready() {
+            next.iam.handle().rebind_store(object_store);
+        }
+        next
+    }
+
     pub fn object_store(&self) -> Arc<ECStore> {
         self.object_store.clone()
     }
@@ -145,10 +174,17 @@ impl AppContext {
         Arc::clone(&self.object_traffic_health)
     }
 
-    pub(crate) fn table_catalog_strong_runtime(&self) -> crate::table_catalog::StrongTableCatalogRuntime {
-        self.table_catalog_strong_runtime.clone()
+    pub(crate) fn object_retention_admission(&self) -> Option<&Arc<AdaptiveAdmission>> {
+        self.object_retention_admission.as_ref()
     }
 
+    pub(crate) fn vector_numeric_proof_cache(&self) -> Arc<crate::vector::lance::LanceNumericProofCache> {
+        self.vector_numeric_proof_cache.clone()
+    }
+
+    pub(crate) fn table_catalog_registration_cache(&self) -> crate::table_catalog::TableCatalogRegistrationCache {
+        self.table_catalog_registration_cache.clone()
+    }
     pub fn iam(&self) -> Arc<dyn IamInterface> {
         self.iam.clone()
     }
@@ -249,6 +285,10 @@ impl AppContext {
         self.action_credentials.clone()
     }
 
+    pub fn action_credentials_ref(&self) -> &dyn ActionCredentialInterface {
+        self.action_credentials.as_ref()
+    }
+
     /// Publish this context's own root credentials (backlog#1052 S6).
     pub fn publish_action_credentials(&self, credentials: rustfs_credentials::Credentials) -> bool {
         self.action_credentials.publish(credentials)
@@ -256,6 +296,10 @@ impl AppContext {
 
     pub fn region(&self) -> Arc<dyn RegionInterface> {
         self.region.clone()
+    }
+
+    pub fn region_ref(&self) -> &dyn RegionInterface {
+        self.region.as_ref()
     }
 
     pub fn tier_config(&self) -> Arc<dyn TierConfigInterface> {
@@ -358,12 +402,19 @@ impl AppContext {
             buffer_config: interfaces.buffer_config,
             object_data_cache: ObjectDataCacheAdapter::disabled_arc(),
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
-            table_catalog_strong_runtime: crate::table_catalog::StrongTableCatalogRuntime::default(),
+            object_retention_admission: object_retention_admission_from_env(),
+            table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
+            vector_numeric_proof_cache: Arc::default(),
         }
     }
 
     pub(crate) fn with_test_object_traffic_health(mut self, object_traffic_health: Arc<ObjectTrafficHealth>) -> Self {
         self.object_traffic_health = object_traffic_health;
+        self
+    }
+
+    pub(crate) fn with_test_object_retention_admission(mut self, admission: Arc<AdaptiveAdmission>) -> Self {
+        self.object_retention_admission = Some(admission);
         self
     }
 
@@ -377,6 +428,11 @@ impl AppContext {
         self
     }
 
+    pub(crate) fn with_test_notify_interface(mut self, notify: Arc<dyn NotifyInterface>) -> Self {
+        self.notify = notify;
+        self
+    }
+
     pub(crate) fn with_test_notification_system_interface(
         mut self,
         notification_system: Arc<dyn NotificationSystemInterface>,
@@ -384,9 +440,24 @@ impl AppContext {
         self.notification_system = notification_system;
         self
     }
+
+    pub(crate) fn with_empty_action_credentials(mut self) -> Self {
+        struct EmptyActionCredentials;
+        impl ActionCredentialInterface for EmptyActionCredentials {
+            fn get(&self) -> Option<rustfs_credentials::Credentials> {
+                None
+            }
+
+            fn publish(&self, _credentials: rustfs_credentials::Credentials) -> bool {
+                false
+            }
+        }
+        self.action_credentials = Arc::new(EmptyActionCredentials);
+        self
+    }
 }
 
-static APP_CONTEXT_SINGLETON: OnceLock<Arc<AppContext>> = OnceLock::new();
+static APP_CONTEXT_SINGLETON: ArcSwapOption<AppContext> = ArcSwapOption::const_empty();
 
 /// Initialize global application context once and return the canonical instance.
 pub fn init_global_app_context(context: AppContext) -> Arc<AppContext> {
@@ -400,18 +471,41 @@ pub fn init_global_app_context(context: AppContext) -> Arc<AppContext> {
 /// own [`ServerContextSlot`](super::server_slot::ServerContextSlot); it also
 /// calls this so the *first* server's context becomes the ambient default that
 /// legacy free-function readers resolve. Later servers publish too, but the
-/// `OnceLock` keeps the first — their own slot already carries their context,
-/// so their request path stays isolated regardless.
+/// initial publication keeps the first — their own slot already carries their
+/// context, so their request path stays isolated regardless.
 pub fn publish_global_app_context(context: Arc<AppContext>) -> Arc<AppContext> {
-    let canonical = APP_CONTEXT_SINGLETON.get_or_init(|| context).clone();
-    let resolver_context = canonical.clone();
-    let _ = set_object_store_resolver(Arc::new(move || Some(resolver_context.object_store())));
+    let previous = APP_CONTEXT_SINGLETON.compare_and_swap(&None::<Arc<AppContext>>, Some(Arc::clone(&context)));
+    let canonical = previous.clone().unwrap_or(context);
+    let _ = set_object_store_resolver(Arc::new(|| APP_CONTEXT_SINGLETON.load_full().map(|ctx| ctx.object_store())));
     canonical
+}
+
+/// Atomically replace the process-global application context during a live
+/// zero-downtime topology hot-reload.
+pub fn replace_global_app_context(context: Arc<AppContext>) -> Option<Arc<AppContext>> {
+    let previous = APP_CONTEXT_SINGLETON.swap(Some(context));
+    let _ = set_object_store_resolver(Arc::new(|| APP_CONTEXT_SINGLETON.load_full().map(|ctx| ctx.object_store())));
+    previous
 }
 
 /// Get global application context if it has been initialized.
 pub fn get_global_app_context() -> Option<Arc<AppContext>> {
-    APP_CONTEXT_SINGLETON.get().cloned()
+    #[cfg(test)]
+    if let Ok(context) = TEST_AMBIENT_APP_CONTEXT.try_with(Arc::clone) {
+        return Some(context);
+    }
+    APP_CONTEXT_SINGLETON.load_full()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_AMBIENT_APP_CONTEXT: Arc<AppContext>;
+}
+
+/// Supply an ambient context for a test probe without changing the process global.
+#[cfg(test)]
+pub(crate) async fn with_test_global_app_context<F: std::future::Future>(context: Arc<AppContext>, operation: F) -> F::Output {
+    TEST_AMBIENT_APP_CONTEXT.scope(context, operation).await
 }
 
 /// Test-only: initialize IAM around the given store, build a

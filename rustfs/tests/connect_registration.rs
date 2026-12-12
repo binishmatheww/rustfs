@@ -83,8 +83,9 @@ struct TestPki {
 
 impl TestPki {
     fn new() -> Self {
+        rustfs_tls_runtime::ensure_crypto_provider().expect("install the configured TLS crypto provider");
         let now = OffsetDateTime::now_utc();
-        let root_key = KeyPair::generate().expect("generate root key");
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate root key");
         let mut root_params = CertificateParams::default();
         root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         root_params.not_before = now - time::Duration::days(1);
@@ -93,7 +94,7 @@ impl TestPki {
         root_params.distinguished_name.push(DnType::CommonName, "Connect test root");
         let root = root_params.self_signed(&root_key).expect("sign root");
 
-        let server_key = KeyPair::generate().expect("generate server key");
+        let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate server key");
         let mut server_params = CertificateParams::default();
         server_params.not_before = now - time::Duration::hours(1);
         server_params.not_after = now + time::Duration::days(2);
@@ -190,6 +191,7 @@ impl TestPki {
 enum Reply {
     Json(StatusCode, Value),
     DelayedClose(Duration),
+    WithholdResponse,
     RateLimited(&'static str),
     UnauthorizedAfterCredential {
         path: std::path::PathBuf,
@@ -414,6 +416,7 @@ async fn server_with_client_auth(pki: &TestPki, replies: Vec<Reply>, require_cli
                                     .body(Full::new(Bytes::new()))
                                     .expect("response"))
                             }
+                            Reply::WithholdResponse => std::future::pending().await,
                             Reply::RateLimited(retry_after) => Ok(Response::builder()
                                 .status(StatusCode::TOO_MANY_REQUESTS)
                                 .header("content-type", "application/json")
@@ -1163,7 +1166,7 @@ async fn concurrent_rotation_retries_converge_and_promote_the_next_key() {
     let retries = server(
         &pki,
         vec![
-            Reply::DelayedClose(Duration::from_millis(200)),
+            Reply::WithholdResponse,
             Reply::Json(StatusCode::SERVICE_UNAVAILABLE, json!({})),
             Reply::Json(StatusCode::SERVICE_UNAVAILABLE, json!({})),
             Reply::Json(StatusCode::SERVICE_UNAVAILABLE, json!({})),
@@ -1172,7 +1175,7 @@ async fn concurrent_rotation_retries_converge_and_promote_the_next_key() {
         ],
     )
     .await;
-    let retry_client = client(&retries, &pki, Duration::from_millis(80));
+    let retry_client = client(&retries, &pki, Duration::from_secs(2));
     let due = registered.not_after_unix - EXPECTED_ROTATION_THRESHOLD_SECONDS;
     let (first, second) = tokio::join!(
         retry_client.rotate_if_due(&identity_store, &credential_store, due),

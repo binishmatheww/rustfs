@@ -30,32 +30,29 @@ harness = false
 
 [features]
 default = []
+diagnostic-internode-http2-ping = []
 diagnostic-read-version-caller = []
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
     "rustfs-s3-ops/hotpath",
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-s3-ops/hotpath-alloc",
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-s3-ops/hotpath-cpu",
 ]
 
 [dependencies]
-hotpath.workspace = true
 metrics = { workspace = true }
+pin-project-lite = { workspace = true }
 rustfs-s3-ops = { workspace = true }
 num_cpus = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "fs", "rt-multi-thread"] }
 tracing = { workspace = true }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["system"] }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }

@@ -14,14 +14,17 @@
 | S3 data plane | Bucket/object S3 API routes | Receives `503 Service Unavailable` from the readiness gate with `Retry-After: 5`. | Routed to S3 handlers. | This is the main data-plane behavior protected by `FullReady`. |
 | Optional sidecars | FTP, FTPS, SFTP, WebDAV | Governed by protocol-specific startup and shutdown handling. | Governed by protocol-specific runtime handling. | These are not HTTP readiness-gate surfaces. |
 
+The outer gate uses the same HTTP/2 and `application/grpc` predicate as the hybrid router. This includes NodeService, HealControlService, ScannerControlService, and TierMutationControlService while startup is pending. Their registered handlers still enforce RPC signatures, replay protection, storage owners, and operation-specific dependencies. Ordinary HTTP/1 and non-gRPC HTTP/2 requests retain the S3 readiness gate. Reaching the RPC router does not authorize an operation or prove that a storage owner is ready.
+
 ## Runtime Dependency Matrix
 
 | Dependency | Ready signal | Blocks `FullReady` | Notes |
 |---|---|---|---|
-| StorageReady | Storage/global config readiness publication plus runtime storage checks. | Yes. | Startup can mark the stage before later runtime readiness rechecks storage. |
+| StorageReady | Storage/global config readiness publication plus runtime storage checks. | Yes. | Startup can mark the stage before later runtime readiness rechecks storage. Initial pool metadata reads must complete before object-store publication; see [pool metadata recovery](../operations/pool-metadata-recovery.md). |
 | IamReady | Inline IAM bootstrap or deferred IAM recovery publication. | Yes. | Deferred recovery can publish IAM readiness after HTTP has already started. |
-| Lock quorum | Per-set write quorum readiness. | Yes. | Do not replace the distributed lock quorum check with node count or endpoint count. |
+| Lock quorum | Per-set shared-lock quorum readiness. | Yes. | Startup uses the same read boundary as node readiness. Mutations retain their exclusive-lock requirements. Do not replace the distributed lock quorum check with node count or endpoint count. |
 | Peer health | `peer_health_ready` runtime status. | Only when `RUSTFS_HEALTH_PEER_READY_CHECK_ENABLE` is enabled. | The gate is disabled by default; unknown peer health degrades readiness only when enabled. |
+| Peer re-admission | A strict majority of the peers in each erasure set this node serves count all of its drives in that set as online (`PeerDriveAdmission` internode RPC). | Startup transition only, while `RUSTFS_STARTUP_PEER_READMISSION_ENABLE` is enabled (default on). | Bounded and fail-open: publishes `FullReady` with a WARN log when `RUSTFS_STARTUP_READINESS_MAX_WAIT_SECS` elapses, immediately when older peers cannot answer and the majority is out of reach, or after 15 s of unreachable peers keeping it out of reach. Not part of steady-state `/health/ready`. Distinct from peer health, which is this node's view of its peers. |
 | KMS compatibility | KMS health compatibility readiness. | Only when `RUSTFS_HEALTH_COMPAT_KMS_READY_CHECK_ENABLE` is enabled (default off; `crates/config/src/constants/health.rs`). | When enabled, `/health/ready` additionally requires the KMS service to be running if a global KMS manager exists. KMS startup fatality and health reporting remain separate from pure docs work. |
 
 Effective `FullReady` is:
@@ -35,24 +38,21 @@ storage_ready && iam_ready && lock_quorum_ready && peer_health_ready
 an unknown or unsupported peer-health snapshot degrades readiness with
 `peer_health_unavailable`.
 
+In a distributed deployment, startup publishes `FullReady` only after that local condition holds and the peer re-admission gate has finished. The gate answers how the peers see this node, so a rolling update does not stop the next node while survivors still count this one as unavailable (rustfs/rustfs#8669). It asks over the authenticated internode channel rather than scraping peers' `/health/ready`, so it works before the peers' own HTTP admission opens. The peer answers from the same cached inputs as its `/health/ready` (lock-client reachability and the in-memory drive state), without disk I/O. While the gate waits, `/health/ready` returns 503 with `startup_finalization_pending` and the gated S3 surfaces report `startup_finalization`.
+
 ## Probe Semantics
 
 - Liveness reports process availability and must not depend on storage, IAM,
   lock quorum, or peer health.
 - Node readiness (`/health/ready`, `/minio/health/ready`) reports whether this process can serve reads: storage read quorum, IAM, and shared-lock quorum. It is the Kubernetes Service membership signal. Losing write quorum, the pool-metadata writer, or exclusive-lock quorum does not remove a node that can still read. The public health handler still returns 503 until startup publishes `FullReady`, so a process that has never opened S3 admission does not join the Service. Runtime storage diagnostics do not change that startup gate.
-- A blocked pool metadata writer degrades cluster-write readiness with
-  `pool_meta_write_blocked`. It does not withdraw `/health/ready`, and the node
-  probe omits that reason from `degradedReasons`. Metadata save-gate inspection
-  is bounded to 100 ms; contention reports `pool_metadata_check_timeout` on the
-  cluster-write probe without installing a block. The node probe keeps the last
-  confirmed writable observation for `details.poolMetadata` during a transient
-  inspection timeout, while preserving a confirmed block and failing that
-  detail closed when no fresh observation exists.
-- The authenticated cluster snapshot extends its existing node-local metadata
-  gate inspection with safe reason, failure phase, and original block time. It
-  distinguishes timeout from a block and changes no admission or recovery
-  decision. Runtime readiness and gate status are separate bounded observations.
+- Immutable pool metadata admission proofs share the local authority gate as readers. Publication, recovery, identity changes and operations requiring serialization retain exclusive ownership and their existing distributed namespace fences. A multi-phase operation releases its reader before acquiring the writer and revalidates under exclusive ownership; it never upgrades a held reader. The gate is fair, so a writer queued behind a reader that is waiting on namespace I/O also delays later admissions until that reader finishes. Every writer publishes the authority it leaves before releasing exclusive ownership. Health inspection reads that published authority without acquiring the gate, so neither a held nor a queued writer delays it. A writer's changes become visible when it releases the gate; a latch recorded by a transaction outcome after its writer released is shared with the published authority and visible immediately. Mutating paths still check authority under the gate.
+- A blocked pool metadata writer degrades cluster-write readiness with `pool_meta_write_blocked`. It does not withdraw `/health/ready`, and the node probe omits that reason from `degradedReasons`. Metadata authority inspection reads the state published by the last local writer and does not wait for the save gate, so a held or queued metadata writer does not degrade either probe; a block that writer installs appears when it releases the gate.
+- The authenticated cluster snapshot extends its existing node-local metadata gate inspection with safe reason, failure phase, and original block time. It changes no admission or recovery decision. Runtime readiness and gate status are separate observations.
 - Cluster write readiness (`/minio/health/cluster`) requires storage write quorum, the pool-metadata write gate, and exclusive-lock quorum. Use it when a caller must know that new writes can commit. It is not the Service membership probe.
+- Cluster health probes collect fresh local and remote disk observations concurrently and may finish once every configured set has sufficient quorum evidence and the other required dependencies are ready. Pending peers contribute no votes. The health collector validates each response against that peer's configured endpoints and unique disk slots. It builds configured thresholds once per round and counts each accepted slot or lock member incrementally. It preserves the existing disk-state compatibility predicate. Administrative storage inventory continues to collect complete results independently. A peer's own inventory still waits for that peer's local disk probes, so slow disks spread across multiple peers can exhaust the observation budget.
+- `RUSTFS_HEALTH_CLUSTER_TIMEOUT_MS` bounds the full cluster probe, including cache and singleflight waiting, with a default of 2000 ms. Read and write probes retain separate caches and flights. `RUSTFS_HEALTH_READINESS_CACHE_TTL_MS=0` disables completed-cache reuse. Callers whose lifetimes overlap one flight share its published generation, while a later independent request starts a fresh round. Each caller retains its own deadline. An observation deadline reports `cluster_health_timeout`; it indicates insufficient timely evidence and does not establish physical disk failure. A caller expiring while waiting cannot replace the leader's cached result.
+- Cluster health requests local inventory with the existing RPC `metrics=false` flag. This omits disk-operation metric snapshots and serialization while retaining fresh disk-info, identity, capacity and runtime observations. Administrative inventory requests keep metrics enabled. An older peer that ignores the flag safely returns its complete inventory. Local aggregation moves owned disk records across set and pool layers.
+- `rustfs_cluster_health_ready{probe=~"read|write"}` records the last returned result separately for each cluster probe, including cached results. `rustfs_cluster_health_duration_seconds{probe=~"read|write",phase=~"wait|collect"}` measures cache/flight waiting and any collection entered by that request. The existing `rustfs_runtime_readiness_ready` remains the last recorded runtime observation across callers. Its degraded counter records fresh cluster reports and caller deadline failures once, while cached reports add no degradation count. The degraded counter describes observations across runtime callers.
 - Cluster read readiness uses the storage read-quorum path and cluster-health timeout behavior. Its lock dependency still uses the per-set majority/write-lock health check. Actual shared namespace locks require `n - n/2`, so the cluster read probe is conservative: a four-client set can still admit reads with two clients while that probe returns 503. Node `/health/ready` uses the shared-lock threshold instead, because that is what object reads acquire.
 - `HEAD` health probes keep header/status semantics and do not require response
   bodies.
@@ -71,6 +71,8 @@ Node readiness additionally reports `details.storage.readQuorum`, `details.stora
 
 `details.storage.unavailableDrives` lists inventoried handles excluded from the node's quorum snapshot. Each entry has zero-based `poolIndex`, `setIndex`, and `diskIndex`, its `runtimeState`, and `hostOnline` from the lock reachability observation (always true for local drives). A `suspect` drive with `hostOnline: true` is reachable but not counted; an `online` drive with `hostOnline: false` is excluded because its host did not answer. Internal addresses and filesystem paths are omitted. This list does not enumerate missing inventory slots, and an empty list does not override a failed inventory or quorum check. It is omitted with the other details in minimal responses; HEAD responses have no body. Admin storage info still reports each owner's disk view, which can differ from these node-local handle states.
 
+`details.storage.missingDrives` separately lists configured slots with no handle, including a short inventory, using only zero-based `poolIndex`, `setIndex`, and `diskIndex`. It carries no host-health claim. Both lists must be empty to establish a complete node-local drive inventory; quorum readiness can still be true with a missing slot when enough other drives are online. The extra diagnostics do not change probe status, quorum, or minimal/HEAD response semantics.
+
 Node storage quorum uses configured drives per set, all configured pools/sets, and their Standard storage-class data/parity layout. Missing, duplicate, unreachable, or unhealthy disk observations cannot supply extra quorum votes. The read quorum is the data-drive count; the write quorum is that count plus one when data and parity counts are equal. These are observations of available storage slots, not guarantees that a particular object's metadata, shards, or required locks are available.
 
 For a healthy IAM and metadata writer in a four-node, one-drive-per-node EC 2+2 set, after startup has published `FullReady`:
@@ -84,7 +86,7 @@ For a healthy IAM and metadata writer in a four-node, one-drive-per-node EC 2+2 
 
 With two of four nodes up, GET, HEAD, and List of a bucket that this process has not yet cached still succeed. PUT and other mutations fail because write quorum and exclusive locks are gone.
 
-The node path reads local disk-handle health and reuses the same reachable-host observation as its lock dependency, including the existing `RUSTFS_HEALTH_READINESS_CACHE_TTL_MS` cache. Only `Online` drives count; a reachable host with a `Returning` drive does not yet prove data I/O has recovered. It does not call cluster `storage_info`, local `disk_info`, or add disk-info RPCs. The entire storage inventory snapshot has a separate 100 ms wait budget; expiry reports `storage_readiness_check_timeout` and fails closed. Pool metadata inspection retains its own 100 ms budget; a timeout is counted by `rustfs_pool_metadata_check_timeouts_total` and uses the last confirmed node-local gate state only within the same cache TTL. These observations are not an atomic cluster snapshot and do not bypass the existing lock-probe timing or cache policy.
+The node path reads local disk-handle health and reuses the same reachable-host observation as its lock dependency, including the existing `RUSTFS_HEALTH_READINESS_CACHE_TTL_MS` cache. Only `Online` drives count; a reachable host with a `Returning` drive does not yet prove data I/O has recovered. It does not call cluster `storage_info`, local `disk_info`, or add disk-info RPCs. The entire storage inventory snapshot has a separate 100 ms wait budget; expiry reports `storage_readiness_check_timeout` and fails closed. Pool metadata inspection reads the authority published by the last local writer and does not wait for the save gate. These observations are not an atomic cluster snapshot and do not bypass the existing lock-probe timing or cache policy.
 
 The new fields are additive. Their absence in an older response is not evidence of storage quorum. Minimal responses still contain only the existing top-level fields, liveness remains dependency-independent, and HEAD responses remain bodyless.
 
@@ -93,6 +95,7 @@ The new fields are additive. Their absence in an older response is not evidence 
 - Do not move peer-health checks into the S3 data hot path.
 - Do not make peer health affect readiness unless
   `RUSTFS_HEALTH_PEER_READY_CHECK_ENABLE` is enabled.
+- Keep the peer re-admission gate on the startup `FullReady` transition only. It must stay bounded and fail open, and it must not run in steady-state probes or on the S3 request path.
 - Do not use this matrix to change the early HTTP listener plus readiness-gate
   split.
 - Do not simplify distributed lock quorum, IAM deferred recovery, or KMS fatal

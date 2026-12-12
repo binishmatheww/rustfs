@@ -27,6 +27,10 @@ use rustfs_notify::NotifyObjectInfo;
 #[derive(Clone, Copy, Debug)]
 pub struct RemoteAddr(pub std::net::SocketAddr);
 
+/// Set only by the listener stack; proxy assertions do not establish it.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeTlsTransport(pub(crate) bool);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DependencyReadiness {
     pub storage_ready: bool,
@@ -44,7 +48,6 @@ pub enum ReadinessDegradedReason {
     ObjectReadStalled,
     ObjectWriteStalled,
     PoolMetaWriteBlocked,
-    PoolMetadataCheckTimeout,
     StorageReadinessCheckTimeout,
     ClusterHealthTimeout,
     PeerHealthUnavailable,
@@ -65,7 +68,6 @@ impl ReadinessDegradedReason {
             ReadinessDegradedReason::ObjectReadStalled => "object_read_stalled",
             ReadinessDegradedReason::ObjectWriteStalled => "object_write_stalled",
             ReadinessDegradedReason::PoolMetaWriteBlocked => "pool_meta_write_blocked",
-            ReadinessDegradedReason::PoolMetadataCheckTimeout => "pool_metadata_check_timeout",
             ReadinessDegradedReason::StorageReadinessCheckTimeout => "storage_readiness_check_timeout",
             ReadinessDegradedReason::ClusterHealthTimeout => "cluster_health_timeout",
             ReadinessDegradedReason::PeerHealthUnavailable => "peer_health_unavailable",
@@ -91,6 +93,17 @@ pub struct StorageReadinessDetails {
     pub write_quorum_ready: bool,
     pub pool_metadata_write_ready: bool,
     pub unavailable_drives: Vec<UnavailableReadinessDrive>,
+    pub missing_drives: Vec<MissingReadinessDrive>,
+}
+
+/// Configured topology slots with no runtime disk handle. Reachability and
+/// runtime health are unknown for these slots, so neither is synthesized.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingReadinessDrive {
+    pub pool_index: usize,
+    pub set_index: usize,
+    pub disk_index: usize,
 }
 
 /// Node-local reasons for excluding an inventoried drive from readiness quorum.
@@ -117,7 +130,13 @@ pub(crate) fn convert_ecstore_object_info(object: StorageObjectInfo) -> NotifyOb
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
-        version_id: object.version_id.map(|version_id| version_id.to_string()),
+        version_id: object.version_id.map(|version_id| {
+            if version_id.is_nil() {
+                rustfs_filemeta::NULL_VERSION_ID.to_owned()
+            } else {
+                version_id.to_string()
+            }
+        }),
         mod_time: object.mod_time.and_then(offset_date_time_to_timestamp),
         restore_expires: object.restore_expires.and_then(offset_date_time_to_timestamp),
         storage_class: object.storage_class,
@@ -128,4 +147,26 @@ pub(crate) fn convert_ecstore_object_info(object: StorageObjectInfo) -> NotifyOb
 pub(crate) fn offset_date_time_to_timestamp(value: time::OffsetDateTime) -> Option<Timestamp> {
     let nanosecond = value.nanosecond().try_into().ok()?;
     Timestamp::new(value.unix_timestamp(), nanosecond).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn notify_object_version_id_preserves_absent_null_and_uuid() {
+        let version = Uuid::new_v4();
+        for (stored, expected) in [
+            (None, None),
+            (Some(Uuid::nil()), Some("null".to_string())),
+            (Some(version), Some(version.to_string())),
+        ] {
+            let object = convert_ecstore_object_info(StorageObjectInfo {
+                version_id: stored,
+                ..Default::default()
+            });
+            assert_eq!(object.version_id, expected);
+        }
+    }
 }

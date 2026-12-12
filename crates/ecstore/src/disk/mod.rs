@@ -15,7 +15,10 @@
 // #730: disk abstractions still carry staged health and direct-I/O migration paths.
 
 pub(crate) mod cleanup_runtime;
+pub(crate) mod dir_listing_cache;
 pub mod disk_store;
+#[cfg(feature = "dst")]
+pub mod dst_sim;
 pub mod endpoint;
 pub mod error;
 pub mod error_conv;
@@ -27,12 +30,27 @@ mod io_admission;
 #[cfg(test)]
 pub(crate) mod lifecycle_test_io;
 pub mod local;
+pub mod multipart_index;
+pub mod multipart_source;
 pub mod os;
+mod usage_watch;
+
+pub(crate) use io_admission::memory as background_memory;
+pub(crate) use io_admission::remote as remote_io_admission;
+pub use io_admission::{
+    BackgroundMemoryBudget, PhysicalDiskBinding, PhysicalDiskPlan, PhysicalDiskSample, PhysicalDiskSampler, PhysicalResourcePlan,
+    RemoteBackgroundIo, spawn_blocking_with_resource_ownership, with_background_disk_io, with_background_resource_set,
+    with_background_resource_unit, with_remote_background_io,
+};
+pub(crate) use local::delete_recovery::{LocalPublishedDeleteState, PreparedDeleteBatchFinalizeOutcome};
+pub use local::pool_meta_native::{PoolMetaNativeCasCondition, PoolMetaNativeFileIdentity};
 
 #[cfg(test)]
-pub(crate) use io_admission::DiskIoClass;
-pub use io_admission::with_background_disk_io;
-pub(crate) use io_admission::{acquire_context_disk_io_permit, current_disk_io_context, with_optional_disk_io_context};
+pub(crate) use io_admission::{DiskIoClass, test_resource_units};
+pub(crate) use io_admission::{
+    PhysicalHealBinding, acquire_context_disk_io_permit, current_disk_io_context, current_resource_unit, has_resource_io_scope,
+    with_detached_disk_io_context, with_optional_disk_io_context, with_optional_resource_unit,
+};
 
 pub const RUSTFS_META_BUCKET: &str = ".rustfs.sys";
 pub const MIGRATING_META_BUCKET: &str = ".minio.sys";
@@ -40,12 +58,36 @@ pub const RUSTFS_META_MULTIPART_BUCKET: &str = ".rustfs.sys/multipart";
 pub const RUSTFS_META_TMP_BUCKET: &str = ".rustfs.sys/tmp";
 pub const RUSTFS_META_TMP_DELETED_BUCKET: &str = ".rustfs.sys/tmp/.trash";
 pub const BUCKET_META_PREFIX: &str = "buckets";
+/// Directory under `BUCKET_META_PREFIX` that holds drive-replacement heal
+/// intents, seals and recovery proofs. It shares the bucket-metadata root with
+/// a user bucket of the same name, so bucket deletion must leave it in place.
+pub const HEAL_REPLACEMENT_RECOVERY_DIR: &str = "ahm-replacement";
 pub const FORMAT_CONFIG_FILE: &str = "format.json";
+pub(crate) const FORMAT_BOOTSTRAP_FILE: &str = "format.json.bootstrap";
+pub(crate) const FORMAT_BOOTSTRAP_DONE_FILE: &str = "format.json.bootstrap.done";
+
+/// Validate an internal format control filename for atomic publication.
+///
+/// # Errors
+/// Returns [`DiskError::MethodNotAllowed`] for every other path.
+pub fn validate_format_control_path(path: &str) -> Result<()> {
+    if matches!(path, FORMAT_CONFIG_FILE | FORMAT_BOOTSTRAP_FILE) {
+        Ok(())
+    } else {
+        Err(DiskError::MethodNotAllowed)
+    }
+}
+
 /// Per-disk marker present while an erasure-set heal is rebuilding this disk.
 /// `LocalDisk::disk_info` reports `healing = true` while the file exists.
 pub const HEALING_MARKER_PATH: &str = "healing.bin";
+/// Boot-time crash fence and clean scanner continuity receipt.
+pub const UNCLEAN_SHUTDOWN_MARKER_PATH: &str = "unclean-shutdown";
 pub const STORAGE_FORMAT_FILE: &str = "xl.meta";
 pub const STORAGE_FORMAT_FILE_BACKUP: &str = "xl.meta.bkp";
+/// Original upload authority after it stops admitting active part mutations.
+pub(crate) const MULTIPART_RECOVERY_DIR: &str = ".abort-authority";
+pub(crate) const MULTIPART_COMMIT_METADATA_FILE: &str = "xl.meta.complete";
 pub const PART_TRANSACTION_NEW_META: &str = "new.meta";
 pub const PART_TRANSACTION_OLD_META: &str = "old.meta";
 pub const PART_TRANSACTION_ROLLBACK: &str = "rollback";
@@ -79,14 +121,11 @@ use rustfs_filemeta::{FileInfo, ObjectPartInfo, RawFileInfo};
 use rustfs_madmin::info_commands::DiskMetrics;
 use rustfs_rio::ChunkReaderBox;
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt::Debug,
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use sha2::Digest as _;
+use std::{fmt::Debug, path::PathBuf, sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Independent admission and physical ownership for one disk rename.
@@ -95,24 +134,28 @@ pub(crate) struct RenameDataGuards {
     pub(crate) scanner_publication_lease_token: Option<Uuid>,
     pub(crate) external_guard: Option<Arc<dyn Send + Sync>>,
     pub(crate) namespace_owner: Option<Arc<dyn Send + Sync>>,
+    pub(crate) dispatch_deadline: Option<RenameDispatchDeadline>,
 }
 
-/// Local preflight evidence stays outside DiskAPI and the RPC response format.
+/// The fanout publishes this deadline once enough disks have committed.
+pub(crate) type RenameDispatchDeadline = tokio::sync::watch::Receiver<Option<tokio::time::Instant>>;
+
+/// Pre-dispatch evidence stays outside DiskAPI and the RPC response format.
 pub(crate) struct RenameDataObservation {
     pub(crate) result: Result<RenameDataResp>,
-    preflight_rejection: Option<local::LocalRenamePreflightRejection>,
+    pub(crate) rejected_before_publication: bool,
 }
 
 impl RenameDataObservation {
-    fn unknown(result: Result<RenameDataResp>) -> Self {
+    pub(crate) fn unknown(result: Result<RenameDataResp>) -> Self {
         Self {
             result,
-            preflight_rejection: None,
+            rejected_before_publication: false,
         }
     }
 
     pub(crate) fn rejected_before_publication(&self) -> bool {
-        self.result.is_err() && self.preflight_rejection.is_some()
+        self.result.is_err() && self.rejected_before_publication
     }
 }
 
@@ -138,10 +181,98 @@ pub fn is_quota_mutation_fence_path(path: &str) -> bool {
         .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+/// Objects admitted by the native pool metadata recovery protocol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolMetaNativeObject {
+    PoolBin,
+}
+
+pub const POOL_META_NATIVE_CAS_METADATA_SUFFIX: &str = PoolMetaNativeCasCondition::METADATA_SUFFIX;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolMetaNativeBackup {
+    pub directory: Uuid,
+    pub data: Bytes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolMetaNativeInspection {
+    pub disk_id: Uuid,
+    /// Present only when pool.bin.identity is co-located on this disk.
+    /// None describes placement, not a missing identity in its owning set.
+    pub identity: Option<Bytes>,
+    pub current: Option<Bytes>,
+    pub backups: Vec<PoolMetaNativeBackup>,
+}
+
+impl PoolMetaNativeInspection {
+    /// Bind a repair to the complete observed inventory, independent of listing order.
+    pub fn inventory_sha256(&self) -> Result<[u8; 32]> {
+        let mut backups = self.backups.iter().collect::<Vec<_>>();
+        backups.sort_unstable_by_key(|backup| backup.directory);
+        if backups.windows(2).any(|pair| pair[0].directory == pair[1].directory) {
+            return Err(DiskError::FileCorrupt);
+        }
+        let encoded =
+            rmp_serde::to_vec_named(&(self.disk_id, &self.identity, self.current.as_ref(), backups)).map_err(Error::other)?;
+        Ok(sha2::Sha256::digest(encoded).into())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PoolMetaNativeRecoveryRequest {
+    Probe {},
+    InspectIdentity {},
+    Inspect {
+        object: PoolMetaNativeObject,
+    },
+    Apply {
+        object: PoolMetaNativeObject,
+        expected_disk_id: Uuid,
+        expected_current_sha256: Option<[u8; 32]>,
+        expected_backup_inventory_sha256: [u8; 32],
+        replacement: Bytes,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PoolMetaNativeRecoveryResponse {
+    Probed,
+    IdentityInspected { disk_id: Uuid, raw: Bytes },
+    Inspected(PoolMetaNativeInspection),
+    Applied,
+}
+
 pub type DiskStore = Arc<Disk>;
 
+/// Filesystem evidence for a replacement data directory on its expected mount.
+#[derive(Debug)]
+pub struct ReplacementMount {
+    pub canonical_path: PathBuf,
+    pub physical_device_ids: Vec<String>,
+    pub filesystem_identity: String,
+}
+
+pub trait DiskFileWriter: AsyncWrite + Send + Sync + Unpin + std::any::Any {}
+impl<T: AsyncWrite + Send + Sync + Unpin + 'static> DiskFileWriter for T {}
+
 pub type FileReader = Box<dyn AsyncRead + Send + Sync + Unpin>;
-pub type FileWriter = Box<dyn AsyncWrite + Send + Sync + Unpin>;
+pub type FileWriter = Box<dyn DiskFileWriter>;
+
+pub(crate) fn as_lazy_local_file_writer_mut(writer: &mut dyn DiskFileWriter) -> Option<&mut local::LazyLocalFileWriter> {
+    let any: &mut dyn std::any::Any = writer;
+    if any.is::<local::LazyLocalFileWriter>() {
+        return any.downcast_mut::<local::LazyLocalFileWriter>();
+    }
+    let slow = any.downcast_mut::<disk_store::SlowDiskWriter>()?;
+    let inner_any: &mut dyn std::any::Any = slow.inner_mut();
+    inner_any.downcast_mut::<local::LazyLocalFileWriter>()
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotLeaseToken(Uuid);
@@ -230,14 +361,73 @@ pub struct MmapCopyStageMetrics {
 pub enum Disk {
     Local(Box<LocalDiskWrapper>),
     Remote(Box<RemoteDisk>),
+    #[cfg(feature = "dst")]
+    Sim(Box<dst_sim::DstSimDisk>),
 }
 
 impl Disk {
+    /// Open format metadata through the control transport, including before shard I/O is available.
+    pub(crate) async fn read_format_control(&self, volume: &str, path: &str) -> Result<FileReader> {
+        match self {
+            Self::Local(disk) => disk.read_file(volume, path).await,
+            Self::Remote(disk) => disk.read_format_control(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.read_file(volume, path).await,
+        }
+    }
+
+    /// Read a small control/transaction metadata file through the control transport
+    /// using the metadata timeout instead of the bulk-channel drive timeout.
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        match self {
+            Self::Local(disk) => disk.read_all_control_metadata(volume, path).await,
+            Self::Remote(disk) => disk.read_all_control_metadata(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.read_all(volume, path).await,
+        }
+    }
+
+    /// Read a shard-integrity index header with metadata timeout and remote peer health accounting.
+    pub(crate) async fn read_part_integrity_header(&self, volume: &str, path: &str, length: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Remote(disk) => disk.read_part_integrity_header(volume, path, length).await,
+            Self::Local(_) => {
+                let mut reader = self.read_file_stream(volume, path, 0, length).await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => {
+                let mut reader = self.read_file_stream(volume, path, 0, length).await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            }
+        }
+    }
+
+    /// Physical ownership belongs to the node hosting the local attachment.
+    pub fn physical_admission(&self) -> Option<Arc<PhysicalDiskBinding>> {
+        match self {
+            Self::Local(disk) => Some(disk.physical_admission()),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
     /// A read-only probe; the physical delete repeats the same leaf checks.
     pub async fn is_plain_orphan_data_dir(&self, volume: &str, path: &str) -> Result<bool> {
         match self {
             Self::Local(disk) => disk.get_disk().is_plain_orphan_data_dir(volume, path).await,
             Self::Remote(disk) => disk.is_plain_orphan_data_dir(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(true),
         }
     }
 
@@ -254,6 +444,11 @@ impl Disk {
                     .await
             }
             Self::Remote(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_versions(volume, versions, opts).await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
                 let _owner = namespace_owner;
                 disk.delete_versions(volume, versions, opts).await
             }
@@ -280,6 +475,11 @@ impl Disk {
                     .await
             }
             Self::Remote(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_versions_recoverable(volume, versions, opts).await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
                 let _owner = namespace_owner;
                 disk.delete_versions_recoverable(volume, versions, opts).await
             }
@@ -312,7 +512,300 @@ impl Disk {
                 disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
+                    .await
+            }
         }
+    }
+
+    pub(crate) fn has_clean_active_multipart_source(&self, upload_or_part_path: &str, part_path: bool) -> bool {
+        match self {
+            Self::Local(disk) => disk.has_clean_active_multipart_source(upload_or_part_path, part_path),
+            Self::Remote(_) => false,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
+        }
+    }
+
+    pub(crate) fn check_active_multipart_source_matching_and_clean_part(
+        &self,
+        upload_path: &str,
+        expected_data_dir: Option<Uuid>,
+        expected_mod_time: Option<time::OffsetDateTime>,
+        part_number: usize,
+    ) -> (bool, bool) {
+        match self {
+            Self::Local(disk) => disk.check_active_multipart_source_matching_and_clean_part(
+                upload_path,
+                expected_data_dir,
+                expected_mod_time,
+                part_number,
+            ),
+            Self::Remote(_) => (false, false),
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => (false, false),
+        }
+    }
+
+    pub(crate) fn supports_prepared_delete_fast_path(&self) -> bool {
+        match self {
+            Self::Local(_) | Self::Remote(_) => true,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
+        }
+    }
+
+    pub(crate) async fn try_publish_prepared_delete_local(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<
+        Option<(
+            DeleteRecoveryJournal,
+            bool,
+            bool,
+            Option<local::delete_recovery::LocalPublishedDeleteState>,
+        )>,
+    > {
+        match self {
+            Self::Local(disk) => {
+                disk.try_publish_prepared_delete_local(volume, object, transaction, namespace_owner, work_budget)
+                    .await
+            }
+            Self::Remote(disk) => {
+                let item = PreparedDeleteBatchItem {
+                    object: object.to_owned(),
+                    transaction,
+                };
+                let (mut results, work_limit_exceeded) = disk
+                    .try_publish_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .await?;
+                if work_limit_exceeded && results.first().is_none_or(Option::is_none) {
+                    return Err(DiskError::DeleteRecoveryWorkLimit);
+                }
+                Ok(results
+                    .pop()
+                    .flatten()
+                    .map(|entry| (entry.journal, entry.sole, entry.satisfied, None)))
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_finish_and_finalize_prepared_delete_local(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &DeleteRecoveryJournal,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        published_state: Option<local::delete_recovery::LocalPublishedDeleteState>,
+    ) -> Result<bool> {
+        match self {
+            Self::Local(disk) => {
+                disk.try_finish_and_finalize_prepared_delete_local(
+                    volume,
+                    object,
+                    transaction,
+                    journal,
+                    namespace_owner,
+                    work_budget,
+                    published_state,
+                )
+                .await
+            }
+            Self::Remote(disk) => {
+                drop(published_state);
+                let item = FinishPreparedDeleteBatchItem {
+                    object: object.to_owned(),
+                    transaction,
+                    journal: journal.clone(),
+                };
+                let (mut results, work_limit_exceeded) = disk
+                    .try_finish_and_finalize_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .await?;
+                if work_limit_exceeded && !results.first().copied().unwrap_or(false) {
+                    return Err(DiskError::DeleteRecoveryWorkLimit);
+                }
+                Ok(results.pop().unwrap_or(false))
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => {
+                drop(published_state);
+                Ok(false)
+            }
+        }
+    }
+
+    pub(crate) async fn try_publish_prepared_delete_batch(
+        &self,
+        volume: &str,
+        items: &[PreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<local::delete_recovery::PreparedDeleteBatchPublishOutcome> {
+        match self {
+            Self::Local(disk) => {
+                disk.try_publish_prepared_delete_batch(volume, items, namespace_owner, work_budget)
+                    .await
+            }
+            Self::Remote(disk) => {
+                let (results, work_limit_exceeded) = disk
+                    .try_publish_prepared_delete_batch(volume, items, work_budget.as_deref())
+                    .await?;
+                Ok(local::delete_recovery::PreparedDeleteBatchPublishOutcome {
+                    results: results
+                        .into_iter()
+                        .map(|opt| opt.map(|entry| (entry.journal, entry.sole, entry.satisfied, None)))
+                        .collect(),
+                    work_limit_exceeded,
+                })
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(local::delete_recovery::PreparedDeleteBatchPublishOutcome {
+                results: (0..items.len()).map(|_| None).collect(),
+                work_limit_exceeded: false,
+            }),
+        }
+    }
+
+    pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
+        &self,
+        volume: &str,
+        items: &[FinishPreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        published_states: Vec<Option<local::delete_recovery::LocalPublishedDeleteState>>,
+    ) -> Result<local::delete_recovery::PreparedDeleteBatchFinalizeOutcome> {
+        match self {
+            Self::Local(disk) => {
+                disk.try_finish_and_finalize_prepared_delete_batch(volume, items, namespace_owner, work_budget, published_states)
+                    .await
+            }
+            Self::Remote(disk) => {
+                drop(published_states);
+                let (results, work_limit_exceeded) = disk
+                    .try_finish_and_finalize_prepared_delete_batch(volume, items, work_budget.as_deref())
+                    .await?;
+                Ok(local::delete_recovery::PreparedDeleteBatchFinalizeOutcome {
+                    results,
+                    work_limit_exceeded,
+                })
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => {
+                drop(published_states);
+                Ok(local::delete_recovery::PreparedDeleteBatchFinalizeOutcome {
+                    results: vec![false; items.len()],
+                    work_limit_exceeded: false,
+                })
+            }
+        }
+    }
+
+    pub async fn try_publish_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+    ) -> Result<Option<(DeleteRecoveryJournal, bool, bool)>> {
+        self.try_publish_prepared_delete_local(volume, object, transaction, None, None)
+            .await
+            .map(|opt| {
+                opt.map(|(journal, sole, satisfied, state)| {
+                    drop(state);
+                    (journal, sole, satisfied)
+                })
+            })
+    }
+
+    pub async fn try_finish_and_finalize_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &DeleteRecoveryJournal,
+    ) -> Result<bool> {
+        self.try_finish_and_finalize_prepared_delete_local(volume, object, transaction, journal, None, None, None)
+            .await
+    }
+
+    pub async fn try_publish_prepared_delete_batch_for_rpc(
+        &self,
+        volume: &str,
+        items: Vec<PreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        if let Some(limit) = max_entries
+            && limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
+        let outcome = self
+            .try_publish_prepared_delete_batch(volume, &items, None, local_budget.clone())
+            .await?;
+        let visited = match (max_entries, local_budget) {
+            (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
+            _ => 0,
+        };
+        let results = outcome
+            .results
+            .into_iter()
+            .map(|entry| {
+                entry.map(|(journal, sole, satisfied, state)| {
+                    // Dropping `state` flushes the Stage 2 published receipt into the node's
+                    // in-memory `PUBLISHED_DELETE_RECEIPTS` cache for the follow-up Stage 3 RPC.
+                    drop(state);
+                    TryPublishedPreparedBatchEntry {
+                        journal,
+                        sole,
+                        satisfied,
+                    }
+                })
+            })
+            .collect();
+        Ok(DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+            results,
+            visited,
+            work_limit_exceeded: outcome.work_limit_exceeded,
+        })
+    }
+
+    pub async fn try_finish_and_finalize_prepared_delete_batch_for_rpc(
+        &self,
+        volume: &str,
+        items: Vec<FinishPreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        if let Some(limit) = max_entries
+            && limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
+        let states = (0..items.len()).map(|_| None).collect();
+        let outcome = self
+            .try_finish_and_finalize_prepared_delete_batch(volume, &items, None, local_budget.clone(), states)
+            .await?;
+        let visited = match (max_entries, local_budget) {
+            (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
+            _ => 0,
+        };
+        Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+            results: outcome.results,
+            visited,
+            work_limit_exceeded: outcome.work_limit_exceeded,
+        })
     }
 
     pub(crate) async fn delete_version_recoverable_with_namespace_owner(
@@ -338,6 +831,12 @@ impl Disk {
                 disk.delete_version_recoverable(volume, path, fi, force_del_marker, opts)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_version_recoverable(volume, path, fi, force_del_marker, opts)
+                    .await
+            }
         }
     }
     pub(crate) async fn set_disk_id_state(&self, id: Option<Uuid>) -> Result<()> {
@@ -347,6 +846,8 @@ impl Disk {
                 Ok(())
             }
             Disk::Remote(remote_disk) => remote_disk.set_disk_id(id).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.set_disk_id(id).await,
         }
     }
 
@@ -354,6 +855,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => Some(local_disk.health_tracker_epoch_for_reconnect()),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -373,6 +876,11 @@ impl Disk {
                 let _owner = namespace_owner;
                 disk.delete_versions_guarded_recoverable(volume, versions, opts).await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_versions_guarded_recoverable(volume, versions, opts).await
+            }
         }
     }
 
@@ -380,16 +888,33 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.get_current_disk_id().await,
             Disk::Remote(remote_disk) => remote_disk.get_disk_id().await.ok().flatten(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.get_disk_id().await.ok().flatten(),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl DiskAPI for Disk {
+    async fn list_multipart_index_roots(
+        &self,
+        bucket: &str,
+        marker: Option<&str>,
+    ) -> Result<multipart_index::MultipartIndexPage> {
+        match self {
+            Self::Local(disk) => disk.list_multipart_index_roots(bucket, marker).await,
+            Self::Remote(disk) => disk.list_multipart_index_roots(bucket, marker).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.list_multipart_index_roots(bucket, marker).await,
+        }
+    }
+
     async fn supports_guarded_delete_versions(&self) -> Result<()> {
         match self {
             Self::Local(disk) => disk.supports_guarded_delete_versions().await,
             Self::Remote(disk) => disk.supports_guarded_delete_versions().await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.supports_guarded_delete_versions().await,
         }
     }
     async fn delete_versions_guarded_recoverable(
@@ -421,12 +946,29 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
             Self::Remote(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
         }
     }
     async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> Result<bool> {
         match self {
             Self::Local(disk) => disk.has_delete_transaction_evidence(volume, object).await,
             Self::Remote(disk) => disk.has_delete_transaction_evidence(volume, object).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.has_delete_transaction_evidence(volume, object).await,
+        }
+    }
+    async fn discover_delete_transactions_bounded(
+        &self,
+        volume: &str,
+        object: &str,
+        max_entries: u32,
+    ) -> Result<BoundedDeleteRecoveryDiscovery> {
+        match self {
+            Self::Local(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
+            Self::Remote(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
         }
     }
     async fn discover_delete_transactions(
@@ -439,6 +981,44 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
             Self::Remote(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
+        }
+    }
+    async fn settle_delete_transaction_bounded(
+        &self,
+        volume: &str,
+        request: BoundedDeleteRecoverySettlement,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<BoundedDeleteRecoverySettlementReply> {
+        match self {
+            Self::Local(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
+            Self::Remote(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
+        }
+    }
+    async fn inspect_delete_transaction_bounded(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        max_entries: u32,
+    ) -> Result<BoundedDeleteRecoveryInspection> {
+        match self {
+            Self::Local(disk) => {
+                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
+                    .await
+            }
+            Self::Remote(disk) => {
+                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
+                    .await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
+                    .await
+            }
         }
     }
     async fn inspect_delete_transaction(
@@ -450,6 +1030,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
             Self::Remote(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
         }
     }
     async fn settle_delete_transaction(
@@ -469,12 +1051,19 @@ impl DiskAPI for Disk {
                 disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
+                    .await
+            }
         }
     }
     fn to_string(&self) -> String {
         match self {
             Disk::Local(local_disk) => local_disk.to_string(),
             Disk::Remote(remote_disk) => remote_disk.to_string(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.to_string(),
         }
     }
 
@@ -482,6 +1071,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.is_online().await,
             Disk::Remote(remote_disk) => remote_disk.is_online().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.is_online().await,
         }
     }
 
@@ -489,6 +1080,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.is_local(),
             Disk::Remote(remote_disk) => remote_disk.is_local(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.is_local(),
         }
     }
 
@@ -496,6 +1089,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.host_name(),
             Disk::Remote(remote_disk) => remote_disk.host_name(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.host_name(),
         }
     }
 
@@ -503,6 +1098,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.endpoint(),
             Disk::Remote(remote_disk) => remote_disk.endpoint(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.endpoint(),
         }
     }
 
@@ -510,6 +1107,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.close().await,
             Disk::Remote(remote_disk) => remote_disk.close().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.close().await,
         }
     }
 
@@ -517,6 +1116,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.get_disk_id().await,
             Disk::Remote(remote_disk) => remote_disk.get_disk_id().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.get_disk_id().await,
         }
     }
 
@@ -524,6 +1125,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.set_disk_id(id).await,
             Disk::Remote(remote_disk) => remote_disk.set_disk_id(id).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.set_disk_id(id).await,
         }
     }
 
@@ -531,6 +1134,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.path(),
             Disk::Remote(remote_disk) => remote_disk.path(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.path(),
         }
     }
 
@@ -538,6 +1143,17 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.get_disk_location(),
             Disk::Remote(remote_disk) => remote_disk.get_disk_location(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.get_disk_location(),
+        }
+    }
+
+    async fn bucket_creation_witness(&self, volume: &str) -> Result<Option<os::NativeBucketCreationWitness>> {
+        match self {
+            Disk::Local(local_disk) => local_disk.bucket_creation_witness(volume).await,
+            Disk::Remote(_) => Ok(None),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -546,6 +1162,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.make_volume(volume).await,
             Disk::Remote(remote_disk) => remote_disk.make_volume(volume).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.make_volume(volume).await,
         }
     }
 
@@ -554,6 +1172,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.make_volumes(volumes).await,
             Disk::Remote(remote_disk) => remote_disk.make_volumes(volumes).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.make_volumes(volumes).await,
         }
     }
 
@@ -562,6 +1182,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.list_volumes().await,
             Disk::Remote(remote_disk) => remote_disk.list_volumes().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.list_volumes().await,
         }
     }
 
@@ -569,6 +1191,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.stat_volume(volume).await,
             Disk::Remote(remote_disk) => remote_disk.stat_volume(volume).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.stat_volume(volume).await,
         }
     }
 
@@ -577,6 +1201,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_volume(volume, force_delete).await,
             Disk::Remote(remote_disk) => remote_disk.delete_volume(volume, force_delete).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_volume(volume, force_delete).await,
         }
     }
 
@@ -585,6 +1211,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.walk_dir(opts, wr).await,
             Disk::Remote(remote_disk) => remote_disk.walk_dir(opts, wr).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.walk_dir(opts, wr).await,
         }
     }
 
@@ -608,6 +1236,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
             Disk::Remote(remote_disk) => remote_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
         }
     }
 
@@ -616,6 +1246,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_versions(volume, versions, opts).await,
             Disk::Remote(remote_disk) => remote_disk.delete_versions(volume, versions, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_versions(volume, versions, opts).await,
         }
     }
 
@@ -624,6 +1256,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_paths(volume, paths).await,
             Disk::Remote(remote_disk) => remote_disk.delete_paths(volume, paths).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_paths(volume, paths).await,
         }
     }
 
@@ -631,6 +1265,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.acquire_snapshot_lease(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.acquire_snapshot_lease(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.acquire_snapshot_lease(volume, path).await,
         }
     }
 
@@ -638,6 +1274,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.release_snapshot_lease(volume, path, token).await,
             Disk::Remote(remote_disk) => remote_disk.release_snapshot_lease(volume, path, token).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.release_snapshot_lease(volume, path, token).await,
         }
     }
 
@@ -645,6 +1283,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.renew_snapshot_lease(volume, path, token).await,
             Disk::Remote(remote_disk) => remote_disk.renew_snapshot_lease(volume, path, token).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.renew_snapshot_lease(volume, path, token).await,
         }
     }
 
@@ -652,6 +1292,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_data_dir(volume, path, opts).await,
             Disk::Remote(remote_disk) => remote_disk.delete_data_dir(volume, path, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_data_dir(volume, path, opts).await,
         }
     }
 
@@ -660,6 +1302,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.write_metadata(_org_volume, volume, path, fi).await,
             Disk::Remote(remote_disk) => remote_disk.write_metadata(_org_volume, volume, path, fi).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.write_metadata(_org_volume, volume, path, fi).await,
         }
     }
 
@@ -668,6 +1312,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.update_metadata(volume, path, fi, opts).await,
             Disk::Remote(remote_disk) => remote_disk.update_metadata(volume, path, fi, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.update_metadata(volume, path, fi, opts).await,
         }
     }
 
@@ -685,6 +1331,8 @@ impl DiskAPI for Disk {
             match self {
                 Disk::Local(local_disk) => local_disk.read_version(_org_volume, volume, path, version_id, opts).await,
                 Disk::Remote(remote_disk) => remote_disk.read_version(_org_volume, volume, path, version_id, opts).await,
+                #[cfg(feature = "dst")]
+                Disk::Sim(sim_disk) => sim_disk.read_version(_org_volume, volume, path, version_id, opts).await,
             }
         };
         #[cfg(feature = "diagnostic-read-version-caller")]
@@ -702,6 +1350,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.batch_read_version(req).await,
             Disk::Remote(remote_disk) => remote_disk.batch_read_version(req).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.batch_read_version(req).await,
         }
     }
 
@@ -710,6 +1360,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_xl(volume, path, read_data).await,
             Disk::Remote(remote_disk) => remote_disk.read_xl(volume, path, read_data).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_xl(volume, path, read_data).await,
         }
     }
 
@@ -726,11 +1378,80 @@ impl DiskAPI for Disk {
             .await
     }
 
+    async fn rename_data_with_pool_meta_cas(
+        &self,
+        src_volume: &str,
+        src_path: &str,
+        fi: FileInfo,
+        dst_volume: &str,
+        dst_path: &str,
+    ) -> Result<RenameDataResp> {
+        match self {
+            Disk::Local(disk) => {
+                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
+                    .await
+            }
+            Disk::Remote(disk) => {
+                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
+                    .await
+            }
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => {
+                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
+                    .await
+            }
+        }
+    }
+
+    async fn undo_pool_meta_write(&self, volume: &str, path: &str, fi: FileInfo, opts: DeleteOptions) -> Result<()> {
+        match self {
+            Disk::Local(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
+            Disk::Remote(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
+        }
+    }
+
+    async fn recover_multipart_source(
+        &self,
+        request: multipart_source::MultipartSourceRequest,
+    ) -> Result<multipart_source::MultipartSourceResponse> {
+        match self {
+            Disk::Local(disk) => disk.recover_multipart_source(request).await,
+            Disk::Remote(disk) => disk.recover_multipart_source(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.recover_multipart_source(request).await,
+        }
+    }
+
+    async fn recover_multipart_source_v2(
+        &self,
+        request: multipart_source::MultipartSourceV2Request,
+    ) -> Result<multipart_source::MultipartSourceV2Response> {
+        match self {
+            Disk::Local(disk) => disk.recover_multipart_source_v2(request).await,
+            Disk::Remote(disk) => disk.recover_multipart_source_v2(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.recover_multipart_source_v2(request).await,
+        }
+    }
+
+    async fn pool_meta_native_recovery(&self, request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
+        match self {
+            Disk::Local(disk) => disk.pool_meta_native_recovery(request).await,
+            Disk::Remote(disk) => disk.pool_meta_native_recovery(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.pool_meta_native_recovery(request).await,
+        }
+    }
+
     #[tracing::instrument(level = "trace", skip_all)]
     async fn list_dir(&self, _origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>> {
         match self {
             Disk::Local(local_disk) => local_disk.list_dir(_origvolume, volume, dir_path, count).await,
             Disk::Remote(remote_disk) => remote_disk.list_dir(_origvolume, volume, dir_path, count).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.list_dir(_origvolume, volume, dir_path, count).await,
         }
     }
 
@@ -739,6 +1460,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_file(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.read_file(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file(volume, path).await,
         }
     }
 
@@ -747,6 +1470,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_file_stream(volume, path, offset, length).await,
             Disk::Remote(remote_disk) => remote_disk.read_file_stream(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file_stream(volume, path, offset, length).await,
         }
     }
 
@@ -760,6 +1485,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(_) => Ok(None),
             Disk::Remote(remote_disk) => remote_disk.read_file_stream_chunks(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -768,6 +1495,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_file_mmap_copy(volume, path, offset, length).await,
             Disk::Remote(remote_disk) => remote_disk.read_file_mmap_copy(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file_mmap_copy(volume, path, offset, length).await,
         }
     }
 
@@ -786,6 +1515,8 @@ impl DiskAPI for Disk {
                     .await
             }
             Disk::Remote(remote_disk) => remote_disk.read_file_mmap_copy(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file_mmap_copy(volume, path, offset, length).await,
         }
     }
 
@@ -794,6 +1525,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.append_file(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.append_file(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.append_file(volume, path).await,
         }
     }
 
@@ -802,6 +1535,29 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.create_file(_origvolume, volume, path, _file_size).await,
             Disk::Remote(remote_disk) => remote_disk.create_file(_origvolume, volume, path, _file_size).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.create_file(_origvolume, volume, path, _file_size).await,
+        }
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
+        match self {
+            Disk::Local(local_disk) => {
+                local_disk
+                    .create_file_with_cache_reclaim(origvolume, volume, path, file_size, reclaim_cache_on_close)
+                    .await
+            }
+            Disk::Remote(remote_disk) => remote_disk.create_file(origvolume, volume, path, file_size).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.create_file(origvolume, volume, path, file_size).await,
         }
     }
 
@@ -810,6 +1566,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
             Disk::Remote(remote_disk) => remote_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
         }
     }
 
@@ -818,6 +1576,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_parts(bucket, paths).await,
             Disk::Remote(remote_disk) => remote_disk.read_parts(bucket, paths).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_parts(bucket, paths).await,
         }
     }
 
@@ -825,6 +1585,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
             Disk::Remote(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
         }
     }
 
@@ -837,6 +1599,8 @@ impl DiskAPI for Disk {
                     .rename_part(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await,
         }
     }
 
@@ -859,6 +1623,12 @@ impl DiskAPI for Disk {
                     .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                sim_disk
+                    .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
+                    .await
+            }
         }
     }
 
@@ -866,6 +1636,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.settle_part_transaction(volume, path, action).await,
             Disk::Remote(remote_disk) => remote_disk.settle_part_transaction(volume, path, action).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.settle_part_transaction(volume, path, action).await,
         }
     }
 
@@ -880,6 +1652,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete(volume, path, opt).await,
             Disk::Remote(remote_disk) => remote_disk.delete(volume, path, opt).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete(volume, path, opt).await,
         }
     }
 
@@ -888,6 +1662,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.verify_file(volume, path, fi).await,
             Disk::Remote(remote_disk) => remote_disk.verify_file(volume, path, fi).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.verify_file(volume, path, fi).await,
         }
     }
 
@@ -896,6 +1672,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.check_parts(volume, path, fi).await,
             Disk::Remote(remote_disk) => remote_disk.check_parts(volume, path, fi).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.check_parts(volume, path, fi).await,
         }
     }
 
@@ -904,6 +1682,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_multiple(req).await,
             Disk::Remote(remote_disk) => remote_disk.read_multiple(req).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_multiple(req).await,
         }
     }
 
@@ -912,6 +1692,17 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.write_all(volume, path, data).await,
             Disk::Remote(remote_disk) => remote_disk.write_all(volume, path, data).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.write_all(volume, path, data).await,
+        }
+    }
+
+    async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
+        match self {
+            Disk::Local(local_disk) => local_disk.write_format_control(path, data).await,
+            Disk::Remote(remote_disk) => remote_disk.write_format_control(path, data).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.write_format_control(path, data).await,
         }
     }
 
@@ -925,6 +1716,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.compare_and_update_file(volume, path, expected, replacement).await,
             Disk::Remote(remote_disk) => remote_disk.compare_and_update_file(volume, path, expected, replacement).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.compare_and_update_file(volume, path, expected, replacement).await,
         }
     }
 
@@ -932,6 +1725,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.has_replacement_mount_lease(),
             Disk::Remote(remote_disk) => remote_disk.has_replacement_mount_lease(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.has_replacement_mount_lease(),
         }
     }
 
@@ -940,6 +1735,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_all(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.read_all(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_all(volume, path).await,
         }
     }
 
@@ -948,6 +1745,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.disk_info(opts).await,
             Disk::Remote(remote_disk) => remote_disk.disk_info(opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.disk_info(opts).await,
         }
     }
 
@@ -955,6 +1754,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.start_scan(),
             Disk::Remote(remote_disk) => remote_disk.start_scan(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.start_scan(),
         }
     }
 
@@ -962,6 +1763,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_metadata(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.read_metadata(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_metadata(volume, path).await,
         }
     }
 }
@@ -986,6 +1789,11 @@ impl Disk {
                     .delete_with_scanner_publication_lease(volume, path, opts, scanner_publication_lease_token)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                let _ = (scanner_publication_lease_token, external_guard);
+                sim_disk.delete(volume, path, opts).await
+            }
         }
     }
 
@@ -1009,6 +1817,12 @@ impl Disk {
                 drop(namespace_owner);
                 result
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let result = disk.delete_version(volume, path, fi, force_del_marker, opts).await;
+                drop(namespace_owner);
+                result
+            }
         }
     }
 
@@ -1022,6 +1836,12 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.delete_with_namespace_owner(volume, path, opts, namespace_owner).await,
             Self::Remote(disk) => {
+                let result = disk.delete(volume, path, opts).await;
+                drop(namespace_owner);
+                result
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
                 let result = disk.delete(volume, path, opts).await;
                 drop(namespace_owner);
                 result
@@ -1045,6 +1865,15 @@ impl Disk {
                     .await
             }
             Self::Remote(disk) => disk.delete_version(volume, path, fi, false, opts).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                if opts.original_overwrite.is_some() || opts.expected_overwrite.is_some() {
+                    // The simulation adapter exposes only unconditional DeleteVersion.
+                    return Err(error::DiskError::UnsupportedDisk);
+                }
+                disk.delete_version(volume, path, fi, false, opts).await
+            }
         }
     }
 
@@ -1081,18 +1910,20 @@ impl Disk {
                     .rename_data_observed_with_guards(src_volume, src_path, fi, dst_volume, dst_path, guards)
                     .await
             }
-            Disk::Remote(remote_disk) => RenameDataObservation::unknown(
+            Disk::Remote(remote_disk) => {
                 remote_disk
-                    .rename_data_borrowed_with_fence(
-                        src_volume,
-                        src_path,
-                        fi,
-                        dst_volume,
-                        dst_path,
-                        guards.scanner_publication_lease_token,
-                    )
-                    .await,
-            ),
+                    .rename_data_observed(src_volume, src_path, fi, dst_volume, dst_path, guards)
+                    .await
+            }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                let _guards = guards;
+                RenameDataObservation::unknown(
+                    sim_disk
+                        .rename_data(src_volume, src_path, fi.clone(), dst_volume, dst_path)
+                        .await,
+                )
+            }
         }
     }
 
@@ -1146,15 +1977,36 @@ impl Disk {
                     )
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                let _ = (scanner_publication_lease_token, external_guard);
+                sim_disk
+                    .rename_data(src_volume, src_path, fi.clone(), dst_volume, dst_path)
+                    .await
+            }
         }
     }
 }
 
 impl Disk {
+    /// The progress flag is derived from a verified capability scope.
+    pub async fn ns_scanner_progress_capability(
+        &self,
+    ) -> Result<Option<crate::storage_api_contracts::internode::NsScannerCapabilities>> {
+        match self {
+            Disk::Local(_) => Ok(None),
+            Disk::Remote(remote_disk) => remote_disk.ns_scanner_progress_capability().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
+        }
+    }
+
     pub async fn ns_scanner_server_epoch(&self) -> Result<Option<Uuid>> {
         match self {
             Disk::Local(_) => Ok(None),
             Disk::Remote(remote_disk) => remote_disk.ns_scanner_server_epoch().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -1162,6 +2014,8 @@ impl Disk {
         match self {
             Disk::Remote(remote_disk) => remote_disk.open_ns_scanner_stream(request).await,
             Disk::Local(_) => Err(Error::other("namespace scanner stream requires a remote disk")),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Err(Error::other("namespace scanner stream requires a remote disk")),
         }
     }
 
@@ -1169,6 +2023,76 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.runtime_state(),
             Disk::Remote(remote_disk) => remote_disk.runtime_state(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                if sim_disk.sim().is_offline() {
+                    RuntimeDriveHealthState::Offline
+                } else {
+                    RuntimeDriveHealthState::Online
+                }
+            }
+        }
+    }
+
+    pub fn online_recovery_epoch(&self) -> u64 {
+        match self {
+            Disk::Local(local_disk) => local_disk.online_recovery_epoch(),
+            Disk::Remote(remote_disk) => remote_disk.online_recovery_epoch(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => 0,
+        }
+    }
+
+    pub fn is_faulty(&self) -> bool {
+        match self {
+            Disk::Local(local_disk) => local_disk.is_faulty(),
+            Disk::Remote(remote_disk) => remote_disk.is_faulty(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    pub fn request_recovery_probe(&self) {
+        if let Disk::Remote(remote_disk) = self {
+            remote_disk.request_recovery_probe();
+        }
+    }
+
+    pub(crate) fn is_quorum_recovery_bypassed(&self) -> bool {
+        match self {
+            Disk::Remote(remote_disk) => remote_disk.is_quorum_recovery_bypassed(),
+            Disk::Local(_) => false,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    pub(crate) fn remote_peer_addr(&self) -> Option<&str> {
+        match self {
+            Disk::Remote(remote_disk) => Some(remote_disk.peer_addr()),
+            Disk::Local(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
+        }
+    }
+
+    pub(crate) async fn probe_quorum_recovery_if_bypassed(&self) -> bool {
+        match self {
+            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_bypassed().await,
+            Disk::Local(_) => false,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    /// Observe a local wrapper's retirement. Remote handles have their own RPC lifecycle.
+    /// Cancelling the returned child token does not retire the underlying wrapper.
+    pub fn local_retirement_token(&self) -> Option<CancellationToken> {
+        match self {
+            Disk::Local(local_disk) => Some(local_disk.retirement_token()),
+            Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1176,6 +2100,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.offline_duration_secs(),
             Disk::Remote(remote_disk) => remote_disk.offline_duration_secs(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1183,6 +2109,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.last_capacity_snapshot(),
             Disk::Remote(remote_disk) => remote_disk.last_capacity_snapshot(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1190,6 +2118,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => Some(local_disk.metrics_snapshot()),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1198,6 +2128,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.health_check_enabled_for_test(),
             Disk::Remote(remote_disk) => remote_disk.health_check_enabled_for_test(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
         }
     }
 
@@ -1205,6 +2137,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.record_capacity_probe(total, used, free),
             Disk::Remote(remote_disk) => remote_disk.record_capacity_probe(total, used, free),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => {}
         }
     }
 
@@ -1213,6 +2147,10 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.force_runtime_state_for_test(state),
             Disk::Remote(remote_disk) => remote_disk.force_runtime_state_for_test(state),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                sim_disk.set_offline(matches!(state, RuntimeDriveHealthState::Offline));
+            }
         }
     }
 
@@ -1221,6 +2159,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.force_offline_for_test(),
             Disk::Remote(remote_disk) => remote_disk.force_offline_for_test(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.set_offline(true),
         }
     }
 }
@@ -1244,6 +2184,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.reset_health_for_store_init_retry(),
             Disk::Remote(remote_disk) => remote_disk.reset_health_for_store_init_retry(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => {}
         }
     }
 
@@ -1254,6 +2196,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.enable_health_check(),
             Disk::Remote(remote_disk) => remote_disk.enable_health_check(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => {}
         }
     }
 
@@ -1263,6 +2207,8 @@ impl Disk {
         match self {
             Disk::Local(w) => Some(w.get_object_path_if_local(volume, path)),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1275,6 +2221,8 @@ impl Disk {
         match self {
             Disk::Local(w) => Some(w.get_object_path_for_io(volume, path)),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1282,6 +2230,8 @@ impl Disk {
         match self {
             Disk::Local(w) => Some(w.get_bucket_path_for_io(volume)),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1292,6 +2242,19 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.replacement_mount_lease_root(),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
+        }
+    }
+
+    /// Observe the expected mount through the same local disk handle that will
+    /// execute recovery. Call from a blocking context.
+    pub fn replacement_mount(&self, mount_roots: &[PathBuf]) -> Option<ReplacementMount> {
+        match self {
+            Self::Local(disk) => disk.get_disk().replacement_mount(mount_roots),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
         }
     }
 
@@ -1299,6 +2262,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.get_disk().acquire_replacement_execution_lease().await,
             Self::Remote(_) => Err(DiskError::other("replacement execution requires a local target")),
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::other("replacement execution requires a local target")),
         }
     }
 
@@ -1312,13 +2277,40 @@ impl Disk {
 }
 
 pub async fn new_disk(ep: &Endpoint, opt: &DiskOption) -> Result<DiskStore> {
-    new_disk_with_health_tracker(ep, opt, None).await
+    new_disk_with_health_tracker(
+        ep,
+        opt,
+        None,
+        #[cfg(feature = "internode-transport")]
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn new_disk_for_instance(
+    _instance: &crate::runtime::instance::InstanceContext,
+    ep: &Endpoint,
+    opt: &DiskOption,
+) -> Result<DiskStore> {
+    let disk = new_disk_with_health_tracker(
+        ep,
+        opt,
+        None,
+        #[cfg(feature = "internode-transport")]
+        Some(_instance),
+    )
+    .await?;
+    if let Disk::Local(wrapper) = disk.as_ref() {
+        wrapper.get_disk().usage_watch_binding.bind(&_instance.usage_watches);
+    }
+    Ok(disk)
 }
 
 pub(crate) async fn new_disk_with_health_tracker(
     ep: &Endpoint,
     opt: &DiskOption,
     reconnect: Option<disk_store::ReconnectDiskHealthState>,
+    #[cfg(feature = "internode-transport")] instance: Option<&crate::runtime::instance::InstanceContext>,
 ) -> Result<DiskStore> {
     if ep.is_local {
         let s = LocalDisk::new(ep, opt.cleanup).await?;
@@ -1328,8 +2320,15 @@ pub(crate) async fn new_disk_with_health_tracker(
             reconnect,
         )))))
     } else {
-        let data_transport = build_internode_data_transport_from_env();
-        let remote_disk = RemoteDisk::new(ep, opt, data_transport?).await?;
+        #[cfg(feature = "internode-transport")]
+        let remote_disk = match instance.and_then(|ctx| ctx.internode_data_transport()) {
+            Some(transport) => RemoteDisk::new(ep, opt, Arc::clone(transport))
+                .await?
+                .with_instance_transport(),
+            None => RemoteDisk::new(ep, opt, build_internode_data_transport_from_env()?).await?,
+        };
+        #[cfg(not(feature = "internode-transport"))]
+        let remote_disk = RemoteDisk::new(ep, opt, build_internode_data_transport_from_env()?).await?;
         Ok(Arc::new(Disk::Remote(Box::new(remote_disk))))
     }
 }
@@ -1343,6 +2342,15 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     fn host_name(&self) -> String;
     fn endpoint(&self) -> Endpoint;
     async fn close(&self) -> Result<()>;
+    /// Return candidates only while this disk maintains complete boot-local coverage.
+    /// Unsupported or unready disks must never return an authoritative empty page.
+    async fn list_multipart_index_roots(
+        &self,
+        _bucket: &str,
+        _marker: Option<&str>,
+    ) -> Result<multipart_index::MultipartIndexPage> {
+        Err(DiskError::MethodNotAllowed)
+    }
     async fn get_disk_id(&self) -> Result<Option<Uuid>>;
     async fn set_disk_id(&self, id: Option<Uuid>) -> Result<()>;
 
@@ -1354,6 +2362,11 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     // NSScanner
 
     // Volume operations.
+    /// Unknown or remote backends cannot attest process-local publication history.
+    async fn bucket_creation_witness(&self, _volume: &str) -> Result<Option<os::NativeBucketCreationWitness>> {
+        Ok(None)
+    }
+
     async fn make_volume(&self, volume: &str) -> Result<()>;
     async fn make_volumes(&self, volume: Vec<&str>) -> Result<()>;
     async fn list_volumes(&self) -> Result<Vec<VolumeInfo>>;
@@ -1417,6 +2430,39 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
         dst_path: &str,
     ) -> Result<RenameDataResp>;
 
+    async fn rename_data_with_pool_meta_cas(
+        &self,
+        _src_volume: &str,
+        _src_path: &str,
+        _file_info: FileInfo,
+        _dst_volume: &str,
+        _dst_path: &str,
+    ) -> Result<RenameDataResp> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
+    async fn undo_pool_meta_write(&self, _volume: &str, _path: &str, _file_info: FileInfo, _opts: DeleteOptions) -> Result<()> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
+    async fn recover_multipart_source(
+        &self,
+        _request: multipart_source::MultipartSourceRequest,
+    ) -> Result<multipart_source::MultipartSourceResponse> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
+    async fn recover_multipart_source_v2(
+        &self,
+        _request: multipart_source::MultipartSourceV2Request,
+    ) -> Result<multipart_source::MultipartSourceV2Response> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
+    async fn pool_meta_native_recovery(&self, _request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
     // File operations.
     // Read every file and directory within the folder
     async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>>;
@@ -1460,6 +2506,16 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
 
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter>;
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<FileWriter>;
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        _reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
+        self.create_file(origvolume, volume, path, file_size).await
+    }
     // ReadFileStream
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()>;
     async fn rename_file_durable(&self, _src_volume: &str, _src_path: &str, _dst_volume: &str, _dst_path: &str) -> Result<()> {
@@ -1493,6 +2549,35 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
         _limit: u32,
     ) -> Result<DeleteRecoveryPage> {
         Err(DiskError::MethodNotAllowed)
+    }
+    /// Bounded foreground inventory owns all traversal state until return or cancellation.
+    /// An implementation without the bounded protocol is an unsupported participant
+    /// (the same verdict a remote peer without it receives); callers must never fall
+    /// back to paginated discovery.
+    async fn discover_delete_transactions_bounded(
+        &self,
+        _volume: &str,
+        _object: &str,
+        _max_entries: u32,
+    ) -> Result<BoundedDeleteRecoveryDiscovery> {
+        Err(DiskError::UnsupportedDisk)
+    }
+    async fn inspect_delete_transaction_bounded(
+        &self,
+        _volume: &str,
+        _object: &str,
+        _transaction: Uuid,
+        _max_entries: u32,
+    ) -> Result<BoundedDeleteRecoveryInspection> {
+        Err(DiskError::UnsupportedDisk)
+    }
+    async fn settle_delete_transaction_bounded(
+        &self,
+        _volume: &str,
+        _request: BoundedDeleteRecoverySettlement,
+        _namespace_owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<BoundedDeleteRecoverySettlementReply> {
+        Err(DiskError::UnsupportedDisk)
     }
     /// A read-only capability check; unsupported implementations must fail closed.
     async fn supports_guarded_delete_versions(&self) -> Result<()> {
@@ -1551,6 +2636,21 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     async fn read_multiple(&self, req: ReadMultipleReq) -> Result<Vec<ReadMultipleResp>>;
     // CleanAbandonedData
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()>;
+    /// Atomically publish a valid per-drive `FormatV3` control file in the system volume.
+    /// Deployment, topology and member UUID must agree with existing control records.
+    /// Pending intents admit equivalent plans, and retired intents reject bootstrap
+    /// republication. Success requires a durable replacement inode and parent entry.
+    /// Cancellation can leave the complete plan published. Retries revalidate the
+    /// plan under the per-disk owner before publishing it durably.
+    ///
+    /// # Errors
+    /// Returns [`DiskError::MethodNotAllowed`] for unsupported implementations,
+    /// paths or retired bootstrap intents, [`DiskError::CorruptedFormat`] for
+    /// invalid or conflicting plans, and an I/O error when publication or its
+    /// durability barrier fails.
+    async fn write_format_control(&self, _path: &str, _data: Bytes) -> Result<()> {
+        Err(DiskError::MethodNotAllowed)
+    }
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes>;
     /// Atomically replace or remove a small control file only when its current
     /// contents match `expected`. Implementations that cannot provide this
@@ -1612,9 +2712,20 @@ where
         .buffer_unordered(parallelism)
         .collect::<Vec<_>>()
         .await;
-    responses.sort_unstable_by_key(|response| response.index);
+    restore_batch_read_version_order(&mut responses);
 
     Ok(responses)
+}
+
+pub(crate) fn restore_batch_read_version_order(responses: &mut [BatchReadVersionResp]) {
+    // Callers supply a permutation of the request indices. Each swap places
+    // a response at its final index.
+    for index in 0..responses.len() {
+        while responses[index].index != index {
+            let destination = responses[index].index;
+            responses.swap(index, destination);
+        }
+    }
 }
 
 fn batch_read_version_server_parallelism() -> usize {
@@ -1633,6 +2744,8 @@ pub struct UpdateMetadataOpts {
     pub replace_user_metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_reconcile: Option<Box<TransitionStateReconcileCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audited_replica_patch: Option<Box<rustfs_filemeta::ReplicaMetadataPatch>>,
 }
 
 /// An exact-copy precondition for the single-version tier repair protocol.
@@ -1704,10 +2817,7 @@ pub struct DiskInfo {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "MinIO-parity disk info shape with no constructor in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "disk capacity and filesystem information structure (backlog#1823)")]
 pub struct Info {
     pub total: u64,
     pub free: u64,
@@ -1826,10 +2936,19 @@ pub struct GuardedFileInfoVersions {
 pub struct GuardedDeleteVersionsPayload {
     pub versions: Vec<GuardedFileInfoVersions>,
     pub opts: DeleteOptions,
+    // The strict legacy decoder rejects this field before applying any change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounded_recovery_protocol: Option<u32>,
 }
 
 impl GuardedDeleteVersionsPayload {
     pub fn validate(&self) -> Result<()> {
+        if self
+            .bounded_recovery_protocol
+            .is_some_and(|version| version != BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION)
+        {
+            return Err(DiskError::UnsupportedDisk);
+        }
         validate_delete_recovery_options(&self.opts)?;
         if self.versions.is_empty()
             || self.versions.len() > 1000
@@ -1879,6 +2998,13 @@ pub struct WalkDirOptions {
     #[serde(default)]
     pub skip_hidden_prefix_check: bool,
 
+    /// Bound hidden metadata read while proving a non-recursive prefix visible.
+    #[serde(default)]
+    pub hidden_entry_budget: usize,
+    /// A prefix whose visibility was not established before the preceding cut.
+    #[serde(default)]
+    pub pending_prefix: Option<String>,
+
     // ReportNotFound will return errFileNotFound if all disks reports the BaseDir cannot be found.
     pub report_notfound: bool,
 
@@ -1908,11 +3034,35 @@ pub struct WalkDirOptions {
     #[serde(default)]
     pub stall_timeout_ms: Option<u64>,
 
-    /// In-process completion state for bounded local walks. This is skipped
-    /// from RPC serialization; remote peers retain the legacy natural-EOF
-    /// behavior until they support an explicit capability.
-    #[serde(skip)]
-    pub producer_limit_reached: Option<Arc<AtomicBool>>,
+    /// Select this leaf below identifier-like directory components. The root is
+    /// `base_dir`; unrelated object metadata must not be read or returned.
+    /// Older peers ignore this additive field, so consumers must also filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_tree_leaf: Option<String>,
+}
+
+pub(crate) fn is_identifier_tree_component(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub(crate) fn is_identifier_tree_leaf(value: &str) -> bool {
+    value.len() <= 255
+        && value.contains('.')
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+pub(crate) fn identifier_tree_leaf_matches(prefix: &str, leaf: &str, object: &str) -> bool {
+    let Some(relative) = object.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut components = relative.split('/');
+    components.next_back() == Some(leaf) && components.all(is_identifier_tree_component)
 }
 
 impl WalkDirOptions {
@@ -1960,6 +3110,9 @@ pub enum OldCurrentSize {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RenameDataResp {
+    /// Native-only source ownership result; older peers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart_source: Option<Box<multipart_source::MultipartPublicationResult>>,
     /// Dereferenced erasure data directory retained for older coordinators.
     pub old_data_dir: Option<Uuid>,
     /// Directory containing rollback metadata. This may be synthetic and must
@@ -1987,6 +3140,44 @@ pub struct RenameDataResp {
     pub old_current_source: Option<FileInfo>,
 }
 
+/// Produced only by a coordinator whose successful and indeterminate rename slots
+/// together fell short of write quorum. The raw digests also fence changes to other
+/// versions and to the inline data carried inside xl.meta.
+pub const OVERWRITE_ABORT_RECEIPT: &str = "xl.meta.overwrite-aborted";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwriteRollbackProof {
+    live: [u8; 32],
+    backup: [u8; 32],
+}
+
+impl OverwriteRollbackProof {
+    pub fn from_metadata(live: &[u8], backup: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            live: Sha256::digest(live).into(),
+            backup: Sha256::digest(backup).into(),
+        }
+    }
+
+    pub fn receipt(&self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.live);
+        bytes[32..].copy_from_slice(&self.backup);
+        bytes
+    }
+}
+
+/// An acknowledged rename slot always checks its generation before Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalOverwriteUndo {
+    /// Indeterminate peers may have reached write quorum. Issue no retry evidence.
+    CheckGeneration,
+    /// Every possible publication together was below write quorum.
+    RecordAbort,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteOptions {
     pub recursive: bool,
@@ -2003,13 +3194,23 @@ pub struct DeleteOptions {
     pub delete_recovery_bucket_incarnation: Option<Uuid>,
     #[serde(default)]
     pub recoverable_delete: bool,
+    /// Transport requirement for preparing a delete that will use bounded settlement.
+    #[serde(skip)]
+    pub requires_bounded_delete_recovery: bool,
     /// Reclaim only plain erasure-part leaves, preserving every other entry.
     /// Keep `recursive` false so an older peer cannot widen this operation.
     #[serde(default)]
     pub orphan_data_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_overwrite: Option<OriginalOverwriteUndo>,
+    /// Deferred repair must compare both full metadata files under the publication lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_overwrite: Option<OverwriteRollbackProof>,
 }
 
 pub const DELETE_RECOVERY_PROTOCOL_VERSION: u32 = 1;
+/// Accepted only for prepare RPCs. Legacy peers must refuse before staging a delete.
+pub const BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION: u32 = 2;
 pub(crate) fn get_delete_recovery_timeout() -> Result<std::time::Duration> {
     let value = std::env::var("RUSTFS_DELETE_RECOVERY_TIMEOUT_SECS");
     match value {
@@ -2039,6 +3240,8 @@ pub(crate) fn validate_delete_recovery_options(opts: &DeleteOptions) -> Result<(
         || opts.immediate
         || opts.orphan_data_dir
         || opts.expected_delete_marker.is_some()
+        || opts.original_overwrite.is_some()
+        || opts.expected_overwrite.is_some()
         || opts.delete_recovery_bucket_incarnation.is_some_and(|id| id.is_nil())
     {
         return Err(DiskError::FileCorrupt);
@@ -2086,6 +3289,17 @@ pub struct DeleteRecoveryJournal {
 }
 
 impl DeleteRecoveryJournal {
+    fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
+        local.version_id.is_none_or(|id| id.is_nil())
+            && original.version_id.is_none_or(|id| id.is_nil())
+            && !local.deleted
+            && !original.deleted
+            && matches!(
+                (local.mod_time, original.mod_time),
+                (Some(local_mod), Some(original_mod)) if local_mod < original_mod
+            )
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
@@ -2106,13 +3320,108 @@ impl DeleteRecoveryJournal {
             }
             let id = request.version_id.unwrap_or_default();
             let Some(original) = originals.get(&id) else {
-                return false;
+                return !id.is_nil() && !locals.contains_key(&id);
             };
             match locals.get(&id) {
-                Some(local) => local == original,
+                Some(local) => {
+                    local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
+                }
                 None => !id.is_nil(),
             }
         })
+    }
+
+    /// Returns true when adopting `self` against `current` relies on superseding a strictly older
+    /// unversioned null generation (e.g. a drive that missed an overwrite during a partition before
+    /// the newer generation was quorum-deleted). Callers must verify the local null object carries
+    /// no ObjectLock or tiering protection before removing it.
+    pub(crate) fn uses_superseded_null_adoption(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
+        for version in &self.original_versions {
+            originals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        let mut locals = std::collections::HashMap::with_capacity(current.len());
+        for version in current {
+            locals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        self.requests.iter().any(|request| {
+            if request.deleted {
+                return false;
+            }
+            let id = request.version_id.unwrap_or_default();
+            if !id.is_nil() {
+                return false;
+            }
+            matches!(
+                (locals.get(&id), originals.get(&id)),
+                (Some(local), Some(original))
+                    if local != original && Self::is_superseded_null_generation(local, original)
+            )
+        })
+    }
+
+    /// Only a single certified versioned marker creation supports historical replay.
+    pub(crate) fn historical_marker_request(&self) -> Option<(&FileInfo, &DeleteRecoveryVersionIdentity)> {
+        let [request] = self.requests.as_slice() else { return None };
+        let origin = self.original_versions.first()?;
+        let incarnation = self.bucket_incarnation.filter(|id| !id.is_nil())?;
+        let marker_id = request.version_id.filter(|id| !id.is_nil())?;
+        let origin_id = origin.version_id.filter(|id| !id.is_nil())?;
+        if self.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
+            || self.original_digest.is_none()
+            || self.target_digest.is_none()
+            || !self.data_dirs.is_empty()
+            || !self.deleted_versions.is_empty()
+            || !request.mark_deleted
+            || !request.is_canonical_delete_marker()
+            || request.tier_free_version()
+            || !request.version_purge_status().is_empty()
+            || request.delete_marker_incarnation() != Some(incarnation)
+            || origin.deleted
+            || origin_id == marker_id
+            || origin.mod_time? >= request.mod_time?
+            || self
+                .original_versions
+                .iter()
+                .any(|version| version.version_id == Some(marker_id))
+        {
+            return None;
+        }
+        Some((request, origin))
+    }
+
+    pub(crate) fn historical_marker_identity(&self) -> Option<DeleteRecoveryVersionIdentity> {
+        let (request, _) = self.historical_marker_request()?;
+        let mut metadata = rustfs_filemeta::FileMeta::new();
+        if metadata.delete_version(request).ok()?.is_some() {
+            return None;
+        }
+        let [version] = metadata.versions.as_slice() else { return None };
+        let info = version.into_fileinfo(&self.volume, &self.object, true).ok()?;
+        DeleteRecoveryVersionIdentity::from_file_info(info).ok()
+    }
+
+    pub(crate) fn matches_historical_marker_source(
+        &self,
+        current: &[DeleteRecoveryVersionIdentity],
+        marker: &DeleteRecoveryVersionIdentity,
+    ) -> bool {
+        let Some((request, origin)) = self.historical_marker_request() else { return false };
+        if !marker.deleted
+            || marker.data_dir.is_some()
+            || marker.version_id != request.version_id
+            || marker.mod_time != request.mod_time
+            || !current
+                .first()
+                .and_then(|head| head.mod_time)
+                .zip(marker.mod_time)
+                .is_some_and(|(head, timestamp)| head > timestamp)
+            || !current.contains(origin)
+        {
+            return false;
+        }
+        let mut matching_id = current.iter().filter(|version| version.version_id == marker.version_id);
+        matching_id.next().is_none_or(|version| version == marker) && matching_id.next().is_none()
     }
 
     /// Matches immutable local preparation intent against an independently
@@ -2156,7 +3465,10 @@ impl DeleteRecoveryJournal {
             };
             match (local, remote) {
                 (Some(local), Some(remote)) => local == remote,
-                (None, None) => self.original_digest.is_none() && authority.original_digest.is_none(),
+                (None, None) => {
+                    (!(request.deleted && request.mark_deleted) && request.version_id.is_some_and(|id| !id.is_nil()))
+                        || (self.original_digest.is_none() && authority.original_digest.is_none())
+                }
                 _ => false,
             }
         })
@@ -2179,6 +3491,26 @@ impl DeleteRecoveryVersionIdentity {
     }
 }
 
+pub(crate) fn has_object_lock_metadata(info: &FileInfo) -> bool {
+    use rustfs_utils::http::metadata_compat::{starts_with_ignore_ascii_case, strip_internal_prefix_preserving_case};
+
+    info.metadata.keys().any(|key| {
+        starts_with_ignore_ascii_case(key, "x-amz-object-lock-")
+            || strip_internal_prefix_preserving_case(key)
+                .is_some_and(|suffix| starts_with_ignore_ascii_case(suffix, "objectlock-"))
+    })
+}
+
+/// An overwrite can supersede this generation without transferring tier or lock ownership.
+pub(crate) fn is_unprotected_null_object(info: &FileInfo) -> bool {
+    info.version_id.is_none_or(|id| id.is_nil())
+        && !info.deleted
+        && info.transition_status.is_empty()
+        && info.transition_tier.is_empty()
+        && info.transitioned_objname.is_empty()
+        && !has_object_lock_metadata(info)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteRecoveryState {
     Absent,
@@ -2199,6 +3531,11 @@ pub struct DeleteRecoveryInspection {
     pub current_versions: Vec<DeleteRecoveryVersionIdentity>,
     pub backup_digest: Option<DeleteRecoveryDigest>,
     pub rollback_data_complete: bool,
+    /// For a journaled transaction, the commit can be applied to this drive's
+    /// live metadata. For a journal-less `LegacyAmbiguous` residue, the backup
+    /// belongs to an overwritten generation that this drive's live metadata
+    /// supersedes. The wire shape is closed, so the second meaning shares this
+    /// field; peers that predate it always report `false` there.
     pub commit_data_safe: bool,
     pub explicit_delete_safe: bool,
     pub fingerprint: DeleteRecoveryDigest,
@@ -2211,12 +3548,100 @@ pub enum DeleteRecoveryAction {
     FinalizeCommit,
     Rollback,
     DiscardLegacy,
-    AdoptCommit { authority: Box<DeleteRecoveryJournal> },
+    AdoptCommit {
+        authority: Box<DeleteRecoveryJournal>,
+    },
+    AdoptHistoricalMarker {
+        authority: Box<DeleteRecoveryJournal>,
+        marker: DeleteRecoveryVersionIdentity,
+    },
+}
+
+/// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundedDeleteRecoveryDiscovery {
+    pub transactions: Vec<DeleteTransactionId>,
+    pub visited: u32,
+    pub complete: bool,
+}
+
+/// Entries one bounded discovery call may charge on one drive. Object-scoped
+/// discovery charges each transaction-shaped (UUID) child of the key's
+/// directory once and every name that cannot be delete evidence at
+/// 1/`PLAIN_CHILDREN_PER_BUDGET_ENTRY`, so this admits a missing-key delete of a
+/// folder prefix with this many UUID-named children per drive. The request
+/// budget (`DeleteRecoveryWorkBudget`) still bounds the total across keys.
+pub const DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES: u32 = 262_144;
+pub const DELETE_RECOVERY_MAX_INSPECTION_ENTRIES: u32 = 65536;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundedDeleteRecoverySettlement {
+    pub object: String,
+    pub transaction: Uuid,
+    pub expected_fingerprint: DeleteRecoveryDigest,
+    pub action: DeleteRecoveryAction,
+    pub max_entries: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DeleteRecoverySettlementOutcome {
+    Inspected(Box<DeleteRecoveryInspection>),
+    ReceiptPublishedInspectionDeferred,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundedDeleteRecoverySettlementReply {
+    pub outcome: DeleteRecoverySettlementOutcome,
+    pub visited: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundedDeleteRecoveryInspection {
+    pub inspection: DeleteRecoveryInspection,
+    pub visited: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedDeleteBatchItem {
+    pub object: String,
+    pub transaction: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishPreparedDeleteBatchItem {
+    pub object: String,
+    pub transaction: Uuid,
+    pub journal: DeleteRecoveryJournal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TryPublishedPreparedBatchEntry {
+    pub journal: DeleteRecoveryJournal,
+    pub sole: bool,
+    pub satisfied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeleteRecoveryRpcOperation {
+    SettleBounded(BoundedDeleteRecoverySettlement),
+    InspectBounded {
+        object: String,
+        transaction: Uuid,
+        max_entries: u32,
+    },
+    DiscoverBounded {
+        object: String,
+        max_entries: u32,
+    },
     InspectOrphanDataDir {
         path: String,
     },
@@ -2248,16 +3673,67 @@ pub enum DeleteRecoveryRpcOperation {
     Exists {
         object: String,
     },
+    TryPublishPrepared {
+        object: String,
+        transaction: Uuid,
+    },
+    TryFinishAndFinalizePrepared {
+        object: String,
+        transaction: Uuid,
+        journal: Box<DeleteRecoveryJournal>,
+    },
+    TryPublishPreparedBatch {
+        items: Vec<PreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    },
+    TryFinishAndFinalizePreparedBatch {
+        items: Vec<FinishPreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
+    pub fn try_publish_prepared_batch(items: Vec<(String, Uuid)>, max_entries: Option<u32>) -> Self {
+        Self::TryPublishPreparedBatch {
+            items: items
+                .into_iter()
+                .map(|(object, transaction)| PreparedDeleteBatchItem { object, transaction })
+                .collect(),
+            max_entries,
+        }
+    }
+
+    pub fn try_finish_and_finalize_prepared_batch(
+        items: Vec<(String, Uuid, DeleteRecoveryJournal)>,
+        max_entries: Option<u32>,
+    ) -> Self {
+        Self::TryFinishAndFinalizePreparedBatch {
+            items: items
+                .into_iter()
+                .map(|(object, transaction, journal)| FinishPreparedDeleteBatchItem {
+                    object,
+                    transaction,
+                    journal,
+                })
+                .collect(),
+            max_entries,
+        }
+    }
+
     /// Full metadata application and adoption share the existing mutation envelope.
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
-            Self::ApplyVersion { .. }
+            Self::SettleBounded(BoundedDeleteRecoverySettlement {
+                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                ..
+            })
+            | Self::ApplyVersion { .. }
             | Self::ApplyVersions { .. }
+            | Self::TryFinishAndFinalizePrepared { .. }
+            | Self::TryPublishPreparedBatch { .. }
+            | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
-                action: DeleteRecoveryAction::AdoptCommit { .. },
+                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
             _ => rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES,
@@ -2268,13 +3744,32 @@ impl DeleteRecoveryRpcOperation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeleteRecoveryRpcReply {
-    OrphanDataDir { plain: bool },
+    OrphanDataDir {
+        plain: bool,
+    },
     Discovered(DeleteRecoveryPage),
+    DiscoveredBounded(BoundedDeleteRecoveryDiscovery),
     Inspected(DeleteRecoveryInspection),
+    InspectedBounded(BoundedDeleteRecoveryInspection),
     Settled(DeleteRecoveryInspection),
+    SettledBounded(BoundedDeleteRecoverySettlementReply),
     AppliedVersion,
     AppliedVersions(Vec<Option<u32>>),
-    Evidence { present: bool },
+    Evidence {
+        present: bool,
+    },
+    TryPublishedPrepared(Option<(Box<DeleteRecoveryJournal>, bool, bool)>),
+    TryFinishedAndFinalizedPrepared(bool),
+    TryPublishedPreparedBatch {
+        results: Vec<Option<TryPublishedPreparedBatchEntry>>,
+        visited: u32,
+        work_limit_exceeded: bool,
+    },
+    TryFinishedAndFinalizedPreparedBatch {
+        results: Vec<bool>,
+        visited: u32,
+        work_limit_exceeded: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2363,7 +3858,23 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
         Some(DiskError::FileNotFound) | Some(DiskError::FileVersionNotFound) => CHECK_PART_FILE_NOT_FOUND,
         Some(DiskError::FileCorrupt) => CHECK_PART_FILE_CORRUPT,
         Some(DiskError::VolumeNotFound) => CHECK_PART_VOLUME_NOT_FOUND,
-        Some(DiskError::DiskNotFound) => CHECK_PART_DISK_NOT_FOUND,
+        // Transient unreachable/offline drive errors map to the existing wire-compatible
+        // `CHECK_PART_DISK_NOT_FOUND` code so partitioned or stalled peers are treated as
+        // offline (non-actionable for dangling cleanup, excluded as reconstruction sources,
+        // and counted as offline) without emitting unclassified-error warning storms.
+        Some(
+            DiskError::DiskNotFound
+            | DiskError::Timeout
+            | DiskError::FaultyDisk
+            | DiskError::FaultyRemoteDisk
+            | DiskError::DiskOngoingReq
+            | DiskError::RemoteClientUnavailable(_),
+        ) => CHECK_PART_DISK_NOT_FOUND,
+        Some(DiskError::Io(io_err))
+            if error_conv::is_hardware_or_mount_io_error(io_err) || error_conv::is_timeout_io_error(io_err) =>
+        {
+            CHECK_PART_DISK_NOT_FOUND
+        }
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -2389,6 +3900,26 @@ pub fn count_part_not_success(part_errs: &[usize]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_control_paths_are_fixed_system_leaf_names() {
+        for path in [super::FORMAT_CONFIG_FILE, super::FORMAT_BOOTSTRAP_FILE] {
+            super::validate_format_control_path(path).expect("allowed format control leaf");
+        }
+        for path in [
+            "",
+            "../format.json",
+            "format.json/",
+            ".rustfs.sys/format.json",
+            "format.json.bootstrap.done",
+            "pool.bin",
+        ] {
+            assert!(matches!(
+                super::validate_format_control_path(path),
+                Err(super::DiskError::MethodNotAllowed)
+            ));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2546,6 +4077,7 @@ mod tests {
         insert_str(&mut fi.metadata, SUFFIX_TRANSITION_TIER_DESTINATION_ID, "ab".repeat(32));
         let generation = CurrentDeleteGeneration::from_file_info(&fi).expect("capture complete remote identity");
         let payload = GuardedDeleteVersionsPayload {
+            bounded_recovery_protocol: None,
             versions: vec![GuardedFileInfoVersions {
                 group: FileInfoVersions {
                     name: "object".into(),
@@ -2600,6 +4132,7 @@ mod tests {
             expected_current: CurrentDeleteGeneration::Absent,
         };
         let mut payload = GuardedDeleteVersionsPayload {
+            bounded_recovery_protocol: None,
             versions: vec![group],
             opts: DeleteOptions {
                 old_data_dir: Some(Uuid::new_v4()),
@@ -2611,6 +4144,25 @@ mod tests {
         let decoded: GuardedDeleteVersionsPayload =
             rustfs_protos::decode_delete_recovery_payload(&encoded).expect("decode guarded batch");
         decoded.validate().expect("round-trip guarded batch remains valid");
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyGuardedDeletePayload {
+            #[serde(rename = "versions")]
+            _versions: Vec<GuardedFileInfoVersions>,
+            #[serde(rename = "opts")]
+            _opts: DeleteOptions,
+        }
+        rustfs_protos::decode_delete_recovery_payload::<LegacyGuardedDeletePayload>(&encoded)
+            .expect("legacy reader accepts legacy prepare");
+        payload.bounded_recovery_protocol = Some(BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION);
+        let bounded = rmp_serde::to_vec_named(&payload).expect("serialize bounded guarded prepare");
+        assert!(rustfs_protos::decode_delete_recovery_payload::<LegacyGuardedDeletePayload>(&bounded).is_err());
+        let bounded: GuardedDeleteVersionsPayload =
+            rustfs_protos::decode_delete_recovery_payload(&bounded).expect("current reader accepts bounded prepare");
+        bounded.validate().expect("valid bounded guarded prepare");
+        payload.bounded_recovery_protocol = Some(BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION + 1);
+        assert_eq!(payload.validate(), Err(DiskError::UnsupportedDisk));
+        payload.bounded_recovery_protocol = None;
         let mut trailing = encoded;
         trailing.push(0xc0);
         assert!(rustfs_protos::decode_delete_recovery_payload::<GuardedDeleteVersionsPayload>(&trailing).is_err());
@@ -2655,6 +4207,44 @@ mod tests {
             disk_idx: Some(2),
         };
         assert!(!partial_valid_location.valid());
+    }
+
+    #[test]
+    fn batch_read_version_restores_request_order_without_mixing_results() {
+        for count in [0, 1, 4, 16, BATCH_READ_VERSION_MAX_ITEMS] {
+            let mut responses: Vec<_> = (0..count)
+                .map(|index| BatchReadVersionResp {
+                    index,
+                    path: format!("object-{index}"),
+                    version_id: format!("version-{index}"),
+                    success: index % 2 == 0,
+                    error_code: if index % 2 == 0 { 0 } else { DiskError::FileNotFound.to_u32() },
+                    ..Default::default()
+                })
+                .collect();
+            if count > 1 {
+                responses.rotate_right(1);
+                responses.swap(0, count / 2);
+            }
+
+            restore_batch_read_version_order(&mut responses);
+
+            assert_eq!(responses.len(), count);
+            for (index, response) in responses.iter().enumerate() {
+                assert_eq!(response.index, index);
+                assert_eq!(response.path, format!("object-{index}"));
+                assert_eq!(response.version_id, format!("version-{index}"));
+                assert_eq!(response.success, index % 2 == 0);
+                assert_eq!(
+                    response.error_code,
+                    if response.success {
+                        0
+                    } else {
+                        DiskError::FileNotFound.to_u32()
+                    }
+                );
+            }
+        }
     }
 
     #[test]
@@ -2712,10 +4302,20 @@ mod tests {
     #[test]
     fn test_conv_part_err_to_int() {
         assert_eq!(conv_part_err_to_int(&None), CHECK_PART_SUCCESS);
-        assert_eq!(
-            conv_part_err_to_int(&Some(Error::from(DiskError::DiskNotFound))),
-            CHECK_PART_DISK_NOT_FOUND
-        );
+        for offline_err in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::FaultyDisk,
+            DiskError::FaultyRemoteDisk,
+            DiskError::DiskOngoingReq,
+            DiskError::RemoteClientUnavailable("peer partitioned".to_owned()),
+        ] {
+            assert_eq!(
+                conv_part_err_to_int(&Some(offline_err.clone())),
+                CHECK_PART_DISK_NOT_FOUND,
+                "unreachable drive error {offline_err:?} should classify as CHECK_PART_DISK_NOT_FOUND"
+            );
+        }
         assert_eq!(
             conv_part_err_to_int(&Some(Error::from(DiskError::VolumeNotFound))),
             CHECK_PART_VOLUME_NOT_FOUND
@@ -2724,8 +4324,77 @@ mod tests {
             conv_part_err_to_int(&Some(Error::from(DiskError::FileNotFound))),
             CHECK_PART_FILE_NOT_FOUND
         );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::FileVersionNotFound))),
+            CHECK_PART_FILE_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
+        #[cfg(unix)]
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::from_raw_os_error(libc::EIO))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "disk timeout"
+            ))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
+    }
+
+    #[test]
+    fn conv_part_err_to_int_timeout_does_not_emit_unclassified_warning() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            event: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event" {
+                    self.event = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Timeout)), CHECK_PART_DISK_NOT_FOUND);
+            assert_eq!(
+                conv_part_err_to_int(&Some(DiskError::RemoteClientUnavailable("peer offline".to_owned()))),
+                CHECK_PART_DISK_NOT_FOUND
+            );
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Unexpected)), CHECK_PART_UNKNOWN);
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 1, "only unclassified DiskError::Unexpected should emit a warning");
+        assert_eq!(events[0].level, Some(Level::WARN));
+        assert_eq!(events[0].event.as_deref(), Some(EVENT_DISK_PART_ERR_UNCLASSIFIED));
     }
 
     /// Test has_part_err function
@@ -2749,6 +4418,8 @@ mod tests {
             recursive: true,
             incl_deleted: false,
             skip_hidden_prefix_check: false,
+            hidden_entry_budget: 0,
+            pending_prefix: None,
             report_notfound: false,
             filter_prefix: Some("prefix_".to_string()),
             forward_to: Some("object/path".to_string()),
@@ -2757,7 +4428,7 @@ mod tests {
             skip_total_timeout: false,
             timeout_ms: Some(10_000),
             stall_timeout_ms: Some(20_000),
-            producer_limit_reached: None,
+            identifier_tree_leaf: None,
         };
 
         assert_eq!(opts.bucket, "test-bucket");
@@ -2792,6 +4463,91 @@ mod tests {
         assert!(!decoded.skip_hidden_prefix_check);
     }
 
+    #[test]
+    fn identifier_tree_leaf_selection_preserves_nested_identifier_directories() {
+        let prefix = "catalog/namespaces/";
+        let leaf = "table-entry.json";
+        for relative in [
+            "sales/tables/orders/table-entry.json",
+            "sales/tables/orders/maintenance/tables/owner/table-entry.json",
+            "maintenance/tables/tables/table-entry.json",
+        ] {
+            assert!(identifier_tree_leaf_matches(prefix, leaf, &format!("{prefix}{relative}")));
+        }
+        for relative in [
+            "sales/tables/orders/not-table-entry.json",
+            "sales/tables/orders/table-entry.json/child",
+            "sales/report.json/tables/owner/table-entry.json",
+            "sales//tables/owner/table-entry.json",
+            "sales/../tables/owner/table-entry.json",
+        ] {
+            assert!(!identifier_tree_leaf_matches(prefix, leaf, &format!("{prefix}{relative}")));
+        }
+        assert!(!identifier_tree_leaf_matches(prefix, leaf, "other/sales/tables/orders/table-entry.json"));
+        assert!(is_identifier_tree_leaf(leaf));
+        for invalid in ["", ".", "..", "table-entry", "table/entry.json", "table\\entry.json"] {
+            assert!(!is_identifier_tree_leaf(invalid), "invalid selector {invalid}");
+        }
+    }
+
+    #[test]
+    fn identifier_tree_walk_options_are_additive_on_json_and_messagepack_maps() {
+        #[derive(serde::Deserialize)]
+        struct LegacyView {
+            bucket: String,
+            base_dir: String,
+            recursive: bool,
+        }
+        let options = WalkDirOptions {
+            bucket: "catalog".to_string(),
+            base_dir: "namespaces/".to_string(),
+            recursive: true,
+            identifier_tree_leaf: Some("table-entry.json".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_vec(&options).expect("encode current HTTP options");
+        let messagepack = rmp_serde::to_vec_named(&options).expect("encode legacy RPC map");
+        for old in [
+            serde_json::from_slice::<LegacyView>(&json).expect("old JSON readers ignore the additive field"),
+            rmp_serde::from_slice::<LegacyView>(&messagepack).expect("old MessagePack readers ignore the additive field"),
+        ] {
+            assert_eq!(old.bucket, options.bucket);
+            assert_eq!(old.base_dir, options.base_dir);
+            assert!(old.recursive);
+        }
+        let mut old = serde_json::to_value(&options).expect("encode legacy options");
+        old.as_object_mut().expect("options are a map").remove("identifier_tree_leaf");
+        let from_json: WalkDirOptions = serde_json::from_value(old.clone()).expect("decode old HTTP options");
+        let from_messagepack: WalkDirOptions =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&old).expect("encode old RPC map")).expect("decode old RPC map");
+        assert!(from_json.identifier_tree_leaf.is_none());
+        assert!(from_messagepack.identifier_tree_leaf.is_none());
+        assert_eq!(from_json.base_dir, options.base_dir);
+        assert_eq!(from_messagepack.base_dir, options.base_dir);
+    }
+
+    #[test]
+    fn overwrite_rollback_proof_binds_both_metadata_files_on_json_and_msgpack() {
+        let proof = OverwriteRollbackProof::from_metadata(b"current", b"predecessor");
+        let opts = DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(Uuid::new_v4()),
+            expected_overwrite: Some(proof.clone()),
+            ..Default::default()
+        };
+        let json: DeleteOptions = serde_json::from_slice(&serde_json::to_vec(&opts).expect("write JSON")).expect("read JSON");
+        let packed: DeleteOptions =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&opts).expect("write msgpack")).expect("read msgpack");
+        assert_eq!(json.expected_overwrite.as_ref(), Some(&proof));
+        assert_eq!(packed.expected_overwrite.as_ref(), Some(&proof));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"concurrent PUT", b"predecessor"));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"current", b"other backup"));
+        let old = serde_json::to_value(DeleteOptions::default()).expect("legacy fields");
+        assert!(old.get("original_overwrite").is_none() && old.get("expected_overwrite").is_none());
+        let legacy: DeleteOptions = serde_json::from_value(old).expect("read legacy opts");
+        assert!(legacy.original_overwrite.is_none() && legacy.expected_overwrite.is_none());
+    }
+
     /// Test DeleteOptions structure
     #[test]
     fn test_delete_options() {
@@ -2804,8 +4560,15 @@ mod tests {
             expected_delete_marker: None,
             delete_recovery_bucket_incarnation: None,
             recoverable_delete: false,
+            requires_bounded_delete_recovery: true,
             orphan_data_dir: false,
+            ..Default::default()
         };
+
+        let wire = serde_json::to_value(&opts).expect("encode legacy wire options");
+        assert!(wire.get("requires_bounded_delete_recovery").is_none());
+        let decoded: DeleteOptions = serde_json::from_value(wire).expect("decode legacy wire options");
+        assert!(!decoded.requires_bounded_delete_recovery);
 
         assert!(opts.recursive);
         assert!(!opts.immediate);
@@ -2972,6 +4735,7 @@ mod tests {
         let signature = vec![0x01, 0x02, 0x03];
 
         let resp = RenameDataResp {
+            multipart_source: None,
             old_data_dir: Some(uuid),
             rollback_data_dir: Some(uuid),
             cleanup_data_dir: Some(uuid),
@@ -2994,6 +4758,7 @@ mod tests {
     fn test_rename_data_resp_old_current_size_msgpack_roundtrip() {
         for old_current_size in [None, Some(OldCurrentSize::Absent), Some(OldCurrentSize::Present(1337))] {
             let resp = RenameDataResp {
+                multipart_source: None,
                 old_data_dir: Some(Uuid::new_v4()),
                 rollback_data_dir: Some(Uuid::new_v4()),
                 cleanup_data_dir: Some(Uuid::new_v4()),
@@ -3480,6 +5245,46 @@ mod delete_recovery_adoption_tests {
         };
         assert!(journal.matches_adoption_source(&[]), "certified non-null removal can already be absent");
         assert!(journal.matches_adoption_source(std::slice::from_ref(&source)));
+        let missing = Uuid::new_v4();
+        journal.requests.push(FileInfo {
+            version_id: Some(missing),
+            ..Default::default()
+        });
+        journal.original_digest = Some([3; 32]);
+        assert!(
+            journal.matches_prepared_authority(&journal),
+            "an explicit UUID absent from both prepared sources remains a no-op with original metadata"
+        );
+        assert!(journal.matches_adoption_source(&[]), "both non-null versions can remain absent");
+        assert!(
+            journal.matches_adoption_source(std::slice::from_ref(&source)),
+            "a missing non-null version in the batch remains a no-op"
+        );
+        let mut unexpected = source.clone();
+        unexpected.version_id = Some(missing);
+        let mut foreign_preparation = journal.clone();
+        foreign_preparation.original_versions.push(unexpected.clone());
+        assert!(
+            !journal.matches_prepared_authority(&foreign_preparation)
+                && !foreign_preparation.matches_prepared_authority(&journal),
+            "absence from only one prepared source cannot establish a generation"
+        );
+        assert!(
+            !journal.matches_adoption_source(&[source.clone(), unexpected]),
+            "a version absent from the authority cannot be deleted locally"
+        );
+        for version_id in [None, Some(Uuid::nil())] {
+            journal.requests.last_mut().expect("missing-version request").version_id = version_id;
+            assert!(
+                !journal.matches_prepared_authority(&journal),
+                "a missing null version with original metadata cannot establish its generation"
+            );
+            assert!(
+                !journal.matches_adoption_source(std::slice::from_ref(&source)),
+                "a missing null version cannot establish its generation"
+            );
+        }
+        journal.requests.pop();
         let mut foreign = source.clone();
         foreign.metadata_digest = [2; 32];
         assert!(!journal.matches_adoption_source(std::slice::from_ref(&foreign)));
@@ -3493,8 +5298,52 @@ mod delete_recovery_adoption_tests {
         journal.original_versions[0].version_id = None;
         assert!(!journal.matches_adoption_source(&[]), "null absence does not establish its generation");
         assert!(journal.matches_adoption_source(std::slice::from_ref(&journal.original_versions[0])));
+        // Strictly older unversioned null generation (e.g. a drive that missed an overwrite during a
+        // partition prior to a quorum delete) must be adoptable, whereas newer or equal-timestamp
+        // foreign null generations must remain rejected as real conflicts.
+        let mut older_null = journal.original_versions[0].clone();
+        older_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5));
+        older_null.metadata_digest = [9; 32];
+        journal.original_versions[0].mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10));
+        assert!(
+            journal.matches_adoption_source(std::slice::from_ref(&older_null)),
+            "strictly older superseded null generation must be adoptable"
+        );
+        assert!(journal.uses_superseded_null_adoption(std::slice::from_ref(&older_null)));
+        let mut newer_null = journal.original_versions[0].clone();
+        newer_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(15));
+        newer_null.metadata_digest = [8; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&newer_null)),
+            "newer null generation must remain rejected as a live conflict"
+        );
+        let mut same_time_foreign_null = journal.original_versions[0].clone();
+        same_time_foreign_null.metadata_digest = [7; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&same_time_foreign_null)),
+            "same-timestamp foreign null generation must remain rejected"
+        );
         journal.requests.clear();
         assert!(!journal.matches_adoption_source(&journal.original_versions));
+
+        let mut marker = journal.clone();
+        marker.requests = vec![FileInfo {
+            version_id: Some(id),
+            deleted: true,
+            mark_deleted: true,
+            ..Default::default()
+        }];
+        marker.original_versions.clear();
+        marker.original_digest = Some([3; 32]);
+        assert!(
+            !marker.matches_prepared_authority(&marker),
+            "a marker with original metadata requires a source generation"
+        );
+        marker.original_digest = None;
+        assert!(
+            marker.matches_prepared_authority(&marker),
+            "marker preparation without original metadata retains the existing allowance"
+        );
     }
 }
 
@@ -3579,5 +5428,209 @@ mod orphan_data_dir_protocol_tests {
         let old: OlderDeleteOptions = serde_json::from_slice(&encoded).expect("older options ignore additive field");
         assert!(!old.recursive, "ignoring the new option must never broaden deletion");
         assert!(old.immediate);
+    }
+}
+
+#[cfg(test)]
+mod pool_meta_native_inventory_tests {
+    use super::*;
+
+    fn inspection() -> PoolMetaNativeInspection {
+        PoolMetaNativeInspection {
+            disk_id: Uuid::from_u128(1),
+            identity: Some(Bytes::from_static(b"canonical-identity")),
+            current: Some(Bytes::from_static(b"current")),
+            backups: vec![
+                PoolMetaNativeBackup {
+                    directory: Uuid::from_u128(2),
+                    data: Bytes::from_static(b"before-2"),
+                },
+                PoolMetaNativeBackup {
+                    directory: Uuid::from_u128(3),
+                    data: Bytes::from_static(b"before-3"),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn pool_meta_native_inventory_binds_every_copy_and_ignores_listing_order() {
+        let baseline = inspection();
+        let digest = baseline.inventory_sha256().expect("valid inventory must hash");
+        let mut reordered = baseline.clone();
+        reordered.backups.reverse();
+        assert_eq!(digest, reordered.inventory_sha256().expect("listing order is irrelevant"));
+        for mutate in [
+            |value: &mut PoolMetaNativeInspection| value.disk_id = Uuid::from_u128(4),
+            |value: &mut PoolMetaNativeInspection| value.identity = Some(Bytes::from_static(b"changed-identity")),
+            |value: &mut PoolMetaNativeInspection| value.identity = None,
+            |value: &mut PoolMetaNativeInspection| value.identity = Some(Bytes::new()),
+            |value: &mut PoolMetaNativeInspection| value.current = None,
+            |value: &mut PoolMetaNativeInspection| value.current = Some(Bytes::from_static(b"new-current")),
+            |value: &mut PoolMetaNativeInspection| {
+                value.backups.pop();
+            },
+            |value: &mut PoolMetaNativeInspection| value.backups[0].directory = Uuid::from_u128(5),
+            |value: &mut PoolMetaNativeInspection| value.backups[0].data = Bytes::from_static(b"changed-backup"),
+        ] {
+            let mut changed = baseline.clone();
+            mutate(&mut changed);
+            assert_ne!(digest, changed.inventory_sha256().expect("changed inventory must hash"));
+        }
+    }
+
+    #[test]
+    fn pool_meta_native_inventory_rejects_duplicate_backup_directories() {
+        let mut value = inspection();
+        value.backups.push(value.backups[0].clone());
+        assert_eq!(value.inventory_sha256(), Err(DiskError::FileCorrupt));
+    }
+
+    #[test]
+    fn pool_meta_native_recovery_payload_rejects_unknown_scope_and_trailing_bytes() {
+        for request in [
+            PoolMetaNativeRecoveryRequest::Probe {},
+            PoolMetaNativeRecoveryRequest::Inspect {
+                object: PoolMetaNativeObject::PoolBin,
+            },
+            PoolMetaNativeRecoveryRequest::InspectIdentity {},
+        ] {
+            if matches!(&request, PoolMetaNativeRecoveryRequest::Probe {}) {
+                assert_eq!(
+                    serde_json::to_value(&request).expect("probe must encode"),
+                    serde_json::json!({"operation":"probe"})
+                );
+            }
+            if matches!(&request, PoolMetaNativeRecoveryRequest::InspectIdentity {}) {
+                assert_eq!(
+                    serde_json::to_value(&request).expect("identity probe must encode"),
+                    serde_json::json!({"operation":"inspect_identity"})
+                );
+            }
+            let mut encoded = rmp_serde::to_vec_named(&request).expect("request must encode");
+            let decoded: PoolMetaNativeRecoveryRequest =
+                rustfs_protos::decode_pool_meta_native_recovery_payload(&encoded).expect("valid request must decode");
+            assert_eq!(request, decoded);
+            encoded.push(0xc0);
+            assert!(
+                rustfs_protos::decode_pool_meta_native_recovery_payload::<PoolMetaNativeRecoveryRequest>(&encoded).is_err(),
+                "trailing bytes must be rejected for {request:?}",
+            );
+        }
+        let response = PoolMetaNativeRecoveryResponse::IdentityInspected {
+            disk_id: Uuid::from_u128(7),
+            raw: Bytes::from_static(b"identity-xlmeta"),
+        };
+        let encoded = rmp_serde::to_vec_named(&response).expect("identity response must encode");
+        let decoded: PoolMetaNativeRecoveryResponse =
+            rustfs_protos::decode_pool_meta_native_recovery_payload(&encoded).expect("identity response must decode");
+        assert_eq!(response, decoded);
+        for value in [
+            serde_json::json!({"operation":"inspect","object":"identity"}),
+            serde_json::json!({"operation":"inspect","object":"pool_bin","path":"other"}),
+            serde_json::json!({"operation":"probe","object":"pool_bin"}),
+            serde_json::json!({"operation":"probe","path":"other"}),
+            serde_json::json!({"operation":"inspect_identity","object":"pool_bin"}),
+            serde_json::json!({"operation":"inspect_identity","path":"pool.bin.identity"}),
+        ] {
+            let encoded = rmp_serde::to_vec_named(&value).expect("invalid request fixture must encode");
+            let decoded = rustfs_protos::decode_pool_meta_native_recovery_payload::<PoolMetaNativeRecoveryRequest>(&encoded);
+            assert!(
+                decoded.is_err(),
+                "invalid native recovery payload was accepted: {value}; decoded={decoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_prepared_delete_rpc_envelopes_and_roundtrip() {
+        let tx = Uuid::new_v4();
+        let journal = DeleteRecoveryJournal {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: "bucket".into(),
+            object: "key-1".into(),
+            transaction: tx,
+            bucket_incarnation: None,
+            original_digest: None,
+            target_digest: None,
+            data_dirs: Vec::new(),
+            deleted_versions: Vec::new(),
+            requests: Vec::new(),
+            original_versions: Vec::new(),
+            predecessors: Vec::new(),
+        };
+        let publish_op = DeleteRecoveryRpcOperation::TryPublishPreparedBatch {
+            items: vec![PreparedDeleteBatchItem {
+                object: "key-1".into(),
+                transaction: tx,
+            }],
+            max_entries: Some(1024),
+        };
+        assert_eq!(publish_op.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+        let encoded_pub = rmp_serde::to_vec_named(&publish_op).expect("encode publish batch");
+        let decoded_pub: DeleteRecoveryRpcOperation =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_pub).expect("decode publish batch");
+        assert_eq!(decoded_pub.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+
+        let finalize_op = DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
+            items: vec![FinishPreparedDeleteBatchItem {
+                object: "key-1".into(),
+                transaction: tx,
+                journal: journal.clone(),
+            }],
+            max_entries: Some(512),
+        };
+        assert_eq!(finalize_op.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+        let encoded_fin = rmp_serde::to_vec_named(&finalize_op).expect("encode finalize batch");
+        let decoded_fin: DeleteRecoveryRpcOperation =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_fin).expect("decode finalize batch");
+        assert_eq!(decoded_fin.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+
+        let pub_reply = DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+            results: vec![Some(TryPublishedPreparedBatchEntry {
+                journal,
+                sole: true,
+                satisfied: true,
+            })],
+            visited: 7,
+            work_limit_exceeded: false,
+        };
+        let encoded_pub_reply = rmp_serde::to_vec_named(&pub_reply).expect("encode publish batch reply");
+        let decoded_pub_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_pub_reply).expect("decode publish batch reply");
+        match decoded_pub_reply {
+            DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results.len(), 1);
+                assert!(results[0].as_ref().is_some_and(|entry| entry.sole && entry.satisfied));
+                assert_eq!(visited, 7);
+                assert!(!work_limit_exceeded);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let fin_reply = DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+            results: vec![true, false],
+            visited: 12,
+            work_limit_exceeded: true,
+        };
+        let encoded_fin_reply = rmp_serde::to_vec_named(&fin_reply).expect("encode finalize batch reply");
+        let decoded_fin_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_fin_reply).expect("decode finalize batch reply");
+        match decoded_fin_reply {
+            DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results, vec![true, false]);
+                assert_eq!(visited, 12);
+                assert!(work_limit_exceeded);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
     }
 }

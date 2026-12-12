@@ -17,7 +17,7 @@
 use crate::bucket::metadata::BUCKET_METADATA_FILE;
 use crate::bucket::replication::ReplicationMigrationBridge;
 use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
-use crate::error::{Error, Result, is_err_strict_not_found, is_err_strict_volume_not_found};
+use crate::error::{Error, Result, is_err_strict_not_found, is_err_strict_volume_not_found, to_object_err};
 use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
 use crate::storage_api_contracts::{
     bucket::{BucketInfo, BucketOperations, BucketOptions},
@@ -96,6 +96,15 @@ pub fn migration_startup_error(error: Error) -> std::io::Error {
 /// when the blob cannot be decrypted (in which case the raw bytes are used as-is,
 /// preserving the original plaintext-only behavior).
 pub type LegacyBlobDecryptFn = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// [`LegacyBlobDecryptFn`] for IAM records, which also need to know where the
+/// blob was stored.
+///
+/// With a KMS configured, MinIO encrypts every `config/iam/*` object under a
+/// data key bound to the object's own location, so the bytes alone do not
+/// decrypt. The first argument is that location relative to the legacy meta
+/// bucket, for example `config/iam/format.json`.
+pub type LegacyIamBlobDecryptFn = Arc<dyn Fn(&str, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CompatIamFormat {
@@ -334,6 +343,14 @@ async fn migration_target_exists<S: EcstoreObjectOperations>(store: &S, path: &s
     }
 }
 
+/// Names the target record in a failed migration write, as the existence
+/// probe's error already does. The commit path returns bare disk errors, and on
+/// Windows a blocked record is first seen here: reading through a regular-file
+/// ancestor reports the record missing instead of refusing access to it.
+fn migration_write_error(err: Error, path: &str) -> Error {
+    to_object_err(err, vec![RUSTFS_META_BUCKET, path])
+}
+
 async fn migrate_one_if_missing<S>(
     store: Arc<S>,
     opts: &ObjectOptions,
@@ -369,7 +386,10 @@ where
         .unwrap_or(data);
 
     let mut put_data = PutObjReader::from_vec(data);
-    store.put_object(RUSTFS_META_BUCKET, path, &mut put_data, opts).await?;
+    store
+        .put_object(RUSTFS_META_BUCKET, path, &mut put_data, opts)
+        .await
+        .map_err(|err| migration_write_error(err, path))?;
     info!("Migrated {label}");
     Ok(())
 }
@@ -378,7 +398,7 @@ where
 /// Lists all objects under the IAM prefix in the source, copies each to the target if not present.
 /// Skips objects that already exist in RustFS (idempotent).
 /// An absent legacy bucket is a no-op; migration errors prevent startup readiness.
-pub async fn try_migrate_iam_config<S>(store: Arc<S>, decrypt_fn: Option<LegacyBlobDecryptFn>) -> Result<()>
+pub async fn try_migrate_iam_config<S>(store: Arc<S>, decrypt_fn: Option<LegacyIamBlobDecryptFn>) -> Result<()>
 where
     S: BucketOperations<Error = crate::error::Error>
         + ListOperations<
@@ -468,7 +488,7 @@ where
             // before normalizing; fall back to the raw bytes when no key applies
             // (plaintext blobs, or nothing to decrypt) so existing behavior holds.
             let data = match &decrypt_fn {
-                Some(decrypt) => decrypt(&data).unwrap_or(data),
+                Some(decrypt) => decrypt(path, &data).unwrap_or(data),
                 None => data,
             };
             let data = match normalize_iam_config_blob(path, &data) {
@@ -481,7 +501,10 @@ where
                 Err(_) => return Err(MigrationMetadataError::Incompatible(path.to_owned()).into()),
             };
             let mut put_data = PutObjReader::from_vec(data);
-            store.put_object(RUSTFS_META_BUCKET, path, &mut put_data, &opts).await?;
+            store
+                .put_object(RUSTFS_META_BUCKET, path, &mut put_data, &opts)
+                .await
+                .map_err(|err| migration_write_error(err, path))?;
             info!("Migrated IAM config: {path}");
             total_migrated += 1;
         }
@@ -532,6 +555,27 @@ mod tests {
     }
 
     #[test]
+    fn migration_write_errors_name_the_target_record_without_fragmenting_groups() {
+        use super::{Error, migration_write_error};
+
+        let first = migration_write_error(Error::FileAccessDenied, "buckets/first/.metadata.bin");
+        let second = migration_write_error(Error::FileAccessDenied, "config/iam/format.json");
+        assert!(matches!(first, Error::PrefixAccessDenied(..)), "unexpected error: {first:?}");
+        assert!(
+            first.to_string().contains(".rustfs.sys/buckets/first/.metadata.bin"),
+            "the startup error must name the blocked record: {first}"
+        );
+        assert_eq!(first, second, "record paths must not fragment error grouping");
+
+        let unrelated = migration_write_error(Error::other("disk offline"), "buckets/first/.metadata.bin");
+        assert_eq!(
+            unrelated,
+            Error::other("disk offline"),
+            "errors without a record form pass through unchanged"
+        );
+    }
+
+    #[test]
     fn migration_errors_group_by_cause_and_retain_typed_record_context() {
         use super::{Error, MigrationMetadataError};
 
@@ -544,8 +588,10 @@ mod tests {
         ] {
             let first: Error = make_error("buckets/first/.metadata.bin".into()).into();
             let second: Error = make_error("buckets/second/.metadata.bin".into()).into();
+            let cloned = first.clone();
             assert_eq!(first, second, "record paths must not fragment error grouping");
-            assert_eq!(first.clone(), second, "cloning must preserve error grouping");
+            assert_eq!(cloned, second, "cloning must preserve error grouping");
+            assert_eq!(std::io::Error::from(cloned).to_string(), message);
 
             let io_error = std::io::Error::from(first);
             let detail = io_error
@@ -630,9 +676,9 @@ mod tests {
         );
 
         // With the decrypt callback recovering plaintext first: normalize succeeds.
-        let decrypt_fn: super::LegacyBlobDecryptFn =
-            std::sync::Arc::new(|data: &[u8]| rustfs_crypto::decrypt_data(b"root-secret-key", data).ok());
-        let recovered = decrypt_fn(&ciphertext).expect("callback should decrypt the identity blob");
+        let decrypt_fn: super::LegacyIamBlobDecryptFn =
+            std::sync::Arc::new(|_path: &str, data: &[u8]| rustfs_crypto::decrypt_data(b"root-secret-key", data).ok());
+        let recovered = decrypt_fn(path, &ciphertext).expect("callback should decrypt the identity blob");
         assert_eq!(recovered, plaintext);
 
         let normalized = normalize_iam_config_blob(path, &recovered)

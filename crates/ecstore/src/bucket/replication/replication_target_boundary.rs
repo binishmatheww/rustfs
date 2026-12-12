@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::bucket::bucket_target_sys::BucketTargetError;
 use crate::bucket::bucket_target_sys::BucketTargetSys;
+use crate::bucket::remote_s3_client::RemoteS3EndpointSpec;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
 use http::HeaderMap;
@@ -28,22 +29,20 @@ use rustfs_utils::http::{
     AMZ_OBJECT_TAGGING, AMZ_SERVER_SIDE_ENCRYPTION, AMZ_SERVER_SIDE_ENCRYPTION_KMS_CONTEXT, AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID,
     AMZ_STORAGE_CLASS, AMZ_TAG_COUNT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE,
     HeaderExt as _, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP,
-    SUFFIX_REPLICATION_ACTUAL_OBJECT_SIZE, SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP,
-    SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, SUFFIX_SOURCE_REPLICATION_TAGGING_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP,
-    get_str, insert_header_map, is_internal_key, is_object_encryption_marker, is_replication_stripped_encryption_key,
+    SUFFIX_REPLICATION_ACTUAL_OBJECT_SIZE, SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_TAGGING_TIMESTAMP, get_str, insert_header_map,
+    is_internal_key, is_minio_header, is_object_encryption_marker, is_replication_stripped_encryption_key, is_rustfs_header,
     ssec_replication_transport_header,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 pub(crate) use crate::bucket::bucket_target_sys::{
     AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions, PutObjectPartOptions,
     RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
-    S3ClientError, TargetClient, resolve_read_api_version_id,
+    ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
-#[cfg(test)]
-pub(crate) use crate::bucket::target::BucketTarget;
-pub(crate) use crate::bucket::target::BucketTargets;
+pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;
 pub use rustfs_replication::{ObjectLockIntegrity, object_lock_put_integrity};
 pub(crate) use rustfs_replication::{
@@ -55,6 +54,7 @@ use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{ReplicationAction, ReplicationStatusType, ReplicationType};
+use super::replication_resync_boundary::DeleteRetryTarget;
 use super::replication_storage_boundary::ObjectInfo;
 use super::replication_tagging_boundary::ReplicationTagFilter;
 
@@ -133,25 +133,13 @@ fn classify_replication_source_encryption(metadata: &HashMap<String, String>) ->
     }
 }
 
-fn is_legacy_source_replication_timestamp_key(key: &str) -> bool {
-    fn has_prefix_and_suffix(key: &str, prefix: &str, suffix: &str) -> bool {
-        let key = key.as_bytes();
-        key.len() == prefix.len() + suffix.len()
-            && key[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-            && key[prefix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
-    }
-
-    [
-        SUFFIX_SOURCE_REPLICATION_TAGGING_TIMESTAMP,
-        SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP,
-        SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP,
-    ]
-    .iter()
-    .any(|suffix| {
-        ["x-rustfs-", "x-minio-"]
-            .iter()
-            .any(|prefix| has_prefix_and_suffix(key, prefix, suffix))
-    })
+/// A stored, non-internal key in a vendor header namespace is client-chosen
+/// user metadata written before the ingest side reserved the full vendor
+/// prefixes. `PutObjectOptions::header()` forwards bare `x-rustfs-*` and
+/// `x-minio-*` keys verbatim, so left unescaped it would reach the target as a
+/// trusted replication transport header on this server-authorized request.
+fn is_legacy_vendor_user_metadata_key(key: &str) -> bool {
+    is_rustfs_header(key) || is_minio_header(key)
 }
 
 pub(crate) fn replication_object_is_ssec_encrypted(user_defined: &HashMap<String, String>) -> bool {
@@ -178,9 +166,50 @@ pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool
     rustfs_replication::ssec_passthrough_evidence_present(head.sse_customer_algorithm.as_deref())
 }
 
+/// Bind the configured destination to the same endpoint representation as its live client.
+pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
+    DeleteRetryTarget {
+        fingerprint: destination_fingerprint(
+            &RemoteS3EndpointSpec::from(target).endpoint_url(),
+            &target.target_bucket,
+            target.deployment_id.trim(),
+            target.secure,
+        ),
+        adopts_source_version: !target.deployment_id.trim().is_empty(),
+    }
+}
+
+pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
+    recorded.fingerprint == replication_destination_fingerprint(target)
+}
+
+pub(crate) fn replication_destination_fingerprint(target: &TargetClient) -> [u8; 32] {
+    *target
+        .capabilities
+        .destination_fingerprint
+        .get_or_init(|| destination_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure))
+}
+
+fn destination_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update([u8::from(secure)]);
+    for part in [endpoint, bucket, deployment] {
+        digest.update(part.as_bytes());
+        // Endpoints, S3 names, and deployment IDs cannot contain NUL.
+        digest.update([0]);
+    }
+    digest.finalize().into()
+}
+
 pub(crate) struct ReplicationTargetStore;
 
 impl ReplicationTargetStore {
+    pub(crate) async fn replica_metadata_client(
+        target: &crate::bucket::target::BucketTarget,
+    ) -> std::result::Result<TargetClient, BucketTargetError> {
+        BucketTargetSys::get().get_remote_target_client_internal(target).await
+    }
+
     pub(crate) async fn list_bucket_targets(bucket: &str) -> std::result::Result<BucketTargets, BucketTargetError> {
         BucketTargetSys::get().list_bucket_targets(bucket).await
     }
@@ -197,32 +226,54 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().mark_target_offline(target_client).await
     }
 
-    /// Returns the cached verdict and whether it has outlived its TTL.
-    pub(crate) async fn ssec_passthrough_capability(arn: &str) -> (SsecPassthroughCapability, bool) {
-        BucketTargetSys::get().ssec_passthrough_capability(arn).await
-    }
-
-    pub(crate) async fn record_ssec_passthrough_capability(arn: &str, capability: SsecPassthroughCapability) {
-        BucketTargetSys::get()
-            .record_ssec_passthrough_capability(arn, capability)
-            .await
-    }
-
-    pub(crate) fn version_identity_capability(arn: &str) -> VersionIdentityCapability {
-        BucketTargetSys::get().version_identity_capability(arn)
-    }
-
-    pub(crate) fn record_version_identity_capability(arn: &str, capability: VersionIdentityCapability) {
-        BucketTargetSys::get().record_version_identity_capability(arn, capability)
-    }
-
     #[cfg(test)]
     pub(crate) async fn register_test_target(target_client: &Arc<TargetClient>) {
-        BucketTargetSys::get().arn_remotes_map.write().await.insert(
-            target_client.arn.clone(),
-            crate::bucket::bucket_target_sys::ArnTarget::with_client(target_client.clone()),
-        );
+        BucketTargetSys::get().register_test_client(target_client).await;
     }
+}
+
+/// Name the source object's KMS key on a replica write to a site-replication
+/// peer, so the peer seals the replica under its key of the same name.
+///
+/// Sites share bucket default-encryption key names and key-scoped IAM
+/// policies verbatim and are required to hold every key under the same name.
+/// With only the `aws:kms` intent the peer falls back to its bucket or site
+/// default, and an object written under an explicitly named key ends up
+/// sealed under a different key on each site: a caller scoped to the named
+/// key can then read the object on one site and not on the other. Only the
+/// name travels; the envelope and the encryption context stay on the source.
+///
+/// Must not be applied to an operator-configured target, whose KMS has no
+/// reason to hold a key of that name.
+fn name_source_kms_key_for_site_peer(options: &mut PutObjectOptions, object_info: &ObjectInfo) {
+    if !matches!(
+        classify_replication_source_encryption(&object_info.user_defined),
+        ReplicationSourceEncryption::SseKms
+    ) {
+        return;
+    }
+    if let Some(key_id) = metadata_value(&object_info.user_defined, AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID)
+        .map(str::trim)
+        .filter(|key_id| !key_id.is_empty())
+    {
+        options
+            .user_metadata
+            .insert(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID.to_string(), key_id.to_string());
+    }
+}
+
+/// Put options for replicating `object_info` to `target`: the transport
+/// options every target gets, plus the source KMS key name when the target is
+/// a site-replication peer.
+pub(crate) fn replication_put_object_options_for_target(
+    target: &TargetClient,
+    object_info: &ObjectInfo,
+) -> Result<(PutObjectOptions, bool)> {
+    let (mut options, is_multipart) = replication_put_object_options(&target.storage_class, object_info)?;
+    if target.is_site_replication_peer() {
+        name_source_kms_key_for_site_peer(&mut options, object_info);
+    }
+    Ok((options, is_multipart))
 }
 
 pub(crate) fn replication_put_object_options(sc: &str, object_info: &ObjectInfo) -> Result<(PutObjectOptions, bool)> {
@@ -250,12 +301,12 @@ pub(crate) fn replication_put_object_options(sc: &str, object_info: &ObjectInfo)
             continue;
         }
 
-        if is_legacy_source_replication_timestamp_key(key) {
-            meta.insert(format!("x-amz-meta-{key}"), value.to_string());
+        if is_internal_key(key) || is_standard_header(key) {
             continue;
         }
 
-        if is_internal_key(key) || is_standard_header(key) {
+        if is_legacy_vendor_user_metadata_key(key) {
+            meta.insert(format!("x-amz-meta-{key}"), value.to_string());
             continue;
         }
 
@@ -281,8 +332,9 @@ pub(crate) fn replication_put_object_options(sc: &str, object_info: &ObjectInfo)
 
     // Managed SSE replicates as plaintext (the replication reader decrypts via
     // the object-encryption resolver) and re-encrypts on the target with the
-    // target's own KMS. Send only the encryption intent — never the source
-    // key id, whose meaning is local to the source site's KMS.
+    // target's own KMS. Send only the encryption intent: a key id means
+    // nothing to an arbitrary target's KMS. Site-replication peers are the
+    // exception and get the key name from `name_source_kms_key_for_site_peer`.
     if matches!(source_encryption, ReplicationSourceEncryption::SseS3) {
         meta.insert(AMZ_SERVER_SIDE_ENCRYPTION.to_string(), "AES256".to_string());
     } else if matches!(source_encryption, ReplicationSourceEncryption::SseKms) {
@@ -586,7 +638,7 @@ mod tests {
     use rustfs_replication::content_matches_by_etag;
     use rustfs_utils::http::{
         SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER, SUFFIX_REPLICATION_ACTUAL_OBJECT_SIZE, SUFFIX_REPLICATION_SSEC_CRC,
-        get_header_map,
+        SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, get_header_map,
     };
     use std::sync::Arc;
     use time::Duration;
@@ -652,6 +704,115 @@ mod tests {
                 "{mutated:?} must not read as the SSE key"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mrf_retention_rejection_only_blocks_the_original_destination() {
+        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+        use super::super::replication_pool::admitted_mrf_replicate_object;
+        use super::super::replication_resync_boundary::{decode_mrf_file, encode_mrf_file};
+        use crate::bucket::target::Credentials;
+        use rustfs_utils::http::{
+            AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX, insert_str,
+        };
+
+        let bucket = format!("retention-journal-{}", Uuid::new_v4());
+        let arn = "arn:minio:replication::test:retention-target";
+        let target = BucketTarget {
+            arn: arn.to_owned(),
+            endpoint: "retention-original.invalid:9000".to_owned(),
+            target_bucket: "original-destination".to_owned(),
+            region: "us-east-1".to_owned(),
+            credentials: Some(Credentials {
+                access_key: "access".to_owned(),
+                secret_key: "secret".to_owned(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let targets = BucketTargetSys::get();
+        targets
+            .update_all_targets(
+                &bucket,
+                Some(&BucketTargets {
+                    targets: vec![target.clone()],
+                }),
+            )
+            .await;
+        let original_client = targets
+            .get_remote_target_client_by_arn(&bucket, arn)
+            .await
+            .expect("published original client");
+        let fingerprint = replication_destination_fingerprint(&original_client);
+        let deadline = "2001-01-01T00:00:00Z";
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
+        insert_str(
+            &mut metadata,
+            &format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{arn}"),
+            format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)),
+        );
+        let object = ObjectInfo {
+            bucket: bucket.clone(),
+            name: "retained-object".to_owned(),
+            version_id: Some(Uuid::new_v4()),
+            user_defined: Arc::new(metadata),
+            replication_status_internal: Some(format!("{arn}=FAILED;")),
+            ..Default::default()
+        };
+        let entries = [MrfOpKind::Object, MrfOpKind::Metadata].map(|op| MrfReplicateEntry {
+            op,
+            bucket: bucket.clone(),
+            object: object.name.clone(),
+            version_id: object.version_id,
+            target_arns: vec![arn.to_owned()],
+            ..Default::default()
+        });
+        let journal = encode_mrf_file(&entries).expect("encode journal entries");
+        let entries = decode_mrf_file(&journal).expect("read the stored journal entries");
+        for entry in &entries {
+            let replay = admitted_mrf_replicate_object(object.clone(), entry, entry.op.replication_type()).await;
+            assert!(replay.admitted_target_arns().is_empty(), "the original destination rejected {entry:?}");
+        }
+
+        let mut rotated = target;
+        rotated.credentials.as_mut().expect("test credentials").secret_key = "rotated".to_owned();
+        let moved_bucket = BucketTarget {
+            target_bucket: "replacement-destination".to_owned(),
+            ..rotated.clone()
+        };
+        let moved_endpoint = BucketTarget {
+            endpoint: "retention-replacement.invalid:9000".to_owned(),
+            ..rotated.clone()
+        };
+        for (description, target, expected) in [
+            ("credential rotation", rotated.clone(), Vec::new()),
+            ("bucket change", moved_bucket, vec![arn.to_owned()]),
+            ("original bucket restored", rotated, Vec::new()),
+            ("endpoint change", moved_endpoint, vec![arn.to_owned()]),
+        ] {
+            let endpoint = format!("http://{}", target.endpoint);
+            let target_bucket = target.target_bucket.clone();
+            targets
+                .update_all_targets(&bucket, Some(&BucketTargets { targets: vec![target] }))
+                .await;
+            let published = targets
+                .get_remote_target_client_by_arn(&bucket, arn)
+                .await
+                .unwrap_or_else(|| panic!("{description}: publish the target under the same ARN"));
+            assert_eq!(published.endpoint, endpoint, "{description}");
+            assert_eq!(published.bucket, target_bucket, "{description}");
+            assert_eq!(
+                published.credentials.as_ref().map(|creds| creds.secret_key.as_str()),
+                Some("rotated"),
+                "{description}"
+            );
+            for entry in &entries {
+                let replay = admitted_mrf_replicate_object(object.clone(), entry, entry.op.replication_type()).await;
+                assert_eq!(replay.admitted_target_arns(), expected, "{description}: {:?}", entry.op);
+            }
+        }
+        targets.update_all_targets(&bucket, None).await;
     }
 
     /// Serialize an object-level checksum record the way
@@ -1300,21 +1461,30 @@ mod tests {
             "x-minio-source-replication-tagging-timestamp",
             "x-minio-source-replication-retention-timestamp",
             "x-minio-source-replication-legalhold-timestamp",
+            "x-rustfs-replication-ssec-original-size",
+            "x-rustfs-replication-compression",
+            "x-minio-replication-compression-actual-size",
+            "x-rustfs-replication-ssec-crc",
+            "x-minio-replication-ssec-crc",
+            "X-Rustfs-Replication-Ssec-Algorithm",
         ];
+        let mut stored: HashMap<String, String> = legacy_keys
+            .iter()
+            .map(|key| ((*key).to_string(), "2099-01-02T03:04:05Z".to_string()))
+            .collect();
+        // Genuine internal metadata must still be stripped rather than escaped
+        // into client-visible `x-amz-meta-*` headers.
+        rustfs_utils::http::insert_str(&mut stored, rustfs_utils::http::SUFFIX_HEALING, "true".to_string());
         let object_info = ObjectInfo {
-            user_defined: Arc::new(
-                legacy_keys
-                    .iter()
-                    .map(|key| (key.to_string(), "2099-01-02T03:04:05Z".to_string()))
-                    .collect(),
-            ),
+            user_defined: Arc::new(stored),
             ..Default::default()
         };
 
         let (options, _) = replication_put_object_options("", &object_info).expect("build put options");
+        let wire_headers = options.header();
 
         for legacy_key in legacy_keys {
-            assert!(!options.user_metadata.contains_key(legacy_key));
+            assert!(!options.user_metadata.contains_key(legacy_key), "{legacy_key} must not stay bare");
             assert_eq!(
                 options
                     .user_metadata
@@ -1322,7 +1492,25 @@ mod tests {
                     .map(String::as_str),
                 Some("2099-01-02T03:04:05Z")
             );
+            assert!(
+                !wire_headers.contains_key(legacy_key.to_ascii_lowercase().as_str()),
+                "{legacy_key} must never be emitted as a bare wire header"
+            );
+            assert_eq!(
+                wire_headers
+                    .get(format!("x-amz-meta-{}", legacy_key.to_ascii_lowercase()).as_str())
+                    .and_then(|value| value.to_str().ok()),
+                Some("2099-01-02T03:04:05Z"),
+                "{legacy_key} must travel only under x-amz-meta-"
+            );
         }
+        assert!(
+            !options
+                .user_metadata
+                .keys()
+                .any(|key| key.to_ascii_lowercase().contains("internal-healing")),
+            "internal keys must stay stripped rather than being escaped as user metadata"
+        );
         assert_eq!(options.internal.tagging_timestamp, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(options.internal.retention_timestamp, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(options.internal.legalhold_timestamp, OffsetDateTime::UNIX_EPOCH);
@@ -1588,6 +1776,80 @@ mod tests {
                 .any(|value| value.contains("sealed-envelope") || value.contains("source-key-1")),
             "source KMS identifiers and envelopes must never leave the source site"
         );
+    }
+
+    #[test]
+    fn site_peer_replica_write_names_the_source_kms_key_only() {
+        use rustfs_utils::http::object_encryption_keys::{
+            INTERNAL_ENCRYPTION_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER,
+        };
+
+        let object_info = ObjectInfo {
+            user_defined: Arc::new(HashMap::from([
+                (AMZ_SERVER_SIDE_ENCRYPTION.to_string(), "aws:kms".to_string()),
+                (AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID.to_string(), "finance-key".to_string()),
+                (INTERNAL_ENCRYPTION_KEY_HEADER.to_string(), "sealed-envelope".to_string()),
+                (MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER.to_string(), "ctx".to_string()),
+            ])),
+            ..Default::default()
+        };
+
+        let (mut options, _) = replication_put_object_options("", &object_info).expect("managed SSE-KMS must build put options");
+        name_source_kms_key_for_site_peer(&mut options, &object_info);
+
+        assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
+        assert_eq!(
+            options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID),
+            Some(&"finance-key".to_string())
+        );
+        // The name is all that travels: no envelope, no encryption context.
+        assert!(!options.user_metadata.contains_key(INTERNAL_ENCRYPTION_KEY_HEADER));
+        assert!(
+            !options
+                .user_metadata
+                .contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)
+        );
+        assert!(!options.user_metadata.values().any(|value| value.contains("sealed-envelope")));
+    }
+
+    #[test]
+    fn site_peer_replica_write_names_no_key_for_other_encryption() {
+        use rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_KEY_ID_HEADER;
+
+        for (label, user_defined) in [
+            ("plaintext", HashMap::from([("x-user-meta".to_string(), "value".to_string())])),
+            (
+                // SSE-S3 wraps its data key under the site default key; that
+                // key is internal and is not a name the peer was asked to use.
+                "sse-s3",
+                HashMap::from([
+                    (AMZ_SERVER_SIDE_ENCRYPTION.to_string(), "AES256".to_string()),
+                    (INTERNAL_ENCRYPTION_KEY_ID_HEADER.to_string(), "site-default".to_string()),
+                ]),
+            ),
+            (
+                "sse-kms without a recorded key id",
+                HashMap::from([(AMZ_SERVER_SIDE_ENCRYPTION.to_string(), "aws:kms".to_string())]),
+            ),
+            (
+                "sse-kms with a blank key id",
+                HashMap::from([
+                    (AMZ_SERVER_SIDE_ENCRYPTION.to_string(), "aws:kms".to_string()),
+                    (AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID.to_string(), "  ".to_string()),
+                ]),
+            ),
+        ] {
+            let object_info = ObjectInfo {
+                user_defined: Arc::new(user_defined),
+                ..Default::default()
+            };
+            let (mut options, _) = replication_put_object_options("", &object_info).expect("put options must build");
+            name_source_kms_key_for_site_peer(&mut options, &object_info);
+            assert!(
+                !options.user_metadata.contains_key(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID),
+                "{label}: no key id may be sent"
+            );
+        }
     }
 
     #[test]

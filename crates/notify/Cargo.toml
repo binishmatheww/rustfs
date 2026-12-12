@@ -27,8 +27,6 @@ documentation = "https://docs.rs/rustfs-notify/latest/rustfs_notify/"
 
 [features]
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
     "rustfs-config/hotpath",
     "rustfs-ecstore/hotpath",
     "rustfs-s3-ops/hotpath",
@@ -38,7 +36,6 @@ hotpath = [
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-config/hotpath-alloc",
     "rustfs-ecstore/hotpath-alloc",
     "rustfs-s3-ops/hotpath-alloc",
@@ -48,7 +45,6 @@ hotpath-alloc = [
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-config/hotpath-cpu",
     "rustfs-ecstore/hotpath-cpu",
     "rustfs-s3-ops/hotpath-cpu",
@@ -59,7 +55,6 @@ hotpath-cpu = [
 demo-examples = []
 
 [dependencies]
-hotpath.workspace = true
 rustfs-config = { workspace = true, features = ["notify", "server-config-model"] }
 rustfs-ecstore = { workspace = true }
 rustfs-s3-types = { workspace = true }
@@ -74,6 +69,7 @@ jiff = { workspace = true, features = ["serde"] }
 percent-encoding = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
+uuid = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 starshard = { workspace = true, features = ["rayon", "async", "serde"] }
 thiserror = { workspace = true }

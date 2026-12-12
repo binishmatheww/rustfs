@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod replication_audit_repair;
 mod replication_bandwidth_boundary;
 mod replication_config_boundary;
 mod replication_config_store;
+mod replication_delete_retry;
 mod replication_error_boundary;
 mod replication_event_sink;
 mod replication_filemeta_boundary;
@@ -22,6 +24,7 @@ mod replication_lifecycle_bridge;
 mod replication_lock_boundary;
 mod replication_logging;
 mod replication_metadata_boundary;
+mod replication_metadata_repair;
 mod replication_migration_bridge;
 mod replication_msgp_boundary;
 mod replication_object_bridge;
@@ -43,15 +46,20 @@ pub(crate) mod replication_timing;
 mod replication_versioning_boundary;
 mod runtime_boundary;
 
+pub use replication_audit_repair::{
+    AUDITED_REPLICA_REPAIR_PATH, AuditedReplicaRepairKind, LegacyChecksumReceipt, LegacyReplicaRepairEvidence,
+    LegacyReplicaVersionSnapshot, REPLICA_REPAIR_EVIDENCE_SHA256,
+};
 pub use replication_config_boundary::{
     ObjectOpts, OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION, REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS,
     REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS, REPLICATION_CAPABILITY_CONTRACT_VERSION,
     REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS, ReplicationConfigStructureError,
     ReplicationConfigurationExt, ReplicationTargetValidationError, assign_site_replication_rule_priorities,
-    invalid_replication_config_status_field, is_site_replication_role, is_site_replication_rule,
-    merge_incoming_replication_config, merge_user_replication_config, replication_target_arn_deployment_id,
-    replication_target_arns, should_remove_replication_target, site_replication_rule_deployment_id,
-    unsupported_replication_config_field, validate_replication_config_structure, validate_replication_config_target_arns,
+    effective_role_target_arn, invalid_replication_config_status_field, is_site_replication_role, is_site_replication_rule,
+    legacy_role_target_arn, merge_incoming_replication_config, merge_user_replication_config,
+    replication_target_arn_deployment_id, replication_target_arns, should_remove_replication_target,
+    site_replication_rule_deployment_id, unsupported_replication_config_field, validate_replication_config_structure,
+    validate_replication_config_target_arns,
 };
 pub use replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicationState,
@@ -60,9 +68,13 @@ pub use replication_filemeta_boundary::{
 };
 pub(crate) use replication_filemeta_boundary::{ReplicationGenerationSnapshot, version_purge_statuses_map};
 pub(crate) use replication_filemeta_boundary::{
-    replication_state_from_filemeta, replication_status_from_filemeta, version_purge_status_from_filemeta,
+    object_replication_status, replication_state_from_filemeta, replication_status_from_filemeta,
+    version_purge_status_from_filemeta,
 };
 pub(crate) use replication_lifecycle_bridge::ReplicationLifecycleBridge;
+pub use replication_metadata_repair::{
+    REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport, ReplicaTagRepairRequest, inspect_legacy_replica_metadata,
+};
 pub(crate) use replication_migration_bridge::ReplicationMigrationBridge;
 pub use replication_object_bridge::ReplicationObjectBridge;
 pub use replication_object_config::{DeleteReplicationConfigSnapshot, ReplicationConfig};
@@ -84,6 +96,8 @@ pub use replication_queue_boundary::{
 };
 pub use replication_resync_boundary::ResyncStatusType;
 pub use replication_resync_boundary::{BucketReplicationResyncStatus, ResyncOpts, TargetReplicationResyncStatus};
+#[cfg(test)]
+pub(crate) use replication_resyncer::read_source_delete_marker;
 pub use replication_scanner_bridge::ReplicationScannerBridge;
 pub use replication_state::{ReplicationStats, RuntimeReplicationTargetBacklog};
 pub use replication_stats_boundary::{BucketReplicationStat, BucketReplicationStats, BucketStats, InQueueMetric, XferStats};

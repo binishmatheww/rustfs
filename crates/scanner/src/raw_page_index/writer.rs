@@ -16,6 +16,7 @@ use super::{
     RawEnumerationPageBuilder, RawEnumerationPageIndex, RawEnumerationPageIndexError, RawEnumerationPageIndexInner,
     RawEnumerationPageIndexState, owner_entry_is_valid,
 };
+use crate::data_usage_define::clone_cache_value;
 use std::collections::{BTreeSet, HashSet};
 
 /// Exclusive, validated owner of an index during one directory enumeration.
@@ -61,6 +62,15 @@ impl RawEnumerationPageWriter {
             revalidate_after_entries: entry_count,
             committed_entries,
         })
+    }
+
+    /// A parked native stream delivers the unread tail first. Incomplete
+    /// membership can immediately append that tail; terminal page verification
+    /// still requires observing the entire current directory.
+    pub(crate) fn continue_native_stream(&mut self) {
+        if !self.inner.complete && !self.inner.building.as_ref().is_some_and(|page| page.terminal) {
+            self.observations = self.revalidate_after_entries;
+        }
     }
 
     pub(crate) fn indexed_entry_count(&self) -> usize {
@@ -111,7 +121,7 @@ impl RawEnumerationPageWriter {
                 entries: Vec::new(),
                 terminal: false,
             });
-            self.indexed.insert(entry.clone());
+            self.indexed.insert(clone_cache_value(&entry));
             // The building page is normalized (strictly increasing) on every
             // path that reaches here, so a positional insert keeps it so.
             let position = building.entries.binary_search(&entry).unwrap_or_else(|position| position);
@@ -137,7 +147,7 @@ impl RawEnumerationPageWriter {
     }
 
     pub(crate) fn checkpoint(&self) -> Result<RawEnumerationPageIndex, RawEnumerationPageIndexError> {
-        let mut inner = self.inner.clone();
+        let mut inner = clone_cache_value(&self.inner);
         if inner.building.is_some() {
             inner.commit_building_page(self.committed_entries)?;
         }

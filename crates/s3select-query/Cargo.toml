@@ -29,36 +29,28 @@ documentation = "https://docs.rs/rustfs-s3select-query/latest/rustfs_s3select_qu
 workspace = true
 
 [features]
-default = []
-hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
-    "hotpath/parking_lot",
-    "rustfs-s3select-api/hotpath",
-]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "rustfs-s3select-api/hotpath-alloc"]
-hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-s3select-api/hotpath-cpu"]
+default = ["parquet"]
+parquet = ["rustfs-s3select-api/parquet", "datafusion/parquet"]
+hotpath = ["rustfs-s3select-api/hotpath"]
+hotpath-alloc = ["hotpath", "rustfs-s3select-api/hotpath-alloc"]
+hotpath-cpu = ["hotpath", "rustfs-s3select-api/hotpath-cpu"]
 
 [dependencies]
-hotpath.workspace = true
-rustfs-s3select-api = { workspace = true }
+rustfs-s3select-api = { workspace = true, default-features = false }
 async-trait.workspace = true
 bytes.workspace = true
-datafusion = { workspace = true, default-features = false, features = ["parquet", "recursive_protection", "sql"] }
-derive_builder = { workspace = true }
+csv-core.workspace = true
+datafusion = { workspace = true, default-features = false, features = ["recursive_protection", "sql"] }
 futures = { workspace = true }
 parking_lot = { workspace = true }
-s3s = { workspace = true, features = ["minio"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-rustfs-test-utils = { workspace = true, features = ["put-object-commit-barrier"] }
-# Match the streaming inference's field order in Arrow's JSON reference.
-serde_json = { workspace = true, features = ["preserve_order"] }
+flate2.workspace = true
+rustfs-test-utils = { workspace = true }
 
 [lib]
 doctest = false

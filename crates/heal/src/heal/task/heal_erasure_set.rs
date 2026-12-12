@@ -22,7 +22,39 @@ pub(super) async fn load_verified_replacement_resume(disk: &DiskStore, task_id: 
 }
 
 impl HealTask {
+    #[cfg(test)]
     pub(super) async fn heal_erasure_set(&self, buckets: Vec<String>, set_disk_id: String) -> Result<()> {
+        self.heal_erasure_set_owned(buckets, set_disk_id, None).await
+    }
+
+    pub(super) async fn heal_erasure_set_owned(
+        &self,
+        buckets: Vec<String>,
+        set_disk_id: String,
+        parent: Option<&super::super::manager::HealWork>,
+    ) -> Result<()> {
+        if !self.unclean_pool_metadata_disks.is_empty() {
+            let (pool, set) = crate::heal::utils::parse_set_disk_id(&set_disk_id)?;
+            if self.source != HealRequestSource::AutoHeal
+                || !buckets.is_empty()
+                || !self.heal_endpoints.is_empty()
+                || self.options.pool_index != Some(pool)
+                || self.options.set_index != Some(set)
+                || !self.options.recreate_missing
+                || self.options.dry_run
+                || self.options.no_lock
+            {
+                return Err(Error::Storage(crate::heal::StorageError::PreconditionFailed));
+            }
+            self.check_control_flags().await?;
+            self.await_with_control(self.storage.repair_unclean_pool_metadata(
+                pool,
+                set,
+                self.unclean_pool_metadata_disks.clone(),
+            ))
+            .await?;
+            return self.check_control_flags().await;
+        }
         debug!(
             target: "rustfs::heal::task",
             event = EVENT_HEAL_ERASURE_SET_STAGE,
@@ -91,7 +123,7 @@ impl HealTask {
             None
         };
 
-        let mut is_auto_replacement = matches!(self.source, HealRequestSource::AutoHeal) && !self.heal_endpoints.is_empty();
+        let mut is_auto_replacement = self.heal_type.is_automatic_replacement(self.source, &self.heal_endpoints);
         if is_auto_replacement
             && crate::heal::replacement_readiness::directory_backed_replacement_fallback_enabled()
             && self
@@ -218,10 +250,10 @@ impl HealTask {
         // first target format write. A task retry keeps this id; a newly
         // admitted blank replacement gets a fresh id and cannot reuse cursor
         // progress from an older disk at the same endpoint.
-        let replacement_resume = if is_auto_replacement {
-            let identities = self
-                .await_with_control(self.storage.replacement_target_identities(&self.heal_endpoints))
-                .await?;
+        let replacement_resume = if let Some(execution) = &replacement_execution {
+            self.check_control_flags().await?;
+            // Bind durable intent to the mounts whose execution leases we hold.
+            let identities = execution.identities().to_vec();
             let disk = replacement_resume_disk.clone().ok_or_else(|| Error::TaskExecutionFailed {
                 message: format!("Replacement resume disk is missing for automatic heal {set_disk_id}"),
             })?;
@@ -237,7 +269,12 @@ impl HealTask {
             *self.replacement_resume_disk.write().await = Some(disk.clone());
             let state = manager.get_state().await;
             self.replacement_start_retry_count.store(state.retry_count, Ordering::Release);
-            buckets = state.replacement_buckets;
+            buckets = if state.completed {
+                state.replacement_buckets
+            } else {
+                self.await_with_control(manager.prepare_replacement_bucket_pass(self.storage.as_ref(), None))
+                    .await?
+            };
             Some((disk, manager, identities))
         } else {
             None
@@ -446,12 +483,15 @@ impl HealTask {
         }
 
         // Step 3: Heal bucket structure
-        // Check control flags before each iteration to ensure timely cancellation.
+        // Non-replacement AutoHeal runs (crash recovery and directory-backed fallback)
+        // operate on a bucket-name snapshot taken earlier. Fence each bucket's repair
+        // by its live incarnation so a concurrently deleted bucket is never recreated.
+        let auto_bucket_fence = self.source == HealRequestSource::AutoHeal && replacement_resume.is_none();
         let bucket_heal_opts = HealOpts {
             recursive: false,
             dry_run: self.options.dry_run,
             remove: false,
-            recreate: self.options.recreate_missing,
+            recreate: self.options.recreate_missing && !auto_bucket_fence,
             scan_mode: self.options.scan_mode,
             update_parity: self.options.update_parity,
             no_lock: self.options.no_lock,
@@ -468,14 +508,37 @@ impl HealTask {
                 self.verify_replacement_identity_fence(expected_identities, &set_disk_id, "bucket prepass")
                     .await?;
             }
+            let expected = if let Some((_, manager, _)) = replacement_resume.as_ref() {
+                Some(manager.replacement_bucket_incarnation(bucket).await?)
+            } else if auto_bucket_fence {
+                let Some(incarnation) = self.await_with_control(self.storage.bucket_incarnation_id(bucket)).await? else {
+                    continue;
+                };
+                Some(incarnation)
+            } else {
+                None
+            };
             let heal_result = self
-                .await_with_control(self.storage.heal_bucket(bucket, &bucket_heal_opts))
+                .await_with_control(async {
+                    match expected {
+                        Some(id) => self.storage.heal_bucket_at_incarnation(bucket, id, &bucket_heal_opts).await,
+                        None => self.storage.heal_bucket(bucket, &bucket_heal_opts).await,
+                    }
+                })
                 .await;
             match heal_result {
                 Ok(result) => {
                     self.record_result_item(result).await;
                 }
+                Err(Error::StaleBucketIncarnation { .. }) if auto_bucket_fence => continue,
                 Err(err) => {
+                    // Cancellation and timeout keep their classification; only
+                    // a storage failure may be reclassified as a namespace change.
+                    if let Some((_, manager, _)) = replacement_resume.as_ref()
+                        && !matches!(err, Error::TaskCancelled | Error::TaskTimeout)
+                    {
+                        manager.verify_replacement_bucket_pass(self.storage.as_ref()).await?;
+                    }
                     warn!(
                         target: "rustfs::heal::task",
                         event = EVENT_HEAL_ERASURE_SET_RESULT,
@@ -492,15 +555,20 @@ impl HealTask {
                 }
             }
             // Adopt delete proofs only after their publication bucket exists.
-            if let Some(result) = self
+            match self
                 .await_with_control(
                     self.storage
-                        .recover_delete_transactions(bucket, None, None, &bucket_heal_opts),
+                        .recover_delete_transactions(bucket, None, expected, &bucket_heal_opts),
                 )
-                .await?
+                .await
             {
-                unresolved_delete_recovery |= result.delete_recovery.is_some_and(|status| status.has_unresolved());
-                self.record_result_item(result).await;
+                Ok(Some(result)) => {
+                    unresolved_delete_recovery |= result.delete_recovery.is_some_and(|status| status.has_unresolved());
+                    self.record_result_item(result).await;
+                }
+                Ok(None) => {}
+                Err(Error::StaleBucketIncarnation { .. }) if auto_bucket_fence => continue,
+                Err(err) => return Err(err),
             }
         }
 
@@ -532,7 +600,9 @@ impl HealTask {
         })
         .with_replacement_identity_fence(replacement_target_identities.clone())
         .with_replacement_execution(replacement_execution)
+        .with_work_parent(parent.cloned())
         .with_mainline_pacer(self.mainline_pacer.clone())
+        .with_runtime(self.runtime.clone())
         .with_admin_task((self.source == HealRequestSource::Admin).then(|| self.clone()));
 
         {

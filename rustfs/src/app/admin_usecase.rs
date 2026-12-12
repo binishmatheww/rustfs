@@ -16,14 +16,11 @@
 
 use super::storage_api::admin_usecase::admin::get_server_info;
 use super::storage_api::admin_usecase::capacity::{
-    DecommissionUnresolvedEntry, PoolDecommissionInfo, PoolStatus, RebalStatus, get_total_usable_capacity,
-    get_total_usable_capacity_free,
+    DecommissionUnresolvedEntry, PoolAdminDiagnostic, PoolDecommissionInfo, PoolMeta, PoolStatus, RebalStatus, RebalanceMeta,
 };
 use super::storage_api::admin_usecase::contract::StorageAdminApi;
 use super::storage_api::admin_usecase::contract::bucket::{BucketOperations as _, BucketOptions};
-use super::storage_api::admin_usecase::data_usage::{
-    apply_bucket_usage_memory_overlay, load_admin_data_usage_from_backend_cached,
-};
+use super::storage_api::admin_usecase::data_usage::load_admin_data_usage_with_memory_overlay;
 use super::storage_api::admin_usecase::{ECStore, EndpointServerPools};
 use crate::app::runtime_sources::{
     AppContext, current_app_context, current_endpoints_handle, current_object_store_handle_for_context,
@@ -35,17 +32,30 @@ use crate::cluster_snapshot::{
 use crate::error::ApiError;
 use crate::server::collect_dependency_readiness_report as collect_runtime_dependency_readiness_report;
 use crate::shared_types::DependencyReadiness;
-use rustfs_data_usage::DataUsageInfo;
+use rustfs_data_usage::{CapacityObservationStatus, DataUsageInfo};
 use rustfs_madmin::{InfoMessage, StorageInfo};
-use s3s::S3ErrorCode;
-use std::collections::HashSet;
+use rustfs_s3_types::S3ErrorCode;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, warn};
 
 pub type AdminUsecaseResult<T> = Result<T, ApiError>;
 
+fn capacity_observation_status(observed: usize, expected: usize, cached: bool) -> CapacityObservationStatus {
+    if observed == 0 {
+        CapacityObservationStatus::Unknown
+    } else if observed < expected {
+        CapacityObservationStatus::Partial
+    } else if cached {
+        CapacityObservationStatus::Cached
+    } else {
+        CapacityObservationStatus::Live
+    }
+}
+
 /// `waitingReason` value reported while a pool is paused on target capacity.
 const DECOMMISSION_WAITING_REASON_CAPACITY: &str = "capacity";
+const DECOMMISSION_WAITING_REASON_SOURCE_CLEANUP: &str = "source_cleanup";
 
 pub const ADMIN_CLUSTER_SNAPSHOT_ROUTE: &str = "/rustfs/admin/v4/cluster/snapshot";
 pub const ADMIN_EXTENSIONS_CATALOG_ROUTE: &str = "/rustfs/admin/v4/extensions/catalog";
@@ -54,10 +64,12 @@ pub const ADMIN_RUNTIME_CAPABILITIES_ROUTE: &str = "/rustfs/admin/v4/runtime/cap
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QueryServerInfoRequest {
     pub include_pools: bool,
+    pub include_inventory: bool,
 }
 
 pub struct QueryServerInfoResponse {
     pub info: InfoMessage,
+    pub inventory: Option<rustfs_madmin::ClusterInventory>,
 }
 
 impl std::fmt::Debug for QueryServerInfoResponse {
@@ -142,6 +154,20 @@ pub struct AdminPoolStatus {
     pub rebalance_status: String,
     #[serde(rename = "decommissionInfo")]
     pub decommission: Option<AdminPoolDecommissionInfo>,
+    #[serde(rename = "availability", skip_serializing_if = "Option::is_none")]
+    pub availability: Option<String>,
+    #[serde(rename = "poolMetadataStatus", skip_serializing_if = "Option::is_none")]
+    pub pool_metadata_status: Option<String>,
+    #[serde(rename = "rebalanceMetadataStatus", skip_serializing_if = "Option::is_none")]
+    pub rebalance_metadata_status: Option<String>,
+    #[serde(rename = "capacityStatus", skip_serializing_if = "Option::is_none")]
+    pub capacity_status: Option<String>,
+    #[serde(
+        rename = "observedAt",
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_at: Option<time::OffsetDateTime>,
 }
 
 pub type AdminPoolListItem = AdminPoolStatus;
@@ -239,11 +265,15 @@ impl DefaultAdminUsecase {
     /// absent from `buckets_usage` — absent already means "unknown" on the
     /// wire, distinct from a present zero — and the snapshot is marked
     /// non-converged so clients can tell it is not the whole namespace. A
-    /// snapshot that is structurally incomplete, or that measured nothing the
-    /// namespace still contains, carries no usable information and is dropped
-    /// exactly as before.
-    fn narrow_data_usage_snapshot_to_measured_buckets(info: &mut DataUsageInfo, buckets: impl IntoIterator<Item = String>) {
-        if !info.is_complete_bucket_usage_snapshot() && !info.is_valid_partial_snapshot() {
+    /// snapshot that is structurally incomplete (`snapshot_measured` is false),
+    /// or that measured nothing the namespace still contains, carries no usable
+    /// information and is dropped exactly as before.
+    fn narrow_data_usage_snapshot_to_measured_buckets(
+        info: &mut DataUsageInfo,
+        snapshot_measured: bool,
+        buckets: impl IntoIterator<Item = String>,
+    ) {
+        if !snapshot_measured {
             *info = DataUsageInfo::default();
             return;
         }
@@ -253,37 +283,50 @@ impl DefaultAdminUsecase {
         info.buckets_usage.retain(|bucket, _| current_buckets.contains(bucket));
         info.bucket_sizes.retain(|bucket, _| current_buckets.contains(bucket));
 
-        if info.buckets_usage.is_empty() && !current_buckets.is_empty() {
+        if info.buckets_usage.is_empty() && !current_buckets.is_empty() && !info.usage_snapshot_admin_projection {
             *info = DataUsageInfo::default();
             return;
         }
 
         let covers_namespace = current_buckets.len() == info.buckets_usage.len();
         info.buckets_count = info.buckets_usage.len() as u64;
-        if !covers_namespace {
-            // Some bucket in the namespace was never measured, so the totals
-            // below are a floor rather than the converged truth.
+        if !covers_namespace || !info.is_complete_bucket_usage_snapshot() {
+            // Some bucket in the namespace was never measured, or holds
+            // mutations no scan has reconciled yet, so the totals below are
+            // not the converged truth.
             info.usage_snapshot_converged = Some(false);
         }
     }
 
-    async fn refresh_rebalance_status_snapshot(store: &ECStore) -> AdminUsecaseResult<()> {
-        store.refresh_rebalance_status_meta().await.map_err(|err| {
+    /// Keep already identity-bound display values without accepting a display
+    /// projection as a persistable or quota-authoritative snapshot.
+    fn present_identity_bound_data_usage_snapshot(
+        mut info: DataUsageInfo,
+        buckets: impl IntoIterator<Item = String>,
+    ) -> DataUsageInfo {
+        let snapshot_measured =
+            info.usage_snapshot_admin_projection || info.is_complete_bucket_usage_snapshot() || info.is_valid_partial_snapshot();
+        Self::narrow_data_usage_snapshot_to_measured_buckets(&mut info, snapshot_measured, buckets);
+        info
+    }
+
+    async fn rebalance_status_snapshot(store: &ECStore) -> AdminUsecaseResult<Option<RebalanceMeta>> {
+        store.rebalance_status_meta_snapshot().await.map_err(|err| {
             error!("refresh rebalance metadata for pool status failed: {:?}", err);
             ApiError::from(err)
         })
     }
 
-    async fn refresh_pool_status_snapshot(store: &ECStore) -> AdminUsecaseResult<()> {
-        store.refresh_pool_status_meta().await.map_err(|err| {
+    async fn pool_status_snapshot(store: &ECStore) -> AdminUsecaseResult<PoolMeta> {
+        store.pool_status_meta_snapshot().await.map_err(|err| {
             error!("refresh pool metadata for pool status failed: {:?}", err);
             ApiError::from(err)
         })
     }
 
     pub async fn execute_query_server_info(&self, req: QueryServerInfoRequest) -> AdminUsecaseResult<QueryServerInfoResponse> {
-        let info = get_server_info(req.include_pools).await;
-        Ok(QueryServerInfoResponse { info })
+        let (info, inventory) = get_server_info(req.include_pools, req.include_inventory).await;
+        Ok(QueryServerInfoResponse { info, inventory })
     }
 
     pub async fn execute_query_storage_info(&self) -> AdminUsecaseResult<StorageInfo> {
@@ -308,8 +351,7 @@ impl DefaultAdminUsecase {
     /// This path never triggers a live full-version listing
     /// (rustfs/backlog#1306); freshness is owned by the scanner.
     pub(crate) async fn query_data_usage_info_with_store(store: Arc<ECStore>) -> AdminUsecaseResult<DataUsageInfo> {
-        let mut info = Self::map_data_usage_load_result(load_admin_data_usage_from_backend_cached(store.clone()).await)?;
-        apply_bucket_usage_memory_overlay(&mut info).await;
+        let info = Self::map_data_usage_load_result(load_admin_data_usage_with_memory_overlay(store.clone()).await)?;
         let buckets = store
             .list_bucket(&BucketOptions {
                 cached: true,
@@ -318,77 +360,99 @@ impl DefaultAdminUsecase {
             })
             .await
             .map_err(|_| Self::app_error(S3ErrorCode::InternalError, "list_bucket failed"))?;
-        // Serve what the scan measured; buckets it never reached stay absent
-        // (absent means unknown on the wire, unlike a present zero) and the
-        // snapshot is flagged non-converged. See rustfs#5806 for why blanking
-        // the whole document instead was worse than the rule it enforced.
-        Self::narrow_data_usage_snapshot_to_measured_buckets(&mut info, buckets.into_iter().map(|bucket| bucket.name));
+        let mut info = Self::present_identity_bound_data_usage_snapshot(info, buckets.into_iter().map(|bucket| bucket.name));
 
-        let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
-
-        // Keep the same capacity correction behavior as the previous admin handler implementation.
-        const MAX_REASONABLE_CAPACITY: u64 = 100_000 * 1024 * 1024 * 1024 * 1024; // 100 PiB
-        const MIN_REASONABLE_CAPACITY: u64 = 1024 * 1024 * 1024; // 1 GiB
-
-        let total_u64 = get_total_usable_capacity(&storage_info.disks, &storage_info) as u64;
-        let free_u64 = get_total_usable_capacity_free(&storage_info.disks, &storage_info) as u64;
-
-        if total_u64 > MAX_REASONABLE_CAPACITY {
-            error!(
-                "Abnormal total capacity detected: {} bytes ({:.2} TiB), capping to physical capacity",
-                total_u64,
-                total_u64 as f64 / (1024.0_f64.powi(4))
-            );
-
-            let disk_count = storage_info.disks.len();
-            if disk_count > 0 {
-                use std::collections::HashSet;
-                let unique_disks: HashSet<String> = storage_info
-                    .disks
-                    .iter()
-                    .map(|disk| format!("{}|{}", disk.endpoint, disk.drive_path))
-                    .collect();
-
-                let actual_disk_count = unique_disks.len();
-
-                if let Some(first_disk) = storage_info.disks.first() {
-                    info.total_capacity = first_disk.total_space * actual_disk_count as u64;
-                    info.total_free_capacity = first_disk.available_space * actual_disk_count as u64;
-
-                    info!(
-                        "Applied capacity correction: {} unique disks, capacity per disk: {} bytes",
-                        actual_disk_count, first_disk.total_space
-                    );
-                } else {
-                    info.total_capacity = 0;
-                    info.total_free_capacity = 0;
-                }
-            } else {
-                info.total_capacity = 0;
-                info.total_free_capacity = 0;
-            }
-        } else if total_u64 < MIN_REASONABLE_CAPACITY && total_u64 > 0 {
-            warn!(
-                "Unusually small total capacity: {} bytes ({:.2} GiB)",
-                total_u64,
-                total_u64 as f64 / (1024.0_f64.powi(3))
-            );
-            info.total_capacity = total_u64;
-            info.total_free_capacity = free_u64;
-        } else {
-            info.total_capacity = total_u64;
-            info.total_free_capacity = free_u64;
-        }
-
-        info.total_used_capacity = info.total_capacity.saturating_sub(info.total_free_capacity);
-        debug!(
-            "Capacity statistics: total={:.2} TiB, free={:.2} TiB, used={:.2} TiB",
-            info.total_capacity as f64 / (1024.0_f64.powi(4)),
-            info.total_free_capacity as f64 / (1024.0_f64.powi(4)),
-            info.total_used_capacity as f64 / (1024.0_f64.powi(4))
-        );
+        let storage = StorageAdminApi::storage_info(store.as_ref()).await;
+        let endpoints = store.instance_endpoint_snapshot();
+        Self::apply_storage_capacity(&mut info, &storage, endpoints.as_deref());
 
         Ok(info)
+    }
+
+    fn apply_storage_capacity(info: &mut DataUsageInfo, storage: &StorageInfo, endpoints: Option<&EndpointServerPools>) {
+        let backend = &storage.backend;
+        let widths = &backend.standard_sc_data;
+        let sets = &backend.total_sets;
+        let expected = if widths.len() == sets.len() {
+            widths
+                .iter()
+                .zip(sets)
+                .try_fold(0usize, |slots, (&width, &sets)| slots.checked_add(width.checked_mul(sets)?))
+                .unwrap_or_default()
+        } else {
+            0
+        };
+
+        let mut samples = HashMap::new();
+        for disk in &storage.disks {
+            let (Ok(pool), Ok(set), Ok(slot)) = (
+                usize::try_from(disk.pool_index),
+                usize::try_from(disk.set_index),
+                usize::try_from(disk.disk_index),
+            ) else {
+                continue;
+            };
+            if expected == 0
+                || !sets.get(pool).is_some_and(|&count| set < count)
+                || !widths.get(pool).is_some_and(|&width| slot < width)
+            {
+                continue;
+            }
+            // Endpoints are flattened in set/slot order within each pool.
+            let configured = endpoints.and_then(|pools| pools.as_ref().get(pool)).and_then(|pool| {
+                pool.endpoints
+                    .as_ref()
+                    .get(set.checked_mul(pool.drives_per_set)?.checked_add(slot)?)
+            });
+            if configured.is_some_and(|endpoint| {
+                if endpoint.url.scheme() == "file" {
+                    disk.endpoint != endpoint.get_file_path()
+                } else {
+                    disk.endpoint != endpoint.url.as_str()
+                }
+            }) {
+                continue;
+            }
+            let observed = disk.has_capacity_observation();
+            let Some(total) = (if observed {
+                Some(disk.total_space)
+            } else {
+                disk.last_known_total_space
+            }) else {
+                continue;
+            };
+            let free = (observed && disk.available_space <= total).then_some(disk.available_space);
+            let live = observed && disk.capacity_observation_source.as_deref() == Some("live_probe");
+            let quality = (live, observed, free.is_some());
+            let sample = (quality, total, free);
+            let selected = samples.entry((pool, set, slot)).or_insert(sample);
+            if quality > selected.0 {
+                *selected = sample;
+            }
+        }
+
+        let provisioned_slots = samples.len();
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let mut used = 0u64;
+        let mut measured_slots = 0;
+        let mut cached_provisioning = false;
+        let mut cached_usage = false;
+        for ((live, _, _), slot_total, slot_free) in samples.into_values() {
+            total = total.saturating_add(slot_total);
+            cached_provisioning |= !live;
+            if let Some(slot_free) = slot_free {
+                free = free.saturating_add(slot_free);
+                used = used.saturating_add(slot_total - slot_free);
+                measured_slots += 1;
+                cached_usage |= !live;
+            }
+        }
+        info.total_capacity = total;
+        info.total_free_capacity = free;
+        info.total_used_capacity = used;
+        info.total_capacity_status = Some(capacity_observation_status(provisioned_slots, expected, cached_provisioning));
+        info.used_free_capacity_status = Some(capacity_observation_status(measured_slots, expected, cached_usage));
     }
 
     pub async fn execute_list_pool_statuses(&self) -> AdminUsecaseResult<Vec<PoolStatus>> {
@@ -400,11 +464,11 @@ impl DefaultAdminUsecase {
             return Err(Self::app_error_default(S3ErrorCode::NotImplemented));
         };
 
-        Self::refresh_pool_status_snapshot(store.as_ref()).await?;
+        let pool_meta = Self::pool_status_snapshot(store.as_ref()).await?;
 
         let mut pool_statuses = Vec::new();
         for (idx, _) in endpoints.as_ref().iter().enumerate() {
-            let state = store.status(idx).await.map_err(ApiError::from)?;
+            let state = store.status(&pool_meta, idx).await.map_err(ApiError::from)?;
             pool_statuses.push(state);
         }
 
@@ -415,12 +479,19 @@ impl DefaultAdminUsecase {
         let Some(store) = self.object_store() else {
             return Err(Self::app_error(S3ErrorCode::InternalError, "Not init"));
         };
-        let pool_statuses = self.execute_list_pool_statuses().await?;
-        Self::refresh_rebalance_status_snapshot(store.as_ref()).await?;
-        let mut items = Vec::with_capacity(pool_statuses.len());
-        for status in pool_statuses {
-            let rebalance_status = store.pool_rebalance_status(status.id).await;
-            items.push(Self::pool_list_item_from_status(status, rebalance_status));
+        let (pool_diagnostics, pool_metadata_status) = store.admin_pool_diagnostic_snapshot(None).await;
+        let (rebalance_meta, rebalance_metadata_status) = store.rebalance_admin_diagnostic_snapshot().await;
+        let observed_at = time::OffsetDateTime::now_utc();
+        let mut items = Vec::with_capacity(pool_diagnostics.len());
+        for diagnostic in pool_diagnostics {
+            let rebalance_status = ECStore::pool_rebalance_status(rebalance_meta.as_ref(), diagnostic.id);
+            items.push(Self::pool_list_item_from_diagnostic(
+                diagnostic,
+                rebalance_status,
+                pool_metadata_status,
+                rebalance_metadata_status,
+                observed_at,
+            ));
         }
         Ok(items)
     }
@@ -455,11 +526,19 @@ impl DefaultAdminUsecase {
             return Err(Self::app_error(S3ErrorCode::InternalError, "Not init"));
         };
 
-        Self::refresh_pool_status_snapshot(store.as_ref()).await?;
-        let status = store.status(idx).await.map_err(ApiError::from)?;
-        Self::refresh_rebalance_status_snapshot(store.as_ref()).await?;
-        let rebalance_status = store.pool_rebalance_status(idx).await;
-        Ok(Self::pool_list_item_from_status(status, rebalance_status))
+        let (mut diagnostics, pool_metadata_status) = store.admin_pool_diagnostic_snapshot(Some(idx)).await;
+        let diagnostic = diagnostics
+            .pop()
+            .ok_or_else(|| Self::app_error_default(S3ErrorCode::InvalidArgument))?;
+        let (rebalance_meta, rebalance_metadata_status) = store.rebalance_admin_diagnostic_snapshot().await;
+        let rebalance_status = ECStore::pool_rebalance_status(rebalance_meta.as_ref(), idx);
+        Ok(Self::pool_list_item_from_diagnostic(
+            diagnostic,
+            rebalance_status,
+            pool_metadata_status,
+            rebalance_metadata_status,
+            time::OffsetDateTime::now_utc(),
+        ))
     }
 
     pub async fn execute_list_decommission_status(&self) -> AdminUsecaseResult<AdminDecommissionStatus> {
@@ -473,10 +552,10 @@ impl DefaultAdminUsecase {
             return Err(Self::app_error_default(S3ErrorCode::NotImplemented));
         }
         let pool_statuses = self.execute_list_pool_statuses().await?;
-        Self::refresh_rebalance_status_snapshot(store.as_ref()).await?;
+        let rebalance_meta = Self::rebalance_status_snapshot(store.as_ref()).await?;
         let mut pools = Vec::with_capacity(pool_statuses.len());
         for status in pool_statuses {
-            let rebalance_status = store.pool_rebalance_status(status.id).await;
+            let rebalance_status = ECStore::pool_rebalance_status(rebalance_meta.as_ref(), status.id);
             pools.push(Self::decommission_pool_status_from_status(status, rebalance_status));
         }
         Ok(AdminDecommissionStatus { pools })
@@ -500,10 +579,10 @@ impl DefaultAdminUsecase {
             return Err(Self::app_error(S3ErrorCode::InternalError, "Not init"));
         };
 
-        Self::refresh_pool_status_snapshot(store.as_ref()).await?;
-        let status = store.status(idx).await.map_err(ApiError::from)?;
-        Self::refresh_rebalance_status_snapshot(store.as_ref()).await?;
-        let rebalance_status = store.pool_rebalance_status(idx).await;
+        let pool_meta = Self::pool_status_snapshot(store.as_ref()).await?;
+        let status = store.status(&pool_meta, idx).await.map_err(ApiError::from)?;
+        let rebalance_meta = Self::rebalance_status_snapshot(store.as_ref()).await?;
+        let rebalance_status = ECStore::pool_rebalance_status(rebalance_meta.as_ref(), idx);
         Ok(Self::decommission_pool_status_from_status(status, rebalance_status))
     }
 
@@ -534,7 +613,61 @@ impl DefaultAdminUsecase {
             decommission_status: decommission_status.to_string(),
             rebalance_status: rebalance_status.to_string(),
             decommission: decommission.map(Self::admin_decommission_info_from_pool),
+            availability: None,
+            pool_metadata_status: None,
+            rebalance_metadata_status: None,
+            capacity_status: None,
+            observed_at: None,
         }
+    }
+
+    fn pool_list_item_from_diagnostic(
+        diagnostic: PoolAdminDiagnostic,
+        rebalance_status: (RebalStatus, bool),
+        pool_metadata_status: &'static str,
+        rebalance_metadata_status: &'static str,
+        observed_at: time::OffsetDateTime,
+    ) -> AdminPoolListItem {
+        let availability = diagnostic.diagnostic.availability.as_str().to_string();
+        let capacity_status = diagnostic.diagnostic.capacity_status.as_str().to_string();
+        let mut item = match diagnostic.pool {
+            Some(status) => Self::pool_list_item_from_status(status, rebalance_status),
+            None => AdminPoolStatus {
+                id: diagnostic.id,
+                cmd_line: diagnostic.cmd_line,
+                last_update: time::OffsetDateTime::UNIX_EPOCH,
+                total_size: 0,
+                current_size: 0,
+                used_size: 0,
+                used: 0.0,
+                status: Self::POOL_STATUS_UNKNOWN.to_string(),
+                decommission_status: Self::POOL_STATUS_UNKNOWN.to_string(),
+                rebalance_status: Self::POOL_STATUS_UNKNOWN.to_string(),
+                decommission: None,
+                availability: None,
+                pool_metadata_status: None,
+                rebalance_metadata_status: None,
+                capacity_status: None,
+                observed_at: None,
+            },
+        };
+        item.availability = Some(availability);
+        item.pool_metadata_status = Some(pool_metadata_status.to_string());
+        item.rebalance_metadata_status = Some(rebalance_metadata_status.to_string());
+        item.capacity_status = Some(capacity_status);
+        item.observed_at = Some(observed_at);
+        if pool_metadata_status == "unknown" {
+            item.status = Self::POOL_STATUS_UNKNOWN.to_string();
+            item.decommission_status = Self::POOL_STATUS_UNKNOWN.to_string();
+            item.decommission = None;
+        }
+        if rebalance_metadata_status != "fresh" {
+            item.rebalance_status = Self::POOL_STATUS_UNKNOWN.to_string();
+            if item.decommission.is_none() {
+                item.status = Self::POOL_STATUS_UNKNOWN.to_string();
+            }
+        }
+        item
     }
 
     fn pool_lifecycle_state(decommission: Option<&PoolDecommissionInfo>, rebalance_status: &'static str) -> &'static str {
@@ -641,6 +774,9 @@ impl DefaultAdminUsecase {
         if !info.has_decommission_state() || info.complete || info.failed || info.canceled {
             return None;
         }
+        if info.is_source_cleanup_blocked() {
+            return Some(DECOMMISSION_WAITING_REASON_SOURCE_CLEANUP);
+        }
         if info.capacity_blocked_reason.is_some() {
             return Some(DECOMMISSION_WAITING_REASON_CAPACITY);
         }
@@ -678,8 +814,8 @@ impl DefaultAdminUsecase {
     }
 
     pub async fn execute_collect_cluster_read_only_snapshot(&self) -> Option<ClusterReadOnlySnapshot> {
-        let endpoint_pools = current_endpoints_handle()?;
-        collect_cluster_read_only_snapshot(&endpoint_pools).await
+        let context = current_app_context()?;
+        collect_cluster_read_only_snapshot(&context).await
     }
 
     pub fn cluster_snapshot_route(&self) -> &'static str {
@@ -697,9 +833,180 @@ impl DefaultAdminUsecase {
 
 #[cfg(test)]
 mod tests {
-    use super::super::storage_api::admin_usecase::capacity::{DecommissionUnresolvedEntry, PoolDecommissionInfo, PoolStatus};
+    use super::super::storage_api::admin_usecase::capacity::{
+        DecommissionUnresolvedEntry, PoolAvailability, PoolCapacityStatus, PoolDecommissionInfo, PoolDiagnosticStatus, PoolStatus,
+    };
     use super::*;
     use time::OffsetDateTime;
+
+    #[test]
+    fn admin_capacity_keeps_provisioned_total_apart_from_partial_usage() {
+        let measured_disk = |disk_index, total_space, available_space| rustfs_madmin::Disk {
+            disk_index,
+            total_space,
+            available_space,
+            capacity_observation_source: Some("live_probe".into()),
+            ..Default::default()
+        };
+        let mut storage = StorageInfo {
+            disks: vec![
+                measured_disk(0, 100, 60),
+                measured_disk(1, 150, 40),
+                measured_disk(2, 900, 800),
+            ],
+            backend: rustfs_madmin::BackendInfo {
+                standard_sc_data: vec![2],
+                total_sets: vec![1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut info = DataUsageInfo::default();
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (250, 150, 100));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Live));
+        assert_eq!(info.used_free_capacity_status, Some(CapacityObservationStatus::Live));
+
+        storage.disks[1].capacity_observation_source = Some("snapshot".into());
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (250, 150, 100));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Cached));
+        assert_eq!(info.used_free_capacity_status, Some(CapacityObservationStatus::Cached));
+
+        storage.disks[1] = rustfs_madmin::Disk {
+            disk_index: 1,
+            last_known_total_space: Some(150),
+            capacity_observation_source: Some("missing".into()),
+            ..Default::default()
+        };
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (250, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Cached));
+        assert_eq!(info.used_free_capacity_status, Some(CapacityObservationStatus::Partial));
+
+        storage.disks[1].last_known_total_space = None;
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (100, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Partial));
+
+        storage.disks = vec![measured_disk(0, 120, 65), measured_disk(1, 180, 55)];
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        let json = serde_json::to_value(&info).expect("serialize admin usage");
+        assert_eq!(json["total_capacity"], 300);
+        assert_eq!(json["total_capacity_status"], "live");
+        assert_eq!(json["used_free_capacity_status"], "live");
+    }
+
+    #[test]
+    fn admin_capacity_prefers_live_samples_from_the_configured_slot_endpoint() {
+        use crate::app::storage_api::context::{Endpoint, PoolEndpoints};
+
+        let current = Endpoint::try_from("http://peer-1:9000/current").expect("current drive endpoint");
+        let endpoints = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: vec![current.clone()].into(),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        let live = rustfs_madmin::Disk {
+            endpoint: current.to_string(),
+            total_space: 100,
+            available_space: 60,
+            capacity_observation_source: Some("live_probe".into()),
+            ..Default::default()
+        };
+        let stale = rustfs_madmin::Disk {
+            endpoint: current.to_string(),
+            last_known_total_space: Some(90),
+            ..Default::default()
+        };
+        let replaced = rustfs_madmin::Disk {
+            endpoint: "http://peer-1:9000/replaced".into(),
+            total_space: 500,
+            ..live.clone()
+        };
+        let mut storage = StorageInfo {
+            disks: vec![stale, replaced, live],
+            backend: rustfs_madmin::BackendInfo {
+                standard_sc_data: vec![1],
+                total_sets: vec![1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut info = DataUsageInfo::default();
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, Some(&endpoints));
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (100, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Live));
+        storage.disks.reverse();
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, Some(&endpoints));
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (100, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Live));
+    }
+
+    fn pool_diagnostic(
+        pool: Option<PoolStatus>,
+        availability: PoolAvailability,
+        capacity_status: PoolCapacityStatus,
+    ) -> PoolAdminDiagnostic {
+        PoolAdminDiagnostic {
+            id: pool.as_ref().map_or(1, |pool| pool.id),
+            cmd_line: pool
+                .as_ref()
+                .map_or_else(|| "pool-1".to_string(), |pool| pool.cmd_line.clone()),
+            pool,
+            diagnostic: PoolDiagnosticStatus {
+                availability,
+                capacity_status,
+            },
+        }
+    }
+
+    #[test]
+    fn admin_pool_diagnostic_serializes_availability_and_freshness() {
+        let item = DefaultAdminUsecase::pool_list_item_from_diagnostic(
+            pool_diagnostic(
+                Some(PoolStatus {
+                    id: 1,
+                    cmd_line: "pool-1".to_string(),
+                    last_update: OffsetDateTime::UNIX_EPOCH,
+                    decommission: None,
+                }),
+                PoolAvailability::Offline,
+                PoolCapacityStatus::Cached,
+            ),
+            (RebalStatus::Started, false),
+            "stale",
+            "unknown",
+            OffsetDateTime::UNIX_EPOCH,
+        );
+
+        assert_eq!(item.availability.as_deref(), Some("offline"));
+        assert_eq!(item.pool_metadata_status.as_deref(), Some("stale"));
+        assert_eq!(item.rebalance_metadata_status.as_deref(), Some("unknown"));
+        assert_eq!(item.capacity_status.as_deref(), Some("cached"));
+        assert_eq!(item.status, "unknown", "unverified rebalance state must not define lifecycle");
+        assert_eq!(item.rebalance_status, "unknown");
+        assert_eq!(item.observed_at, Some(OffsetDateTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn admin_pool_diagnostic_without_metadata_never_fabricates_active_state() {
+        let item = DefaultAdminUsecase::pool_list_item_from_diagnostic(
+            pool_diagnostic(None, PoolAvailability::Unknown, PoolCapacityStatus::Unknown),
+            (RebalStatus::None, false),
+            "unknown",
+            "unknown",
+            OffsetDateTime::UNIX_EPOCH,
+        );
+
+        assert_eq!(item.status, "unknown");
+        assert_eq!(item.decommission_status, "unknown");
+        assert_eq!(item.rebalance_status, "unknown");
+        assert_eq!(item.total_size, 0);
+    }
     use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
     struct RejectEvents;
@@ -725,6 +1032,12 @@ mod tests {
         });
     }
 
+    /// Narrow a snapshot no overlay has touched, judging it as persisted.
+    fn narrow_persisted_snapshot(info: &mut DataUsageInfo, buckets: impl IntoIterator<Item = String>) {
+        let snapshot_measured = info.is_complete_bucket_usage_snapshot() || info.is_valid_partial_snapshot();
+        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(info, snapshot_measured, buckets);
+    }
+
     /// rustfs#5806: a bucket the last scan never reached must not blank the
     /// usage the scan *did* measure — that turned every bucket creation into a
     /// deployment-wide usage blackout until the next cycle.
@@ -746,10 +1059,7 @@ mod tests {
         // A brand-new bucket the scan never saw: keep bucket-a, omit bucket-new,
         // and say so via the convergence flag.
         let mut info = measured("bucket-a");
-        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(
-            &mut info,
-            ["bucket-a".to_string(), "bucket-new".to_string(), ".rustfs.sys".to_string()],
-        );
+        narrow_persisted_snapshot(&mut info, ["bucket-a".to_string(), "bucket-new".to_string(), ".rustfs.sys".to_string()]);
         assert!(info.buckets_usage.contains_key("bucket-a"), "measured usage must survive");
         assert!(!info.buckets_usage.contains_key("bucket-new"), "unmeasured bucket stays absent");
         assert_eq!(info.usage_snapshot_converged, Some(false));
@@ -758,22 +1068,19 @@ mod tests {
 
         // Full coverage leaves the snapshot untouched.
         let mut info = measured("bucket-a");
-        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(
-            &mut info,
-            ["bucket-a".to_string(), ".rustfs.sys".to_string()],
-        );
+        narrow_persisted_snapshot(&mut info, ["bucket-a".to_string(), ".rustfs.sys".to_string()]);
         assert_eq!(info.usage_snapshot_converged, None, "a covering snapshot is not downgraded");
         assert_eq!(info.buckets_count, 1);
 
         // A bucket deleted since the scan must not linger in the response.
         let mut info = measured("bucket-gone");
-        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(&mut info, ["bucket-live".to_string()]);
+        narrow_persisted_snapshot(&mut info, ["bucket-live".to_string()]);
         assert_eq!(info, DataUsageInfo::default(), "nothing measured is still in the namespace");
 
         // Structurally incomplete snapshots carry no usable information.
         let mut info = measured("bucket-a");
         info.usage_snapshot_complete = false;
-        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(&mut info, ["bucket-a".to_string()]);
+        narrow_persisted_snapshot(&mut info, ["bucket-a".to_string()]);
         assert_eq!(info, DataUsageInfo::default());
 
         // A structurally valid partial admin view can still carry useful
@@ -792,9 +1099,10 @@ mod tests {
             scan_plan_digest: Some([1; 32]),
             complete: true,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: None,
         }];
-        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(&mut info, ["bucket-a".to_string()]);
+        narrow_persisted_snapshot(&mut info, ["bucket-a".to_string()]);
         assert_eq!(info.usage_snapshot_converged, Some(false));
         assert_eq!(info.buckets_count, 1);
         assert_eq!(info.objects_total_count, 7);
@@ -806,9 +1114,111 @@ mod tests {
             buckets_count: 0,
             ..Default::default()
         };
-        DefaultAdminUsecase::narrow_data_usage_snapshot_to_measured_buckets(&mut info, [".rustfs.sys".to_string()]);
+        narrow_persisted_snapshot(&mut info, [".rustfs.sys".to_string()]);
         assert_eq!(info.usage_snapshot_converged, None);
         assert_eq!(info.buckets_count, 0);
+    }
+
+    #[test]
+    fn identity_bound_partial_display_keeps_valid_buckets_and_unknown_state() {
+        use std::collections::HashMap;
+
+        let mut projected = DataUsageInfo {
+            last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+            usage_snapshot_admin_projection: true,
+            usage_snapshot_partial: true,
+            usage_snapshot_converged: Some(false),
+            buckets_count: 1,
+            objects_total_count: 7,
+            objects_total_size: 70,
+            buckets_usage: HashMap::from([(
+                "cold".to_string(),
+                rustfs_data_usage::BucketUsageInfo {
+                    size: 70,
+                    objects_count: 7,
+                    ..Default::default()
+                },
+            )]),
+            bucket_sizes: HashMap::from([("cold".to_string(), 70)]),
+            ..Default::default()
+        };
+        projected = DefaultAdminUsecase::present_identity_bound_data_usage_snapshot(
+            projected,
+            ["cold".to_string(), "recreated".to_string()],
+        );
+        assert_eq!(projected.buckets_usage["cold"].objects_count, 7);
+        assert!(!projected.buckets_usage.contains_key("recreated"));
+        assert_eq!(projected.objects_total_count, 7);
+        assert_eq!(projected.usage_snapshot_converged, Some(false));
+        assert!(!projected.is_complete_bucket_usage_snapshot());
+        assert!(!projected.is_valid_partial_snapshot());
+
+        projected.buckets_usage.clear();
+        projected.bucket_sizes.clear();
+        projected.calculate_totals();
+        projected.buckets_count = 0;
+        let unknown = DefaultAdminUsecase::present_identity_bound_data_usage_snapshot(projected, ["recreated".to_string()]);
+        assert!(unknown.buckets_usage.is_empty());
+        assert!(unknown.usage_snapshot_admin_projection);
+        assert_eq!(unknown.usage_snapshot_converged, Some(false));
+        assert!(!unknown.is_complete_bucket_usage_snapshot());
+        assert_eq!(unknown.last_update, Some(std::time::SystemTime::UNIX_EPOCH));
+    }
+
+    /// A write into a bucket without a verified baseline leaves process-local
+    /// counts the overlay cannot reconcile, so it clears
+    /// `usage_snapshot_complete`. That must flag the response non-converged,
+    /// not erase every bucket the persisted scan measured: under continuous
+    /// writes the scanner fence never clears and the blackout never ends.
+    #[tokio::test]
+    async fn unverified_bucket_writes_do_not_blank_measured_usage() {
+        let measured_bucket = "admin-usage-measured";
+        let unverified_bucket = "admin-usage-unverified";
+        let mut persisted = DataUsageInfo {
+            last_update: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(60)),
+            usage_snapshot_complete: true,
+            buckets_count: 1,
+            ..Default::default()
+        };
+        persisted.buckets_usage.insert(
+            measured_bucket.to_string(),
+            rustfs_data_usage::BucketUsageInfo {
+                objects_count: 4_000,
+                versions_count: 4_000,
+                size: 8_192_000,
+                ..Default::default()
+            },
+        );
+        persisted.bucket_sizes.insert(measured_bucket.to_string(), 8_192_000);
+        persisted.calculate_totals();
+        assert!(persisted.is_complete_bucket_usage_snapshot());
+
+        crate::app::storage_api::test::data_usage::record_bucket_object_write_memory(unverified_bucket, None, 1_024).await;
+
+        // Exercise the production overlay, followed by the same identity-bound
+        // presentation function used by the admin query.
+        crate::app::storage_api::test::data_usage::apply_bucket_usage_memory_overlay(&mut persisted).await;
+        persisted.usage_snapshot_admin_projection = true;
+        persisted.usage_snapshot_converged = Some(false);
+        let info = DefaultAdminUsecase::present_identity_bound_data_usage_snapshot(
+            persisted,
+            [measured_bucket.to_string(), unverified_bucket.to_string()],
+        );
+
+        assert_eq!(
+            info.buckets_usage
+                .get(measured_bucket)
+                .map(|usage| (usage.objects_count, usage.size)),
+            Some((4_000, 8_192_000)),
+            "usage the scanner measured must survive an unrelated unverified bucket"
+        );
+        assert!(
+            !info.buckets_usage.contains_key(unverified_bucket),
+            "a bucket without a verified baseline stays absent (unknown)"
+        );
+        assert_eq!(info.usage_snapshot_converged, Some(false));
+        assert!(!info.is_complete_bucket_usage_snapshot());
+        assert_eq!(info.objects_total_count, 4_000);
     }
 
     #[tokio::test]
@@ -1039,6 +1449,33 @@ mod tests {
             value["decommissionInfo"]["capacityBlockedReason"],
             "target pool 1 target capacity mutation gate is busy"
         );
+    }
+
+    /// A pause caused by a source cleanup that kept failing is not a capacity
+    /// problem and must not be reported as one.
+    #[test]
+    fn admin_pool_list_item_exposes_decommission_source_cleanup_pause() {
+        let reason = "source cleanup blocked: decommission bucket b set 0 finished with 1 deferred entries remaining; \
+                      deferral cause: decommission cleanup_delete_object failed for b/o: erasure write quorum";
+        let item = DefaultAdminUsecase::pool_list_item_from_status(
+            PoolStatus {
+                id: 0,
+                cmd_line: "pool-0".to_string(),
+                last_update: OffsetDateTime::UNIX_EPOCH,
+                decommission: Some(PoolDecommissionInfo {
+                    start_time: Some(OffsetDateTime::UNIX_EPOCH),
+                    total_size: 1_000,
+                    current_size: 500,
+                    capacity_blocked_reason: Some(reason.to_string()),
+                    ..Default::default()
+                }),
+            },
+            (RebalStatus::None, false),
+        );
+
+        let value = serde_json::to_value(item).expect("paused pool status should serialize");
+        assert_eq!(value["decommissionInfo"]["waitingReason"], "source_cleanup");
+        assert_eq!(value["decommissionInfo"]["capacityBlockedReason"], reason);
     }
 
     /// Once the pause clears, `waitingReason` must return to the worker states

@@ -27,8 +27,9 @@
 //! digest does not match. Raw `xl.meta`, object contents, drive paths,
 //! endpoints, user metadata, and encryption keys are never archive entries.
 
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::DiskError;
@@ -36,25 +37,22 @@ use crate::storage::{StorageDiskRpcExt, all_local_disk};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use bytes::Bytes;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture};
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rand::RngExt;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{Oaep, RsaPublicKey};
+use rsa::{Oaep, PublicKey};
 use rustfs_filemeta::{FileMeta, VersionType};
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::header::CONTENT_TYPE;
-use s3s::stream::{ByteStream, DynByteStream};
-use s3s::{Body, S3Request, S3Response, S3Result, StdError, s3_error};
+use rustfs_s3_types::{Body, S3Result, StdError, s3_error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot};
@@ -291,59 +289,61 @@ fn summarize_drive_metadata(drive_index: usize, metadata: &[u8]) -> DriveMetadat
     }
 }
 
-async fn collect_drive_artifacts(
-    bucket: &str,
-    object: &str,
+fn collect_drive_artifacts<'a>(
+    bucket: &'a str,
+    object: &'a str,
     deadline: tokio::time::Instant,
-) -> S3Result<Vec<DriveMetadataArtifact>> {
-    let disks = all_local_disk().await;
-    if disks.is_empty() {
-        return Err(s3_error!(
-            InvalidRequest,
-            "inspect archive is disabled because no local drives are initialized"
-        ));
-    }
-
-    let reads = futures::stream::iter(disks.into_iter().enumerate())
-        .map(|(drive_index, disk)| async move {
-            match tokio::time::timeout_at(deadline, disk.read_xl(bucket, object, false)).await {
-                Ok(Ok(metadata)) => {
-                    let summarize = tokio::task::spawn_blocking(move || summarize_drive_metadata(drive_index, &metadata.buf));
-                    let artifact = tokio::time::timeout_at(deadline, summarize)
-                        .await
-                        .map_err(|_| s3_error!(SlowDown, "inspect archive metadata summarization timed out"))?
-                        .map_err(|_| s3_error!(InternalError, "inspect archive metadata summarization failed"))?;
-                    Ok((artifact, true, false))
-                }
-                Ok(Err(error)) => Ok((
-                    unavailable_artifact(drive_index, "metadata_unavailable"),
-                    false,
-                    !DiskError::is_err_object_not_found(&error),
-                )),
-                Err(_) => Err(s3_error!(SlowDown, "inspect archive metadata collection timed out")),
-            }
-        })
-        .buffer_unordered(DRIVE_READ_CONCURRENCY);
-    let collected: Vec<(DriveMetadataArtifact, bool, bool)> = reads.try_collect().await?;
-    let observed_target = collected.iter().any(|(_, observed, _)| *observed);
-    let unavailable_drive = collected.iter().any(|(_, _, unavailable)| *unavailable);
-    let mut artifacts: Vec<_> = collected.into_iter().map(|(artifact, _, _)| artifact).collect();
-    artifacts.sort_by_key(|artifact| artifact.drive_index);
-
-    if !observed_target {
-        if unavailable_drive {
+) -> BoxFuture<'a, S3Result<Vec<DriveMetadataArtifact>>> {
+    Box::pin(async move {
+        let disks = all_local_disk().await;
+        if disks.is_empty() {
             return Err(s3_error!(
-                SlowDown,
-                "inspect archive target could not be verified because local drive metadata is unavailable"
+                InvalidRequest,
+                "inspect archive is disabled because no local drives are initialized"
             ));
         }
-        return Err(s3_error!(NoSuchKey, "inspect archive target was not found on any local drive"));
-    }
-    Ok(artifacts)
+
+        let reads = futures::stream::iter(disks.into_iter().enumerate())
+            .map(|(drive_index, disk)| async move {
+                match tokio::time::timeout_at(deadline, disk.read_xl(bucket, object, false)).await {
+                    Ok(Ok(metadata)) => {
+                        let summarize = tokio::task::spawn_blocking(move || summarize_drive_metadata(drive_index, &metadata.buf));
+                        let artifact = tokio::time::timeout_at(deadline, summarize)
+                            .await
+                            .map_err(|_| s3_error!(SlowDown, "inspect archive metadata summarization timed out"))?
+                            .map_err(|_| s3_error!(InternalError, "inspect archive metadata summarization failed"))?;
+                        Ok((artifact, true, false))
+                    }
+                    Ok(Err(error)) => Ok((
+                        unavailable_artifact(drive_index, "metadata_unavailable"),
+                        false,
+                        !DiskError::is_err_object_not_found(&error),
+                    )),
+                    Err(_) => Err(s3_error!(SlowDown, "inspect archive metadata collection timed out")),
+                }
+            })
+            .buffer_unordered(DRIVE_READ_CONCURRENCY);
+        let collected: Vec<(DriveMetadataArtifact, bool, bool)> = reads.try_collect().await?;
+        let observed_target = collected.iter().any(|(_, observed, _)| *observed);
+        let unavailable_drive = collected.iter().any(|(_, _, unavailable)| *unavailable);
+        let mut artifacts: Vec<_> = collected.into_iter().map(|(artifact, _, _)| artifact).collect();
+        artifacts.sort_by_key(|artifact| artifact.drive_index);
+
+        if !observed_target {
+            if unavailable_drive {
+                return Err(s3_error!(
+                    SlowDown,
+                    "inspect archive target could not be verified because local drive metadata is unavailable"
+                ));
+            }
+            return Err(s3_error!(NoSuchKey, "inspect archive target was not found on any local drive"));
+        }
+        Ok(artifacts)
+    })
 }
 
-fn parse_public_key(public_key_pem: &str) -> S3Result<RsaPublicKey> {
-    let key = RsaPublicKey::from_public_key_pem(public_key_pem)
+fn parse_public_key(public_key_pem: &str) -> S3Result<PublicKey> {
+    let key = PublicKey::from_public_key_pem(public_key_pem)
         .map_err(|_| s3_error!(InvalidArgument, "inspect archive requires a valid PKCS#8 RSA public key"))?;
     let bits = key.size().saturating_mul(8);
     if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) {
@@ -366,47 +366,38 @@ fn archive_manifest(artifacts: &[DriveMetadataArtifact]) -> InspectArchiveManife
     }
 }
 
-async fn append_json_entry<W, T>(archive: &mut tokio_tar::Builder<W>, path: &str, value: &T) -> io::Result<()>
+fn append_json_entry<'a, W, T>(archive: &'a mut tokio_tar::Builder<W>, path: &'a str, value: &T) -> BoxFuture<'a, io::Result<()>>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     T: Serialize,
 {
-    let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-    let mut header = tokio_tar::Header::new_gnu();
-    header.set_mode(0o600);
-    header.set_mtime(0);
-    header.set_size(u64::try_from(data.len()).map_err(io::Error::other)?);
-    header.set_cksum();
-    archive.append_data(&mut header, path, data.as_slice()).await
+    let data_res = serde_json::to_vec_pretty(value).map_err(io::Error::other);
+    Box::pin(async move {
+        let data = data_res?;
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_mode(0o600);
+        header.set_mtime(0);
+        header.set_size(u64::try_from(data.len()).map_err(io::Error::other)?);
+        header.set_cksum();
+        archive.append_data(&mut header, path, data.as_slice()).await
+    })
 }
 
-async fn write_tar_archive<W>(writer: W, artifacts: Vec<DriveMetadataArtifact>) -> io::Result<()>
+fn write_tar_archive<W>(writer: W, artifacts: Vec<DriveMetadataArtifact>) -> BoxFuture<'static, io::Result<()>>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let manifest = archive_manifest(&artifacts);
-    let mut archive = tokio_tar::Builder::new(writer);
-    append_json_entry(&mut archive, "manifest.json", &manifest).await?;
-    for artifact in artifacts {
-        let path = format!("drives/{:04}.json", artifact.drive_index);
-        append_json_entry(&mut archive, &path, &artifact).await?;
-    }
-    archive.finish().await
+    Box::pin(async move {
+        let manifest = archive_manifest(&artifacts);
+        let mut archive = tokio_tar::Builder::new(writer);
+        append_json_entry(&mut archive, "manifest.json", &manifest).await?;
+        for artifact in artifacts {
+            let path = format!("drives/{:04}.json", artifact.drive_index);
+            append_json_entry(&mut archive, &path, &artifact).await?;
+        }
+        archive.finish().await
+    })
 }
-
-struct ArchiveByteStream {
-    inner: ReceiverStream<Result<Bytes, StdError>>,
-}
-
-impl Stream for ArchiveByteStream {
-    type Item = Result<Bytes, StdError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::into_inner(self).inner.poll_next_unpin(cx)
-    }
-}
-
-impl ByteStream for ArchiveByteStream {}
 
 fn encryption_aad(record_type: u8, counter: u32) -> [u8; 13] {
     let mut aad = [0_u8; 13];
@@ -444,108 +435,109 @@ fn encrypt_record(
     Ok(Bytes::from(framed))
 }
 
-async fn send_bounded(
-    tx: &mpsc::Sender<Result<Bytes, StdError>>,
-    sent: &mut usize,
+fn send_bounded<'a>(
+    tx: &'a mpsc::Sender<Result<Bytes, StdError>>,
+    sent: &'a mut usize,
     bytes: Bytes,
     deadline: tokio::time::Instant,
-) -> io::Result<()> {
-    let next = sent
-        .checked_add(bytes.len())
-        .ok_or_else(|| io::Error::other("inspect archive byte accounting overflow"))?;
-    if next > INSPECT_ARCHIVE_MAX_BYTES {
-        return Err(io::Error::other("inspect archive exceeded the server byte limit"));
-    }
-    tokio::select! {
-        biased;
-        _ = tx.closed() => {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "inspect archive client disconnected"));
+) -> BoxFuture<'a, io::Result<()>> {
+    Box::pin(async move {
+        let next = sent
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("inspect archive byte accounting overflow"))?;
+        if next > INSPECT_ARCHIVE_MAX_BYTES {
+            return Err(io::Error::other("inspect archive exceeded the server byte limit"));
         }
-        result = tokio::time::timeout_at(deadline, tx.send(Ok(bytes))) => {
-            result
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "inspect archive streaming timed out"))?
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "inspect archive client disconnected"))?;
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "inspect archive client disconnected"));
+            }
+            result = tokio::time::timeout_at(deadline, tx.send(Ok(bytes))) => {
+                result
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "inspect archive streaming timed out"))?
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "inspect archive client disconnected"))?;
+            }
         }
-    }
-    *sent = next;
-    Ok(())
+        *sent = next;
+        Ok(())
+    })
 }
 
-async fn encrypt_archive_stream<R>(
-    mut reader: R,
+fn encrypt_archive_stream<R>(
+    reader: R,
     completion: oneshot::Receiver<io::Result<()>>,
-    public_key: RsaPublicKey,
+    public_key: PublicKey,
     deadline: tokio::time::Instant,
     tx: mpsc::Sender<Result<Bytes, StdError>>,
-) -> io::Result<()>
+) -> BoxFuture<'static, io::Result<()>>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
 {
-    let mut key_bytes = [0_u8; 32];
-    rand::rng().fill(&mut key_bytes);
-    let key = Key::<Aes256Gcm>::from(key_bytes);
-    let cipher = Aes256Gcm::new(&key);
-    let (wrapped_key, nonce_prefix) = {
-        let mut rng = rand::rng();
-        let wrapped_key = public_key
-            .encrypt(&mut rng, Oaep::<Sha256>::new(), key.as_slice())
-            .map_err(|_| io::Error::other("failed to wrap inspect archive data key"))?;
-        let mut nonce_prefix = [0_u8; 8];
-        rng.fill(&mut nonce_prefix);
-        (wrapped_key, nonce_prefix)
-    };
-    let wrapped_len = u16::try_from(wrapped_key.len()).map_err(io::Error::other)?;
-
-    let mut header = Vec::with_capacity(25 + wrapped_key.len());
-    header.extend_from_slice(FORMAT_MAGIC);
-    header.extend_from_slice(&INSPECT_ARCHIVE_VERSION.to_be_bytes());
-    header.extend_from_slice(&u32::try_from(ARCHIVE_CHUNK_SIZE).map_err(io::Error::other)?.to_be_bytes());
-    header.extend_from_slice(&wrapped_len.to_be_bytes());
-    header.extend_from_slice(&nonce_prefix);
-    header.extend_from_slice(&wrapped_key);
-
-    let mut sent = 0;
-    send_bounded(&tx, &mut sent, Bytes::from(header), deadline).await?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; ARCHIVE_CHUNK_SIZE];
-    let mut counter = 0_u32;
-
-    loop {
-        let read = tokio::select! {
-            biased;
-            _ = tx.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "inspect archive client disconnected")),
-            result = tokio::time::timeout_at(deadline, reader.read(&mut buffer)) => {
-                result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "inspect archive generation timed out"))??
-            }
+    Box::pin(async move {
+        let mut reader = reader;
+        let mut key_bytes = [0_u8; 32];
+        rand::rng().fill(&mut key_bytes);
+        let key = Key::<Aes256Gcm>::from(key_bytes);
+        let cipher = Aes256Gcm::new(&key);
+        let (wrapped_key, nonce_prefix) = {
+            let mut rng = rand::rng();
+            let wrapped_key = public_key
+                .encrypt(&mut rng, Oaep::<Sha256>::new(), key.as_slice())
+                .map_err(|_| io::Error::other("failed to wrap inspect archive data key"))?;
+            let mut nonce_prefix = [0_u8; 8];
+            rng.fill(&mut nonce_prefix);
+            (wrapped_key, nonce_prefix)
         };
-        if read == 0 {
-            break;
+        let wrapped_len = u16::try_from(wrapped_key.len()).map_err(io::Error::other)?;
+
+        let mut header = Vec::with_capacity(25 + wrapped_key.len());
+        header.extend_from_slice(FORMAT_MAGIC);
+        header.extend_from_slice(&INSPECT_ARCHIVE_VERSION.to_be_bytes());
+        header.extend_from_slice(&u32::try_from(ARCHIVE_CHUNK_SIZE).map_err(io::Error::other)?.to_be_bytes());
+        header.extend_from_slice(&wrapped_len.to_be_bytes());
+        header.extend_from_slice(&nonce_prefix);
+        header.extend_from_slice(&wrapped_key);
+
+        let mut sent = 0;
+        send_bounded(&tx, &mut sent, Bytes::from(header), deadline).await?;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0_u8; ARCHIVE_CHUNK_SIZE];
+        let mut counter = 0_u32;
+
+        loop {
+            let read = tokio::select! {
+                biased;
+                _ = tx.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "inspect archive client disconnected")),
+                result = tokio::time::timeout_at(deadline, reader.read(&mut buffer)) => {
+                    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "inspect archive generation timed out"))??
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+            let framed = encrypt_record(&cipher, &nonce_prefix, RECORD_DATA, counter, &buffer[..read])?;
+            send_bounded(&tx, &mut sent, framed, deadline).await?;
+            counter = counter
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("inspect archive record counter exhausted"))?;
         }
-        digest.update(&buffer[..read]);
-        let framed = encrypt_record(&cipher, &nonce_prefix, RECORD_DATA, counter, &buffer[..read])?;
-        send_bounded(&tx, &mut sent, framed, deadline).await?;
-        counter = counter
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("inspect archive record counter exhausted"))?;
-    }
 
-    match tokio::time::timeout_at(deadline, completion).await {
-        Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "inspect archive generation timed out")),
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(error))) => return Err(error),
-        Ok(Err(error)) => return Err(io::Error::other(format!("inspect archive producer ended unexpectedly: {error}"))),
-    }
+        match tokio::time::timeout_at(deadline, completion).await {
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "inspect archive generation timed out")),
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => return Err(error),
+            Ok(Err(error)) => return Err(io::Error::other(format!("inspect archive producer ended unexpectedly: {error}"))),
+        }
 
-    let final_digest = digest.finalize();
-    let final_record = encrypt_record(&cipher, &nonce_prefix, RECORD_FINAL, counter, &final_digest)?;
-    send_bounded(&tx, &mut sent, final_record, deadline).await
+        let final_digest = digest.finalize();
+        let final_record = encrypt_record(&cipher, &nonce_prefix, RECORD_FINAL, counter, &final_digest)?;
+        send_bounded(&tx, &mut sent, final_record, deadline).await
+    })
 }
 
-fn encrypted_archive_body(
-    artifacts: Vec<DriveMetadataArtifact>,
-    public_key: RsaPublicKey,
-    deadline: tokio::time::Instant,
-) -> Body {
+fn encrypted_archive_body(artifacts: Vec<DriveMetadataArtifact>, public_key: PublicKey, deadline: tokio::time::Instant) -> Body {
     let (reader, writer) = tokio::io::duplex(ARCHIVE_CHUNK_SIZE);
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let (completion_tx, completion_rx) = oneshot::channel();
@@ -560,10 +552,7 @@ fn encrypted_archive_body(
         }
     });
 
-    let stream: DynByteStream = Box::pin(ArchiveByteStream {
-        inner: ReceiverStream::new(rx),
-    });
-    Body::from(stream)
+    Body::from_stream(ReceiverStream::new(rx))
 }
 
 pub struct InspectArchiveHandler {}
@@ -574,14 +563,14 @@ fn inspect_archive_gate_actions() -> Vec<Action> {
 
 #[async_trait::async_trait]
 impl Operation for InspectArchiveHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "Signature is required"));
         }
-        authorize_admin_request(&req, inspect_archive_gate_actions()).await?;
+        authorize_admin_envelope(req.envelope(), inspect_archive_gate_actions()).await?;
 
         let body = req
-            .input
+            .take_body()
             .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|_| s3_error!(InvalidRequest, "failed to read inspect archive request"))?;
@@ -600,8 +589,9 @@ impl Operation for InspectArchiveHandler {
             http::header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment; filename=\"rustfs-inspect-v1.rfsa\""),
         );
-        Ok(S3Response::with_headers(
-            (StatusCode::OK, encrypted_archive_body(artifacts, public_key, deadline)),
+        Ok(AdminResponse::with_headers(
+            StatusCode::OK,
+            encrypted_archive_body(artifacts, public_key, deadline),
             headers,
         ))
     }
@@ -611,16 +601,18 @@ impl Operation for InspectArchiveHandler {
 mod tests {
     use super::*;
     use futures::TryStreamExt;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs8::{EncodePublicKey, LineEnding};
-    use s3s::S3ErrorCode;
+    use rustfs_s3_types::S3ErrorCode;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
     use tokio::io::AsyncWriteExt;
 
-    fn test_keypair() -> (RsaPrivateKey, RsaPublicKey, String) {
-        let private = RsaPrivateKey::new(&mut rand::rng(), MIN_RSA_BITS).expect("generate test RSA key");
-        let public = RsaPublicKey::from(&private);
+    fn test_keypair() -> (PrivateKey, PublicKey, String) {
+        let private = PrivateKey::new(&mut rand::rng(), MIN_RSA_BITS).expect("generate test RSA key");
+        let public = PublicKey::from(&private);
         let pem = public.to_public_key_pem(LineEnding::LF).expect("encode test public key");
         (private, public, pem)
     }
@@ -657,7 +649,7 @@ mod tests {
 
     async fn collect_encrypted_stream(
         artifacts: Vec<DriveMetadataArtifact>,
-        public_key: RsaPublicKey,
+        public_key: PublicKey,
         deadline: tokio::time::Instant,
     ) -> io::Result<Vec<u8>> {
         let (reader, writer) = tokio::io::duplex(ARCHIVE_CHUNK_SIZE);
@@ -679,7 +671,7 @@ mod tests {
         Ok(chunks.into_iter().flatten().collect())
     }
 
-    fn decrypt_stream(private: &RsaPrivateKey, encrypted: &[u8]) -> io::Result<Vec<u8>> {
+    fn decrypt_stream(private: &PrivateKey, encrypted: &[u8]) -> io::Result<Vec<u8>> {
         if encrypted.len() < 24 || &encrypted[..8] != FORMAT_MAGIC {
             return Err(io::Error::other("invalid inspect archive header"));
         }
@@ -791,8 +783,8 @@ mod tests {
         let error = request.validate().expect_err("invalid bucket should fail");
         assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
 
-        let weak = RsaPrivateKey::new(&mut rand::rng(), 1024).expect("generate weak RSA key");
-        let weak_pem = RsaPublicKey::from(&weak)
+        let weak = PrivateKey::new(&mut rand::rng(), 1024).expect("generate weak RSA key");
+        let weak_pem = PublicKey::from(&weak)
             .to_public_key_pem(LineEnding::LF)
             .expect("encode weak public key");
         let error = parse_public_key(&weak_pem).expect_err("weak RSA key should fail");
@@ -978,19 +970,16 @@ mod tests {
 
     #[tokio::test]
     async fn missing_credentials_are_denied_before_request_processing() {
-        let request = S3Request {
-            method: Method::POST,
-            uri: format!("{ADMIN_PREFIX}{INSPECT_ARCHIVE_ROUTE_SUFFIX}")
-                .parse()
+        let request = crate::admin::operation::test_support::TestRequest::new(
+            Method::POST,
+            format!("{ADMIN_PREFIX}{INSPECT_ARCHIVE_ROUTE_SUFFIX}")
+                .parse::<http::Uri>()
                 .expect("valid route"),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-            input: Body::from(Bytes::from_static(b"not-json")),
-        };
+        )
+        .headers(HeaderMap::new())
+        .extensions(http::Extensions::new())
+        .body(Body::from(Bytes::from_static(b"not-json")))
+        .build();
         let error = InspectArchiveHandler {}
             .call(request, Params::new())
             .await
@@ -1015,12 +1004,12 @@ mod tests {
             .1;
 
         assert_eq!(
-            block.matches("authorize_admin_request(").count(),
+            block.matches("authorize_admin_envelope(").count(),
             1,
             "InspectArchiveHandler must use exactly one shared gate"
         );
         assert!(
-            block.contains("authorize_admin_request(&req, inspect_archive_gate_actions())"),
+            block.contains("authorize_admin_envelope(req.envelope(), inspect_archive_gate_actions())"),
             "InspectArchiveHandler must keep deriving its actions from inspect_archive_gate_actions()"
         );
         assert_eq!(
@@ -1029,7 +1018,7 @@ mod tests {
             "InspectArchiveHandler must not inline an action vector"
         );
         assert!(
-            !block.contains("let cred = authorize_admin_request("),
+            !block.contains("let cred = authorize_admin_envelope("),
             "InspectArchiveHandler does not need the authenticated credentials"
         );
         assert!(!production.contains("check_key_valid(get_session_token"));

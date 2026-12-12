@@ -12,49 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::storage_api::bucket::bandwidth::monitor::BandwidthDetails;
-use super::storage_api::bucket::metadata_sys;
-use super::storage_api::bucket::replication::{self, BucketReplicationResyncStatus, BucketStats, ReplicationStatusType};
-use super::storage_api::bucket::target::{BucketTarget, BucketTargetType, BucketTargets};
-use super::storage_api::bucket::target_sys::{
-    BucketTargetSys, PutObjectOptions, RemoveObjectOptions, S3ClientError, SsecPassthroughCapability, TargetClient,
-    VersionIdentityCapability, append_version_id_query, resolve_delete_api_version_id,
-};
-use super::storage_api::bucket::versioning_sys::BucketVersioningSys;
-use super::storage_api::bucket::{AdminReplicationConfigExt as _, AdminVersioningConfigExt as _};
+use super::route_table::{RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, route_key_canonical};
 use super::storage_api::config::read_admin_config_without_migrate;
-use super::storage_api::error::StorageError;
-use super::storage_api::runtime::PeerRestClient;
-use crate::admin::console::{is_console_path, make_console_server};
+use crate::admin::console::is_console_path;
+#[cfg(test)]
+use crate::admin::console::make_console_server;
 use crate::admin::handlers::oidc::is_oidc_path;
-use crate::admin::runtime_sources::{
-    ServerContextSlot, app_context_from_req, current_boot_time, current_bucket_monitor_handle, current_deployment_id,
-    current_notification_system, current_object_store_handle, current_region, current_replication_pool_handle,
-    current_server_config, default_object_usecase,
-};
-use crate::admin::storage_api::access::{ReqInfo, authorize_request, spawn_traced};
-use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
+use crate::admin::handlers::s3_extension;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation as OwnedOperation};
+use crate::admin::runtime_sources::{ServerContextSlot, current_object_store_handle, current_region, current_server_config};
+use crate::admin::storage_api::access::ReqInfo;
+use crate::admin::utils::{parse_query_pairs, query_value_exact, query_values_exact};
+use crate::app::object_usecase::{GetObjectFields, GetObjectOutputFacts};
+use crate::app::{Answered, RequestEnvelope};
+#[cfg(test)]
+use crate::app::{RequestCredentials, RequestHead};
 use crate::auth::{check_key_valid, constant_time_eq, get_session_token, reject_unsigned_amz_headers_on_sigv4_request};
-use crate::error::ApiError;
 use crate::license::license_check;
-use crate::server::{
-    ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, MINIO_ADMIN_PREFIX, PROFILE_CPU_PATH, PROFILE_MEMORY_PATH, is_admin_path,
-    is_sts_query_request, is_table_catalog_path,
-};
-use crate::storage::storage_api::lock_bucket_targets_metadata;
-use aws_sdk_s3::primitives::ByteStream as AwsByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
-use bytes::Bytes;
-use futures::{Stream, StreamExt};
+#[cfg(test)]
+use crate::server::is_table_catalog_path;
+use crate::server::{ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, is_control_plane_route, is_sts_query_request};
+use futures::future::BoxFuture;
 use http::HeaderValue;
 use http::header::HeaderName;
 use hyper::HeaderMap;
 use hyper::Method;
 use hyper::StatusCode;
 use hyper::Uri;
+#[cfg(test)]
 use hyper::http::Extensions;
 use matchit::Params;
-use matchit::Router;
 use reqwest::Url;
 use rustfs_config::notify::NOTIFY_WEBHOOK_SUB_SYS;
 use rustfs_config::server_config::Config;
@@ -62,285 +49,39 @@ use rustfs_config::{
     ENABLE_KEY, WEBHOOK_AUTH_TOKEN, WEBHOOK_CLIENT_CA, WEBHOOK_CLIENT_CERT, WEBHOOK_CLIENT_KEY, WEBHOOK_ENDPOINT,
     WEBHOOK_SKIP_TLS_VERIFY,
 };
+use rustfs_gateway_dialect_rustfs_admin::{RouteRecord, ops};
 use rustfs_madmin::utils::parse_duration;
-use rustfs_notify::{Event as NotificationEvent, notification_system};
-use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::EventName;
+use rustfs_notify::notification_system;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_signer::pre_sign_v4;
 use rustfs_utils::egress::{OutboundDnsResolver, OutboundPolicy};
+use rustfs_utils::http::get_source_scheme;
 use rustfs_utils::http::headers::{
     AMZ_CHECKSUM_CRC32, AMZ_CHECKSUM_CRC32C, AMZ_CHECKSUM_CRC64NVME, AMZ_CHECKSUM_SHA1, AMZ_CHECKSUM_SHA256, AMZ_CHECKSUM_TYPE,
 };
-use rustfs_utils::http::object_encryption_keys::{
-    REPLICATION_SSEC_ALGORITHM_HEADER, REPLICATION_SSEC_KEY_MD5_HEADER, REPLICATION_SSEC_ORIGINAL_SIZE_HEADER,
-};
-use rustfs_utils::http::{
-    SUFFIX_SOURCE_DELETEMARKER, SUFFIX_SOURCE_MTIME, SUFFIX_SOURCE_REPLICATION_CHECK, SUFFIX_SOURCE_REPLICATION_REQUEST,
-    SUFFIX_SOURCE_VERSION_ID, get_source_scheme, insert_header,
-};
+#[cfg(test)]
 use s3s::Body;
-use s3s::S3Error;
-use s3s::S3ErrorCode;
+#[cfg(test)]
 use s3s::S3Request;
+#[cfg(test)]
 use s3s::S3Response;
-use s3s::S3Result;
-use s3s::StdError;
+#[cfg(test)]
 use s3s::auth::SigV4PathEncoding;
-use s3s::dto::{GetObjectInput, GetObjectOutput, IfMatch, IfNoneMatch, Range, StreamingBlob, Timestamp, TimestampFormat};
-use s3s::header;
+#[cfg(test)]
 use s3s::route::S3Route;
-use s3s::s3_error;
-use s3s::stream::{ByteStream, DynByteStream};
-use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::SystemTime;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::{broadcast, mpsc};
+use time::OffsetDateTime;
 use tokio::time::Duration;
-use tokio_stream::wrappers::ReceiverStream;
+#[cfg(test)]
 use tower::Service;
 use tracing::{error, warn};
 use url::form_urlencoded;
 use uuid::Uuid;
 
 pub const ADMIN_OBJECT_ZIP_DOWNLOADS_PATH: &str = "/v3/object-zip-downloads";
-const LOG_COMPONENT_ADMIN: &str = "admin";
+pub(crate) const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_OBJECT_LAMBDA: &str = "object_lambda";
-const LOG_SUBSYSTEM_LIVE_EVENTS: &str = "live_events";
-const EVENT_ADMIN_ROUTER_STATE: &str = "admin_router_state";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplicationExtRoute {
-    MetricsV1,
-    MetricsV2,
-    Check,
-    ResetStart,
-    ResetStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReplicationExtRequest {
-    bucket: String,
-    route: ReplicationExtRoute,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MiscExtRoute {
-    ObjectLambda { bucket: String, object: String },
-    ListenNotification { bucket: Option<String> },
-}
-
-// Wire shape mirrors madmin-go `ResyncTargetsInfo`/`ResyncTarget` json tags so
-// `mc replicate resync` can decode the response (Go json decoding is
-// case-insensitive per field, but the `target` shell key must match exactly).
-#[derive(Debug, Clone, serde::Serialize, Default)]
-struct ReplicationResetResponse {
-    #[serde(rename = "target")]
-    targets: Vec<ReplicationResetTarget>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, Default)]
-struct ReplicationResetTarget {
-    #[serde(rename = "arn")]
-    arn: String,
-    #[serde(rename = "resetid")]
-    reset_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReplicationResetStartRequest {
-    arn: String,
-    reset_id: String,
-    reset_before: Option<OffsetDateTime>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct ReplicationResetStatusRequest {
-    arn: Option<String>,
-}
-
-// Wire shape mirrors madmin-go `ResyncTargetsInfo`/`ResyncTarget` json tags
-// (see `ReplicationResetResponse`). `ResetBeforeDate` and `Error` are RustFS
-// extension keys with no madmin counterpart; Go decoders ignore unknown keys,
-// so they coexist with madmin/mc clients at zero cost.
-#[derive(Debug, Clone, serde::Serialize, Default)]
-struct ReplicationResetStatusResponse {
-    #[serde(rename = "target")]
-    targets: Vec<ReplicationResetStatusTarget>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, Default)]
-struct ReplicationResetStatusTarget {
-    #[serde(rename = "arn")]
-    arn: String,
-    #[serde(rename = "resetid")]
-    reset_id: String,
-    #[serde(
-        rename = "ResetBeforeDate",
-        with = "time::serde::rfc3339::option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    reset_before_date: Option<OffsetDateTime>,
-    #[serde(
-        rename = "startTime",
-        with = "time::serde::rfc3339::option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    start_time: Option<OffsetDateTime>,
-    #[serde(
-        rename = "endTime",
-        with = "time::serde::rfc3339::option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    end_time: Option<OffsetDateTime>,
-    #[serde(rename = "resyncStatus")]
-    status: String,
-    #[serde(rename = "replicationCount")]
-    replicated_count: i64,
-    #[serde(rename = "completedReplicationSize")]
-    replicated_size: i64,
-    #[serde(rename = "failedReplicationCount")]
-    failed_count: i64,
-    #[serde(rename = "failedReplicationSize")]
-    failed_size: i64,
-    #[serde(rename = "bucket", skip_serializing_if = "String::is_empty")]
-    bucket: String,
-    #[serde(rename = "object", skip_serializing_if = "String::is_empty")]
-    object: String,
-    #[serde(rename = "Error", skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-const REPLICATION_CHECK_PROBE_PREFIX: &str = ".rustfs.sys/replication-check/";
-const REPLICATION_CHECK_ERROR_MAX_BYTES: usize = 512;
-/// RustFS extension code (no madmin analogue): the target does not adopt the
-/// source version id, breaking the version-identity replication contract.
-const REPLICATION_CHECK_CODE_VERSION_MISMATCH: &str = "BucketRemoteTargetVersionMismatch";
-/// RustFS extension code (no madmin analogue): the target drops the
-/// `X-Rustfs-Replication-*` SSE-C passthrough headers, so an SSE-C replica
-/// would lose its decryption material (N2 fail-closed).
-const REPLICATION_CHECK_CODE_SSEC_PASSTHROUGH: &str = "BucketRemoteSsecPassthroughUnsupported";
-/// Syntactically valid stand-in SSE-C key MD5 for the passthrough probe (the
-/// probe object is never decrypted; it only has to round-trip the metadata).
-const REPLICATION_CHECK_SSEC_PROBE_KEY_MD5: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct ReplicationCheckResponse {
-    #[serde(rename = "Status")]
-    status: String,
-    #[serde(rename = "ActiveMutation")]
-    active_mutation: bool,
-    #[serde(rename = "MutationDescription")]
-    mutation_description: &'static str,
-    #[serde(rename = "ProbeNamespace")]
-    probe_namespace: &'static str,
-    #[serde(rename = "Targets")]
-    targets: Vec<ReplicationCheckTargetStatus>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, Default)]
-struct ReplicationCheckTargetStatus {
-    #[serde(rename = "Arn")]
-    arn: String,
-    #[serde(rename = "Bucket")]
-    bucket: String,
-    #[serde(rename = "Status")]
-    status: String,
-    #[serde(rename = "Error", skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(rename = "Phases")]
-    phases: ReplicationCheckPhases,
-}
-
-#[derive(Debug, Clone, serde::Serialize, Default)]
-struct ReplicationCheckPhases {
-    #[serde(rename = "Bucket")]
-    bucket: ReplicationCheckPhaseStatus,
-    #[serde(rename = "Versioning")]
-    versioning: ReplicationCheckPhaseStatus,
-    #[serde(rename = "ObjectLock")]
-    object_lock: ReplicationCheckPhaseStatus,
-    #[serde(rename = "Put")]
-    put: ReplicationCheckPhaseStatus,
-    #[serde(rename = "VersionFidelity")]
-    version_fidelity: ReplicationCheckPhaseStatus,
-    #[serde(rename = "SsecPassthrough")]
-    ssec_passthrough: ReplicationCheckPhaseStatus,
-    #[serde(rename = "DeleteMarker")]
-    delete_marker: ReplicationCheckPhaseStatus,
-    #[serde(rename = "VersionDelete")]
-    version_delete: ReplicationCheckPhaseStatus,
-    #[serde(rename = "Cleanup")]
-    cleanup: ReplicationCheckPhaseStatus,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct ReplicationCheckPhaseStatus {
-    #[serde(rename = "Status")]
-    status: &'static str,
-    #[serde(rename = "Error", skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    /// Machine-readable failure code (RustFS extension key; Go decoders
-    /// ignore unknown keys). Only set for failures that a caller is expected
-    /// to branch on, e.g. `BucketRemoteTargetVersionMismatch`.
-    #[serde(rename = "Code", skip_serializing_if = "Option::is_none")]
-    code: Option<&'static str>,
-}
-
-impl Default for ReplicationCheckPhaseStatus {
-    fn default() -> Self {
-        Self {
-            status: "SKIPPED",
-            error: None,
-            code: None,
-        }
-    }
-}
-
-impl ReplicationCheckPhaseStatus {
-    fn passed() -> Self {
-        Self {
-            status: "OK",
-            error: None,
-            code: None,
-        }
-    }
-
-    fn failed(error: impl Into<String>) -> Self {
-        Self {
-            status: "FAILED",
-            error: Some(bound_replication_check_error(error.into())),
-            code: None,
-        }
-    }
-
-    fn failed_with_code(error: impl Into<String>, code: &'static str) -> Self {
-        Self {
-            code: Some(code),
-            ..Self::failed(error)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplicationCheckFailureContext {
-    BucketCheck,
-    VersioningCheck,
-    ReplicateObject,
-    ReplicateDeleteMarker,
-    DeleteObjectVersion,
-    ObjectLockCheck,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ListenNotificationFilter {
-    bucket: Option<String>,
-    event_mask: u64,
-    prefix: Option<String>,
-    suffix: Option<String>,
-}
+pub(crate) const EVENT_ADMIN_ROUTER_STATE: &str = "admin_router_state";
 
 #[derive(Debug, Clone)]
 struct ObjectLambdaWebhookConfig {
@@ -358,42 +99,14 @@ const LAMBDA_WEBHOOK_SUB_SYS: &str = "lambda_webhook";
 const WEBHOOK_RESPONSE_HEADER_TIMEOUT: &str = "response_header_timeout";
 const OBJECT_LAMBDA_PRESIGN_EXPIRES_SECS: i64 = 3600;
 
-fn parse_query_pairs(uri: &Uri) -> Vec<(String, String)> {
-    uri.query()
-        .map(|query| {
-            form_urlencoded::parse(query.as_bytes())
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn query_value_exact(uri: &Uri, key: &str) -> Option<String> {
-    parse_query_pairs(uri)
-        .into_iter()
-        .find_map(|(k, v)| if k == key { Some(v) } else { None })
-}
-
-fn query_values_exact(uri: &Uri, key: &str) -> Vec<String> {
-    parse_query_pairs(uri)
-        .into_iter()
-        .filter_map(|(k, v)| if k == key { Some(v) } else { None })
-        .collect()
-}
-
-fn is_valid_filter_rule_value(value: &str) -> bool {
-    if value.len() > 1024 || value.contains('\\') {
+fn has_bucket_and_object_path(path: &str) -> bool {
+    let Some(path) = path.strip_prefix('/') else {
         return false;
-    }
-    !value.split('/').any(|segment| segment == "." || segment == "..")
-}
-
-fn extract_bucket_for_bucket_level_path(path: &str) -> Option<String> {
-    let bucket = path.strip_prefix('/')?;
-    if bucket.is_empty() || bucket.contains('/') {
-        return None;
-    }
-    Some(bucket.to_string())
+    };
+    let Some((bucket, object)) = path.split_once('/') else {
+        return false;
+    };
+    !bucket.is_empty() && !object.is_empty()
 }
 
 fn extract_bucket_object_path(path: &str) -> Option<(String, String)> {
@@ -405,154 +118,51 @@ fn extract_bucket_object_path(path: &str) -> Option<(String, String)> {
     Some((bucket.to_string(), object.to_string()))
 }
 
-fn parse_replication_extension_request(method: &Method, uri: &Uri) -> Option<ReplicationExtRequest> {
-    let bucket = extract_bucket_for_bucket_level_path(uri.path())?;
-
-    if method == Method::PUT && query_value_exact(uri, "replication-reset").as_deref() == Some("") {
-        return Some(ReplicationExtRequest {
-            bucket,
-            route: ReplicationExtRoute::ResetStart,
-        });
+fn has_lambda_arn_query_key(uri: &Uri) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    if !query.contains("lambdaArn") && !query.contains('%') {
+        return false;
     }
-
-    if method == Method::GET {
-        if query_value_exact(uri, "replication-reset-status").as_deref() == Some("") {
-            return Some(ReplicationExtRequest {
-                bucket,
-                route: ReplicationExtRoute::ResetStatus,
-            });
-        }
-        if let Some(value) = query_value_exact(uri, "replication-metrics") {
-            if value == "2" {
-                return Some(ReplicationExtRequest {
-                    bucket,
-                    route: ReplicationExtRoute::MetricsV2,
-                });
-            }
-            if value.is_empty() {
-                return Some(ReplicationExtRequest {
-                    bucket,
-                    route: ReplicationExtRoute::MetricsV1,
-                });
-            }
-        }
-        if query_value_exact(uri, "replication-check").as_deref() == Some("") {
-            return Some(ReplicationExtRequest {
-                bucket,
-                route: ReplicationExtRoute::Check,
-            });
-        }
-    }
-
-    None
+    form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k.as_ref() == "lambdaArn")
 }
 
-fn parse_misc_extension_request(method: &Method, uri: &Uri) -> Option<MiscExtRoute> {
-    if method != Method::GET {
+/// Fast check for `GET /{bucket}/{key}?lambdaArn=…` routing precedence.
+///
+/// Avoids query parsing and allocation whenever the query string contains neither
+/// a literal `"lambdaArn"` substring nor a `'%'` percent-escape.
+pub(crate) fn is_object_lambda_request(method: &Method, uri: &Uri) -> bool {
+    method == Method::GET && has_lambda_arn_query_key(uri) && has_bucket_and_object_path(uri.path())
+}
+
+/// The bucket and key an object lambda request names: `GET /{bucket}/{key}?lambdaArn=…`.
+fn parse_object_lambda_request(method: &Method, uri: &Uri) -> Option<(String, String)> {
+    if method != Method::GET || !has_lambda_arn_query_key(uri) {
         return None;
     }
-
-    if query_value_exact(uri, "lambdaArn").is_some()
-        && let Some((bucket, object)) = extract_bucket_object_path(uri.path())
-    {
-        return Some(MiscExtRoute::ObjectLambda { bucket, object });
-    }
-
-    if query_value_exact(uri, "events").is_some() {
-        if uri.path() == "/" {
-            return Some(MiscExtRoute::ListenNotification { bucket: None });
-        }
-        let path = uri.path().strip_suffix('/').unwrap_or(uri.path());
-        if let Some(bucket) = extract_bucket_for_bucket_level_path(path) {
-            return Some(MiscExtRoute::ListenNotification { bucket: Some(bucket) });
-        }
-    }
-
-    None
+    extract_bucket_object_path(uri.path())
 }
 
 fn validate_object_lambda_query(uri: &Uri) -> S3Result<()> {
     let lambda_arns = query_values_exact(uri, "lambdaArn");
     if lambda_arns.len() != 1 || lambda_arns[0].trim().is_empty() {
-        return Err(s3_error!(InvalidRequest, "lambdaArn query parameter must be provided exactly once"));
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            "lambdaArn query parameter must be provided exactly once",
+        ));
     }
 
     let lambda_arn = lambda_arns[0].trim();
     let arn_parts = lambda_arn.split(':').collect::<Vec<_>>();
     let is_valid_arn = arn_parts.len() >= 6 && arn_parts[0] == "arn" && !arn_parts[1].is_empty() && !arn_parts[2].is_empty();
     if !is_valid_arn {
-        return Err(s3_error!(InvalidRequest, "lambdaArn query parameter must be a valid ARN string"));
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            "lambdaArn query parameter must be a valid ARN string",
+        ));
     }
     Ok(())
-}
-
-fn validate_listen_notification_query(uri: &Uri) -> S3Result<()> {
-    let events = query_values_exact(uri, "events");
-    if events.is_empty() {
-        return Err(s3_error!(InvalidArgument, "events query parameter is required"));
-    }
-
-    for event in events {
-        EventName::parse(&event).map_err(|_| s3_error!(InvalidArgument, "invalid event in events query parameter"))?;
-    }
-
-    let prefixes = query_values_exact(uri, "prefix");
-    if prefixes.len() > 1 {
-        return Err(s3_error!(InvalidArgument, "prefix query parameter must not be repeated"));
-    }
-    if let Some(prefix) = prefixes.first()
-        && !is_valid_filter_rule_value(prefix)
-    {
-        return Err(s3_error!(InvalidArgument, "invalid prefix filter value"));
-    }
-
-    let suffixes = query_values_exact(uri, "suffix");
-    if suffixes.len() > 1 {
-        return Err(s3_error!(InvalidArgument, "suffix query parameter must not be repeated"));
-    }
-    if let Some(suffix) = suffixes.first()
-        && !is_valid_filter_rule_value(suffix)
-    {
-        return Err(s3_error!(InvalidArgument, "invalid suffix filter value"));
-    }
-
-    let pings = query_values_exact(uri, "ping");
-    if pings.len() > 1 {
-        return Err(s3_error!(InvalidArgument, "ping query parameter must not be repeated"));
-    }
-    if let Some(ping) = pings.first() {
-        let ping_interval = ping
-            .parse::<u64>()
-            .map_err(|_| s3_error!(InvalidArgument, "ping query parameter must be a positive integer"))?;
-        if ping_interval == 0 {
-            return Err(s3_error!(InvalidArgument, "ping query parameter must be greater than zero"));
-        }
-    }
-
-    Ok(())
-}
-
-fn parse_listen_notification_filter(uri: &Uri, bucket: Option<&str>) -> S3Result<ListenNotificationFilter> {
-    let mut event_mask = 0_u64;
-    for event in query_values_exact(uri, "events") {
-        event_mask |= EventName::parse(&event)
-            .map_err(|_| s3_error!(InvalidArgument, "invalid event in events query parameter"))?
-            .mask();
-    }
-
-    Ok(ListenNotificationFilter {
-        bucket: bucket.map(str::to_string),
-        event_mask,
-        prefix: query_value_exact(uri, "prefix").filter(|value| !value.is_empty()),
-        suffix: query_value_exact(uri, "suffix").filter(|value| !value.is_empty()),
-    })
-}
-
-fn validate_misc_extension_request(uri: &Uri, route: &MiscExtRoute) -> S3Result<()> {
-    match route {
-        MiscExtRoute::ObjectLambda { .. } => validate_object_lambda_query(uri),
-        MiscExtRoute::ListenNotification { .. } => validate_listen_notification_query(uri),
-    }
 }
 
 fn query_pairs_without_key(uri: &Uri, excluded_key: &str) -> Vec<(String, String)> {
@@ -569,7 +179,7 @@ fn uri_without_query_key(uri: &Uri, excluded_key: &str) -> S3Result<Uri> {
         Some(
             uri.path()
                 .parse()
-                .map_err(|_| s3_error!(InvalidRequest, "failed to rebuild request URI"))?,
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "failed to rebuild request URI"))?,
         )
     } else {
         let query = form_urlencoded::Serializer::new(String::new())
@@ -578,10 +188,10 @@ fn uri_without_query_key(uri: &Uri, excluded_key: &str) -> S3Result<Uri> {
         Some(
             format!("{}?{}", uri.path(), query)
                 .parse()
-                .map_err(|_| s3_error!(InvalidRequest, "failed to rebuild request URI"))?,
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "failed to rebuild request URI"))?,
         )
     };
-    Uri::from_parts(parts).map_err(|_| s3_error!(InvalidRequest, "failed to rebuild request URI"))
+    Uri::from_parts(parts).map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "failed to rebuild request URI"))
 }
 
 fn parse_optional_header(headers: &HeaderMap, name: HeaderName) -> S3Result<Option<String>> {
@@ -591,97 +201,70 @@ fn parse_optional_header(headers: &HeaderMap, name: HeaderName) -> S3Result<Opti
             value
                 .to_str()
                 .map(|parsed| parsed.to_string())
-                .map_err(|_| s3_error!(InvalidRequest, "request header contains invalid utf-8"))
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "request header contains invalid utf-8"))
         })
         .transpose()
 }
 
-fn parse_optional_timestamp_header(headers: &HeaderMap, name: HeaderName) -> S3Result<Option<Timestamp>> {
-    parse_optional_header(headers, name)?
-        .map(|value| {
-            Timestamp::parse(TimestampFormat::HttpDate, &value)
-                .map_err(|_| s3_error!(InvalidRequest, "request timestamp header is invalid"))
-        })
-        .transpose()
-}
-
-fn parse_optional_etag_condition_header<T>(headers: &HeaderMap, name: HeaderName) -> S3Result<Option<T>>
-where
-    T: std::str::FromStr,
-{
-    parse_optional_header(headers, name)?
-        .map(|value| {
-            value
-                .parse::<T>()
-                .map_err(|_| s3_error!(InvalidRequest, "request etag condition header is invalid"))
-        })
-        .transpose()
-}
-
-fn build_object_lambda_get_request(req: &S3Request<Body>, bucket: &str, object: &str) -> S3Result<S3Request<GetObjectInput>> {
-    let filtered_uri = uri_without_query_key(&req.uri, "lambdaArn")?;
+fn build_object_lambda_get_request(req: &RequestEnvelope, bucket: &str, object: &str) -> S3Result<(Uri, GetObjectFields)> {
+    let filtered_uri = uri_without_query_key(req.uri(), "lambdaArn")?;
     let part_number = query_value_exact(&filtered_uri, "partNumber")
         .filter(|value| !value.is_empty())
         .map(|value| {
-            value
-                .parse::<i32>()
-                .map_err(|_| s3_error!(InvalidArgument, "partNumber query parameter must be a positive integer"))
+            value.parse::<i32>().map_err(|_| {
+                S3Error::with_message(S3ErrorCode::InvalidArgument, "partNumber query parameter must be a positive integer")
+            })
         })
         .transpose()?;
     let version_id = query_value_exact(&filtered_uri, "versionId").filter(|value| !value.is_empty());
-    let range = parse_optional_header(&req.headers, header::RANGE)?
-        .map(|value| Range::parse(&value).map_err(|_| s3_error!(InvalidArgument, "Range header is invalid")))
+    let range = parse_optional_header(req.headers(), http::header::RANGE)?
+        .map(|value| {
+            GetObjectFields::parse_range(&value)
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, "Range header is invalid"))
+        })
         .transpose()?;
 
-    let mut builder = GetObjectInput::builder()
-        .bucket(bucket.to_string())
-        .key(object.to_string())
-        .part_number(part_number)
-        .version_id(version_id)
-        .range(range)
-        .if_match(parse_optional_etag_condition_header::<IfMatch>(&req.headers, header::IF_MATCH)?)
-        .if_none_match(parse_optional_etag_condition_header::<IfNoneMatch>(&req.headers, header::IF_NONE_MATCH)?)
-        .if_modified_since(parse_optional_timestamp_header(&req.headers, header::IF_MODIFIED_SINCE)?)
-        .if_unmodified_since(parse_optional_timestamp_header(&req.headers, header::IF_UNMODIFIED_SINCE)?);
-
-    builder = builder.sse_customer_algorithm(parse_optional_header(
-        &req.headers,
-        HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm"),
-    )?);
-    builder = builder.sse_customer_key(parse_optional_header(
-        &req.headers,
-        HeaderName::from_static("x-amz-server-side-encryption-customer-key"),
-    )?);
-    builder = builder.sse_customer_key_md5(parse_optional_header(
-        &req.headers,
-        HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5"),
-    )?);
-
-    let input = builder
-        .build()
-        .map_err(|err| s3_error!(InvalidRequest, "failed to build object lambda get request: {err}"))?;
-
-    Ok(S3Request {
-        input,
-        method: req.method.clone(),
-        uri: filtered_uri,
-        headers: req.headers.clone(),
-        extensions: req.extensions.clone(),
-        credentials: req.credentials.clone(),
-        region: req.region.clone(),
-        service: req.service.clone(),
-        trailing_headers: req.trailing_headers.clone(),
-    })
+    // The use case evaluates condition and encryption algorithm headers on the envelope.
+    let headers = req.headers();
+    for name in [http::header::IF_MATCH, http::header::IF_NONE_MATCH] {
+        if parse_optional_header(headers, name)?.is_some_and(|v| !GetObjectFields::valid_etag_condition(v.as_bytes())) {
+            return Err(s3_error!(InvalidRequest, "request etag condition header is invalid"));
+        }
+    }
+    for name in [http::header::IF_MODIFIED_SINCE, http::header::IF_UNMODIFIED_SINCE] {
+        if parse_optional_header(headers, name)?.is_some_and(|v| !GetObjectFields::valid_date_condition(&v)) {
+            return Err(s3_error!(InvalidRequest, "request timestamp header is invalid"));
+        }
+    }
+    let _algorithm = parse_optional_header(headers, HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm"))?;
+    let input = GetObjectFields {
+        bucket: bucket.to_owned(),
+        key: object.to_owned(),
+        part_number,
+        version_id,
+        range,
+        sse_customer_key: parse_optional_header(headers, HeaderName::from_static("x-amz-server-side-encryption-customer-key"))?,
+        sse_customer_key_md5: parse_optional_header(
+            headers,
+            HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5"),
+        )?,
+    };
+    Ok((filtered_uri, input))
 }
 
 fn parse_object_lambda_arn(uri: &Uri) -> S3Result<rustfs_targets::arn::ARN> {
     let lambda_arn = query_value_exact(uri, "lambdaArn")
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| s3_error!(InvalidRequest, "lambdaArn query parameter must be provided exactly once"))?;
+        .ok_or_else(|| {
+            S3Error::with_message(S3ErrorCode::InvalidRequest, "lambdaArn query parameter must be provided exactly once")
+        })?;
 
-    lambda_arn
-        .parse::<rustfs_targets::arn::ARN>()
-        .map_err(|_| s3_error!(InvalidRequest, "lambdaArn query parameter must reference a supported target ARN"))
+    lambda_arn.parse::<rustfs_targets::arn::ARN>().map_err(|_| {
+        S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            "lambdaArn query parameter must reference a supported target ARN",
+        )
+    })
 }
 
 fn config_enable_is_on(value: &str) -> bool {
@@ -694,38 +277,43 @@ fn resolve_object_lambda_webhook_config_from_server_config(
 ) -> S3Result<ObjectLambdaWebhookConfig> {
     let target_name = arn.target_id.name.to_ascii_lowercase();
     if target_name != "webhook" && !target_name.starts_with("webhook-") {
-        return Err(s3_error!(NotImplemented, "object lambda target type is not supported"));
+        return Err(S3Error::with_message(
+            S3ErrorCode::NotImplemented,
+            "object lambda target type is not supported",
+        ));
     }
 
     let subsystem = config
         .0
         .get(LAMBDA_WEBHOOK_SUB_SYS)
         .or_else(|| config.0.get(NOTIFY_WEBHOOK_SUB_SYS))
-        .ok_or_else(|| s3_error!(InvalidRequest, "object lambda webhook subsystem is not configured"))?;
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda webhook subsystem is not configured"))?;
     let kvs = subsystem
         .get(&arn.target_id.id)
-        .ok_or_else(|| s3_error!(InvalidRequest, "object lambda target is not configured"))?;
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda target is not configured"))?;
 
     if !config_enable_is_on(&kvs.get(ENABLE_KEY)) {
-        return Err(s3_error!(InvalidRequest, "object lambda target is disabled"));
+        return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda target is disabled"));
     }
 
     let endpoint = kvs.lookup(WEBHOOK_ENDPOINT).unwrap_or_default();
     if endpoint.trim().is_empty() {
-        return Err(s3_error!(InvalidRequest, "object lambda target endpoint is empty"));
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            "object lambda target endpoint is empty",
+        ));
     }
 
     let response_header_timeout = match kvs.lookup(WEBHOOK_RESPONSE_HEADER_TIMEOUT) {
         Some(value) if value.trim().is_empty() => None,
-        Some(value) => Some(
-            parse_duration(&value)
-                .map_err(|_| s3_error!(InvalidRequest, "object lambda target response_header_timeout is invalid"))?,
-        ),
+        Some(value) => Some(parse_duration(&value).map_err(|_| {
+            S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda target response_header_timeout is invalid")
+        })?),
         None => None,
     };
 
-    let parsed_endpoint =
-        Url::parse(&endpoint).map_err(|_| s3_error!(InvalidRequest, "object lambda target endpoint is invalid"))?;
+    let parsed_endpoint = Url::parse(&endpoint)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda target endpoint is invalid"))?;
     let outbound_resolver = outbound_policy()?
         .resolver_for(&parsed_endpoint)
         .map_err(|err| s3_error!(InvalidRequest, "object lambda target endpoint is not allowed: {}", err))?;
@@ -742,35 +330,40 @@ fn resolve_object_lambda_webhook_config_from_server_config(
     })
 }
 
-async fn load_current_server_config() -> S3Result<Config> {
-    if let Some(system) = notification_system() {
-        return Ok(system.config_snapshot().await);
-    }
+fn load_current_server_config() -> BoxFuture<'static, S3Result<Config>> {
+    Box::pin(async move {
+        if let Some(system) = notification_system() {
+            return Ok(system.config_snapshot().await);
+        }
 
-    if let Some(store) = current_object_store_handle() {
-        match read_admin_config_without_migrate(store).await {
-            Ok(config) => return Ok(config),
-            Err(err) => {
-                warn!(
-                    event = EVENT_ADMIN_ROUTER_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
-                    result = "config_reload_failed",
-                    error = %err,
-                    "admin router state"
-                );
+        if let Some(store) = current_object_store_handle() {
+            match read_admin_config_without_migrate(store).await {
+                Ok(config) => return Ok(config),
+                Err(err) => {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
+                        result = "config_reload_failed",
+                        error = %err,
+                        "admin router state"
+                    );
+                }
             }
         }
-    }
 
-    let config = current_server_config().ok_or_else(|| s3_error!(InternalError, "server config is not initialized"))?;
-    Ok(config)
+        let config = current_server_config()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server config is not initialized"))?;
+        Ok(config)
+    })
 }
 
-async fn resolve_object_lambda_webhook_config(uri: &Uri) -> S3Result<ObjectLambdaWebhookConfig> {
-    let config = load_current_server_config().await?;
-    let arn = parse_object_lambda_arn(uri)?;
-    resolve_object_lambda_webhook_config_from_server_config(&config, &arn)
+fn resolve_object_lambda_webhook_config(uri: &Uri) -> BoxFuture<'_, S3Result<ObjectLambdaWebhookConfig>> {
+    Box::pin(async move {
+        let config = load_current_server_config().await?;
+        let arn = parse_object_lambda_arn(uri)?;
+        resolve_object_lambda_webhook_config_from_server_config(&config, &arn)
+    })
 }
 
 fn build_object_lambda_http_client(config: &ObjectLambdaWebhookConfig) -> S3Result<reqwest::Client> {
@@ -802,10 +395,12 @@ fn build_object_lambda_http_client_with_resolver(
         );
         builder = builder.danger_accept_invalid_certs(true);
     } else if !config.client_ca.is_empty() {
-        let ca_pem = std::fs::read(&config.client_ca)
-            .map_err(|e| s3_error!(InternalError, "failed to read object lambda client_ca: {e}"))?;
-        let ca = reqwest::Certificate::from_pem(&ca_pem)
-            .map_err(|e| s3_error!(InternalError, "failed to parse object lambda client_ca: {e}"))?;
+        let ca_pem = std::fs::read(&config.client_ca).map_err(|e| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to read object lambda client_ca: {e}"))
+        })?;
+        let ca = reqwest::Certificate::from_pem(&ca_pem).map_err(|e| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to parse object lambda client_ca: {e}"))
+        })?;
         builder = builder.add_root_certificate(ca);
     }
 
@@ -817,25 +412,30 @@ fn build_object_lambda_http_client_with_resolver(
             ));
         }
 
-        let cert = std::fs::read(&config.client_cert)
-            .map_err(|e| s3_error!(InternalError, "failed to read object lambda client_cert: {e}"))?;
-        let key = std::fs::read(&config.client_key)
-            .map_err(|e| s3_error!(InternalError, "failed to read object lambda client_key: {e}"))?;
-        let identity = reqwest::Identity::from_pem(&[cert, key].concat())
-            .map_err(|e| s3_error!(InternalError, "failed to build object lambda client identity: {e}"))?;
+        let cert = std::fs::read(&config.client_cert).map_err(|e| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to read object lambda client_cert: {e}"))
+        })?;
+        let key = std::fs::read(&config.client_key).map_err(|e| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to read object lambda client_key: {e}"))
+        })?;
+        let identity = reqwest::Identity::from_pem(&[cert, key].concat()).map_err(|e| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to build object lambda client identity: {e}"))
+        })?;
         builder = builder.identity(identity);
     }
 
     builder
         .build()
-        .map_err(|e| s3_error!(InternalError, "failed to build object lambda http client: {e}"))
+        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to build object lambda http client: {e}")))
 }
 
-async fn send_object_lambda_request(request: reqwest::RequestBuilder) -> S3Result<reqwest::Response> {
-    request
-        .send()
-        .await
-        .map_err(|_| s3_error!(InternalError, "object lambda target request failed"))
+fn send_object_lambda_request(request: reqwest::RequestBuilder) -> BoxFuture<'static, S3Result<reqwest::Response>> {
+    Box::pin(async move {
+        request
+            .send()
+            .await
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "object lambda target request failed"))
+    })
 }
 
 fn outbound_policy() -> S3Result<&'static OutboundPolicy> {
@@ -867,39 +467,42 @@ fn extract_request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
         .or_else(|| uri.authority().map(|authority| authority.as_str().to_string()))
 }
 
-fn build_object_lambda_source_url(req: &S3Request<Body>) -> S3Result<String> {
-    let credentials = req
-        .credentials
-        .as_ref()
-        .ok_or_else(|| s3_error!(AccessDenied, "object lambda source URL requires authenticated credentials"))?;
-    let host = extract_request_host(&req.headers, &req.uri)
-        .ok_or_else(|| s3_error!(InvalidRequest, "object lambda source URL requires a valid host header"))?;
-    let scheme = extract_request_scheme(&req.headers, &req.uri);
-    let filtered_uri = uri_without_query_key(&req.uri, "lambdaArn")?;
+fn build_object_lambda_source_url(req: &RequestEnvelope) -> S3Result<String> {
+    let credentials = req.credentials().ok_or_else(|| {
+        S3Error::with_message(S3ErrorCode::AccessDenied, "object lambda source URL requires authenticated credentials")
+    })?;
+    let host = extract_request_host(req.headers(), req.uri()).ok_or_else(|| {
+        S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda source URL requires a valid host header")
+    })?;
+    let scheme = extract_request_scheme(req.headers(), req.uri());
+    let filtered_uri = uri_without_query_key(req.uri(), "lambdaArn")?;
     let path_and_query = filtered_uri
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| filtered_uri.path().to_string());
-    let source_uri = format!("{scheme}://{host}{path_and_query}")
-        .parse::<Uri>()
-        .map_err(|e| s3_error!(InvalidRequest, "failed to construct object lambda source URL: {e}"))?;
+    let source_uri = format!("{scheme}://{host}{path_and_query}").parse::<Uri>().map_err(|e| {
+        S3Error::with_message(S3ErrorCode::InvalidRequest, format!("failed to construct object lambda source URL: {e}"))
+    })?;
     let region = req
-        .region
-        .clone()
-        .or_else(current_region)
-        .map(|value| value.as_str().to_string())
+        .region()
+        .map(str::to_owned)
+        .or_else(|| current_region().map(|region| region.as_str().to_owned()))
         .unwrap_or_else(|| "us-east-1".to_string());
-    let session_token = get_session_token(&req.uri, &req.headers).unwrap_or_default().to_string();
+    let session_token = get_session_token(req.uri(), req.headers()).unwrap_or_default().to_string();
 
     let presigned = pre_sign_v4(
         http::Request::builder()
             .method(Method::GET)
             .uri(source_uri)
             .header(http::header::HOST, host)
-            .body(Body::default())
-            .map_err(|e| s3_error!(InvalidRequest, "failed to build object lambda source request: {e}"))?,
-        &credentials.access_key,
-        credentials.secret_key.expose(),
+            .body(())
+            .map_err(|e| {
+                S3Error::with_message(S3ErrorCode::InvalidRequest, format!("failed to build object lambda source request: {e}"))
+            })?,
+        credentials.access_key(),
+        credentials.secret_key().ok_or_else(|| {
+            S3Error::with_message(S3ErrorCode::AccessDenied, "object lambda source URL requires signing credentials")
+        })?,
         &session_token,
         &region,
         OBJECT_LAMBDA_PRESIGN_EXPIRES_SECS,
@@ -910,16 +513,18 @@ fn build_object_lambda_source_url(req: &S3Request<Body>) -> S3Result<String> {
 }
 
 fn build_object_lambda_event_payload(
-    req: &S3Request<Body>,
+    req: &RequestEnvelope,
     lambda_arn: &str,
     input_s3_url: &str,
     output_route: &str,
     output_token: &str,
 ) -> S3Result<Vec<u8>> {
-    let request_headers = req
-        .headers
-        .iter()
-        .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.to_string(), value.to_string())))
+    // Route outbound webhook headers through the shared redaction helper used
+    // by audit and notification sinks so credential-bearing headers (SSE-C
+    // keys, Authorization, session tokens, cookies) are redacted before
+    // leaving the process.
+    let request_headers = rustfs_targets::extract_params_header(req.headers())
+        .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
 
     serde_json::to_vec(&serde_json::json!({
@@ -932,12 +537,12 @@ fn build_object_lambda_event_payload(
             "accessPointArn": lambda_arn,
         },
         "userRequest": {
-            "url": req.uri.to_string(),
+            "url": req.uri().to_string(),
             "headers": request_headers,
         },
         "protocolVersion": "rustfs-object-lambda-1.0",
     }))
-    .map_err(|e| s3_error!(InternalError, "failed to serialize object lambda payload: {e}"))
+    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to serialize object lambda payload: {e}")))
 }
 
 fn validate_object_lambda_response_auth_headers(headers: &HeaderMap, output_route: &str, output_token: &str) -> S3Result<()> {
@@ -962,23 +567,15 @@ fn validate_object_lambda_response_auth_headers(headers: &HeaderMap, output_rout
     ))
 }
 
-fn format_timestamp_http_date(value: &Timestamp) -> S3Result<String> {
-    let mut buf = Vec::new();
-    value
-        .format(TimestampFormat::HttpDate, &mut buf)
-        .map_err(|_| s3_error!(InternalError, "failed to format timestamp header"))?;
-    String::from_utf8(buf).map_err(|_| s3_error!(InternalError, "failed to format timestamp header"))
-}
-
 fn insert_string_header(headers: &mut HeaderMap, name: HeaderName, value: String) -> S3Result<()> {
-    let header_value =
-        HeaderValue::from_str(&value).map_err(|_| s3_error!(InternalError, "failed to build response header value"))?;
+    let header_value = HeaderValue::from_str(&value)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "failed to build response header value"))?;
     headers.insert(name, header_value);
     Ok(())
 }
 
-fn build_get_object_response_headers(output: &GetObjectOutput, base_headers: &HeaderMap) -> S3Result<HeaderMap> {
-    let mut headers = base_headers.clone();
+fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: HeaderMap) -> S3Result<HeaderMap> {
+    let output = &facts.dto;
 
     if let Some(accept_ranges) = &output.accept_ranges {
         insert_string_header(&mut headers, http::header::ACCEPT_RANGES, accept_ranges.clone())?;
@@ -1004,17 +601,24 @@ fn build_get_object_response_headers(output: &GetObjectOutput, base_headers: &He
     if let Some(content_type) = &output.content_type {
         insert_string_header(&mut headers, http::header::CONTENT_TYPE, content_type.to_string())?;
     }
-    if let Some(etag) = &output.e_tag {
+    if let Some(etag) = &facts.etag {
         headers.insert(
             http::header::ETAG,
-            etag.to_http_header().map_err(|_| s3_error!(InternalError, "invalid etag"))?,
+            etag.to_http_header()
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid etag"))?,
         );
     }
     if let Some(last_modified) = &output.last_modified {
-        insert_string_header(&mut headers, http::header::LAST_MODIFIED, format_timestamp_http_date(last_modified)?)?;
+        insert_string_header(
+            &mut headers,
+            http::header::LAST_MODIFIED,
+            last_modified
+                .render(rustfs_gateway_types::TimestampFormat::HttpDate)
+                .map_err(|_| s3_error!(InternalError, "failed to format timestamp header"))?,
+        )?;
     }
     if let Some(expires) = &output.expires {
-        insert_string_header(&mut headers, http::header::EXPIRES, expires.clone())?;
+        insert_string_header(&mut headers, http::header::EXPIRES, expires.as_str().to_owned())?;
     }
     if let Some(version_id) = &output.version_id {
         insert_string_header(&mut headers, HeaderName::from_static("x-amz-version-id"), version_id.clone())?;
@@ -1080,38 +684,22 @@ fn build_get_object_response_headers(output: &GetObjectOutput, base_headers: &He
         insert_string_header(&mut headers, HeaderName::from_static("x-amz-tagging-count"), tag_count.to_string())?;
     }
     if let Some(expiration) = &output.expiration {
-        insert_string_header(&mut headers, HeaderName::from_static("x-amz-expiration"), expiration.clone())?;
+        insert_string_header(&mut headers, HeaderName::from_static("x-amz-expiration"), expiration.as_str().to_owned())?;
     }
     if let Some(restore) = &output.restore {
         insert_string_header(&mut headers, HeaderName::from_static("x-amz-restore"), restore.clone())?;
     }
 
-    if let Some(metadata) = &output.metadata {
-        for (key, value) in metadata {
-            let header_name = format!("x-amz-meta-{key}");
-            if let Ok(parsed_name) = HeaderName::from_bytes(header_name.as_bytes()) {
-                let parsed_value = HeaderValue::from_str(value)
-                    .map_err(|_| s3_error!(InternalError, "failed to build metadata response header"))?;
-                headers.insert(parsed_name, parsed_value);
-            }
+    for (key, value) in &output.metadata {
+        let header_name = format!("x-amz-meta-{key}");
+        if let Ok(parsed_name) = HeaderName::from_bytes(header_name.as_bytes()) {
+            let parsed_value = HeaderValue::from_str(value)
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "failed to build metadata response header"))?;
+            headers.insert(parsed_name, parsed_value);
         }
     }
 
     Ok(headers)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn convert_get_object_response(resp: S3Response<GetObjectOutput>) -> S3Result<S3Response<Body>> {
-    let headers = build_get_object_response_headers(&resp.output, &resp.headers)?;
-
-    let body = resp.output.body.map(Body::from).unwrap_or_else(|| Body::from(String::new()));
-
-    Ok(S3Response {
-        output: body,
-        status: resp.status,
-        headers,
-        extensions: resp.extensions,
-    })
 }
 
 fn clear_object_lambda_variant_headers(headers: &mut HeaderMap) {
@@ -1168,8 +756,8 @@ fn build_object_lambda_passthrough_response(
     mut response_headers: HeaderMap,
     lambda_headers: &HeaderMap,
     status: StatusCode,
-    body: Body,
-) -> S3Response<Body> {
+    body: rustfs_s3_types::Body,
+) -> AdminResponse {
     clear_object_lambda_variant_headers(&mut response_headers);
     for (name, value) in lambda_headers {
         if !is_disallowed_object_lambda_response_header(name) && name != "x-amz-request-route" && name != "x-amz-request-token" {
@@ -1177,1967 +765,238 @@ fn build_object_lambda_passthrough_response(
         }
     }
 
-    S3Response {
-        output: body,
-        status: Some(status),
-        headers: response_headers,
-        extensions: Extensions::new(),
-    }
+    AdminResponse::with_headers(status, body, response_headers)
 }
 
-async fn invoke_object_lambda_target(
-    req: &S3Request<Body>,
-    bucket: &str,
-    object: &str,
-    get_resp: S3Response<GetObjectOutput>,
-) -> S3Result<S3Response<Body>> {
-    let lambda_config = resolve_object_lambda_webhook_config(&req.uri).await?;
-    let client = build_object_lambda_http_client(&lambda_config)?;
-    let lambda_arn = query_value_exact(&req.uri, "lambdaArn")
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| s3_error!(InvalidRequest, "lambdaArn query parameter must be provided exactly once"))?;
-    let input_s3_url = build_object_lambda_source_url(req)?;
-    let output_route = Uuid::new_v4().to_string();
-    let output_token = Uuid::new_v4().to_string();
-    let event_payload = build_object_lambda_event_payload(req, &lambda_arn, &input_s3_url, &output_route, &output_token)?;
-
-    let S3Response {
-        output,
-        headers: upstream_headers,
-        ..
-    } = get_resp;
-
-    let response_headers = build_get_object_response_headers(&output, &upstream_headers)?;
-
-    let mut request_builder = client
-        .post(lambda_config.endpoint)
-        .header("x-rustfs-object-lambda-bucket", bucket)
-        .header("x-rustfs-object-lambda-key", object)
-        .header("x-rustfs-object-lambda-request-uri", req.uri.to_string())
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(event_payload);
-
-    if !lambda_config.auth_token.is_empty() {
-        let tokens = lambda_config.auth_token.split_whitespace().collect::<Vec<_>>();
-        request_builder = match tokens.as_slice() {
-            [scheme, token] if !scheme.is_empty() && !token.is_empty() => {
-                request_builder.header(reqwest::header::AUTHORIZATION, lambda_config.auth_token)
-            }
-            [token] if !token.is_empty() => request_builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
-            _ => request_builder,
-        };
-    }
-
-    if let Some(version_id) = output.version_id.as_deref() {
-        request_builder = request_builder.header("x-rustfs-object-lambda-version-id", version_id);
-    }
-
-    let lambda_response = send_object_lambda_request(request_builder).await?;
-
-    let status = lambda_response.status();
-    let lambda_headers = lambda_response.headers().clone();
-    if status.is_success() {
-        validate_object_lambda_response_auth_headers(&lambda_headers, &output_route, &output_token)?;
-    }
-    let body = Body::from(StreamingBlob::wrap(lambda_response.bytes_stream()));
-    Ok(build_object_lambda_passthrough_response(response_headers, &lambda_headers, status, body))
-}
-
-struct ListenNotificationStream {
-    inner: ReceiverStream<Result<Bytes, StdError>>,
-}
-
-struct PeerLiveEventCursor {
-    client: PeerRestClient,
-    next_sequence: u64,
-}
-
-const LISTEN_NOTIFICATION_PEER_BATCH_LIMIT: u32 = 128;
-const LISTEN_NOTIFICATION_PEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-impl Stream for ListenNotificationStream {
-    type Item = Result<Bytes, StdError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = Pin::into_inner(self);
-        this.inner.poll_next_unpin(cx)
-    }
-}
-
-impl ByteStream for ListenNotificationStream {}
-
-fn listen_notification_keepalive_plan(uri: &Uri) -> (Duration, Bytes) {
-    if let Some(ping_seconds) = query_value_exact(uri, "ping").and_then(|v| v.parse::<u64>().ok()) {
-        return (Duration::from_secs(ping_seconds), Bytes::from_static(b"{\"Records\":[]}\n"));
-    }
-
-    (Duration::from_millis(500), Bytes::from_static(b" "))
-}
-
-fn event_matches_listen_notification(event: &NotificationEvent, filter: &ListenNotificationFilter) -> bool {
-    if let Some(bucket) = &filter.bucket
-        && event.s3.bucket.name != *bucket
-    {
-        return false;
-    }
-
-    if filter.event_mask != 0 && event.event_name.mask() & filter.event_mask == 0 {
-        return false;
-    }
-
-    let object_key = urlencoding::decode(&event.s3.object.key)
-        .map(|decoded| decoded.into_owned())
-        .unwrap_or_else(|_| event.s3.object.key.clone());
-
-    if let Some(prefix) = &filter.prefix
-        && !object_key.starts_with(prefix)
-    {
-        return false;
-    }
-
-    if let Some(suffix) = &filter.suffix
-        && !object_key.ends_with(suffix)
-    {
-        return false;
-    }
-
-    true
-}
-
-fn serialize_listen_notification_event(event: &NotificationEvent) -> S3Result<Bytes> {
-    #[derive(serde::Serialize)]
-    struct ListenNotificationEnvelope<'a> {
-        #[serde(rename = "Records")]
-        records: [&'a NotificationEvent; 1],
-    }
-
-    serde_json::to_vec(&ListenNotificationEnvelope { records: [event] })
-        .map(|mut payload| {
-            payload.push(b'\n');
-            Bytes::from(payload)
-        })
-        .map_err(|e| s3_error!(InternalError, "failed to serialize notification event: {e}"))
-}
-
-fn list_remote_live_event_peers() -> Vec<PeerLiveEventCursor> {
-    current_notification_system()
-        .map(|system| {
-            system
-                .peer_clients
-                .iter()
-                .flatten()
-                .cloned()
-                .map(|client| PeerLiveEventCursor {
-                    client,
-                    next_sequence: 0,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn deserialize_peer_live_events(payload: &[u8]) -> Result<Vec<NotificationEvent>, serde_json::Error> {
-    serde_json::from_slice(payload)
-}
-
-async fn fan_in_remote_live_events(
-    peers: &mut [PeerLiveEventCursor],
-    filter: &ListenNotificationFilter,
-    tx: &mpsc::Sender<Result<Bytes, StdError>>,
-) -> bool {
-    for peer in peers.iter_mut() {
-        loop {
-            let batch = match tokio::time::timeout(
-                Duration::from_secs(2),
-                peer.client
-                    .get_live_events(peer.next_sequence, LISTEN_NOTIFICATION_PEER_BATCH_LIMIT),
-            )
-            .await
-            {
-                Ok(Ok(batch)) => batch,
-                Ok(Err(err)) => {
-                    warn!(
-                        event = EVENT_ADMIN_ROUTER_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                        peer = %peer.client.host,
-                        result = "peer_fetch_failed",
-                        error = %err,
-                        "admin router state"
-                    );
-                    break;
-                }
-                Err(_) => {
-                    warn!(
-                        event = EVENT_ADMIN_ROUTER_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                        peer = %peer.client.host,
-                        result = "peer_fetch_timeout",
-                        error = "timeout",
-                        "admin router state"
-                    );
-                    break;
-                }
-            };
-
-            peer.next_sequence = batch.next_sequence.max(peer.next_sequence);
-
-            if !batch.events.is_empty() {
-                match deserialize_peer_live_events(&batch.events) {
-                    Ok(events) => {
-                        for event in events {
-                            if !event_matches_listen_notification(&event, filter) {
-                                continue;
-                            }
-                            match serialize_listen_notification_event(&event) {
-                                Ok(serialized) => {
-                                    if tx.send(Ok(serialized)).await.is_err() {
-                                        return false;
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        event = EVENT_ADMIN_ROUTER_STATE,
-                                        component = LOG_COMPONENT_ADMIN,
-                                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                                        source = "remote_peer",
-                                        peer = %peer.client.host,
-                                        result = "event_serialize_failed",
-                                        error = %err,
-                                        "admin router state"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            event = EVENT_ADMIN_ROUTER_STATE,
-                            component = LOG_COMPONENT_ADMIN,
-                            subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                            peer = %peer.client.host,
-                            result = "peer_decode_failed",
-                            error = %err,
-                            "admin router state"
-                        );
-                    }
-                }
-            }
-
-            if !batch.truncated {
-                break;
-            }
-        }
-    }
-
-    true
-}
-
-fn build_listen_notification_response(uri: &Uri, bucket: Option<&str>) -> S3Result<S3Response<Body>> {
-    let (interval_duration, payload) = listen_notification_keepalive_plan(uri);
-    let filter = parse_listen_notification_filter(uri, bucket)?;
-    let mut live_events = notification_system().map(|system| system.subscribe_live_events());
-    let mut peer_live_events = list_remote_live_event_peers();
-
-    let (tx, rx) = mpsc::channel(16);
-    let stream: DynByteStream = Box::pin(ListenNotificationStream {
-        inner: ReceiverStream::new(rx),
-    });
-
-    spawn_traced(async move {
-        let mut ticker = tokio::time::interval(interval_duration);
-        let mut peer_ticker = tokio::time::interval(LISTEN_NOTIFICATION_PEER_POLL_INTERVAL);
-        // Skip the immediate first tick so behavior starts after interval duration.
-        ticker.tick().await;
-        peer_ticker.tick().await;
-        loop {
-            if let Some(events_rx) = live_events.as_mut() {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    _ = ticker.tick() => {
-                        if tx.send(Ok(payload.clone())).await.is_err() {
-                            break;
-                        }
-                    }
-                    event = events_rx.recv() => {
-                        match event {
-                            Ok(event) => {
-                                if !event_matches_listen_notification(&event, &filter) {
-                                    continue;
-                                }
-                                match serialize_listen_notification_event(&event) {
-                                    Ok(serialized) => {
-                                        if tx.send(Ok(serialized)).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            event = EVENT_ADMIN_ROUTER_STATE,
-                                            component = LOG_COMPONENT_ADMIN,
-                                            subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                                            source = "local_stream",
-                                            result = "event_serialize_failed",
-                                            error = %err,
-                                            "admin router state"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(
-                                    event = EVENT_ADMIN_ROUTER_STATE,
-                                    component = LOG_COMPONENT_ADMIN,
-                                    subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                                    result = "stream_lagged",
-                                    skipped,
-                                    "admin router state"
-                                );
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    _ = peer_ticker.tick(), if !peer_live_events.is_empty() => {
-                        if !fan_in_remote_live_events(&mut peer_live_events, &filter, &tx).await {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    _ = ticker.tick() => {
-                        if tx.send(Ok(payload.clone())).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ = peer_ticker.tick(), if !peer_live_events.is_empty() => {
-                        if !fan_in_remote_live_events(&mut peer_live_events, &filter, &tx).await {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    let mut resp = S3Response::with_status(Body::from(stream), StatusCode::OK);
-    resp.headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    resp.headers
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp.headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    Ok(resp)
-}
-
-async fn ensure_replication_bucket_exists(bucket: &str) -> S3Result<()> {
-    let Some(store) = current_object_store_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-    };
-
-    store
-        .get_bucket_info(bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?;
-
-    Ok(())
-}
-
-async fn ensure_replication_config_exists(bucket: &str) -> S3Result<()> {
-    match metadata_sys::get_replication_config(bucket).await {
-        Ok(_) => Ok(()),
-        Err(StorageError::ConfigNotFound) => Err(s3_error!(ReplicationConfigurationNotFoundError)),
-        Err(err) => Err(ApiError::from(err).into()),
-    }
-}
-
-async fn build_replication_metrics_response(
-    bucket: &str,
-    route: ReplicationExtRoute,
-    context: Option<Arc<crate::admin::runtime_sources::AppContext>>,
-) -> S3Result<S3Response<Body>> {
-    let bucket_stats = crate::admin::handlers::replication::cluster_replication_stats(bucket, context).await;
-    let bucket_stats = apply_replication_metrics_bandwidth_report(bucket_stats, collect_replication_metrics_bandwidth(bucket));
-    let bucket_stats = apply_replication_metrics_runtime_fields(bucket_stats, route, replication_metrics_uptime_seconds());
-
-    let node_name = crate::runtime_sources::current_local_node_name().await.unwrap_or_default();
-    let body = serialize_replication_metrics_body(&bucket_stats, route, &node_name)?;
-
-    let mut resp = S3Response::with_status(Body::from(body), StatusCode::OK);
-    resp.headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(resp)
-}
-
-fn replication_metrics_uptime_seconds() -> i64 {
-    current_boot_time()
-        .and_then(|boot_time| SystemTime::now().duration_since(boot_time).ok())
-        .map(|uptime| uptime.as_secs() as i64)
-        .unwrap_or_default()
-}
-
-fn collect_replication_metrics_bandwidth(bucket: &str) -> HashMap<String, BandwidthDetails> {
-    current_bucket_monitor_handle()
-        .map(|monitor| {
-            monitor
-                .get_report(|name| name == bucket)
-                .bucket_stats
-                .into_iter()
-                .filter_map(|(opts, details)| {
-                    if opts.replication_arn.is_empty() {
-                        None
-                    } else {
-                        Some((opts.replication_arn, details))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn apply_replication_metrics_bandwidth_report(
-    mut bucket_stats: BucketStats,
-    bandwidth_report: HashMap<String, BandwidthDetails>,
-) -> BucketStats {
-    if bucket_stats.replication_stats.expected_node_count > 1 {
-        return bucket_stats;
-    }
-    for (arn, details) in bandwidth_report {
-        let stat = bucket_stats.replication_stats.stats.entry(arn).or_default();
-        stat.set_node_local_bandwidth(details.limit_bytes_per_sec, details.current_bandwidth_bytes_per_sec);
-    }
-
-    bucket_stats
-}
-
-fn apply_replication_metrics_runtime_fields(
-    mut bucket_stats: BucketStats,
-    route: ReplicationExtRoute,
-    uptime_seconds: i64,
-) -> BucketStats {
-    if route == ReplicationExtRoute::MetricsV2 {
-        bucket_stats.uptime = uptime_seconds;
-    }
-    bucket_stats
-}
-
-/// Serialize the metrics body in the minio-go wire shapes
-/// (`replication.Metrics` for v1, `replication.MetricsV2` for v2). The
-/// internal `BucketStats` serde names are the intra-cluster peer-RPC wire
-/// format and must never appear here — see
-/// `crate::admin::replication_metrics_wire`.
-fn serialize_replication_metrics_body(
-    bucket_stats: &BucketStats,
-    route: ReplicationExtRoute,
-    node_name: &str,
-) -> S3Result<Vec<u8>> {
-    use crate::admin::replication_metrics_wire::{MetricsV2Wire, MetricsWire};
-    match route {
-        ReplicationExtRoute::MetricsV1 => {
-            serde_json::to_vec(&MetricsWire::from(&bucket_stats.replication_stats)).map_err(|e| s3_error!(InternalError, "{e}"))
-        }
-        ReplicationExtRoute::MetricsV2 => {
-            serde_json::to_vec(&MetricsV2Wire::from_stats(bucket_stats, node_name)).map_err(|e| s3_error!(InternalError, "{e}"))
-        }
-        ReplicationExtRoute::Check | ReplicationExtRoute::ResetStart | ReplicationExtRoute::ResetStatus => {
-            Err(s3_error!(InternalError, "invalid route for metrics response"))
-        }
-    }
-}
-
-async fn authorize_replication_extension_request(req: &mut S3Request<Body>, ext_req: &ReplicationExtRequest) -> S3Result<()> {
-    let Some(input_cred) = req.credentials.as_ref() else {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    };
-
-    let (cred, is_owner) =
-        check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &input_cred.access_key).await?;
-
-    req.extensions.insert(ReqInfo {
-        cred: Some(cred),
-        is_owner,
-        bucket: Some(ext_req.bucket.clone()),
-        object: None,
-        version_id: None,
-        region: current_region(),
-        ..Default::default()
-    });
-
-    license_check().map_err(|er| match er.kind() {
-        std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{er}"),
-        _ => {
-            error!(
-                event = EVENT_ADMIN_ROUTER_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
-                result = "license_check_failed",
-                error = %er,
-                "admin router state"
-            );
-            s3_error!(InternalError, "License validation failed")
-        }
-    })?;
-
-    authorize_request(req, replication_extension_policy_action(ext_req.route)).await
-}
-
-fn replication_extension_policy_action(route: ReplicationExtRoute) -> Action {
-    match route {
-        ReplicationExtRoute::MetricsV1 | ReplicationExtRoute::MetricsV2 => {
-            Action::S3Action(S3Action::GetReplicationConfigurationAction)
-        }
-        ReplicationExtRoute::Check => Action::S3Action(S3Action::PutReplicationConfigurationAction),
-        ReplicationExtRoute::ResetStart | ReplicationExtRoute::ResetStatus => {
-            Action::S3Action(S3Action::ResetBucketReplicationStateAction)
-        }
-    }
-}
-
-fn parse_reset_start_target(uri: &Uri) -> S3Result<ReplicationResetStartRequest> {
-    let arn = query_value_exact(uri, "arn").filter(|v| !v.is_empty()).unwrap_or_default();
-
-    let now = OffsetDateTime::now_utc();
-    let reset_before = match query_value_exact(uri, "older-than").filter(|v| !v.is_empty()) {
-        Some(older_than) => {
-            let duration = parse_duration(&older_than)
-                .map_err(|err| s3_error!(InvalidRequest, "invalid older-than query parameter: {err}"))?;
-            let duration = time::Duration::try_from(duration)
-                .map_err(|err| s3_error!(InvalidRequest, "invalid older-than query parameter: {err}"))?;
-            Some(now - duration)
-        }
-        None => Some(now),
-    };
-
-    let reset_id = query_value_exact(uri, "reset-id")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    Ok(ReplicationResetStartRequest {
-        arn,
-        reset_id,
-        reset_before,
-    })
-}
-
-fn collect_resettable_replication_target_arns(config: &s3s::dto::ReplicationConfiguration) -> Vec<String> {
-    let mut arns = Vec::new();
-    let mut seen = HashSet::new();
-
-    for rule in &config.rules {
-        if rule.status == s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::DISABLED) {
-            continue;
-        }
-
-        let existing_object_enabled = rule.existing_object_replication.as_ref().is_some_and(|status| {
-            status.status
-                == s3s::dto::ExistingObjectReplicationStatus::from_static(s3s::dto::ExistingObjectReplicationStatus::ENABLED)
-        });
-        if !existing_object_enabled {
-            continue;
-        }
-
-        let arn = if config.role.trim().is_empty() {
-            rule.destination.bucket.trim().to_string()
-        } else {
-            config.role.trim().to_string()
-        };
-
-        if seen.insert(arn.clone()) {
-            arns.push(arn);
-        }
-
-        if !config.role.trim().is_empty() {
-            break;
-        }
-    }
-
-    arns
-}
-
-fn resolve_replication_reset_target_arn(config: &s3s::dto::ReplicationConfiguration, requested_arn: &str) -> S3Result<String> {
-    let resettable_arns = collect_resettable_replication_target_arns(config);
-
-    if requested_arn.is_empty() {
-        return match resettable_arns.as_slice() {
-            [] => Err(s3_error!(
-                InvalidRequest,
-                "replication reset requires a target with existing object replication enabled"
-            )),
-            [arn] => Ok(arn.clone()),
-            _ => Err(s3_error!(
-                InvalidRequest,
-                "arn query parameter is required when multiple replication targets are configured"
-            )),
-        };
-    }
-
-    let (has_arn, existing_object_enabled) = config.has_existing_object_replication(requested_arn);
-    if !has_arn {
-        return Err(s3_error!(InvalidRequest, "replication reset arn is not configured for this bucket"));
-    }
-    if !existing_object_enabled {
-        return Err(s3_error!(
-            InvalidRequest,
-            "replication reset requires existing object replication to be enabled for the target"
-        ));
-    }
-
-    Ok(requested_arn.to_string())
-}
-
-fn build_replication_reset_response(targets: Vec<ReplicationResetTarget>) -> S3Result<S3Response<Body>> {
-    let data = serde_json::to_vec(&ReplicationResetResponse { targets }).map_err(|e| s3_error!(InternalError, "{e}"))?;
-    let mut resp = S3Response::with_status(Body::from(data), StatusCode::OK);
-    resp.headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(resp)
-}
-
-fn map_replication_resync_start_error(error: StorageError) -> S3Error {
-    match replication::resync_start_conflict_id(&error) {
-        Some(active_resync_id) => replication_resync_active_conflict_error(active_resync_id),
-        None => s3_error!(InternalError, "{error}"),
-    }
-}
-
-fn replication_resync_active_conflict_error(active_resync_id: &str) -> S3Error {
-    s3_error!(
-        OperationAborted,
-        "replication resync {active_resync_id} is already active for this target"
-    )
-}
-
-fn parse_reset_status_target(uri: &Uri) -> ReplicationResetStatusRequest {
-    ReplicationResetStatusRequest {
-        arn: query_value_exact(uri, "arn").filter(|v| !v.is_empty()),
-    }
-}
-
-fn build_replication_reset_status_targets(
-    status: &BucketReplicationResyncStatus,
-    arn_filter: Option<&str>,
-) -> Vec<ReplicationResetStatusTarget> {
-    let mut targets = status
-        .targets_map
-        .iter()
-        .filter(|(arn, _)| arn_filter.is_none_or(|filter| *arn == filter))
-        .map(|(arn, target)| ReplicationResetStatusTarget {
-            arn: arn.clone(),
-            reset_id: target.resync_id.clone(),
-            reset_before_date: target.resync_before_date,
-            start_time: target.start_time,
-            end_time: target.last_update,
-            status: target.resync_status.to_string(),
-            replicated_count: target.replicated_count,
-            replicated_size: target.replicated_size,
-            failed_count: target.failed_count,
-            failed_size: target.failed_size,
-            bucket: target.bucket.clone(),
-            object: target.object.clone(),
-            error: target.error.clone(),
-        })
-        .collect::<Vec<_>>();
-    targets.sort_by(|left, right| left.arn.cmp(&right.arn));
-    targets
-}
-
-fn build_replication_reset_status_response(
-    status: BucketReplicationResyncStatus,
-    arn_filter: Option<&str>,
-) -> S3Result<S3Response<Body>> {
-    let data = serde_json::to_vec(&ReplicationResetStatusResponse {
-        targets: build_replication_reset_status_targets(&status, arn_filter),
-    })
-    .map_err(|e| s3_error!(InternalError, "{e}"))?;
-    let mut resp = S3Response::with_status(Body::from(data), StatusCode::OK);
-    resp.headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(resp)
-}
-
-fn build_replication_check_response(mut targets: Vec<ReplicationCheckTargetStatus>) -> S3Result<S3Response<Body>> {
-    targets.sort_by(|left, right| left.arn.cmp(&right.arn));
-    let status = if targets.iter().all(|target| target.status == "OK") {
-        "OK"
-    } else {
-        "FAILED"
-    };
-    let data = serde_json::to_vec(&ReplicationCheckResponse {
-        status: status.to_string(),
-        active_mutation: true,
-        mutation_description: "Writes probe objects (including an SSE-C passthrough probe), creates a delete marker, deletes the probe versions, and cleans up all probe artifacts on each target.",
-        probe_namespace: REPLICATION_CHECK_PROBE_PREFIX,
-        targets,
-    })
-    .map_err(|e| s3_error!(InternalError, "{e}"))?;
-    let mut response = S3Response::with_status(Body::from(data), StatusCode::OK);
-    response
-        .headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(response)
-}
-
-fn bound_replication_check_error(mut error: String) -> String {
-    error = error.replace(['\r', '\n'], " ");
-    if error.len() <= REPLICATION_CHECK_ERROR_MAX_BYTES {
-        return error;
-    }
-    let mut end = REPLICATION_CHECK_ERROR_MAX_BYTES.saturating_sub(3);
-    while !error.is_char_boundary(end) {
-        end -= 1;
-    }
-    error.truncate(end);
-    error.push_str("...");
-    error
-}
-
-fn format_replication_check_client_error(err: &S3ClientError, context: ReplicationCheckFailureContext) -> String {
-    if err.code.as_deref() == Some("AccessDenied") {
-        return match context {
-            ReplicationCheckFailureContext::ReplicateObject => {
-                "s3:ReplicateObject permissions missing for replication user".to_string()
-            }
-            ReplicationCheckFailureContext::ReplicateDeleteMarker => {
-                "s3:ReplicateDelete permissions missing for replication user".to_string()
-            }
-            ReplicationCheckFailureContext::DeleteObjectVersion => {
-                "s3:ReplicateDelete/s3:DeleteObject permissions missing for replication user".to_string()
-            }
-            ReplicationCheckFailureContext::BucketCheck => "target bucket check failed: access denied".to_string(),
-            ReplicationCheckFailureContext::VersioningCheck => "target bucket versioning check failed: access denied".to_string(),
-            ReplicationCheckFailureContext::ObjectLockCheck => "target object lock check failed: access denied".to_string(),
-        };
-    }
-
-    let context = match context {
-        ReplicationCheckFailureContext::BucketCheck => "target bucket check failed",
-        ReplicationCheckFailureContext::VersioningCheck => "target bucket versioning check failed",
-        ReplicationCheckFailureContext::ReplicateObject => "target replicate object check failed",
-        ReplicationCheckFailureContext::ReplicateDeleteMarker => "target replicate delete-marker check failed",
-        ReplicationCheckFailureContext::DeleteObjectVersion => "target delete object version check failed",
-        ReplicationCheckFailureContext::ObjectLockCheck => "target object lock check failed",
-    };
-
-    // Remote messages and transport errors may echo a signed URL, credentials, or
-    // endpoint user-info. Only expose the structured S3 code, which is sufficient
-    // for operators and safe to return to an untrusted caller.
-    match err.code.as_deref() {
-        Some("NoSuchBucket" | "NotFound") => format!("{context}: target bucket does not exist"),
-        Some(code) if code.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
-            bound_replication_check_error(format!("{context}: {code}"))
-        }
-        _ => format!("{context}: remote request failed"),
-    }
-}
-
-fn is_object_lock_not_enabled_error(err: &S3ClientError) -> bool {
-    matches!(
-        err.code.as_deref(),
-        Some("ObjectLockConfigurationNotFoundError" | "ObjectLockConfigurationNotFound")
-    ) || err.message.as_deref().is_some_and(|message| {
-        message.contains("Object Lock configuration does not exist")
-            || message.contains("Object Lock is not enabled for this bucket")
-    })
-}
-
-fn validate_replication_check_config_targets(
-    targets: &BucketTargets,
-    config: &s3s::dto::ReplicationConfiguration,
-) -> S3Result<()> {
-    let configured_arns = targets
-        .targets
-        .iter()
-        .filter(|target| target.target_type == BucketTargetType::ReplicationService)
-        .map(|target| target.arn.as_str())
-        .collect::<HashSet<_>>();
-
-    let role = config.role.trim();
-    if !role.is_empty() {
-        if !configured_arns.contains(role) {
-            return Err(s3_error!(InvalidRequest, "replication config has stale target {role}"));
-        }
-        return Ok(());
-    }
-
-    for rule in &config.rules {
-        if rule.status == s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::DISABLED) {
-            continue;
-        }
-
-        let configured_arn = rule.destination.bucket.trim();
-        if !configured_arn.is_empty() && !configured_arns.contains(configured_arn) {
-            let rule_id = rule.id.as_deref().unwrap_or("<unknown>");
-            return Err(s3_error!(
-                InvalidRequest,
-                "replication rule {rule_id} references stale target {configured_arn}"
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn filter_replication_check_targets(targets: BucketTargets, config: &s3s::dto::ReplicationConfiguration) -> Vec<BucketTarget> {
-    let referenced_arns = config
-        .filter_all_replication_target_arns()
-        .into_iter()
-        .collect::<HashSet<_>>();
-
-    targets
-        .targets
-        .into_iter()
-        .filter(|target| target.target_type == BucketTargetType::ReplicationService)
-        .filter(|target| referenced_arns.is_empty() || referenced_arns.contains(&target.arn))
-        .collect()
-}
-
-async fn check_replication_target(
-    bucket: &str,
-    target: &BucketTarget,
-    source_requires_object_lock: bool,
-) -> ReplicationCheckTargetStatus {
-    let mut result = ReplicationCheckTargetStatus {
-        arn: target.arn.clone(),
-        bucket: target.target_bucket.clone(),
-        status: "OK".to_string(),
-        error: None,
-        phases: ReplicationCheckPhases::default(),
-    };
-
-    if target.target_bucket == bucket
-        && !target.deployment_id.is_empty()
-        && current_deployment_id().as_deref() == Some(target.deployment_id.as_str())
-    {
-        fail_replication_check_target(&mut result, "target bucket must not match source bucket on the same deployment");
-        return result;
-    }
-
-    let target_client = match resolve_replication_target_client(bucket, target).await {
-        Ok(client) => client,
-        Err(_) => {
-            fail_replication_check_target(&mut result, "target client initialization failed");
-            return result;
-        }
-    };
-
-    match target_client.client.head_bucket().bucket(&target.target_bucket).send().await {
-        Ok(_) => result.phases.bucket = ReplicationCheckPhaseStatus::passed(),
-        Err(err) => {
-            let err = S3ClientError::from(err);
-            let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::BucketCheck);
-            result.phases.bucket = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(&mut result, error);
-            return result;
-        }
-    }
-
-    match target_client.get_bucket_versioning(&target.target_bucket).await {
-        Ok(Some(_)) => result.phases.versioning = ReplicationCheckPhaseStatus::passed(),
-        Ok(None) => {
-            let error = "target bucket is not versioned";
-            result.phases.versioning = ReplicationCheckPhaseStatus::failed(error);
-            fail_replication_check_target(&mut result, error);
-            return result;
-        }
-        Err(err) => {
-            let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::VersioningCheck);
-            result.phases.versioning = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(&mut result, error);
-            return result;
-        }
-    }
-
-    if source_requires_object_lock {
-        match target_client_object_lock_enabled_with_client(&target_client, &target.target_bucket).await {
-            Ok(true) => result.phases.object_lock = ReplicationCheckPhaseStatus::passed(),
-            Ok(false) => {
-                let error = "target bucket is not object lock enabled";
-                result.phases.object_lock = ReplicationCheckPhaseStatus::failed(error);
-                fail_replication_check_target(&mut result, error);
-                return result;
-            }
-            Err(err) => {
-                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ObjectLockCheck);
-                result.phases.object_lock = ReplicationCheckPhaseStatus::failed(&error);
-                fail_replication_check_target(&mut result, error);
-                return result;
-            }
-        }
-    } else {
-        result.phases.object_lock = ReplicationCheckPhaseStatus::passed();
-    }
-
-    let probe_key = match allocate_replication_probe_key(&target_client, &target.target_bucket).await {
-        Ok(key) => key,
-        Err(error) => {
-            result.phases.put = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(&mut result, error);
-            return result;
-        }
-    };
-    let mut operations = RemoteReplicationProbeOperations {
-        client: &target_client,
-        bucket: &target.target_bucket,
-        key: &probe_key,
-        time: OffsetDateTime::now_utc(),
-    };
-    execute_replication_probe(&mut result, &mut operations).await;
-
-    // Sync the probe verdict into the runtime capability cache: the
-    // replication worker then fails SSE-C replication closed on a flagged
-    // target (or skips its own HEAD-back audit on a proven one) without
-    // re-learning what the probe just established.
-    match (result.phases.ssec_passthrough.status, result.phases.ssec_passthrough.code) {
-        ("OK", _) => {
-            BucketTargetSys::get()
-                .record_ssec_passthrough_capability(&target.arn, SsecPassthroughCapability::Supported)
-                .await;
-        }
-        ("FAILED", Some(REPLICATION_CHECK_CODE_SSEC_PASSTHROUGH)) => {
-            BucketTargetSys::get()
-                .record_ssec_passthrough_capability(&target.arn, SsecPassthroughCapability::Unsupported)
-                .await;
-        }
-        _ => {}
-    }
-    // Same for the identity verdict: once a target is known to mint its own
-    // version ids, the worker locates replicas by content identity instead of
-    // re-driving PUTs whenever a version-addressed HEAD answers 404.
-    match (result.phases.version_fidelity.status, result.phases.version_fidelity.code) {
-        ("OK", _) => {
-            BucketTargetSys::get().record_version_identity_capability(&target.arn, VersionIdentityCapability::Adopts);
-        }
-        ("FAILED", Some(REPLICATION_CHECK_CODE_VERSION_MISMATCH)) => {
-            BucketTargetSys::get().record_version_identity_capability(&target.arn, VersionIdentityCapability::MintsOwn);
-        }
-        _ => {}
-    }
-
-    result
-}
-
-fn fail_replication_check_target(result: &mut ReplicationCheckTargetStatus, error: impl Into<String>) {
-    result.status = "FAILED".to_string();
-    if result.error.is_none() {
-        result.error = Some(bound_replication_check_error(error.into()));
-    }
-}
-
-/// The probe PUT reports both sides of the version-identity contract: the
-/// source version id it sent (header + `?versionId=` query, the exact shape
-/// live replication uses) and the version id the target answered with.
-struct ReplicationProbePutOutcome {
-    sent_version_id: String,
-    response_version_id: Option<String>,
-}
-
-/// Outcome of the SSE-C passthrough probe: whether the HEAD-back of the probe
-/// replica echoed SSE-C evidence (the customer-algorithm header a RustFS
-/// target restores from the passthrough transport headers), plus the version
-/// the target assigned so cleanup can address it.
-struct ReplicationSsecProbeOutcome {
-    evidence_present: bool,
-    version_id: Option<String>,
-}
-
-struct ReplicationProbeMultipartError {
-    primary: S3ClientError,
-    cleanup_error: Option<String>,
-}
-
-impl From<S3ClientError> for ReplicationProbeMultipartError {
-    fn from(primary: S3ClientError) -> Self {
-        Self {
-            primary,
-            cleanup_error: None,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-trait ReplicationProbeOperations {
-    async fn put(&mut self) -> Result<ReplicationProbePutOutcome, S3ClientError>;
-    /// Multipart decides the target version at initiate time and only reports
-    /// it on completion, so the identity contract has to be probed separately
-    /// there: a target can adopt PutObject version ids and still mint its own
-    /// for CreateMultipartUpload.
-    async fn multipart_put(&mut self) -> Result<ReplicationProbePutOutcome, ReplicationProbeMultipartError>;
-    /// PUT a probe version carrying the SSE-C passthrough transport headers,
-    /// HEAD it back through the replication-check channel, and report whether
-    /// the SSE-C evidence survived. Cleanup of the created version is the
-    /// caller's job (the outcome carries its version id).
-    async fn ssec_passthrough_probe(&mut self) -> Result<ReplicationSsecProbeOutcome, S3ClientError>;
-    async fn create_delete_marker(&mut self, version_id: Option<&str>) -> Result<Option<String>, S3ClientError>;
-    async fn delete_version(&mut self, version_id: Option<&str>) -> Result<(), S3ClientError>;
-    async fn cleanup(&mut self, known_version_ids: [Option<&str>; 4]) -> Result<(), String>;
-}
-
-struct RemoteReplicationProbeOperations<'a> {
-    client: &'a TargetClient,
+fn invoke_object_lambda_target<'a>(
+    req: &'a RequestEnvelope,
     bucket: &'a str,
-    key: &'a str,
-    time: OffsetDateTime,
-}
-
-#[async_trait::async_trait]
-impl ReplicationProbeOperations for RemoteReplicationProbeOperations<'_> {
-    async fn put(&mut self) -> Result<ReplicationProbePutOutcome, S3ClientError> {
-        put_replication_probe_object(self.client, self.bucket, self.key, self.time).await
-    }
-
-    async fn multipart_put(&mut self) -> Result<ReplicationProbePutOutcome, ReplicationProbeMultipartError> {
-        multipart_put_replication_probe_object(self.client, self.bucket, self.key, self.time).await
-    }
-
-    async fn ssec_passthrough_probe(&mut self) -> Result<ReplicationSsecProbeOutcome, S3ClientError> {
-        ssec_passthrough_probe_object(self.client, self.bucket, self.key, self.time).await
-    }
-
-    async fn create_delete_marker(&mut self, version_id: Option<&str>) -> Result<Option<String>, S3ClientError> {
-        delete_replication_probe_object(
-            self.client,
-            self.bucket,
-            self.key,
-            version_id,
-            build_replication_probe_remove_options(self.time, true),
-        )
-        .await
-    }
-
-    async fn delete_version(&mut self, version_id: Option<&str>) -> Result<(), S3ClientError> {
-        delete_replication_probe_object(
-            self.client,
-            self.bucket,
-            self.key,
-            version_id,
-            build_replication_probe_remove_options(self.time, false),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    async fn cleanup(&mut self, known_version_ids: [Option<&str>; 4]) -> Result<(), String> {
-        cleanup_replication_probe(self.client, self.bucket, self.key, known_version_ids).await
-    }
-}
-
-/// `None` when the target adopted the source version id on this path.
-fn version_fidelity_error(api: &str, outcome: &ReplicationProbePutOutcome) -> Option<String> {
-    if outcome.response_version_id.as_deref() == Some(outcome.sent_version_id.as_str()) {
-        return None;
-    }
-    Some(format!(
-        "target assigned version id {} instead of adopting the source version id {} on {api}; \
-         version-addressed replication (version deletes, heal) cannot converge on this target",
-        outcome.response_version_id.as_deref().unwrap_or("<none>"),
-        outcome.sent_version_id,
-    ))
-}
-
-async fn execute_replication_probe(result: &mut ReplicationCheckTargetStatus, operations: &mut impl ReplicationProbeOperations) {
-    let mut probe_version_id = None;
-    let mut multipart_probe_version_id = None;
-    let mut ssec_probe_version_id = None;
-    let mut delete_marker_version_id = None;
-    let mut cleanup_required = true;
-    let mut multipart_cleanup_error = None;
-
-    match operations.put().await {
-        Ok(outcome) => {
-            result.phases.put = ReplicationCheckPhaseStatus::passed();
-            // P1-19 version-identity contract: a target that mints its own
-            // version ids never answers to the source id. Judge it from the
-            // probe PUT's own response. The mutation phases below still run
-            // on such a target: they address the id the target assigned —
-            // the same ledger the replication worker records per object
-            // (rustfs/backlog#2340) — so they report whether version-
-            // addressed deletes can converge there at all.
-            match version_fidelity_error("PutObject", &outcome) {
-                None => result.phases.version_fidelity = ReplicationCheckPhaseStatus::passed(),
-                Some(error) => {
-                    result.phases.version_fidelity =
-                        ReplicationCheckPhaseStatus::failed_with_code(&error, REPLICATION_CHECK_CODE_VERSION_MISMATCH);
-                    fail_replication_check_target(result, error);
-                }
-            }
-            probe_version_id = outcome.response_version_id;
-        }
-        Err(err) => {
-            let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ReplicateObject);
-            result.phases.put = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(result, error);
-            // The conditional PUT cannot have created an artifact when the
-            // target reports a collision with a concurrently-created key.
-            cleanup_required = err.code.as_deref() != Some("PreconditionFailed");
-        }
-    }
-
-    // The multipart path fixes the target version at initiate and only
-    // reports it on completion, so a target can adopt PutObject ids and still
-    // mint its own here — probe it before declaring the contract met.
-    if result.phases.version_fidelity.status == "OK" {
-        match operations.multipart_put().await {
-            Ok(outcome) => {
-                multipart_probe_version_id = outcome.response_version_id.clone();
-                if let Some(error) = version_fidelity_error("CreateMultipartUpload", &outcome) {
-                    result.phases.version_fidelity =
-                        ReplicationCheckPhaseStatus::failed_with_code(&error, REPLICATION_CHECK_CODE_VERSION_MISMATCH);
-                    fail_replication_check_target(result, error);
-                }
-            }
-            Err(err) => {
-                let error = format_replication_check_client_error(&err.primary, ReplicationCheckFailureContext::ReplicateObject);
-                result.phases.version_fidelity = ReplicationCheckPhaseStatus::failed(&error);
-                fail_replication_check_target(result, error);
-                multipart_cleanup_error = err.cleanup_error;
-            }
-        }
-    }
-
-    // N2: probe SSE-C passthrough with the same transport headers live
-    // replication sends. A target that drops them (MinIO, generic S3) stores
-    // the probe as a plain object and echoes no SSE-C evidence on the
-    // HEAD-back; SSE-C replicas there would silently lose their decryption
-    // material, so the target must be flagged with a machine-readable code.
-    // Deliberately unlike VersionFidelity, a failed SsecPassthrough phase
-    // does NOT fail the target overall: version-identity drift breaks the
-    // replication contract for every object, while dropped SSE-C passthrough
-    // headers only limit a capability — a plaintext-only deployment against a
-    // MinIO target is perfectly healthy and must not turn red. The phase's
-    // own FAILED + machine-readable Code remains for madmin consumers (and
-    // the verdict still reaches the runtime capability cache).
-    if result.phases.put.status == "OK" && result.phases.version_fidelity.status == "OK" {
-        match operations.ssec_passthrough_probe().await {
-            Ok(outcome) => {
-                ssec_probe_version_id = outcome.version_id;
-                if outcome.evidence_present {
-                    result.phases.ssec_passthrough = ReplicationCheckPhaseStatus::passed();
-                } else {
-                    let error = "target drops SSE-C passthrough replication headers; \
-                         SSE-C replicas would lose their decryption material on this target";
-                    result.phases.ssec_passthrough =
-                        ReplicationCheckPhaseStatus::failed_with_code(error, REPLICATION_CHECK_CODE_SSEC_PASSTHROUGH);
-                }
-            }
-            Err(err) => {
-                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ReplicateObject);
-                result.phases.ssec_passthrough = ReplicationCheckPhaseStatus::failed(&error);
-            }
-        }
-    }
-
-    // DeleteMarker / VersionDelete address `probe_version_id`, the id the
-    // target actually assigned, so they run on a drifting target too. What
-    // they cannot prove there is the source-id addressing VersionFidelity
-    // already failed; what they do prove is that the ledger-addressed purge
-    // path the worker uses on such a target works against this endpoint.
-    if result.phases.put.status == "OK" && probe_version_id.is_some() {
-        match operations.create_delete_marker(probe_version_id.as_deref()).await {
-            Ok(version_id) => {
-                delete_marker_version_id = version_id;
-                result.phases.delete_marker = ReplicationCheckPhaseStatus::passed();
-            }
-            Err(err) => {
-                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ReplicateDeleteMarker);
-                result.phases.delete_marker = ReplicationCheckPhaseStatus::failed(&error);
-                fail_replication_check_target(result, error);
-            }
-        }
-
-        match operations.delete_version(probe_version_id.as_deref()).await {
-            Ok(()) => result.phases.version_delete = ReplicationCheckPhaseStatus::passed(),
-            Err(err) => {
-                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::DeleteObjectVersion);
-                result.phases.version_delete = ReplicationCheckPhaseStatus::failed(&error);
-                fail_replication_check_target(result, error);
-            }
-        }
-    }
-
-    let cleanup_result = if cleanup_required {
-        operations
-            .cleanup([
-                probe_version_id.as_deref(),
-                multipart_probe_version_id.as_deref(),
-                ssec_probe_version_id.as_deref(),
-                delete_marker_version_id.as_deref(),
-            ])
-            .await
-    } else {
-        Ok(())
-    };
-
-    let mut cleanup_errors = Vec::new();
-    if let Some(error) = multipart_cleanup_error {
-        cleanup_errors.push(error);
-    }
-    if let Err(error) = cleanup_result {
-        cleanup_errors.push(error);
-    }
-    if cleanup_errors.is_empty() {
-        result.phases.cleanup = ReplicationCheckPhaseStatus::passed();
-    } else {
-        let error = cleanup_errors.join("; ");
-        result.phases.cleanup = ReplicationCheckPhaseStatus::failed(&error);
-        fail_replication_check_target(result, format!("probe cleanup failed: {error}"));
-    }
-}
-
-fn new_replication_probe_key() -> String {
-    format!("{REPLICATION_CHECK_PROBE_PREFIX}{}/{}", Uuid::new_v4(), Uuid::new_v4())
-}
-
-async fn allocate_replication_probe_key(target_client: &TargetClient, target_bucket: &str) -> Result<String, String> {
-    for _ in 0..4 {
-        let probe_key = new_replication_probe_key();
-        let output = target_client
-            .client
-            .list_object_versions()
-            .bucket(target_bucket)
-            .prefix(&probe_key)
-            .max_keys(2)
-            .send()
-            .await
-            .map_err(|err| {
-                format_replication_check_client_error(&S3ClientError::from(err), ReplicationCheckFailureContext::ReplicateObject)
+    object: &'a str,
+    get_resp: Answered<GetObjectOutputFacts>,
+) -> BoxFuture<'a, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let lambda_config = resolve_object_lambda_webhook_config(req.uri()).await?;
+        let client = build_object_lambda_http_client(&lambda_config)?;
+        let lambda_arn = query_value_exact(req.uri(), "lambdaArn")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                S3Error::with_message(S3ErrorCode::InvalidRequest, "lambdaArn query parameter must be provided exactly once")
             })?;
-        let occupied = output
-            .versions()
-            .iter()
-            .any(|version| version.key() == Some(probe_key.as_str()))
-            || output
-                .delete_markers()
-                .iter()
-                .any(|marker| marker.key() == Some(probe_key.as_str()));
-        if !occupied {
-            return Ok(probe_key);
+        let input_s3_url = build_object_lambda_source_url(req)?;
+        let output_route = Uuid::new_v4().to_string();
+        let output_token = Uuid::new_v4().to_string();
+        let event_payload = build_object_lambda_event_payload(req, &lambda_arn, &input_s3_url, &output_route, &output_token)?;
+
+        let Answered { output, headers, .. } = get_resp;
+        let response_headers = build_get_object_response_headers(&output, headers)?;
+
+        let mut request_builder = client
+            .post(lambda_config.endpoint)
+            .header("x-rustfs-object-lambda-bucket", bucket)
+            .header("x-rustfs-object-lambda-key", object)
+            .header("x-rustfs-object-lambda-request-uri", req.uri().to_string())
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(event_payload);
+
+        if !lambda_config.auth_token.is_empty() {
+            let tokens = lambda_config.auth_token.split_whitespace().collect::<Vec<_>>();
+            request_builder = match tokens.as_slice() {
+                [scheme, token] if !scheme.is_empty() && !token.is_empty() => {
+                    request_builder.header(reqwest::header::AUTHORIZATION, lambda_config.auth_token)
+                }
+                [token] if !token.is_empty() => request_builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
+                _ => request_builder,
+            };
         }
-    }
-    Err("could not allocate a collision-free replication probe key".to_string())
+
+        if let Some(version_id) = output.dto.version_id.as_deref() {
+            request_builder = request_builder.header("x-rustfs-object-lambda-version-id", version_id);
+        }
+
+        let lambda_response = send_object_lambda_request(request_builder).await?;
+
+        let status = lambda_response.status();
+        let lambda_headers = lambda_response.headers().clone();
+        if status.is_success() {
+            validate_object_lambda_response_auth_headers(&lambda_headers, &output_route, &output_token)?;
+        }
+        let body = rustfs_s3_types::Body::from_stream(lambda_response.bytes_stream());
+        Ok(build_object_lambda_passthrough_response(response_headers, &lambda_headers, status, body))
+    })
 }
 
-async fn resolve_replication_target_client(bucket: &str, target: &BucketTarget) -> Result<Arc<TargetClient>, String> {
-    let target_sys = BucketTargetSys::get();
-    match target_sys.get_remote_target_client(bucket, &target.arn).await {
-        Some(client) => Ok(client),
-        None => target_sys
-            .get_remote_target_client_internal(target)
-            .await
-            .map(Arc::new)
-            .map_err(|err| err.to_string()),
-    }
-}
+fn authorize_object_lambda_request<'a>(
+    req: &'a mut RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Signature is required"));
+        };
 
-fn build_replication_probe_put_options(now: OffsetDateTime) -> PutObjectOptions {
-    PutObjectOptions {
-        internal: super::storage_api::bucket::target_sys::AdvancedPutOptions {
-            source_version_id: Uuid::new_v4().to_string(),
-            replication_status: ReplicationStatusType::Replica,
-            source_mtime: now,
-            replication_request: true,
-            replication_validity_check: true,
+        let (cred, is_owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
+
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            bucket: Some(bucket.to_owned()),
+            object: Some(object.to_owned()),
+            version_id: None,
+            region: current_region(),
             ..Default::default()
-        },
-        ..Default::default()
-    }
-}
+        });
 
-fn build_replication_probe_remove_options(now: OffsetDateTime, replication_delete_marker: bool) -> RemoveObjectOptions {
-    RemoveObjectOptions {
-        force_delete: false,
-        governance_bypass: false,
-        replication_delete_marker,
-        replication_mtime: Some(now),
-        replication_status: ReplicationStatusType::Replica,
-        replication_request: true,
-        replication_validity_check: true,
-    }
-}
-
-fn build_replication_probe_headers(options: &PutObjectOptions) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    insert_header(&mut headers, SUFFIX_SOURCE_VERSION_ID, &options.internal.source_version_id);
-    insert_header(
-        &mut headers,
-        SUFFIX_SOURCE_MTIME,
-        options.internal.source_mtime.format(&Rfc3339).unwrap_or_default(),
-    );
-    insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
-    insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_CHECK, "true");
-    headers.insert(
-        HeaderName::from_static("x-amz-replication-status"),
-        HeaderValue::from_static(ReplicationStatusType::Replica.as_str()),
-    );
-    headers
-}
-
-/// Probe the identity contract on the multipart path: initiate carrying the
-/// source version as `?versionId=` (where the target fixes the version),
-/// upload one small part, and read the version the completion reports.
-async fn multipart_put_replication_probe_object(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    now: OffsetDateTime,
-) -> Result<ReplicationProbePutOutcome, ReplicationProbeMultipartError> {
-    let options = build_replication_probe_put_options(now);
-    let sent_version_id = options.internal.source_version_id.clone();
-    let headers = build_replication_probe_headers(&options);
-
-    let initiate_headers = headers.clone();
-    let initiate_version_id = sent_version_id.clone();
-    let created = target_client
-        .client
-        .create_multipart_upload()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .customize()
-        .map_request(move |mut req| {
-            for (key, value) in initiate_headers.clone() {
-                req.headers_mut().insert(key.expect("operation should succeed"), value);
+        license_check().map_err(|er| match er.kind() {
+            std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
+            _ => {
+                error!(
+                    event = EVENT_ADMIN_ROUTER_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
+                    result = "license_check_failed",
+                    error = %er,
+                    "admin router state"
+                );
+                S3Error::with_message(S3ErrorCode::InternalError, "License validation failed")
             }
-            let uri = append_version_id_query(req.uri(), &initiate_version_id);
-            req.set_uri(uri).map_err(std::io::Error::other)?;
-            Result::<_, std::io::Error>::Ok(req)
-        })
-        .send()
-        .await
-        .map_err(S3ClientError::from)
-        .map_err(ReplicationProbeMultipartError::from)?;
-    let upload_id = created
-        .upload_id()
-        .ok_or_else(|| S3ClientError::new("target multipart initiate returned no upload id"))
-        .map_err(ReplicationProbeMultipartError::from)?
-        .to_string();
+        })?;
 
-    let uploaded = match target_client
-        .client
-        .upload_part()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .upload_id(&upload_id)
-        .part_number(1)
-        .content_length(8)
-        .body(AwsByteStream::from_static(b"aaaaaaaa"))
-        .send()
-        .await
-    {
-        Ok(uploaded) => uploaded,
-        Err(error) => {
-            return Err(abort_failed_replication_probe_multipart(
-                target_client,
-                target_bucket,
-                probe_key,
-                &upload_id,
-                S3ClientError::from(error),
-            )
-            .await);
-        }
-    };
-
-    let completed_part = CompletedPart::builder()
-        .part_number(1)
-        .set_e_tag(uploaded.e_tag().map(ToOwned::to_owned))
-        .build();
-    let complete_headers = headers.clone();
-    let completed = match target_client
-        .client
-        .complete_multipart_upload()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .upload_id(&upload_id)
-        .multipart_upload(
-            CompletedMultipartUpload::builder()
-                .set_parts(Some(vec![completed_part]))
-                .build(),
-        )
-        .customize()
-        .map_request(move |mut req| {
-            for (key, value) in complete_headers.clone() {
-                req.headers_mut().insert(key.expect("operation should succeed"), value);
-            }
-            Result::<_, std::io::Error>::Ok(req)
-        })
-        .send()
-        .await
-    {
-        Ok(completed) => completed,
-        Err(error) => {
-            return Err(abort_failed_replication_probe_multipart(
-                target_client,
-                target_bucket,
-                probe_key,
-                &upload_id,
-                S3ClientError::from(error),
-            )
-            .await);
-        }
-    };
-
-    Ok(ReplicationProbePutOutcome {
-        sent_version_id,
-        response_version_id: completed.version_id().map(ToOwned::to_owned),
-    })
-}
-
-async fn abort_failed_replication_probe_multipart(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    upload_id: &str,
-    primary_error: S3ClientError,
-) -> ReplicationProbeMultipartError {
-    match target_client
-        .client
-        .abort_multipart_upload()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .upload_id(upload_id)
-        .send()
-        .await
-    {
-        Ok(_) => ReplicationProbeMultipartError::from(primary_error),
-        Err(error) => {
-            let abort_error = S3ClientError::from(error);
-            if abort_error.code.as_deref() == Some("NoSuchUpload") {
-                ReplicationProbeMultipartError::from(primary_error)
-            } else {
-                ReplicationProbeMultipartError {
-                    primary: primary_error,
-                    cleanup_error: Some("failed to abort multipart replication probe".to_string()),
-                }
-            }
-        }
-    }
-}
-
-async fn put_replication_probe_object(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    now: OffsetDateTime,
-) -> Result<ReplicationProbePutOutcome, S3ClientError> {
-    let options = build_replication_probe_put_options(now);
-    let sent_version_id = options.internal.source_version_id.clone();
-    let headers = build_replication_probe_headers(&options);
-
-    // Carry the source version as `?versionId=` exactly like a live
-    // replication PUT (P0-5 shape): the probe must exercise the query the
-    // real data path relies on, and the response tells us whether the target
-    // adopts the id. The probe id is always a fresh non-nil UUID, so the
-    // null-version mapping in the live path does not apply here.
-    let query_version_id = sent_version_id.clone();
-    let response = target_client
-        .client
-        .put_object()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .if_none_match("*")
-        .content_length(8)
-        .body(AwsByteStream::from_static(b"aaaaaaaa"))
-        .customize()
-        .map_request(move |mut req| {
-            for (key, value) in headers.clone() {
-                req.headers_mut().insert(key.expect("operation should succeed"), value);
-            }
-            let uri = append_version_id_query(req.uri(), &query_version_id);
-            req.set_uri(uri).map_err(std::io::Error::other)?;
-            Result::<_, std::io::Error>::Ok(req)
-        })
-        .send()
-        .await
-        .map_err(S3ClientError::from)?;
-
-    Ok(ReplicationProbePutOutcome {
-        sent_version_id,
-        response_version_id: response.version_id().map(ToOwned::to_owned),
-    })
-}
-
-/// PUT a fresh probe version carrying the SSE-C passthrough transport headers
-/// (the wire shape live SSE-C replication uses), then HEAD it back through the
-/// worker channel (replication-check exemption + proxy suppression). A RustFS
-/// target restores the transport headers into stored SSE-C metadata and its
-/// HEAD echoes `x-amz-server-side-encryption-customer-algorithm`; a target
-/// that dropped the headers echoes nothing. The probe body is never SSE-C
-/// encrypted — only the metadata round-trip matters — and the version is
-/// deleted by the shared probe cleanup.
-async fn ssec_passthrough_probe_object(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    now: OffsetDateTime,
-) -> Result<ReplicationSsecProbeOutcome, S3ClientError> {
-    let options = build_replication_probe_put_options(now);
-    let sent_version_id = options.internal.source_version_id.clone();
-    let mut headers = build_replication_probe_headers(&options);
-    // These are full wire names (not x-rustfs/x-minio suffixes), so they must
-    // be inserted verbatim — `insert_header` would mangle them.
-    for (name, value) in [
-        (REPLICATION_SSEC_ALGORITHM_HEADER, "AES256"),
-        (REPLICATION_SSEC_KEY_MD5_HEADER, REPLICATION_CHECK_SSEC_PROBE_KEY_MD5),
-        (REPLICATION_SSEC_ORIGINAL_SIZE_HEADER, "8"),
-    ] {
-        let name = name
-            .parse::<HeaderName>()
-            .map_err(|err| S3ClientError::new(format!("invalid ssec probe header name: {err}")))?;
-        let value =
-            HeaderValue::from_str(value).map_err(|err| S3ClientError::new(format!("invalid ssec probe header value: {err}")))?;
-        headers.insert(name, value);
-    }
-
-    let query_version_id = sent_version_id.clone();
-    let response = target_client
-        .client
-        .put_object()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .content_length(8)
-        .body(AwsByteStream::from_static(b"aaaaaaaa"))
-        .customize()
-        .map_request(move |mut req| {
-            for (key, value) in headers.clone() {
-                req.headers_mut().insert(key.expect("operation should succeed"), value);
-            }
-            let uri = append_version_id_query(req.uri(), &query_version_id);
-            req.set_uri(uri).map_err(std::io::Error::other)?;
-            Result::<_, std::io::Error>::Ok(req)
-        })
-        .send()
-        .await
-        .map_err(S3ClientError::from)?;
-    let version_id = response.version_id().map(ToOwned::to_owned);
-
-    let head_version = version_id.clone().or_else(|| Some(sent_version_id.clone()));
-    let head = target_client
-        .head_object(target_bucket, probe_key, head_version)
-        .await
-        .map_err(|err| S3ClientError::from(*err))?;
-
-    Ok(ReplicationSsecProbeOutcome {
-        evidence_present: head.sse_customer_algorithm().is_some_and(|algorithm| !algorithm.is_empty()),
-        version_id,
-    })
-}
-
-async fn delete_replication_probe_object(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    version_id: Option<&str>,
-    options: RemoveObjectOptions,
-) -> Result<Option<String>, S3ClientError> {
-    let mut headers = HeaderMap::new();
-    if options.replication_delete_marker {
-        insert_header(&mut headers, SUFFIX_SOURCE_DELETEMARKER, "true");
-    }
-    if let Some(replication_mtime) = options.replication_mtime {
-        insert_header(&mut headers, SUFFIX_SOURCE_MTIME, replication_mtime.format(&Rfc3339).unwrap_or_default());
-    }
-    headers.insert(
-        HeaderName::from_static("x-amz-replication-status"),
-        HeaderValue::from_static(options.replication_status.as_str()),
-    );
-    if options.replication_request {
-        insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
-    }
-    if options.replication_validity_check {
-        insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_CHECK, "true");
-    }
-
-    if let Some(version_id) = version_id {
-        insert_header(&mut headers, SUFFIX_SOURCE_VERSION_ID, version_id);
-    }
-
-    // Same wire shape as live delete replication: a marker creation carries
-    // no `versionId` (the target mints the marker), a version delete does. A
-    // generic S3 target handed the version id on the marker step would
-    // permanently delete the probe version instead, and the VersionDelete
-    // phase would then find nothing (seen on Wasabi).
-    let api_version_id = resolve_delete_api_version_id(version_id.map(ToOwned::to_owned), &options);
-    target_client
-        .client
-        .delete_object()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .set_version_id(api_version_id)
-        .customize()
-        .map_request(move |mut req| {
-            for (key, value) in headers.clone() {
-                req.headers_mut().insert(key.expect("operation should succeed"), value);
-            }
-            Result::<_, std::io::Error>::Ok(req)
-        })
-        .send()
-        .await
-        .map(|output| output.version_id().map(ToOwned::to_owned))
-        .map_err(S3ClientError::from)
-}
-
-async fn delete_replication_probe_version(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    version_id: &str,
-) -> Result<(), S3ClientError> {
-    target_client
-        .client
-        .delete_object()
-        .bucket(target_bucket)
-        .key(probe_key)
-        .version_id(version_id)
-        .send()
-        .await
-        .map(|_| ())
-        .map_err(S3ClientError::from)
-}
-
-/// The VersionDelete phase already removed the probe version the cleanup is
-/// handed, and a strict S3 target (Wasabi) answers a second DELETE of that
-/// id with `NoSuchVersion` where RustFS/MinIO answer 204: the goal is met
-/// either way.
-fn probe_version_already_gone(err: &S3ClientError) -> bool {
-    matches!(err.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion"))
-}
-
-async fn cleanup_replication_probe<'a>(
-    target_client: &TargetClient,
-    target_bucket: &str,
-    probe_key: &str,
-    known_version_ids: impl IntoIterator<Item = Option<&'a str>>,
-) -> Result<(), String> {
-    let mut errors = Vec::new();
-    let mut deleted_ids = HashSet::new();
-    for version_id in known_version_ids.into_iter().flatten() {
-        if deleted_ids.insert(version_id.to_string())
-            && let Err(err) = delete_replication_probe_version(target_client, target_bucket, probe_key, version_id).await
-            && !probe_version_already_gone(&err)
-        {
-            errors.push(format_replication_check_client_error(
-                &err,
-                ReplicationCheckFailureContext::DeleteObjectVersion,
-            ));
-        }
-    }
-
-    let mut key_marker = None;
-    let mut version_id_marker = None;
-    loop {
-        let output = target_client
-            .client
-            .list_object_versions()
-            .bucket(target_bucket)
-            .prefix(probe_key)
-            .set_key_marker(key_marker.clone())
-            .set_version_id_marker(version_id_marker.clone())
-            .send()
-            .await
-            .map_err(|err| {
-                format_replication_check_client_error(
-                    &S3ClientError::from(err),
-                    ReplicationCheckFailureContext::DeleteObjectVersion,
-                )
-            })?;
-
-        let mut discovered_ids = Vec::new();
-        discovered_ids.extend(
-            output
-                .versions()
-                .iter()
-                .filter(|version| version.key() == Some(probe_key))
-                .filter_map(|version| version.version_id().map(ToOwned::to_owned)),
-        );
-        discovered_ids.extend(
-            output
-                .delete_markers()
-                .iter()
-                .filter(|marker| marker.key() == Some(probe_key))
-                .filter_map(|marker| marker.version_id().map(ToOwned::to_owned)),
-        );
-        for version_id in discovered_ids {
-            if deleted_ids.insert(version_id.clone())
-                && let Err(err) = delete_replication_probe_version(target_client, target_bucket, probe_key, &version_id).await
-                && !probe_version_already_gone(&err)
-            {
-                errors.push(format_replication_check_client_error(
-                    &err,
-                    ReplicationCheckFailureContext::DeleteObjectVersion,
-                ));
-            }
-        }
-
-        if output.is_truncated() != Some(true) {
-            break;
-        }
-        let next_key_marker = output.next_key_marker().map(ToOwned::to_owned);
-        let next_version_id_marker = output.next_version_id_marker().map(ToOwned::to_owned);
-        if next_key_marker.is_none() || next_key_marker == key_marker {
-            errors.push("target returned an invalid cleanup pagination marker".to_string());
-            break;
-        }
-        key_marker = next_key_marker;
-        version_id_marker = next_version_id_marker;
-    }
-
-    if errors.is_empty() {
+        // GetObject authorizes the requested version and evaluates the read conditions.
         Ok(())
-    } else {
-        Err(bound_replication_check_error(errors.join("; ")))
-    }
-}
-
-async fn source_bucket_requires_object_lock(bucket: &str) -> S3Result<bool> {
-    match metadata_sys::get_object_lock_config(bucket).await {
-        Ok((config, _)) => Ok(config
-            .object_lock_enabled
-            .as_ref()
-            .is_some_and(|state| state.as_str() == s3s::dto::ObjectLockEnabled::ENABLED)),
-        Err(StorageError::ConfigNotFound) => Ok(false),
-        Err(err) => Err(ApiError::from(err).into()),
-    }
-}
-
-async fn run_replication_check(bucket: &str) -> S3Result<S3Response<Body>> {
-    if !BucketVersioningSys::enabled(bucket).await {
-        return Err(s3_error!(
-            InvalidRequest,
-            "replication validation requires bucket versioning to be enabled"
-        ));
-    }
-
-    let source_requires_object_lock = source_bucket_requires_object_lock(bucket).await?;
-    let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
-    let targets = metadata_sys::list_bucket_targets(bucket).await.map_err(ApiError::from)?;
-    validate_replication_check_config_targets(&targets, &config)?;
-    let replication_targets = filter_replication_check_targets(targets, &config);
-
-    if replication_targets.is_empty() {
-        return Err(s3_error!(
-            InvalidRequest,
-            "replication check requires at least one configured replication target"
-        ));
-    }
-
-    let mut statuses = Vec::with_capacity(replication_targets.len());
-    for target in &replication_targets {
-        statuses.push(check_replication_target(bucket, target, source_requires_object_lock).await);
-    }
-
-    build_replication_check_response(statuses)
-}
-
-async fn target_client_object_lock_enabled_with_client(
-    target_client: &TargetClient,
-    target_bucket: &str,
-) -> Result<bool, S3ClientError> {
-    match target_client
-        .client
-        .get_object_lock_configuration()
-        .bucket(target_bucket)
-        .send()
-        .await
-    {
-        Ok(res) => Ok(res
-            .object_lock_configuration()
-            .and_then(|cfg| cfg.object_lock_enabled())
-            .is_some_and(|state| state.as_str() == "Enabled")),
-        Err(err) => {
-            let err = S3ClientError::from(err);
-            if is_object_lock_not_enabled_error(&err) {
-                Ok(false)
-            } else {
-                Err(err)
-            }
-        }
-    }
-}
-
-async fn start_replication_resync(bucket: &str, reset: &ReplicationResetStartRequest) -> S3Result<ReplicationResetTarget> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Err(s3_error!(InternalError, "replication pool is not initialized"));
-    };
-
-    let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let transaction_guard = metadata_sys::acquire_bucket_metadata_transaction_lock(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
-    let resolved_arn = resolve_replication_reset_target_arn(&config, &reset.arn)?;
-    let targets = metadata_sys::list_bucket_targets_from_disk(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    let opts = replication::resync_opts(bucket, resolved_arn.clone(), &reset.reset_id, reset.reset_before);
-    let admission_pool = pool.clone();
-    let activation_pool = pool.clone();
-    let committed_targets = replication::commit_resync_target(
-        targets,
-        opts,
-        move |opts| async move { admission_pool.admit_bucket_resync(opts).await },
-        move |encoded| async move {
-            metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded)
-                .await
-                .map(|_| ())
-                .map_err(|_| {
-                    StorageError::other(
-                        "replication resync was accepted but target metadata commit failed; retry the same reset ID to reconcile",
-                    )
-                })
-        },
-        move |opts, recovering| async move { activation_pool.activate_bucket_resync(opts, recovering).await },
-    )
-    .await
-    .map_err(map_replication_resync_start_error)?;
-    BucketTargetSys::get()
-        .update_all_targets(bucket, Some(&committed_targets))
-        .await;
-
-    Ok(ReplicationResetTarget {
-        arn: resolved_arn,
-        reset_id: reset.reset_id.clone(),
     })
 }
 
-async fn load_replication_resync_status(bucket: &str) -> S3Result<BucketReplicationResyncStatus> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Err(s3_error!(InternalError, "replication pool is not initialized"));
-    };
-
-    pool.get_bucket_resync_status(bucket)
-        .await
-        .map_err(|e| s3_error!(InternalError, "{e}"))
+fn authorized_object_lambda_get_request<'a>(
+    req: &'a RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, S3Result<(RequestEnvelope, GetObjectFields)>> {
+    Box::pin(async move {
+        let (uri, input) = build_object_lambda_get_request(req, bucket, object)?;
+        let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
+        let mut envelope = req.fork_for_authorization();
+        *envelope.uri_mut() = uri;
+        crate::admin::storage_api::access::authorize_get_object(slot, &mut envelope, bucket, object, input.version_id.as_deref())
+            .await?;
+        Ok((envelope, input))
+    })
 }
 
-async fn handle_replication_extension_request(
-    req: &mut S3Request<Body>,
-    ext_req: &ReplicationExtRequest,
-) -> S3Result<S3Response<Body>> {
-    authorize_replication_extension_request(req, ext_req).await?;
-    ensure_replication_bucket_exists(&ext_req.bucket).await?;
-
-    match ext_req.route {
-        ReplicationExtRoute::MetricsV1 | ReplicationExtRoute::MetricsV2 => {
-            ensure_replication_config_exists(&ext_req.bucket).await?;
-            build_replication_metrics_response(&ext_req.bucket, ext_req.route, app_context_from_req(req)).await
-        }
-        ReplicationExtRoute::Check => {
-            let (versioning, _) = metadata_sys::get_versioning_config(&ext_req.bucket)
-                .await
-                .map_err(ApiError::from)?;
-            if !versioning.enabled() && !BucketVersioningSys::enabled(&ext_req.bucket).await {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "replication validation requires bucket versioning to be enabled"
-                ));
-            }
-            ensure_replication_config_exists(&ext_req.bucket).await?;
-            run_replication_check(&ext_req.bucket).await
-        }
-        ReplicationExtRoute::ResetStatus => {
-            ensure_replication_config_exists(&ext_req.bucket).await?;
-            let status_req = parse_reset_status_target(&req.uri);
-            let status = load_replication_resync_status(&ext_req.bucket).await?;
-            build_replication_reset_status_response(status, status_req.arn.as_deref())
-        }
-        ReplicationExtRoute::ResetStart => {
-            ensure_replication_config_exists(&ext_req.bucket).await?;
-            let target = parse_reset_start_target(&req.uri)?;
-            let target = start_replication_resync(&ext_req.bucket, &target).await?;
-            build_replication_reset_response(vec![target])
-        }
-    }
+fn handle_object_lambda_request<'a>(
+    req: RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let mut req = req;
+        authorize_object_lambda_request(&mut req, bucket, object).await?;
+        validate_object_lambda_query(req.uri())?;
+        let (envelope, get_input) = authorized_object_lambda_get_request(&req, bucket, object).await?;
+        let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
+        let usecase = crate::app::object_usecase::DefaultObjectUsecase::with_context(slot.app_context());
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::GetObject);
+        let get_resp = usecase.execute_get_object(envelope, get_input).await?;
+        invoke_object_lambda_target(&req, bucket, object, get_resp).await
+    })
 }
 
-async fn authorize_misc_extension_request(req: &mut S3Request<Body>, route: &MiscExtRoute) -> S3Result<()> {
-    let Some(input_cred) = req.credentials.as_ref() else {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    };
-
-    let (cred, is_owner) =
-        check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &input_cred.access_key).await?;
-
-    let (bucket, object, action) = match route {
-        MiscExtRoute::ObjectLambda { bucket, object } => {
-            (Some(bucket.clone()), Some(object.clone()), Action::S3Action(S3Action::GetObjectAction))
-        }
-        MiscExtRoute::ListenNotification { bucket: Some(bucket) } => {
-            (Some(bucket.clone()), None, Action::S3Action(S3Action::ListenBucketNotificationAction))
-        }
-        MiscExtRoute::ListenNotification { bucket: None } => (None, None, Action::S3Action(S3Action::ListenNotificationAction)),
-    };
-
-    req.extensions.insert(ReqInfo {
-        cred: Some(cred),
-        is_owner,
-        bucket,
-        object,
-        version_id: None,
-        region: current_region(),
-        ..Default::default()
-    });
-
-    license_check().map_err(|er| match er.kind() {
-        std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{er}"),
-        _ => {
-            error!(
-                event = EVENT_ADMIN_ROUTER_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
-                result = "license_check_failed",
-                error = %er,
-                "admin router state"
-            );
-            s3_error!(InternalError, "License validation failed")
-        }
-    })?;
-
-    authorize_request(req, action).await
+/// The bucket and key of an Object Lambda request, which takes precedence over every other route
+/// this router claims; `None` for any other request.
+pub(crate) fn object_lambda_target(method: &Method, uri: &Uri) -> Option<(String, String)> {
+    parse_object_lambda_request(method, uri)
 }
 
-async fn handle_misc_extension_request(req: &mut S3Request<Body>, route: &MiscExtRoute) -> S3Result<S3Response<Body>> {
-    authorize_misc_extension_request(req, route).await?;
-    validate_misc_extension_request(&req.uri, route)?;
-
-    match route {
-        MiscExtRoute::ObjectLambda { bucket, object } => {
-            let get_req = build_object_lambda_get_request(req, bucket, object)?;
-            let usecase = default_object_usecase();
-            let get_resp = usecase.execute_get_object(get_req).await?;
-            invoke_object_lambda_target(req, bucket, object, get_resp).await
-        }
-        MiscExtRoute::ListenNotification { bucket } => {
-            if let Some(bucket_name) = bucket {
-                let Some(store) = current_object_store_handle() else {
-                    return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-                };
-                store
-                    .get_bucket_info(bucket_name, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
-            }
-            build_listen_notification_response(&req.uri, bucket.as_deref())
-        }
-    }
+/// Serves an admitted Object Lambda request using the identity established at the edge.
+pub(crate) fn serve_object_lambda<'a>(
+    envelope: crate::app::RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, rustfs_s3_types::S3Result<AdminResponse>> {
+    handle_object_lambda_request(envelope, bucket, object)
 }
 
 pub struct S3Router<T> {
-    router: Router<T>,
+    table: RouteTable<T>,
     console_enabled: bool,
+    #[cfg(test)]
     console_router: Option<axum::routing::RouterIntoService<Body>>,
     /// This server's request-path context slot (backlog#1052 S2). Injected
     /// into every request's extensions at dispatch so the static admin
     /// operations can resolve their server's store.
     server_ctx: Option<Arc<ServerContextSlot>>,
-    #[cfg(test)]
-    registered_routes: Vec<String>,
+}
+
+/// Whether this router answers the request itself rather than an S3 operation: the RustFS extension
+/// routes and every control-plane route.
+pub(crate) fn claims_route(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    s3_extension::route_key(method, uri).is_some()
+        || parse_object_lambda_request(method, uri).is_some()
+        || is_control_plane_route(method, uri, headers)
+}
+
+/// The reads whose handlers are wired to the native admin service. The edge selector and the
+/// operation gate use these same dialect records.
+pub(crate) const NATIVE_ADMIN_READS: &[RouteRecord] = &[
+    ops::get_iceberg_config::RECORD,
+    ops::get_v3_info::RECORD,
+    ops::get_v3_datausageinfo::RECORD,
+    ops::get_v4_plugins_catalog::RECORD,
+    ops::get_v4_cluster_snapshot::RECORD,
+    ops::get_v4_extensions_catalog::RECORD,
+    ops::get_v3_module_switches::RECORD,
+    ops::get_v3_storageinfo::RECORD,
+    ops::get_v4_runtime_capabilities::RECORD,
+    ops::get_v3_object_data_cache_stats::RECORD,
+];
+
+/// Console paths whose requests do not belong to an earlier extension route.
+pub(crate) fn claims_native_console_route(method: &Method, uri: &Uri) -> bool {
+    is_console_path(uri.path()) && !is_object_lambda_request(method, uri) && s3_extension::route_key(method, uri).is_none()
 }
 
 fn is_public_health_path(path: &str) -> bool {
     path == HEALTH_PREFIX || path == HEALTH_READY_PATH
 }
 
-fn server_context_not_ready_error() -> S3Error {
-    s3_error!(ServiceUnavailable, "server context is not ready")
+fn reject_unbound_custom_route_auth(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    signed: bool,
+) -> rustfs_s3_types::S3Result<()> {
+    // V2 does not bind custom route query arguments or payloads to the signer.
+    let signed_v2 = headers
+        .get_all(http::header::AUTHORIZATION)
+        .iter()
+        .any(|value| value.to_str().is_ok_and(|value| value.starts_with("AWS ")));
+    let presigned_v2 = uri
+        .query()
+        .is_some_and(|query| url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "Signature"));
+    let post_policy = method == Method::POST
+        && signed
+        && headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("multipart/form-data"))
+            });
+    if signed_v2 || presigned_v2 || post_policy {
+        return Err(access_denied("Header or query Signature Version 4 is required for this operation"));
+    }
+    Ok(())
+}
+
+fn access_denied(message: &'static str) -> rustfs_s3_types::S3Error {
+    rustfs_s3_types::S3Error::with_message(rustfs_s3_types::S3ErrorCode::AccessDenied, message)
+}
+
+fn server_context_not_ready_error() -> rustfs_s3_types::S3Error {
+    rustfs_s3_types::S3Error::with_message(rustfs_s3_types::S3ErrorCode::ServiceUnavailable, "server context is not ready")
 }
 
 fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
@@ -3151,26 +1010,13 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
         && query_value_exact(uri, "token").is_some_and(|token| !token.is_empty())
 }
 
-fn canonicalize_admin_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if is_admin_path(path)
-        && let Some(suffix) = path.strip_prefix(MINIO_ADMIN_PREFIX)
-    {
-        return std::borrow::Cow::Owned(format!("{ADMIN_PREFIX}{suffix}"));
+impl<T> S3Router<T> {
+    pub(crate) fn console_enabled(&self) -> bool {
+        self.console_enabled
     }
 
-    std::borrow::Cow::Borrowed(path)
-}
-
-fn is_admin_v4_fallback_path(path: &str) -> bool {
-    path.strip_prefix(ADMIN_PREFIX)
-        .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
-        .is_some_and(|suffix| suffix == "/v4" || suffix.starts_with("/v4/"))
-}
-
-impl<T: Operation> S3Router<T> {
     pub fn new(console_enabled: bool) -> Self {
-        let router = Router::new();
-
+        #[cfg(test)]
         let console_router = if console_enabled {
             Some(make_console_server().into_service::<Body>())
         } else {
@@ -3178,12 +1024,11 @@ impl<T: Operation> S3Router<T> {
         };
 
         Self {
-            router,
+            table: RouteTable::new(),
             console_enabled,
+            #[cfg(test)]
             console_router,
             server_ctx: None,
-            #[cfg(test)]
-            registered_routes: Vec::new(),
         }
     }
 
@@ -3194,57 +1039,65 @@ impl<T: Operation> S3Router<T> {
     }
 
     pub fn insert(&mut self, method: Method, path: &str, operation: T) -> std::io::Result<()> {
-        let path = Self::make_route_str(method, path);
-        #[cfg(test)]
-        let registered_path = path.clone();
-
-        // warn!("set uri {}", &path);
-
-        self.router.insert(path, operation).map_err(std::io::Error::other)?;
-
-        #[cfg(test)]
-        self.registered_routes.push(registered_path);
-
-        Ok(())
-    }
-
-    fn make_route_str(method: Method, path: &str) -> String {
-        format!("{}|{}", method.as_str(), path)
+        self.table.insert(method, path, operation)
     }
 }
 
 #[cfg(test)]
-impl<T: Operation> S3Router<T> {
+impl<T> S3Router<T> {
     pub(crate) fn contains_route(&self, method: Method, path: &str) -> bool {
-        let route = Self::make_route_str(method, path);
-        self.router.at(&route).is_ok()
+        self.table.contains_route(method, path)
     }
 
     pub(crate) fn contains_compatible_route(&self, method: Method, path: &str) -> bool {
-        let canonical_path = canonicalize_admin_path(path);
-        let route = Self::make_route_str(method, canonical_path.as_ref());
-        self.router.at(&route).is_ok()
+        self.table.contains_compatible_route(method, path)
     }
 
-    #[cfg(test)]
     pub(crate) fn registered_routes(&self) -> &[String] {
-        &self.registered_routes
+        self.table.registered_routes()
     }
 }
 
-impl<T: Operation> Default for S3Router<T> {
+/// Dispatches one legacy admin request. Callers keep their assertions and do not name s3s.
+/// Free function (not an inherent impl) so the `OwnedOperation` bound stays `pub(crate)`.
+#[cfg(test)]
+pub(crate) async fn call_legacy<T: OwnedOperation>(
+    router: &S3Router<T>,
+    method: Method,
+    uri: &str,
+    extensions: http::Extensions,
+) -> s3s::S3Result<S3Response<Body>> {
+    S3Route::call(
+        router,
+        S3Request {
+            input: Body::empty(),
+            method,
+            uri: uri.parse().expect("test URI"),
+            headers: HeaderMap::new(),
+            extensions,
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        },
+    )
+    .await
+}
+
+impl<T> Default for S3Router<T> {
     fn default() -> Self {
         Self::new(false)
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl<T> S3Route for S3Router<T>
 where
-    T: Operation,
+    T: OwnedOperation,
 {
     fn is_match(&self, method: &Method, uri: &Uri, headers: &HeaderMap, extensions: &mut Extensions) -> bool {
-        if parse_replication_extension_request(method, uri).is_some() || parse_misc_extension_request(method, uri).is_some() {
+        if s3_extension::route_key(method, uri).is_some() || parse_object_lambda_request(method, uri).is_some() {
             return true;
         }
 
@@ -3254,50 +1107,92 @@ where
             return true;
         }
 
-        // Profiling endpoints
-        if method == Method::GET && (path == PROFILE_CPU_PATH || path == PROFILE_MEMORY_PATH) {
-            return true;
+        is_control_plane_route(method, uri, headers)
+    }
+
+    async fn check_access(&self, req: &mut S3Request<Body>) -> s3s::S3Result<()> {
+        if let Some(server_ctx) = &self.server_ctx {
+            req.extensions.insert(server_ctx.clone());
+        }
+        self.admit(&req.method, &req.uri, &req.headers, req.credentials.is_some())
+            .map_err(crate::error::legacy_error_for_test)
+    }
+
+    async fn call(&self, mut req: S3Request<Body>) -> s3s::S3Result<S3Response<Body>> {
+        if let Some(server_ctx) = &self.server_ctx {
+            req.extensions.insert(server_ctx.clone());
+            if !is_public_health_path(req.uri.path()) && server_ctx.installed_app_context().is_none() {
+                return Err(crate::error::legacy_error_for_test(server_context_not_ready_error()));
+            }
+        }
+        if let Some((bucket, object)) = parse_object_lambda_request(&req.method, &req.uri) {
+            let response = Box::pin(handle_object_lambda_request(envelope_from_s3s(&req), &bucket, &object))
+                .await
+                .map_err(crate::error::legacy_error_for_test)?;
+            return Ok(legacy_admin_response(response));
+        }
+        // Extension routes are claimed ahead of the console.
+        // Console requests should be handled by console router first (including OPTIONS)
+        // Console has its own CORS layer configured
+        if s3_extension::route_key(&req.method, &req.uri).is_none() && self.console_enabled && is_console_path(req.uri.path()) {
+            if let Some(console_router) = &self.console_router {
+                let mut console_router = console_router.clone();
+                let req = convert_request(req);
+                let result = console_router.call(req).await;
+                return match result {
+                    Ok(resp) => Ok(convert_response(resp)),
+                    Err(e) => Err(s3s::s3_error!(InternalError, "{}", e)),
+                };
+            }
+            return Err(s3s::s3_error!(InternalError, "console is not enabled"));
+        }
+
+        let envelope = envelope_from_s3s(&req);
+        dispatch(self, envelope, rustfs_s3_types::Body::from_http_body(req.input))
+            .await
+            .map(legacy_admin_response)
+            .map_err(crate::error::legacy_error_for_test)
+    }
+}
+
+impl<T> S3Router<T> {
+    /// Validates notification target path parameters before the native route asks IAM.
+    pub(crate) fn validate_notification_target_params(&self, method: &Method, uri: &Uri) -> S3Result<()> {
+        let key = route_key_canonical(method, uri.path());
+        let matched = self.table.at(&key).map_err(|_| S3Error::new(S3ErrorCode::NotImplemented))?;
+        super::handlers::event::extract_target_params(&matched.params)?;
+        Ok(())
+    }
+
+    /// The access rule of every route this router claims, whichever edge verified the request:
+    /// `signed` is whether a signature was verified for it. The legacy `check_access` and the
+    /// gateway stack's control-plane host both decide by this one function.
+    pub(crate) fn admit(&self, method: &Method, uri: &Uri, headers: &HeaderMap, signed: bool) -> rustfs_s3_types::S3Result<()> {
+        // GHSA-g8w9-qw9q-fghr: custom routes bypass `S3Access::check`, so the
+        // SigV4 signed-header rule is enforced here as well.
+        reject_unsigned_amz_headers_on_sigv4_request(headers, uri.query())?;
+
+        let path = uri.path();
+        if let Some(server_ctx) = &self.server_ctx
+            && !is_public_health_path(path)
+            && server_ctx.installed_app_context().is_none()
+        {
+            return Err(server_context_not_ready_error());
+        }
+        let signature_required = || {
+            if signed {
+                Ok(())
+            } else {
+                Err(access_denied("Signature is required"))
+            }
+        };
+        if s3_extension::route_key(method, uri).is_some() || parse_object_lambda_request(method, uri).is_some() {
+            reject_unbound_custom_route_auth(method, uri, headers, signed)?;
+            return signature_required();
         }
 
         // Health check
         if (method == Method::HEAD || method == Method::GET) && is_public_health_path(path) {
-            return true;
-        }
-
-        // AssumeRole
-        if is_sts_query_request(method, uri, headers) {
-            return true;
-        }
-
-        is_admin_path(path) || is_console_path(path)
-    }
-
-    // check_access before call
-    async fn check_access(&self, req: &mut S3Request<Body>) -> S3Result<()> {
-        // GHSA-g8w9-qw9q-fghr: custom routes bypass `S3Access::check`, so the
-        // SigV4 signed-header rule is enforced here as well.
-        reject_unsigned_amz_headers_on_sigv4_request(&req.headers, req.uri.query())?;
-
-        if let Some(server_ctx) = &self.server_ctx {
-            req.extensions.insert(server_ctx.clone());
-            if !is_public_health_path(req.uri.path()) && server_ctx.installed_app_context().is_none() {
-                return Err(server_context_not_ready_error());
-            }
-        }
-        if parse_replication_extension_request(&req.method, &req.uri).is_some()
-            || parse_misc_extension_request(&req.method, &req.uri).is_some()
-        {
-            return match req.credentials {
-                Some(_) => Ok(()),
-                None => Err(s3_error!(AccessDenied, "Signature is required")),
-            };
-        }
-
-        // Allow unauthenticated access to health check
-        let path = req.uri.path();
-
-        // Health check
-        if (req.method == Method::HEAD || req.method == Method::GET) && is_public_health_path(path) {
             return Ok(());
         }
 
@@ -3313,7 +1208,7 @@ where
 
         // Object ZIP downloads are browser-navigated with a short-lived token;
         // the handler validates the token before returning any bytes.
-        if is_object_zip_download_token_path(&req.method, &req.uri) {
+        if is_object_zip_download_token_path(method, uri) {
             return Ok(());
         }
 
@@ -3322,95 +1217,178 @@ where
         // The handler dispatches on the Action parameter: AssumeRole will reject if
         // credentials are missing, AssumeRoleWithWebIdentity will validate the JWT.
         // Require application/x-www-form-urlencoded Content-Type to narrow the bypass.
-        if req.credentials.is_none() && is_sts_query_request(&req.method, &req.uri, &req.headers) {
+        if !signed && is_sts_query_request(method, uri, headers) {
             return Ok(());
         }
 
         // For non-RPC admin requests, check credentials
-        match req.credentials {
-            Some(_) => Ok(()),
-            None => Err(s3_error!(AccessDenied, "Signature is required")),
-        }
-    }
-
-    async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
-        if let Some(server_ctx) = &self.server_ctx {
-            req.extensions.insert(server_ctx.clone());
-            if !is_public_health_path(req.uri.path()) && server_ctx.installed_app_context().is_none() {
-                return Err(server_context_not_ready_error());
-            }
-        }
-        if let Some(ext_req) = parse_replication_extension_request(&req.method, &req.uri) {
-            return handle_replication_extension_request(&mut req, &ext_req).await;
-        }
-        if let Some(ext_req) = parse_misc_extension_request(&req.method, &req.uri) {
-            return Box::pin(handle_misc_extension_request(&mut req, &ext_req)).await;
-        }
-
-        // Console requests should be handled by console router first (including OPTIONS)
-        // Console has its own CORS layer configured
-        if self.console_enabled && is_console_path(req.uri.path()) {
-            if let Some(console_router) = &self.console_router {
-                let mut console_router = console_router.clone();
-                let req = convert_request(req);
-                let result = console_router.call(req).await;
-                return match result {
-                    Ok(resp) => Ok(convert_response(resp)),
-                    Err(e) => Err(s3_error!(InternalError, "{}", e)),
-                };
-            }
-            return Err(s3_error!(InternalError, "console is not enabled"));
-        }
-
-        let canonical_path = canonicalize_admin_path(req.uri.path());
-        let uri = format!("{}|{}", req.method, canonical_path.as_ref());
-
-        if let Ok(mat) = self.router.at(&uri) {
-            let op: &T = mat.value;
-            let mut resp = op.call(req, mat.params).await?;
-            resp.status = Some(resp.output.0);
-            let response = resp.map_output(|x| x.1);
-
-            return Ok(response);
-        }
-
-        if is_admin_v4_fallback_path(req.uri.path()) {
-            let mut resp = S3Response::new(Body::empty());
-            resp.status = Some(StatusCode::UPGRADE_REQUIRED);
-            return Ok(resp);
-        }
-
-        Err(s3_error!(NotImplemented))
+        reject_unbound_custom_route_auth(method, uri, headers, signed)?;
+        signature_required()
     }
 }
 
-#[async_trait::async_trait]
-pub trait Operation: Send + Sync + 'static {
-    // fn method() -> Method;
-    // fn uri() -> &'static str;
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>>;
+/// Access rule for reserved console paths arriving on a listener where the native console is
+/// disabled (for example, the S3 port when a dedicated console port is enabled).
+pub(crate) fn admit_reserved_console(
+    server_ctx: Option<&crate::admin::runtime_sources::ServerContextSlot>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    signed: bool,
+) -> rustfs_s3_types::S3Result<()> {
+    reject_unsigned_amz_headers_on_sigv4_request(headers, uri.query())?;
+    if let Some(server_ctx) = server_ctx
+        && server_ctx.installed_app_context().is_none()
+    {
+        return Err(server_context_not_ready_error());
+    }
+    reject_unbound_custom_route_auth(method, uri, headers, signed)?;
+    if signed {
+        Ok(())
+    } else {
+        Err(access_denied("Signature is required"))
+    }
 }
 
-pub struct AdminOperation(pub &'static dyn Operation);
+/// Answers a request `router` admitted from its route table: an extension route by its key,
+/// every other route by its canonical path, an unknown v4 admin path `426`, and anything else
+/// `NotImplemented`. Object Lambda and the console are each edge's own.
+pub(crate) fn dispatch<T: OwnedOperation>(
+    router: &S3Router<T>,
+    envelope: crate::app::RequestEnvelope,
+    body: rustfs_s3_types::Body,
+) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let key = s3_extension::route_key(envelope.method(), envelope.uri())
+            .unwrap_or_else(|| route_key_canonical(envelope.method(), envelope.uri().path()));
+        if let Ok(mat) = router.table.at(&key) {
+            return mat.value.call(AdminRequest::new(envelope, body), mat.params).await;
+        }
+        if is_admin_v4_fallback_path(envelope.uri().path()) {
+            return Ok(AdminResponse::new(StatusCode::UPGRADE_REQUIRED, rustfs_s3_types::Body::empty()));
+        }
+        Err(rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::NotImplemented))
+    })
+}
+
+/// Registers one owned admin operation with the legacy router. The router
+/// converts the request and response at its edge, so the operation never sees
+/// an s3s type.
+pub struct AdminOperation(pub(crate) &'static dyn OwnedOperation);
 
 #[async_trait::async_trait]
-impl Operation for AdminOperation {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+impl OwnedOperation for AdminOperation {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
         self.0.call(req, params).await
     }
 }
 
 #[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
+mod s3_extension_tests;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn object_lambda_bridge_enforces_version_read_permissions() {
+        crate::app::gating_test_env::run_large_stack_test("lambda-version-permissions", || async {
+            use crate::admin::runtime_sources::AppContext;
+            use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::new(AppContext::new(store.clone(), ambient.iam(), ambient.kms()))));
+            let bucket = format!("lambda-version-{}", uuid::Uuid::new_v4());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            for (grant_current, grant_versions, deny_versions) in [
+                (true, false, false),
+                (true, true, true),
+                (true, true, false),
+                (false, true, false),
+            ] {
+                let mut statements = Vec::new();
+                if grant_current {
+                    statements.push(serde_json::json!({"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":format!("arn:aws:s3:::{bucket}/*")}));
+                }
+                for (enabled, effect) in [(grant_versions, "Allow"), (deny_versions, "Deny")] {
+                    if enabled {
+                        statements.push(serde_json::json!({"Effect":effect,"Principal":{"AWS":"*"},"Action":"s3:GetObjectVersion","Resource":format!("arn:aws:s3:::{bucket}/*")}));
+                    }
+                }
+                store
+                    .update_bucket_metadata_config(
+                        &bucket,
+                        crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+                        serde_json::to_vec(&serde_json::json!({"Version":"2012-10-17","Statement":statements})).unwrap(),
+                    )
+                    .await
+                    .expect("publish policy");
+                for version in [None, Some("null"), Some("12345678-1234-1234-1234-123456789abc")] {
+                    let mut req = router_request(Method::GET, "/");
+                    req.uri = format!(
+                        "/{bucket}/object?lambdaArn=arn:aws:s3-object-lambda:us-east-1:123456789012:accesspoint/test{}",
+                        version.map(|v| format!("&versionId={v}")).unwrap_or_default()
+                    )
+                    .parse()
+                    .unwrap();
+                    req.extensions.insert(slot.clone());
+                    req.extensions.insert(ReqInfo::default());
+                    req.headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+                    let result =
+                        authorized_object_lambda_get_request(&object_lambda_test_envelope(&req), &bucket, "object").await;
+                    // Version-only Allow covers current reads; Version Deny overrides
+                    // the explicit current-read Allow as well as version grants.
+                    if deny_versions || (version.is_some() && !grant_versions) {
+                        let Err(err) = result else {
+                            panic!("version read must be denied before usecase or webhook");
+                        };
+                        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+                    } else {
+                        let Ok((envelope, input)) = result else {
+                            panic!("authorized read remains available");
+                        };
+                        assert_eq!(input.version_id.as_deref(), version);
+                        assert_eq!(envelope.req_info().unwrap().version_id.as_deref(), version);
+                    }
+                }
+            }
+        });
+    }
+
     use super::*;
+    use crate::admin::operation::{AdminRequest, AdminResponse, Operation as OwnedOperation};
+    use crate::auth::constant_time_eq;
+    use crate::server::{PROFILE_CPU_PATH, is_admin_path};
+    use bytes::Bytes;
     use http::HeaderMap;
     use http::Method;
     use http::Uri;
+    use rustfs_s3_types::{Body as OwnedBody, S3Error as OwnedS3Error, S3ErrorCode as OwnedS3ErrorCode};
     use s3s::S3Request;
+    use std::io;
     use std::net::{IpAddr, SocketAddr};
-    use time::macros::datetime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// Method, URI, headers, and extensions. These fixtures leave credentials, region, and service absent.
+    fn object_lambda_test_envelope(req: &S3Request<Body>) -> RequestEnvelope {
+        RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: req.method.clone(),
+                uri: req.uri.clone(),
+                headers: req.headers.clone(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            req.extensions.clone(),
+        )
+    }
 
     #[derive(Clone)]
     struct StaticResolver(IpAddr);
@@ -3475,10 +1453,68 @@ mod tests {
     struct StatusOperation(StatusCode);
 
     #[async_trait::async_trait]
-    impl Operation for StatusOperation {
-        async fn call(&self, _req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-            Ok(S3Response::new((self.0, Body::empty())))
+    impl OwnedOperation for StatusOperation {
+        async fn call(&self, _req: AdminRequest, _params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
+            Ok(AdminResponse::new(self.0, OwnedBody::empty()))
         }
+    }
+
+    struct IdentityOperation;
+
+    #[async_trait::async_trait]
+    impl OwnedOperation for IdentityOperation {
+        async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
+            let credentials = req
+                .credentials()
+                .ok_or_else(|| OwnedS3Error::with_message(OwnedS3ErrorCode::AccessDenied, "owned admin identity is required"))?;
+            let identity_matches = credentials.access_key() == "AKIAOWNED"
+                && credentials.secret_key_matches("owned-secret")
+                && credentials
+                    .session_token()
+                    .is_some_and(|token| constant_time_eq(token, "owned-session"));
+            if !identity_matches {
+                return Err(OwnedS3Error::with_message(
+                    OwnedS3ErrorCode::AccessDenied,
+                    "owned admin identity is invalid",
+                ));
+            }
+            if req.method() != Method::GET
+                || req.uri().path() != "/__owned_admin/identity"
+                || req.headers().get("x-owned-probe").and_then(|value| value.to_str().ok()) != Some("present")
+                || req.region() != Some("us-east-2")
+                || req.service() != Some("s3")
+                || params.get("kind") != Some("identity")
+            {
+                return Err(OwnedS3Error::with_message(
+                    OwnedS3ErrorCode::InvalidRequest,
+                    "owned admin request facts changed at the router edge",
+                ));
+            }
+            Ok(AdminResponse::new(StatusCode::NO_CONTENT, OwnedBody::empty()))
+        }
+    }
+
+    struct EchoOperation;
+
+    #[async_trait::async_trait]
+    impl OwnedOperation for EchoOperation {
+        async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
+            let mut headers = HeaderMap::new();
+            headers.append("x-owned-repeat", HeaderValue::from_static("first"));
+            headers.append("x-owned-repeat", HeaderValue::from_static("second"));
+            Ok(AdminResponse::with_headers(StatusCode::IM_A_TEAPOT, req.into_body(), headers))
+        }
+    }
+
+    static IDENTITY_OPERATION: IdentityOperation = IdentityOperation;
+    static ECHO_OPERATION: EchoOperation = EchoOperation;
+
+    fn owned_router(path: &str, operation: &'static dyn OwnedOperation) -> S3Router<AdminOperation> {
+        let mut router = S3Router::new(false);
+        router
+            .insert(Method::GET, path, AdminOperation(operation))
+            .expect("owned test route should register");
+        router
     }
 
     fn router_request(method: Method, uri: &'static str) -> S3Request<Body> {
@@ -3493,6 +1529,86 @@ mod tests {
             service: None,
             trailing_headers: None,
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_admin_adapter_rejects_missing_identity_and_preserves_supplied_identity() {
+        let router = owned_router("/__owned_admin/{kind}", &IDENTITY_OPERATION);
+
+        let error = router
+            .call(router_request(Method::GET, "/__owned_admin/identity"))
+            .await
+            .expect_err("missing credentials must stay denied");
+        assert_eq!(error.code(), &s3s::S3ErrorCode::AccessDenied);
+
+        let mut request = router_request(Method::GET, "/__owned_admin/identity");
+        request.headers.insert("x-owned-probe", HeaderValue::from_static("present"));
+        request
+            .headers
+            .insert("x-amz-security-token", HeaderValue::from_static("owned-session"));
+        request.credentials = Some(s3s::auth::Credentials {
+            access_key: "AKIAOWNED".to_owned(),
+            secret_key: "owned-secret".into(),
+        });
+        request.region = Some("us-east-2".parse().expect("valid region"));
+        request.service = Some("s3".to_owned());
+
+        let response = router
+            .call(request)
+            .await
+            .expect("supplied identity must reach the owned operation");
+        assert_eq!(response.status, Some(StatusCode::NO_CONTENT));
+    }
+
+    #[tokio::test]
+    async fn legacy_admin_adapter_preserves_status_repeated_headers_raw_body_and_size_hint() {
+        let router = owned_router("/__owned_admin/echo", &ECHO_OPERATION);
+        let raw = Bytes::from_static(&[0x00, 0x7f, 0x80, 0xff]);
+        let mut request = router_request(Method::GET, "/__owned_admin/echo");
+        request.input = Body::from(raw.clone());
+
+        let response = router
+            .call(request)
+            .await
+            .expect("owned response should cross the router edge");
+
+        assert_eq!(response.status, Some(StatusCode::IM_A_TEAPOT));
+        assert_eq!(http_body::Body::size_hint(&response.output).exact(), Some(raw.len() as u64));
+        let repeated = response
+            .headers
+            .get_all("x-owned-repeat")
+            .iter()
+            .map(|value| value.to_str().expect("static header"))
+            .collect::<Vec<_>>();
+        assert_eq!(repeated, ["first", "second"]);
+        assert_eq!(
+            http_body_util::BodyExt::collect(response.output)
+                .await
+                .expect("raw body should read")
+                .to_bytes(),
+            raw
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_admin_adapter_preserves_body_errors() {
+        let router = owned_router("/__owned_admin/echo", &ECHO_OPERATION);
+        let stream = futures::stream::iter(vec![
+            Ok::<Bytes, io::Error>(Bytes::from_static(b"before-error")),
+            Err(io::Error::other("owned body sentinel")),
+        ]);
+        let mut request = router_request(Method::GET, "/__owned_admin/echo");
+        request.input = Body::http_body(OwnedBody::from_stream(stream));
+
+        let response = router
+            .call(request)
+            .await
+            .expect("owned response should cross the router edge");
+        let error = http_body_util::BodyExt::collect(response.output)
+            .await
+            .expect_err("the body error must remain observable");
+
+        assert!(error.to_string().contains("owned body sentinel"), "{error}");
     }
 
     #[test]
@@ -3544,7 +1660,7 @@ mod tests {
             .await
             .expect_err("unknown v3 admin route must keep the existing error");
 
-        assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::NotImplemented);
     }
 
     #[tokio::test]
@@ -3660,1162 +1776,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_replication_extension_request_matches_metrics_and_check() {
-        let metrics: Uri = "/demo-bucket?replication-metrics".parse().expect("uri should parse");
-        let metrics_v2: Uri = "/demo-bucket?replication-metrics=2".parse().expect("uri should parse");
-        let check: Uri = "/demo-bucket?replication-check".parse().expect("uri should parse");
-        let reset_status: Uri = "/demo-bucket?replication-reset-status".parse().expect("uri should parse");
-        let reset_start: Uri = "/demo-bucket?replication-reset".parse().expect("uri should parse");
-
-        let m = parse_replication_extension_request(&Method::GET, &metrics).expect("metrics route should parse");
-        assert_eq!(m.bucket, "demo-bucket");
-        assert_eq!(m.route, ReplicationExtRoute::MetricsV1);
-
-        let v2 = parse_replication_extension_request(&Method::GET, &metrics_v2).expect("metrics v2 route should parse");
-        assert_eq!(v2.bucket, "demo-bucket");
-        assert_eq!(v2.route, ReplicationExtRoute::MetricsV2);
-
-        let c = parse_replication_extension_request(&Method::GET, &check).expect("check route should parse");
-        assert_eq!(c.bucket, "demo-bucket");
-        assert_eq!(c.route, ReplicationExtRoute::Check);
-
-        let rs = parse_replication_extension_request(&Method::GET, &reset_status).expect("reset status route should parse");
-        assert_eq!(rs.bucket, "demo-bucket");
-        assert_eq!(rs.route, ReplicationExtRoute::ResetStatus);
-
-        let r = parse_replication_extension_request(&Method::PUT, &reset_start).expect("reset start route should parse");
-        assert_eq!(r.bucket, "demo-bucket");
-        assert_eq!(r.route, ReplicationExtRoute::ResetStart);
-    }
-
-    #[test]
-    fn parse_replication_extension_request_rejects_object_level_and_invalid_query_values() {
-        let object_level: Uri = "/demo-bucket/path/file?replication-metrics"
-            .parse()
-            .expect("uri should parse");
-        let bucket_trailing_slash: Uri = "/demo-bucket/?replication-metrics".parse().expect("uri should parse");
-        let invalid_value: Uri = "/demo-bucket?replication-metrics=1".parse().expect("uri should parse");
-        let wrong_method: Uri = "/demo-bucket?replication-check".parse().expect("uri should parse");
-        let wrong_method_reset: Uri = "/demo-bucket?replication-reset".parse().expect("uri should parse");
-        let wrong_method_status: Uri = "/demo-bucket?replication-reset-status".parse().expect("uri should parse");
-
-        assert!(parse_replication_extension_request(&Method::GET, &object_level).is_none());
-        assert!(parse_replication_extension_request(&Method::GET, &bucket_trailing_slash).is_none());
-        assert!(parse_replication_extension_request(&Method::GET, &invalid_value).is_none());
-        assert!(parse_replication_extension_request(&Method::PUT, &wrong_method).is_none());
-        assert!(parse_replication_extension_request(&Method::GET, &wrong_method_reset).is_none());
-        assert!(parse_replication_extension_request(&Method::PUT, &wrong_method_status).is_none());
-    }
-
-    #[test]
-    fn replication_extension_policy_action_uses_write_permission_for_active_check() {
-        assert_eq!(
-            replication_extension_policy_action(ReplicationExtRoute::MetricsV1),
-            Action::S3Action(S3Action::GetReplicationConfigurationAction)
-        );
-        assert_eq!(
-            replication_extension_policy_action(ReplicationExtRoute::Check),
-            Action::S3Action(S3Action::PutReplicationConfigurationAction)
-        );
-        assert_eq!(
-            replication_extension_policy_action(ReplicationExtRoute::ResetStart),
-            Action::S3Action(S3Action::ResetBucketReplicationStateAction)
-        );
-    }
-
-    #[test]
-    fn parse_reset_start_target_defaults_reset_before_and_supports_older_than() {
-        let no_window: Uri = "/demo-bucket?replication-reset".parse().expect("uri should parse");
-        let before_default = OffsetDateTime::now_utc();
-        let parsed_default = parse_reset_start_target(&no_window).expect("default reset request should parse");
-        let after_default = OffsetDateTime::now_utc();
-
-        assert!(parsed_default.arn.is_empty());
-        assert!(!parsed_default.reset_id.is_empty());
-        let reset_before = parsed_default.reset_before.expect("default reset window should be set");
-        assert!(reset_before >= before_default && reset_before <= after_default);
-
-        let older_than: Uri = "/demo-bucket?replication-reset&arn=arn:target&reset-id=rid-1&older-than=1h"
-            .parse()
-            .expect("uri should parse");
-        let before_window = OffsetDateTime::now_utc();
-        let parsed_window = parse_reset_start_target(&older_than).expect("older-than reset request should parse");
-        let after_window = OffsetDateTime::now_utc();
-
-        assert_eq!(parsed_window.reset_id, "rid-1");
-        let reset_before = parsed_window.reset_before.expect("older-than reset window should be set");
-        assert!(reset_before <= after_window - time::Duration::minutes(59));
-        assert!(reset_before >= before_window - time::Duration::hours(1) - time::Duration::seconds(1));
-    }
-
-    #[test]
-    fn resolve_replication_reset_target_arn_uses_single_existing_object_target_by_default() {
-        let config = s3s::dto::ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![s3s::dto::ReplicationRule {
-                delete_marker_replication: None,
-                delete_replication: None,
-                destination: s3s::dto::Destination {
-                    bucket: "arn:replication:a".to_string(),
-                    ..Default::default()
-                },
-                existing_object_replication: Some(s3s::dto::ExistingObjectReplication {
-                    status: s3s::dto::ExistingObjectReplicationStatus::from_static(
-                        s3s::dto::ExistingObjectReplicationStatus::ENABLED,
-                    ),
-                }),
-                filter: None,
-                id: Some("rule-a".to_string()),
-                prefix: Some(String::new()),
-                priority: None,
-                source_selection_criteria: None,
-                status: s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::ENABLED),
-            }],
-        };
-
-        let resolved = resolve_replication_reset_target_arn(&config, "").expect("single target should resolve");
-        assert_eq!(resolved, "arn:replication:a");
-    }
-
-    #[test]
-    fn resolve_replication_reset_target_arn_requires_arn_for_multiple_targets() {
-        let config = s3s::dto::ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![
-                s3s::dto::ReplicationRule {
-                    delete_marker_replication: None,
-                    delete_replication: None,
-                    destination: s3s::dto::Destination {
-                        bucket: "arn:replication:a".to_string(),
-                        ..Default::default()
-                    },
-                    existing_object_replication: Some(s3s::dto::ExistingObjectReplication {
-                        status: s3s::dto::ExistingObjectReplicationStatus::from_static(
-                            s3s::dto::ExistingObjectReplicationStatus::ENABLED,
-                        ),
-                    }),
-                    filter: None,
-                    id: Some("rule-a".to_string()),
-                    prefix: Some(String::new()),
-                    priority: None,
-                    source_selection_criteria: None,
-                    status: s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::ENABLED),
-                },
-                s3s::dto::ReplicationRule {
-                    delete_marker_replication: None,
-                    delete_replication: None,
-                    destination: s3s::dto::Destination {
-                        bucket: "arn:replication:b".to_string(),
-                        ..Default::default()
-                    },
-                    existing_object_replication: Some(s3s::dto::ExistingObjectReplication {
-                        status: s3s::dto::ExistingObjectReplicationStatus::from_static(
-                            s3s::dto::ExistingObjectReplicationStatus::ENABLED,
-                        ),
-                    }),
-                    filter: None,
-                    id: Some("rule-b".to_string()),
-                    prefix: Some(String::new()),
-                    priority: None,
-                    source_selection_criteria: None,
-                    status: s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::ENABLED),
-                },
-            ],
-        };
-
-        let err = resolve_replication_reset_target_arn(&config, "").expect_err("multiple targets should require arn");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(err.message().unwrap_or_default().contains("arn query parameter is required"));
-    }
-
-    #[test]
-    fn resolve_replication_reset_target_arn_rejects_target_without_existing_object_replication() {
-        let config = s3s::dto::ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![s3s::dto::ReplicationRule {
-                delete_marker_replication: None,
-                delete_replication: None,
-                destination: s3s::dto::Destination {
-                    bucket: "arn:replication:a".to_string(),
-                    ..Default::default()
-                },
-                existing_object_replication: Some(s3s::dto::ExistingObjectReplication {
-                    status: s3s::dto::ExistingObjectReplicationStatus::from_static(
-                        s3s::dto::ExistingObjectReplicationStatus::DISABLED,
-                    ),
-                }),
-                filter: None,
-                id: Some("rule-a".to_string()),
-                prefix: Some(String::new()),
-                priority: None,
-                source_selection_criteria: None,
-                status: s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::ENABLED),
-            }],
-        };
-
-        let err = resolve_replication_reset_target_arn(&config, "arn:replication:a")
-            .expect_err("target without existing object replication should fail");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(err.message().unwrap_or_default().contains("existing object replication"));
-    }
-
-    #[test]
-    fn active_replication_resync_conflict_maps_to_http_conflict() {
-        let error = replication_resync_active_conflict_error("run-active");
-
-        assert_eq!(error.code(), &S3ErrorCode::OperationAborted);
-        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
-        assert!(error.message().unwrap_or_default().contains("run-active"));
-    }
-
-    #[test]
-    fn replication_reset_response_matches_madmin_resync_targets_info_shape() {
-        let payload = serde_json::to_value(ReplicationResetResponse {
-            targets: vec![ReplicationResetTarget {
-                arn: "arn:minio:replication::depl:bucket".to_string(),
-                reset_id: "rid-1".to_string(),
-            }],
-        })
-        .expect("reset response must serialize");
-
-        // madmin-go `ResyncTargetsInfo` json tags: shell `target`, fields `arn`/`resetid`.
-        assert_eq!(payload["target"][0]["arn"], "arn:minio:replication::depl:bucket");
-        assert_eq!(payload["target"][0]["resetid"], "rid-1");
-        assert!(payload.get("Targets").is_none());
-    }
-
-    #[test]
-    fn build_replication_reset_status_response_serializes_sorted_targets() {
-        let mut status = BucketReplicationResyncStatus::new();
-        status.targets_map.insert(
-            "arn:z".to_string(),
-            crate::admin::storage_api::bucket::replication::TargetReplicationResyncStatus {
-                resync_id: "rid-z".to_string(),
-                last_update: Some(datetime!(2025-01-03 00:00 UTC)),
-                resync_status: crate::admin::storage_api::bucket::replication::ResyncStatusType::ResyncFailed,
-                failed_count: 2,
-                failed_size: 4,
-                bucket: "bucket-z".to_string(),
-                error: Some("boom".to_string()),
-                ..Default::default()
-            },
-        );
-        status.targets_map.insert(
-            "arn:a".to_string(),
-            crate::admin::storage_api::bucket::replication::TargetReplicationResyncStatus {
-                resync_id: "rid-a".to_string(),
-                start_time: Some(datetime!(2025-01-01 00:00 UTC)),
-                last_update: Some(datetime!(2025-01-02 00:00 UTC)),
-                resync_status: crate::admin::storage_api::bucket::replication::ResyncStatusType::ResyncCompleted,
-                replicated_count: 3,
-                replicated_size: 9,
-                bucket: "bucket-a".to_string(),
-                ..Default::default()
-            },
-        );
-
-        let response = build_replication_reset_status_response(status, None).expect("status response should build");
-        let bytes = futures::executor::block_on(http_body_util::BodyExt::collect(response.output))
-            .expect("body should read")
-            .to_bytes();
-        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("response must be json");
-
-        assert_eq!(payload["target"][0]["arn"], "arn:a");
-        assert_eq!(payload["target"][0]["resetid"], "rid-a");
-        assert_eq!(payload["target"][0]["bucket"], "bucket-a");
-        assert_eq!(payload["target"][0]["resyncStatus"], "Completed");
-        assert_eq!(payload["target"][0]["startTime"], "2025-01-01T00:00:00Z");
-        assert_eq!(payload["target"][0]["endTime"], "2025-01-02T00:00:00Z");
-        assert_eq!(payload["target"][0]["replicationCount"], 3);
-        assert_eq!(payload["target"][0]["completedReplicationSize"], 9);
-        assert_eq!(payload["target"][1]["arn"], "arn:z");
-        assert_eq!(payload["target"][1]["bucket"], "bucket-z");
-        assert_eq!(payload["target"][1]["resyncStatus"], "Failed");
-        assert_eq!(payload["target"][1]["endTime"], "2025-01-03T00:00:00Z");
-        assert_eq!(payload["target"][1]["failedReplicationCount"], 2);
-        assert_eq!(payload["target"][1]["failedReplicationSize"], 4);
-        assert_eq!(payload["target"][1]["Error"], "boom");
-    }
-
-    #[test]
-    fn build_replication_reset_status_response_filters_targets_by_arn() {
-        let mut status = BucketReplicationResyncStatus::new();
-        status.targets_map.insert(
-            "arn:z".to_string(),
-            crate::admin::storage_api::bucket::replication::TargetReplicationResyncStatus {
-                resync_id: "rid-z".to_string(),
-                last_update: Some(datetime!(2025-02-03 00:00 UTC)),
-                resync_status: crate::admin::storage_api::bucket::replication::ResyncStatusType::ResyncFailed,
-                failed_count: 2,
-                failed_size: 4,
-                bucket: "bucket-z".to_string(),
-                error: Some("boom".to_string()),
-                ..Default::default()
-            },
-        );
-        status.targets_map.insert(
-            "arn:a".to_string(),
-            crate::admin::storage_api::bucket::replication::TargetReplicationResyncStatus {
-                resync_id: "rid-a".to_string(),
-                last_update: Some(datetime!(2025-02-02 00:00 UTC)),
-                resync_status: crate::admin::storage_api::bucket::replication::ResyncStatusType::ResyncCompleted,
-                replicated_count: 3,
-                replicated_size: 9,
-                bucket: "bucket-a".to_string(),
-                ..Default::default()
-            },
-        );
-
-        let response = build_replication_reset_status_response(status, Some("arn:z")).expect("status response should build");
-        let bytes = futures::executor::block_on(http_body_util::BodyExt::collect(response.output))
-            .expect("body should read")
-            .to_bytes();
-        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("response must be json");
-
-        assert_eq!(payload["target"].as_array().map(Vec::len), Some(1));
-        assert_eq!(payload["target"][0]["arn"], "arn:z");
-        assert_eq!(payload["target"][0]["bucket"], "bucket-z");
-        assert_eq!(payload["target"][0]["resyncStatus"], "Failed");
-        assert_eq!(payload["target"][0]["endTime"], "2025-02-03T00:00:00Z");
-        assert_eq!(payload["target"][0]["Error"], "boom");
-    }
-
-    fn replication_check_target(arn: &str, status: &str, error: Option<&str>) -> ReplicationCheckTargetStatus {
-        ReplicationCheckTargetStatus {
-            arn: arn.to_string(),
-            bucket: format!("bucket-{arn}"),
-            status: status.to_string(),
-            error: error.map(ToOwned::to_owned),
-            phases: ReplicationCheckPhases::default(),
-        }
-    }
-
-    #[derive(Default)]
-    struct ScriptedReplicationProbe {
-        put_error: Option<&'static str>,
-        /// Version id the scripted target answers with on PUT; None models a
-        /// mirroring target that echoes the sent source version id.
-        minted_version_id: Option<&'static str>,
-        /// Same, for the multipart leg: a target may mirror PutObject ids and
-        /// still mint its own at CreateMultipartUpload.
-        minted_multipart_version_id: Option<&'static str>,
-        /// Transport failure of the SSE-C passthrough probe itself.
-        ssec_probe_error: Option<&'static str>,
-        /// Models a MinIO-like target that drops the SSE-C passthrough
-        /// headers: the probe HEAD-back echoes no SSE-C evidence. The default
-        /// (false) models a RustFS target that preserves them.
-        ssec_evidence_missing: bool,
-        delete_marker_error: Option<&'static str>,
-        version_delete_error: Option<&'static str>,
-        cleanup_error: Option<&'static str>,
-        calls: Vec<&'static str>,
-        /// Version ids the delete-marker and version-delete phases addressed.
-        mutation_ids: Vec<Option<String>>,
-        cleanup_ids: Vec<Option<String>>,
-    }
-
-    fn scripted_probe_error(code: &str) -> S3ClientError {
-        S3ClientError::with_metadata(
-            format!("{code}: secret remote detail"),
-            None,
-            Some(code.to_string()),
-            Some("secret remote detail".to_string()),
-        )
-    }
-
-    #[async_trait::async_trait]
-    impl ReplicationProbeOperations for ScriptedReplicationProbe {
-        async fn put(&mut self) -> Result<ReplicationProbePutOutcome, S3ClientError> {
-            self.calls.push("put");
-            match self.put_error {
-                Some(code) => Err(scripted_probe_error(code)),
-                None => Ok(ReplicationProbePutOutcome {
-                    sent_version_id: "object-version".to_string(),
-                    response_version_id: Some(self.minted_version_id.unwrap_or("object-version").to_string()),
-                }),
-            }
-        }
-
-        async fn multipart_put(&mut self) -> Result<ReplicationProbePutOutcome, ReplicationProbeMultipartError> {
-            self.calls.push("multipart-put");
-            Ok(ReplicationProbePutOutcome {
-                sent_version_id: "multipart-version".to_string(),
-                response_version_id: Some(self.minted_multipart_version_id.unwrap_or("multipart-version").to_string()),
-            })
-        }
-
-        async fn ssec_passthrough_probe(&mut self) -> Result<ReplicationSsecProbeOutcome, S3ClientError> {
-            self.calls.push("ssec-probe");
-            match self.ssec_probe_error {
-                Some(code) => Err(scripted_probe_error(code)),
-                None => Ok(ReplicationSsecProbeOutcome {
-                    evidence_present: !self.ssec_evidence_missing,
-                    version_id: Some("ssec-version".to_string()),
-                }),
-            }
-        }
-
-        async fn create_delete_marker(&mut self, version_id: Option<&str>) -> Result<Option<String>, S3ClientError> {
-            self.calls.push("delete-marker");
-            self.mutation_ids.push(version_id.map(ToOwned::to_owned));
-            match self.delete_marker_error {
-                Some(code) => Err(scripted_probe_error(code)),
-                None => Ok(Some("marker-version".to_string())),
-            }
-        }
-
-        async fn delete_version(&mut self, version_id: Option<&str>) -> Result<(), S3ClientError> {
-            self.calls.push("version-delete");
-            self.mutation_ids.push(version_id.map(ToOwned::to_owned));
-            match self.version_delete_error {
-                Some(code) => Err(scripted_probe_error(code)),
-                None => Ok(()),
-            }
-        }
-
-        async fn cleanup(&mut self, known_version_ids: [Option<&str>; 4]) -> Result<(), String> {
-            self.calls.push("cleanup");
-            self.cleanup_ids = known_version_ids
-                .into_iter()
-                .map(|version_id| version_id.map(ToOwned::to_owned))
-                .collect();
-            match self.cleanup_error {
-                Some(error) => Err(error.to_string()),
-                None => Ok(()),
-            }
-        }
-    }
-
-    /// P1-19: a target that mints its own version ids must fail the
-    /// VersionFidelity phase with the machine-readable mismatch code. The
-    /// mutation phases still run, addressing the id the target assigned
-    /// (the ledger the worker records per object, rustfs/backlog#2340), and
-    /// cleanup uses that id too — the source-derived id would never match.
-    #[tokio::test]
-    async fn replication_probe_flags_version_minting_target_and_probes_mutations_by_assigned_id() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            minted_version_id: Some("target-minted-version"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(operations.calls, ["put", "delete-marker", "version-delete", "cleanup"]);
-        assert_eq!(result.status, "FAILED");
-        assert_eq!(result.phases.put.status, "OK");
-        assert_eq!(result.phases.version_fidelity.status, "FAILED");
-        assert_eq!(result.phases.version_fidelity.code, Some(REPLICATION_CHECK_CODE_VERSION_MISMATCH));
-        assert_eq!(result.phases.delete_marker.status, "OK");
-        assert_eq!(result.phases.version_delete.status, "OK");
-        assert_eq!(
-            operations.mutation_ids,
-            [
-                Some("target-minted-version".to_string()),
-                Some("target-minted-version".to_string())
-            ],
-            "both mutation phases must address the id the target assigned"
-        );
-        assert_eq!(result.phases.ssec_passthrough.status, "SKIPPED");
-        assert_eq!(result.phases.cleanup.status, "OK");
-        assert_eq!(
-            operations.cleanup_ids,
-            [
-                Some("target-minted-version".to_string()),
-                None,
-                None,
-                Some("marker-version".to_string())
-            ]
-        );
-    }
-
-    /// A drifting target that also refuses the ledger-addressed delete keeps
-    /// the phase-level evidence: VersionDelete fails on its own, apart from
-    /// the identity verdict.
-    #[tokio::test]
-    async fn replication_probe_reports_version_delete_failure_on_a_drifting_target() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            minted_version_id: Some("target-minted-version"),
-            version_delete_error: Some("AccessDenied"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(result.phases.version_fidelity.status, "FAILED");
-        assert_eq!(result.phases.delete_marker.status, "OK");
-        assert_eq!(result.phases.version_delete.status, "FAILED");
-        assert_eq!(result.phases.cleanup.status, "OK");
-    }
-
-    #[tokio::test]
-    async fn replication_probe_passes_version_fidelity_for_mirroring_target() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe::default();
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(result.status, "OK");
-        assert_eq!(result.phases.version_fidelity.status, "OK");
-        assert_eq!(result.phases.version_fidelity.code, None);
-        assert_eq!(result.phases.ssec_passthrough.status, "OK");
-        assert_eq!(result.phases.ssec_passthrough.code, None);
-    }
-
-    /// N2: a target that drops the SSE-C passthrough transport headers must
-    /// fail the SsecPassthrough phase with the machine-readable code while the
-    /// target overall stays OK — deliberately unlike VersionFidelity: this is
-    /// a capability limit, not a broken replication contract, and a
-    /// plaintext-only deployment against such a target must not turn red. The
-    /// other mutation phases keep running and the probe version is cleaned up.
-    #[tokio::test]
-    async fn replication_probe_flags_ssec_passthrough_dropping_target_without_failing_target() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            ssec_evidence_missing: true,
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(
-            operations.calls,
-            [
-                "put",
-                "multipart-put",
-                "ssec-probe",
-                "delete-marker",
-                "version-delete",
-                "cleanup"
-            ]
-        );
-        assert_eq!(result.status, "OK", "a capability-only failure must not fail the target overall");
-        assert_eq!(result.error, None);
-        assert_eq!(result.phases.ssec_passthrough.status, "FAILED");
-        assert_eq!(result.phases.ssec_passthrough.code, Some(REPLICATION_CHECK_CODE_SSEC_PASSTHROUGH));
-        assert_eq!(
-            operations.cleanup_ids,
-            [
-                Some("object-version".to_string()),
-                Some("multipart-version".to_string()),
-                Some("ssec-version".to_string()),
-                Some("marker-version".to_string())
-            ]
-        );
-    }
-
-    /// A transport failure of the SSE-C probe is not evidence of a dropping
-    /// target: the phase fails without the capability code (the runtime cache
-    /// stays Unknown and the worker keeps auditing), and the target overall
-    /// stays OK.
-    #[tokio::test]
-    async fn replication_probe_ssec_transport_failure_carries_no_capability_code() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            ssec_probe_error: Some("InternalError"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(result.status, "OK");
-        assert_eq!(result.phases.ssec_passthrough.status, "FAILED");
-        assert_eq!(result.phases.ssec_passthrough.code, None);
-        assert_eq!(operations.cleanup_ids[2], None, "a failed ssec probe leaves no version to clean");
-    }
-
-    #[tokio::test]
-    async fn replication_probe_attempts_cleanup_after_ambiguous_put_failure() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            put_error: Some("InternalError"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(operations.calls, ["put", "cleanup"]);
-        assert_eq!(result.status, "FAILED");
-        assert_eq!(result.phases.put.status, "FAILED");
-        assert_eq!(result.phases.delete_marker.status, "SKIPPED");
-        assert_eq!(result.phases.version_delete.status, "SKIPPED");
-        assert_eq!(result.phases.cleanup.status, "OK");
-    }
-
-    #[tokio::test]
-    async fn replication_probe_continues_version_delete_and_cleanup_after_marker_failure() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            delete_marker_error: Some("AccessDenied"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(
-            operations.calls,
-            [
-                "put",
-                "multipart-put",
-                "ssec-probe",
-                "delete-marker",
-                "version-delete",
-                "cleanup"
-            ]
-        );
-        assert_eq!(
-            operations.cleanup_ids,
-            [
-                Some("object-version".to_string()),
-                Some("multipart-version".to_string()),
-                Some("ssec-version".to_string()),
-                None
-            ]
-        );
-        assert_eq!(result.phases.delete_marker.status, "FAILED");
-        assert_eq!(result.phases.version_delete.status, "OK");
-        assert_eq!(result.phases.cleanup.status, "OK");
-    }
-
-    #[tokio::test]
-    async fn replication_probe_reports_version_delete_and_cleanup_failures_separately() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            version_delete_error: Some("AccessDenied"),
-            cleanup_error: Some("cleanup unavailable"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(
-            operations.calls,
-            [
-                "put",
-                "multipart-put",
-                "ssec-probe",
-                "delete-marker",
-                "version-delete",
-                "cleanup"
-            ]
-        );
-        assert_eq!(
-            operations.cleanup_ids,
-            [
-                Some("object-version".to_string()),
-                Some("multipart-version".to_string()),
-                Some("ssec-version".to_string()),
-                Some("marker-version".to_string())
-            ]
-        );
-        assert_eq!(result.phases.version_delete.status, "FAILED");
-        assert_eq!(result.phases.cleanup.status, "FAILED");
-        assert_eq!(result.phases.cleanup.error.as_deref(), Some("cleanup unavailable"));
-        assert!(
-            result.error.as_deref().unwrap_or_default().contains("permissions missing"),
-            "the first mutation failure remains the target summary"
-        );
-    }
-
-    #[tokio::test]
-    async fn replication_probe_does_not_clean_up_a_conditional_collision() {
-        let mut result = replication_check_target("arn:a", "OK", None);
-        let mut operations = ScriptedReplicationProbe {
-            put_error: Some("PreconditionFailed"),
-            ..Default::default()
-        };
-
-        execute_replication_probe(&mut result, &mut operations).await;
-
-        assert_eq!(operations.calls, ["put"]);
-        assert_eq!(result.phases.put.status, "FAILED");
-        assert_eq!(result.phases.cleanup.status, "OK");
-    }
-
-    #[test]
-    fn build_replication_check_response_documents_active_mutations() {
-        let response = build_replication_check_response(vec![
-            replication_check_target("arn:a", "OK", None),
-            replication_check_target("arn:z", "OK", None),
-        ])
-        .expect("response should build");
-
-        let bytes = futures::executor::block_on(http_body_util::BodyExt::collect(response.output))
-            .expect("body should read")
-            .to_bytes();
-        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("response should be JSON");
-        assert_eq!(payload["Status"], "OK");
-        assert_eq!(payload["ActiveMutation"], true);
-        assert_eq!(payload["ProbeNamespace"], REPLICATION_CHECK_PROBE_PREFIX);
-        assert!(payload["MutationDescription"].as_str().unwrap_or_default().contains("Writes"));
-        assert_eq!(payload["Targets"][0]["Arn"], "arn:a");
-    }
-
-    #[test]
-    fn build_replication_check_response_preserves_partial_target_results() {
-        let response = build_replication_check_response(vec![
-            replication_check_target("arn:z", "FAILED", Some("boom")),
-            replication_check_target("arn:a", "OK", None),
-        ])
-        .expect("partial result should remain structured");
-
-        let bytes = futures::executor::block_on(http_body_util::BodyExt::collect(response.output))
-            .expect("body should read")
-            .to_bytes();
-        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("response should be JSON");
-        assert_eq!(payload["Status"], "FAILED");
-        assert_eq!(payload["Targets"][0]["Arn"], "arn:a");
-        assert_eq!(payload["Targets"][0]["Status"], "OK");
-        assert_eq!(payload["Targets"][1]["Arn"], "arn:z");
-        assert_eq!(payload["Targets"][1]["Error"], "boom");
-    }
-
-    #[test]
-    fn build_replication_check_response_rejects_empty_target_list_at_runtime_boundary() {
-        let config = s3s::dto::ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![],
-        };
-        let replication_targets = filter_replication_check_targets(BucketTargets::default(), &config);
-
-        assert!(replication_targets.is_empty());
-    }
-
-    #[test]
-    fn format_replication_check_client_error_prefers_structured_access_denied() {
-        let err = S3ClientError::with_metadata(
-            "AccessDenied: denied",
-            None,
-            Some("AccessDenied".to_string()),
-            Some("denied".to_string()),
-        );
-
-        let formatted = format_replication_check_client_error(&err, ReplicationCheckFailureContext::BucketCheck);
-        assert_eq!(formatted, "target bucket check failed: access denied");
-    }
-
-    #[test]
-    fn format_replication_check_client_error_excludes_remote_message() {
-        let err = S3ClientError::with_metadata(
-            "InvalidRequest: bucket versioning is suspended",
-            None,
-            Some("InvalidRequest".to_string()),
-            Some("bucket versioning is suspended".to_string()),
-        );
-
-        let formatted = format_replication_check_client_error(&err, ReplicationCheckFailureContext::VersioningCheck);
-        assert_eq!(formatted, "target bucket versioning check failed: InvalidRequest");
-        assert!(!formatted.contains("suspended"));
-    }
-
-    #[test]
-    fn replication_check_error_is_single_line_and_bounded() {
-        let error = format!("first\nsecond {}", "é".repeat(REPLICATION_CHECK_ERROR_MAX_BYTES));
-        let bounded = bound_replication_check_error(error);
-
-        assert!(bounded.len() <= REPLICATION_CHECK_ERROR_MAX_BYTES);
-        assert!(!bounded.contains('\n'));
-        assert!(bounded.ends_with("..."));
-    }
-
-    #[test]
-    fn replication_probe_keys_use_reserved_high_entropy_namespace() {
-        let first = new_replication_probe_key();
-        let second = new_replication_probe_key();
-
-        assert!(first.starts_with(REPLICATION_CHECK_PROBE_PREFIX));
-        assert_eq!(
-            first
-                .strip_prefix(REPLICATION_CHECK_PROBE_PREFIX)
-                .expect("prefix should exist")
-                .split('/')
-                .count(),
-            2
-        );
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn replication_check_unknown_transport_error_does_not_expose_secrets() {
-        let err = S3ClientError::with_metadata(
-            "https://ACCESS:SECRET@example.test/?X-Amz-Signature=signature",
-            None,
-            None,
-            Some("Authorization: Bearer token".to_string()),
-        );
-
-        let formatted = format_replication_check_client_error(&err, ReplicationCheckFailureContext::BucketCheck);
-        assert_eq!(formatted, "target bucket check failed: remote request failed");
-        assert!(!formatted.contains("SECRET"));
-        assert!(!formatted.contains("token"));
-    }
-
-    #[test]
-    fn format_replication_check_client_error_maps_replicate_permission_failures() {
-        let err = S3ClientError::with_metadata(
-            "AccessDenied: denied",
-            None,
-            Some("AccessDenied".to_string()),
-            Some("denied".to_string()),
-        );
-
-        let replicate_object = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ReplicateObject);
-        assert_eq!(replicate_object, "s3:ReplicateObject permissions missing for replication user");
-
-        let replicate_delete = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ReplicateDeleteMarker);
-        assert_eq!(replicate_delete, "s3:ReplicateDelete permissions missing for replication user");
-
-        let delete_object = format_replication_check_client_error(&err, ReplicationCheckFailureContext::DeleteObjectVersion);
-        assert_eq!(
-            delete_object,
-            "s3:ReplicateDelete/s3:DeleteObject permissions missing for replication user"
-        );
-    }
-
-    #[test]
-    fn is_object_lock_not_enabled_error_recognizes_missing_configuration() {
-        let code_only = S3ClientError::with_metadata(
-            "ObjectLockConfigurationNotFoundError: missing",
-            None,
-            Some("ObjectLockConfigurationNotFoundError".to_string()),
-            Some("missing".to_string()),
-        );
-        assert!(is_object_lock_not_enabled_error(&code_only));
-
-        let message_only = S3ClientError::with_metadata(
-            "Object Lock is not enabled for this bucket",
-            None,
-            None,
-            Some("Object Lock is not enabled for this bucket".to_string()),
-        );
-        assert!(is_object_lock_not_enabled_error(&message_only));
-
-        let access_denied = S3ClientError::with_metadata(
-            "AccessDenied: denied",
-            None,
-            Some("AccessDenied".to_string()),
-            Some("denied".to_string()),
-        );
-        assert!(!is_object_lock_not_enabled_error(&access_denied));
-    }
-
-    #[test]
-    fn filter_replication_check_targets_only_keeps_configured_replication_targets() {
-        let targets = BucketTargets {
-            targets: vec![
-                BucketTarget {
-                    arn: "arn:replication:a".to_string(),
-                    target_type: BucketTargetType::ReplicationService,
-                    ..Default::default()
-                },
-                BucketTarget {
-                    arn: "arn:replication:b".to_string(),
-                    target_type: BucketTargetType::ReplicationService,
-                    ..Default::default()
-                },
-                BucketTarget {
-                    arn: "arn:ilm:c".to_string(),
-                    target_type: BucketTargetType::IlmService,
-                    ..Default::default()
-                },
-            ],
-        };
-        let config = s3s::dto::ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![s3s::dto::ReplicationRule {
-                delete_marker_replication: None,
-                delete_replication: None,
-                destination: s3s::dto::Destination {
-                    bucket: "arn:replication:b".to_string(),
-                    ..Default::default()
-                },
-                existing_object_replication: None,
-                filter: None,
-                id: None,
-                prefix: Some(String::new()),
-                priority: None,
-                source_selection_criteria: None,
-                status: s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::ENABLED),
-            }],
-        };
-
-        let filtered = filter_replication_check_targets(targets, &config);
-
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].arn, "arn:replication:b");
-    }
-
-    #[test]
-    fn validate_replication_check_config_targets_rejects_stale_enabled_rule_target() {
-        let targets = BucketTargets {
-            targets: vec![BucketTarget {
-                arn: "arn:replication:a".to_string(),
-                target_type: BucketTargetType::ReplicationService,
-                ..Default::default()
-            }],
-        };
-        let config = s3s::dto::ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![s3s::dto::ReplicationRule {
-                delete_marker_replication: None,
-                delete_replication: None,
-                destination: s3s::dto::Destination {
-                    bucket: "arn:replication:missing".to_string(),
-                    ..Default::default()
-                },
-                existing_object_replication: None,
-                filter: None,
-                id: Some("rule-stale".to_string()),
-                prefix: Some(String::new()),
-                priority: None,
-                source_selection_criteria: None,
-                status: s3s::dto::ReplicationRuleStatus::from_static(s3s::dto::ReplicationRuleStatus::ENABLED),
-            }],
-        };
-
-        let err = validate_replication_check_config_targets(&targets, &config).expect_err("stale target should be rejected");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(err.message().unwrap_or_default().contains("rule-stale"));
-    }
-
-    /// The v1 body must decode into minio-go `replication.Metrics` (exact
-    /// json tags); Go's decoder matches case-insensitively but does not
-    /// ignore underscores, so the internal snake_case names read as all-zero.
-    #[test]
-    fn serialize_replication_metrics_body_v1_returns_minio_go_metrics_shape() {
-        let mut stats = BucketStats {
-            uptime: 99,
-            ..Default::default()
-        };
-        stats.replication_stats.replica_count = 7;
-        stats.replication_stats.replicated_size = 2048;
-        stats
-            .replication_stats
-            .stats
-            .entry("arn:minio:replication::t:b".to_string())
-            .or_default()
-            .replicated_count = 5;
-        stats.proxy_stats.put_total = 3;
-
-        let body = serialize_replication_metrics_body(&stats, ReplicationExtRoute::MetricsV1, "node-1:9000")
-            .expect("metrics v1 body should serialize");
-        let payload: serde_json::Value = serde_json::from_slice(&body).expect("body should be json");
-
-        assert_eq!(payload["replicaCount"], 7);
-        assert_eq!(payload["completedReplicationSize"], 2048);
-        assert_eq!(payload["Stats"]["arn:minio:replication::t:b"]["replicationCount"], 5);
-        assert!(payload.get("uptime").is_none());
-        assert!(payload.get("proxy_stats").is_none());
-        // The internal snake_case names must not leak into the wire body.
-        assert!(payload.get("replica_count").is_none());
-        assert!(payload.get("q_stat").is_none());
-    }
-
-    #[test]
-    fn apply_replication_metrics_bandwidth_report_updates_existing_target_stats() {
-        let mut stats = BucketStats::default();
-        stats
-            .replication_stats
-            .stats
-            .entry("arn:replication:a".to_string())
-            .or_default()
-            .replicated_count = 3;
-
-        let bandwidth_report = HashMap::from([(
-            "arn:replication:a".to_string(),
-            BandwidthDetails {
-                limit_bytes_per_sec: 2048,
-                current_bandwidth_bytes_per_sec: 1536.5,
-            },
-        )]);
-
-        let updated = apply_replication_metrics_bandwidth_report(stats, bandwidth_report);
-        let stat = updated
-            .replication_stats
-            .stats
-            .get("arn:replication:a")
-            .expect("target stats should exist");
-
-        assert_eq!(stat.replicated_count, 3);
-        assert_eq!(stat.bandwidth_limit_bytes_per_sec, 2048);
-        assert_eq!(stat.current_bandwidth_bytes_per_sec, 1536.5);
-        assert_eq!(
-            serde_json::to_value(stat).expect("target stats should serialize")["bandwidth_scope"],
-            "node_local"
-        );
-    }
-
-    #[test]
-    fn apply_replication_metrics_bandwidth_report_creates_missing_target_stats() {
-        let bandwidth_report = HashMap::from([(
-            "arn:replication:b".to_string(),
-            BandwidthDetails {
-                limit_bytes_per_sec: 4096,
-                current_bandwidth_bytes_per_sec: 1024.25,
-            },
-        )]);
-
-        let updated = apply_replication_metrics_bandwidth_report(BucketStats::default(), bandwidth_report);
-        let stat = updated
-            .replication_stats
-            .stats
-            .get("arn:replication:b")
-            .expect("target stats should be created from bandwidth report");
-
-        assert_eq!(stat.bandwidth_limit_bytes_per_sec, 4096);
-        assert_eq!(stat.current_bandwidth_bytes_per_sec, 1024.25);
-    }
-
-    #[test]
-    fn apply_replication_metrics_bandwidth_report_does_not_replace_cluster_values() {
-        let mut stats = BucketStats::default();
-        stats.replication_stats.expected_node_count = 2;
-        let target = stats
-            .replication_stats
-            .stats
-            .entry("arn:replication:a".to_string())
-            .or_default();
-        target.bandwidth_limit_bytes_per_sec = 8192;
-        target.current_bandwidth_bytes_per_sec = 3000.0;
-
-        let updated = apply_replication_metrics_bandwidth_report(
-            stats,
-            HashMap::from([(
-                "arn:replication:a".to_string(),
-                BandwidthDetails {
-                    limit_bytes_per_sec: 2048,
-                    current_bandwidth_bytes_per_sec: 1000.0,
-                },
-            )]),
-        );
-        let target = &updated.replication_stats.stats["arn:replication:a"];
-
-        assert_eq!(target.bandwidth_limit_bytes_per_sec, 8192);
-        assert_eq!(target.current_bandwidth_bytes_per_sec, 3000.0);
-    }
-
-    /// The v2 body must decode into minio-go `replication.MetricsV2`
-    /// (`uptime`/`currStats`/`queueStats`); `mc replicate status` reads
-    /// `currStats` and `queueStats.nodes` and silently shows zeros when the
-    /// keys do not match.
-    #[test]
-    fn serialize_replication_metrics_body_v2_returns_minio_go_metrics_v2_shape() {
-        let mut stats = BucketStats {
-            uptime: 99,
-            ..Default::default()
-        };
-        stats.replication_stats.replica_count = 7;
-        stats
-            .replication_stats
-            .q_stat
-            .curr
-            .now_count
-            .store(4, std::sync::atomic::Ordering::Relaxed);
-        stats
-            .replication_stats
-            .q_stat
-            .curr
-            .now_bytes
-            .store(1200, std::sync::atomic::Ordering::Relaxed);
-        stats.replication_stats.q_stat = stats.replication_stats.q_stat.snapshot();
-        stats.proxy_stats.put_total = 3;
-
-        let body = serialize_replication_metrics_body(&stats, ReplicationExtRoute::MetricsV2, "node-1:9000")
-            .expect("metrics v2 body should serialize");
-        let payload: serde_json::Value = serde_json::from_slice(&body).expect("body should be json");
-
-        assert_eq!(payload["uptime"], 99);
-        assert_eq!(payload["currStats"]["replicaCount"], 7);
-        assert_eq!(payload["currStats"]["queued"]["curr"]["count"], 4.0);
-        // The queue snapshot must surface at least one node: mc derives the
-        // worker/queue panels from queueStats.nodes and treats an empty list
-        // as "no data".
-        assert_eq!(payload["queueStats"]["nodes"][0]["queueStats"]["curr"]["count"], 4.0);
-        assert_eq!(payload["queueStats"]["nodes"][0]["uptime"], 99);
-        // The internal snake_case names must not leak into the wire body.
-        assert!(payload.get("replication_stats").is_none());
-        assert!(payload.get("queue_stats").is_none());
-        assert!(payload.get("proxy_stats").is_none());
-    }
-
-    #[test]
-    fn apply_replication_metrics_runtime_fields_only_overrides_v2_uptime() {
-        let stats = BucketStats {
-            uptime: 99,
-            ..Default::default()
-        };
-
-        let v1 = apply_replication_metrics_runtime_fields(stats.clone(), ReplicationExtRoute::MetricsV1, 42);
-        let v2 = apply_replication_metrics_runtime_fields(stats, ReplicationExtRoute::MetricsV2, 42);
-
-        assert_eq!(v1.uptime, 99);
-        assert_eq!(v2.uptime, 42);
-    }
-
-    #[test]
-    fn build_replication_probe_put_options_sets_replication_flags() {
-        let now = OffsetDateTime::from_unix_timestamp(42).expect("timestamp should build");
-        let options = build_replication_probe_put_options(now);
-
-        assert_eq!(options.internal.replication_status, ReplicationStatusType::Replica);
-        assert!(options.internal.replication_request);
-        assert!(options.internal.replication_validity_check);
-        assert_eq!(options.internal.source_mtime, now);
-        assert!(!options.internal.source_version_id.is_empty());
-    }
-
-    #[test]
-    fn build_replication_probe_remove_options_sets_replication_flags() {
-        let now = OffsetDateTime::from_unix_timestamp(42).expect("timestamp should build");
-        let options = build_replication_probe_remove_options(now, true);
-
-        assert!(options.replication_delete_marker);
-        assert_eq!(options.replication_status, ReplicationStatusType::Replica);
-        assert!(options.replication_request);
-        assert!(options.replication_validity_check);
-        assert_eq!(options.replication_mtime, Some(now));
-    }
-
-    #[test]
-    fn parse_misc_extension_request_matches_object_lambda_and_listen_notification() {
+    fn parse_object_lambda_request_names_bucket_and_key() {
         let object_lambda: Uri = "/demo-bucket/path/to/object.txt?lambdaArn=arn%3Atarget"
             .parse()
             .expect("uri should parse");
-        let listen_bucket: Uri = "/demo-bucket?events=s3:ObjectCreated:*".parse().expect("uri should parse");
-        let listen_bucket_trailing_slash: Uri = "/demo-bucket/?events=s3:ObjectCreated:*".parse().expect("uri should parse");
-        let listen_root: Uri = "/?events=s3:ObjectRemoved:*".parse().expect("uri should parse");
 
-        let object_route = parse_misc_extension_request(&Method::GET, &object_lambda).expect("object lambda route should parse");
         assert_eq!(
-            object_route,
-            MiscExtRoute::ObjectLambda {
-                bucket: "demo-bucket".to_string(),
-                object: "path/to/object.txt".to_string()
-            }
+            parse_object_lambda_request(&Method::GET, &object_lambda),
+            Some(("demo-bucket".to_string(), "path/to/object.txt".to_string()))
         );
-
-        let listen_bucket_route =
-            parse_misc_extension_request(&Method::GET, &listen_bucket).expect("bucket listen route should parse");
-        assert_eq!(
-            listen_bucket_route,
-            MiscExtRoute::ListenNotification {
-                bucket: Some("demo-bucket".to_string())
-            }
-        );
-
-        let listen_bucket_trailing_slash_route = parse_misc_extension_request(&Method::GET, &listen_bucket_trailing_slash)
-            .expect("bucket listen route with trailing slash should parse");
-        assert_eq!(
-            listen_bucket_trailing_slash_route,
-            MiscExtRoute::ListenNotification {
-                bucket: Some("demo-bucket".to_string())
-            }
-        );
-
-        let listen_root_route = parse_misc_extension_request(&Method::GET, &listen_root).expect("root listen route should parse");
-        assert_eq!(listen_root_route, MiscExtRoute::ListenNotification { bucket: None });
     }
 
     #[test]
@@ -4838,57 +1807,50 @@ mod tests {
     }
 
     #[test]
-    fn parse_misc_extension_request_rejects_invalid_paths_or_methods() {
+    fn parse_object_lambda_request_rejects_invalid_paths_or_methods() {
         let bucket_without_object: Uri = "/demo-bucket?lambdaArn=arn%3Atarget".parse().expect("uri should parse");
         let wrong_method_lambda: Uri = "/demo-bucket/object?lambdaArn=arn%3Atarget"
             .parse()
             .expect("uri should parse");
-        let object_level_listen: Uri = "/demo-bucket/object?events=s3:ObjectCreated:*"
+        let listen: Uri = "/demo-bucket/object?events=s3:ObjectCreated:*"
             .parse()
             .expect("uri should parse");
 
-        assert!(parse_misc_extension_request(&Method::GET, &bucket_without_object).is_none());
-        assert!(parse_misc_extension_request(&Method::PUT, &wrong_method_lambda).is_none());
-        assert!(parse_misc_extension_request(&Method::GET, &object_level_listen).is_none());
+        assert!(parse_object_lambda_request(&Method::GET, &bucket_without_object).is_none());
+        assert!(parse_object_lambda_request(&Method::PUT, &wrong_method_lambda).is_none());
+        assert!(parse_object_lambda_request(&Method::GET, &listen).is_none());
     }
 
     #[test]
-    fn validate_listen_notification_query_accepts_valid_values() {
-        let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:*&prefix=logs/&suffix=.json&ping=3"
-            .parse()
-            .expect("uri should parse");
-
-        assert!(validate_listen_notification_query(&uri).is_ok());
-    }
-
-    #[test]
-    fn validate_listen_notification_query_rejects_invalid_event_or_duplicate_filters() {
-        let invalid_event: Uri = "/demo-bucket?events=invalid-event".parse().expect("uri should parse");
-        let duplicate_prefix: Uri = "/demo-bucket?events=s3:ObjectCreated:*&prefix=a&prefix=b"
-            .parse()
-            .expect("uri should parse");
-        let invalid_ping: Uri = "/demo-bucket?events=s3:ObjectCreated:*&ping=0"
-            .parse()
-            .expect("uri should parse");
-
-        assert_eq!(
-            validate_listen_notification_query(&invalid_event)
-                .expect_err("invalid event should fail")
-                .code(),
-            &S3ErrorCode::InvalidArgument
-        );
-        assert_eq!(
-            validate_listen_notification_query(&duplicate_prefix)
-                .expect_err("duplicate prefix should fail")
-                .code(),
-            &S3ErrorCode::InvalidArgument
-        );
-        assert_eq!(
-            validate_listen_notification_query(&invalid_ping)
-                .expect_err("invalid ping should fail")
-                .code(),
-            &S3ErrorCode::InvalidArgument
-        );
+    fn is_object_lambda_request_matches_exact_query_oracle_across_encodings() {
+        let cases = [
+            (Method::GET, "/b/k"),
+            (Method::GET, "/b/k?prefix=a%2Fb&list-type=2"),
+            (Method::GET, "/b/k?lambdaArn=arn:aws:s3:us-east-1:123:target"),
+            (Method::GET, "/b/k?lambdaArn"),
+            (Method::GET, "/b/k?lambdaArn="),
+            (Method::GET, "/b/k?foo=1&lambdaArn=a&lambdaArn=b"),
+            (Method::GET, "/b/k?%6cambdaArn=arn"),
+            (Method::GET, "/b/k?lambda%41rn=arn"),
+            (Method::GET, "/b/k?lambdaArn=%ZZ"),
+            (Method::GET, "/b/k?%ZZ=1&lambdaArn=arn"),
+            (Method::GET, "/b/k?lambda+Arn=arn"),
+            (Method::GET, "/b/k?LAMBDAARN=arn"),
+            (Method::GET, "/b/k/?lambdaArn=arn"),
+            (Method::GET, "/b/?lambdaArn=arn"),
+            (Method::GET, "//k?lambdaArn=arn"),
+            (Method::GET, "/b?lambdaArn=arn"),
+            (Method::HEAD, "/b/k?lambdaArn=arn"),
+            (Method::POST, "/b/k?lambdaArn=arn"),
+        ];
+        for (method, raw_uri) in cases {
+            let uri: Uri = raw_uri.parse().expect("uri should parse");
+            let oracle = method == Method::GET
+                && query_value_exact(&uri, "lambdaArn").is_some()
+                && extract_bucket_object_path(uri.path()).is_some();
+            assert_eq!(is_object_lambda_request(&method, &uri), oracle, "{method} {raw_uri}");
+            assert_eq!(parse_object_lambda_request(&method, &uri).is_some(), oracle, "{method} {raw_uri}");
+        }
     }
 
     #[test]
@@ -5195,56 +2157,41 @@ mod tests {
         lambda_headers.insert("x-amz-request-route", HeaderValue::from_static("route-token"));
         lambda_headers.insert("x-amz-request-token", HeaderValue::from_static("request-token"));
 
-        let response = build_object_lambda_passthrough_response(
+        let (status, headers, _) = build_object_lambda_passthrough_response(
             upstream_headers,
             &lambda_headers,
             StatusCode::BAD_GATEWAY,
-            Body::from("lambda failed".to_string()),
-        );
+            OwnedBody::from("lambda failed"),
+        )
+        .into_parts();
 
-        assert_eq!(response.status, Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(
-            response
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
+            headers.get(http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()),
             Some("application/json")
         );
         assert_eq!(
-            response
-                .headers
-                .get("x-rustfs-lambda-error")
-                .and_then(|value| value.to_str().ok()),
+            headers.get("x-rustfs-lambda-error").and_then(|value| value.to_str().ok()),
             Some("upstream")
         );
-        assert!(response.headers.get(http::header::CONTENT_LENGTH).is_none());
-        assert!(response.headers.get("x-amz-meta-demo").is_none());
-        assert!(response.headers.get(http::header::CONNECTION).is_none());
-        assert!(response.headers.get("x-amz-request-route").is_none());
-        assert!(response.headers.get("x-amz-request-token").is_none());
-        assert_eq!(response.headers.get("x-amz-version-id").and_then(|value| value.to_str().ok()), Some("v1"));
+        assert!(headers.get(http::header::CONTENT_LENGTH).is_none());
+        assert!(headers.get("x-amz-meta-demo").is_none());
+        assert!(headers.get(http::header::CONNECTION).is_none());
+        assert!(headers.get("x-amz-request-route").is_none());
+        assert!(headers.get("x-amz-request-token").is_none());
+        assert_eq!(headers.get("x-amz-version-id").and_then(|value| value.to_str().ok()), Some("v1"));
     }
 
     #[test]
     fn build_object_lambda_source_url_presigns_request_without_lambda_arn() {
-        let req = S3Request {
-            input: Body::from(String::new()),
-            method: Method::GET,
-            uri: "/demo-bucket/object.txt?lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook&versionId=v1"
-                .parse()
-                .expect("uri should parse"),
-            headers: HeaderMap::from_iter([(http::header::HOST, HeaderValue::from_static("localhost:9000"))]),
-            extensions: http::Extensions::new(),
-            credentials: Some(s3s::auth::Credentials {
-                access_key: "rustfsadmin".to_string(),
-                secret_key: s3s::auth::SecretKey::from("rustfssecret"),
-            }),
-            region: current_region(),
-            service: None,
-            trailing_headers: None,
-        };
-
-        let source_url = build_object_lambda_source_url(&req).expect("source url should build");
+        let request = crate::admin::operation::test_support::TestRequest::new(
+            Method::GET,
+            "/demo-bucket/object.txt?lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook&versionId=v1",
+        )
+        .header("host", "localhost:9000")
+        .credentials("rustfsadmin", "rustfssecret", None)
+        .build();
+        let source_url = build_object_lambda_source_url(request.envelope()).expect("source url should build");
         let source_url = Url::parse(&source_url).expect("source url should parse");
         let query_pairs = source_url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
 
@@ -5258,6 +2205,16 @@ mod tests {
         assert_eq!(expires, Some(3600));
         assert_eq!(query_pairs.get("X-Amz-Algorithm").map(|value| value.as_ref()), Some("AWS4-HMAC-SHA256"));
         assert!(query_pairs.contains_key("X-Amz-Signature"));
+    }
+
+    #[test]
+    fn object_lambda_requires_a_signing_secret_for_its_source_url() {
+        let request = crate::admin::operation::test_support::TestRequest::new(Method::GET, "/bucket/object?lambdaArn=test")
+            .header("host", "localhost:9000")
+            .credentials_without_secret("verified-user", None)
+            .build();
+        let error = build_object_lambda_source_url(request.envelope()).expect_err("identity alone cannot sign a GET");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
     }
 
     #[test]
@@ -5277,7 +2234,7 @@ mod tests {
         };
 
         let payload = build_object_lambda_event_payload(
-            &req,
+            &object_lambda_test_envelope(&req),
             "arn:acme:s3-object-lambda::transformer:webhook",
             "https://example.com/source",
             "route-123",
@@ -5297,6 +2254,75 @@ mod tests {
             payload["userRequest"]["url"],
             "/demo-bucket/object.txt?lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook"
         );
+    }
+
+    #[test]
+    fn build_object_lambda_event_payload_redacts_sensitive_headers() {
+        let req = RequestEnvelope::from_parts(
+            RequestHead {
+                method: Method::GET,
+                uri: "/demo-bucket/object.txt?lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook"
+                    .parse()
+                    .expect("uri should parse"),
+                headers: HeaderMap::from_iter([
+                    (http::header::HOST, HeaderValue::from_static("localhost:9000")),
+                    (http::header::RANGE, HeaderValue::from_static("bytes=0-9")),
+                    (http::header::IF_MATCH, HeaderValue::from_static("\"etag-1\"")),
+                    (
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_static("AWS4-HMAC-SHA256 Credential=rustfsadmin/20260101/us-east-1/s3/aws4_request"),
+                    ),
+                    (
+                        HeaderName::from_static("x-amz-security-token"),
+                        HeaderValue::from_static("session-secret-token"),
+                    ),
+                    (
+                        HeaderName::from_static("x-amz-server-side-encryption-customer-key"),
+                        HeaderValue::from_static("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="),
+                    ),
+                    (
+                        HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5"),
+                        HeaderValue::from_static("hRasmdxgYDKV3nvbahU1MA=="),
+                    ),
+                    (http::header::COOKIE, HeaderValue::from_static("sid=super-secret")),
+                ]),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            http::Extensions::new(),
+        );
+
+        let payload_bytes = build_object_lambda_event_payload(
+            &req,
+            "arn:acme:s3-object-lambda::transformer:webhook",
+            "https://example.com/source",
+            "route-123",
+            "token-456",
+        )
+        .expect("payload should serialize");
+        let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("payload should be json");
+        let headers = &payload["userRequest"]["headers"];
+
+        assert_eq!(headers["host"], "localhost:9000");
+        assert_eq!(headers["range"], "bytes=0-9");
+        assert_eq!(headers["if-match"], "\"etag-1\"");
+        for name in [
+            "authorization",
+            "x-amz-security-token",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-md5",
+            "cookie",
+        ] {
+            assert_eq!(headers[name], "***redacted***", "{name} should be redacted");
+        }
+
+        let rendered = String::from_utf8(payload_bytes).expect("payload must be valid utf-8");
+        assert!(!rendered.contains("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="));
+        assert!(!rendered.contains("hRasmdxgYDKV3nvbahU1MA=="));
+        assert!(!rendered.contains("session-secret-token"));
+        assert!(!rendered.contains("Credential=rustfsadmin"));
+        assert!(!rendered.contains("sid=super-secret"));
     }
 
     #[test]
@@ -5345,7 +2371,10 @@ mod tests {
     #[test]
     fn object_lambda_auth_headers_use_constant_time_helper() {
         let source = include_str!("router.rs");
-        let production = source.split_once("#[cfg(test)]").map_or(source, |(production, _)| production);
+        let (_, validation) = source
+            .split_once("fn validate_object_lambda_response_auth_headers(")
+            .expect("Object Lambda response validation function");
+        let (production, _) = validation.split_once("\n}").expect("end of validation function");
         assert!(!production.contains("route == Some(output_route)"));
         assert!(!production.contains("token == Some(output_token)"));
         assert!(production.contains("constant_time_eq(route, output_route)"));
@@ -5585,22 +2614,19 @@ mod tests {
         req.headers
             .insert(http::header::IF_MATCH, HeaderValue::from_static("\"abc\""));
 
-        let bridged = build_object_lambda_get_request(&req, "demo-bucket", "object.txt").expect("bridge request should build");
+        let (uri, input) = build_object_lambda_get_request(&object_lambda_test_envelope(&req), "demo-bucket", "object.txt")
+            .expect("bridge request should build");
 
-        assert_eq!(bridged.uri.path(), "/demo-bucket/object.txt");
-        assert_eq!(bridged.uri.query(), Some("versionId=v1&partNumber=7"));
-        assert_eq!(bridged.input.bucket, "demo-bucket");
-        assert_eq!(bridged.input.key, "object.txt");
-        assert_eq!(bridged.input.version_id.as_deref(), Some("v1"));
-        assert_eq!(bridged.input.part_number, Some(7));
-        assert_eq!(
-            bridged.input.range,
-            Some(Range::Int {
-                first: 5,
-                last: Some(10)
-            })
-        );
-        assert!(bridged.input.if_match.is_some());
+        assert_eq!(uri.path(), "/demo-bucket/object.txt");
+        assert_eq!(uri.query(), Some("versionId=v1&partNumber=7"));
+        assert_eq!(input.bucket, "demo-bucket");
+        assert_eq!(input.key, "object.txt");
+        assert_eq!(input.version_id.as_deref(), Some("v1"));
+        assert_eq!(input.part_number, Some(7));
+        assert_eq!(input.range, Some(rustfs_gateway_types::ByteRange::FromTo { first: 5, last: 10 }));
+        req.headers
+            .insert(http::header::IF_MATCH, HeaderValue::from_static("invalid etag"));
+        assert!(build_object_lambda_get_request(&object_lambda_test_envelope(&req), "demo-bucket", "object.txt").is_err());
     }
 
     #[test]
@@ -5621,61 +2647,77 @@ mod tests {
         req.headers
             .insert(http::header::RANGE, HeaderValue::from_static("bytes=10-5"));
 
-        let err = build_object_lambda_get_request(&req, "demo-bucket", "object.txt").expect_err("invalid range must fail");
+        let err = build_object_lambda_get_request(&object_lambda_test_envelope(&req), "demo-bucket", "object.txt")
+            .err()
+            .expect("invalid range must fail");
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
     }
 
     #[test]
-    fn convert_get_object_response_maps_core_headers() {
-        let mut resp = S3Response::new(GetObjectOutput {
-            body: Some(Body::from("payload".to_string()).into()),
-            content_length: Some(7),
-            content_type: Some("text/plain".to_string()),
-            accept_ranges: Some("bytes".to_string()),
-            version_id: Some("v1".to_string()),
-            metadata: Some(std::collections::HashMap::from([("custom-key".to_string(), "custom-value".to_string())])),
+    fn object_lambda_maps_native_get_object_headers() {
+        let output = GetObjectOutputFacts {
+            dto: rustfs_gateway_types::dto::GetObjectOutput {
+                content_length: Some(7),
+                content_type: Some("text/plain".to_owned()),
+                accept_ranges: Some("bytes".to_owned()),
+                version_id: Some("v1".to_owned()),
+                metadata: [("custom-key".to_owned(), "custom-value".to_owned())].into_iter().collect(),
+                ..Default::default()
+            },
             ..Default::default()
-        });
-        resp.status = Some(StatusCode::OK);
-
-        let converted = convert_get_object_response(resp).expect("response conversion should succeed");
-
-        assert_eq!(converted.status, Some(StatusCode::OK));
+        };
+        let headers = build_get_object_response_headers(&output, HeaderMap::new()).expect("valid object headers");
         assert_eq!(
-            converted
-                .headers
+            headers
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok()),
             Some("7")
         );
         assert_eq!(
-            converted
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
+            headers.get(http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()),
             Some("text/plain")
         );
         assert_eq!(
-            converted
-                .headers
-                .get(http::header::ACCEPT_RANGES)
-                .and_then(|value| value.to_str().ok()),
+            headers.get(http::header::ACCEPT_RANGES).and_then(|value| value.to_str().ok()),
             Some("bytes")
         );
+        assert_eq!(headers.get("x-amz-version-id").and_then(|value| value.to_str().ok()), Some("v1"));
         assert_eq!(
-            converted
-                .headers
-                .get("x-amz-version-id")
-                .and_then(|value| value.to_str().ok()),
-            Some("v1")
-        );
-        assert_eq!(
-            converted
-                .headers
-                .get("x-amz-meta-custom-key")
-                .and_then(|value| value.to_str().ok()),
+            headers.get("x-amz-meta-custom-key").and_then(|value| value.to_str().ok()),
             Some("custom-value")
         );
+    }
+
+    #[tokio::test]
+    async fn mrf_cluster_routes_require_signature_and_handler_authentication() {
+        let mut router = S3Router::new(false);
+        crate::admin::handlers::heal::register_heal_route(&mut router).expect("production heal routes register");
+
+        for prefix in ["/rustfs/admin", "/minio/admin"] {
+            for (method, suffix) in [
+                (Method::GET, ""),
+                (Method::GET, "/responsibilities"),
+                (Method::GET, "/responsibilities/node/00000000-0000-4000-8000-000000000001"),
+                (Method::POST, "/responsibilities/actions"),
+            ] {
+                let path = format!("{prefix}/v4/heal/mrf/cluster{suffix}");
+                assert!(router.contains_compatible_route(method.clone(), &path));
+                let mut req = router_request(method, "/");
+                req.uri = path.parse().expect("MRF cluster route parses");
+                let error = router
+                    .check_access(&mut req)
+                    .await
+                    .expect_err("MRF cluster route must require a signature");
+                assert_eq!(error.code(), &s3s::S3ErrorCode::AccessDenied);
+
+                let error = router
+                    .call(req)
+                    .await
+                    .expect_err("MRF cluster route must dispatch to an authenticated handler");
+                assert_eq!(error.code(), &s3s::S3ErrorCode::InvalidRequest);
+                assert!(error.to_string().contains("authentication required"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -5697,7 +2739,90 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("anonymous extension request must be denied");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
+    }
+
+    #[tokio::test]
+    async fn custom_routes_reject_signature_v2_arguments() {
+        let router: S3Router<AdminOperation> = S3Router::new(false);
+        for uri in [
+            "/rustfs/admin/v3/add-user?accessKey=target",
+            "/minio/admin/v3/set-user-or-group-policy?userOrGroup=target",
+            "/?Action=AssumeRole",
+            "/bucket?replication-metrics",
+            "/iceberg/v1/config",
+        ] {
+            for presigned in [false, true] {
+                let method = if uri.contains("replication-metrics") {
+                    Method::GET
+                } else {
+                    Method::POST
+                };
+                let mut req = router_request(method, uri);
+                req.credentials = Some(s3s::auth::Credentials {
+                    access_key: "test".into(),
+                    secret_key: "secret".into(),
+                });
+                req.headers
+                    .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/x-www-form-urlencoded"));
+                if presigned {
+                    let separator = if uri.contains('?') { '&' } else { '?' };
+                    req.uri = format!("{uri}{separator}%53ignature=captured&AWSAccessKeyId=test&Expires=1790000000")
+                        .parse()
+                        .unwrap();
+                } else {
+                    req.headers
+                        .insert(http::header::AUTHORIZATION, HeaderValue::from_static("AWS test:captured"));
+                }
+                let error = router
+                    .check_access(&mut req)
+                    .await
+                    .expect_err("V2 custom arguments are not signed");
+                assert_eq!(error.code(), &s3s::S3ErrorCode::AccessDenied, "{uri}");
+                assert_eq!(
+                    error.message(),
+                    Some("Header or query Signature Version 4 is required for this operation")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_routes_preserve_verified_sigv4_access() {
+        let router: S3Router<AdminOperation> = S3Router::new(false);
+        for uri in ["/rustfs/admin/v3/info", "/bucket?replication-metrics", "/?Action=AssumeRole"] {
+            let mut req = router_request(Method::GET, uri);
+            req.credentials = Some(s3s::auth::Credentials {
+                access_key: "test".into(),
+                secret_key: "secret".into(),
+            });
+            req.headers.insert(http::header::AUTHORIZATION, HeaderValue::from_static(
+                "AWS4-HMAC-SHA256 Credential=test/20260827/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0000000000000000000000000000000000000000000000000000000000000000"
+            ));
+            router
+                .check_access(&mut req)
+                .await
+                .expect("verified V4 requests remain accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_routes_reject_post_policy_authentication() {
+        let router: S3Router<AdminOperation> = S3Router::new(false);
+        for content_type in ["multipart/form-data; boundary=upload", "Multipart/Form-Data; boundary=upload"] {
+            let mut req = router_request(Method::POST, "/rustfs/admin/v3/service?action=stop");
+            req.credentials = Some(s3s::auth::Credentials {
+                access_key: "test".into(),
+                secret_key: "secret".into(),
+            });
+            req.headers
+                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let error = router
+                .check_access(&mut req)
+                .await
+                .expect_err("upload form signatures do not authorize admin routes");
+            assert_eq!(error.code(), &s3s::S3ErrorCode::AccessDenied);
+        }
     }
 
     /// GHSA-g8w9-qw9q-fghr: custom routes must apply the presigned
@@ -5728,7 +2853,7 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("presigned custom-route request with an unsigned x-amz header must be denied");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
         assert_eq!(err.message(), Some(crate::auth::UNSIGNED_HEADERS_MESSAGE));
     }
 
@@ -5765,7 +2890,7 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("header-signed custom-route request with an unsigned x-amz header must be denied");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
         assert_eq!(err.message(), Some(crate::auth::UNSIGNED_HEADERS_MESSAGE));
     }
 
@@ -5820,7 +2945,7 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("anonymous extension request must be denied");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
     }
 
     #[tokio::test]
@@ -5842,7 +2967,7 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("anonymous profile request must be denied");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
     }
 
     #[tokio::test]
@@ -5872,7 +2997,7 @@ mod tests {
                 .check_access(&mut req)
                 .await
                 .expect_err("anonymous STS request without form content type must be denied");
-            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
         }
 
         let mut req = request(Some("application/x-www-form-urlencoded"));
@@ -5926,7 +3051,7 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("token download without token must be denied before handler");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
     }
 
     #[tokio::test]
@@ -5950,111 +3075,11 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect_err("token exception must not apply to POST");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
-    }
-
-    #[test]
-    fn listen_notification_keepalive_plan_defaults_to_space_keepalive() {
-        let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put".parse().expect("uri should parse");
-        let (interval, payload) = listen_notification_keepalive_plan(&uri);
-        assert_eq!(interval, Duration::from_millis(500));
-        assert_eq!(payload, Bytes::from_static(b" "));
-    }
-
-    #[test]
-    fn listen_notification_keepalive_plan_uses_empty_record_payload_when_ping_is_present() {
-        let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put&ping=3"
-            .parse()
-            .expect("uri should parse");
-        let (interval, payload) = listen_notification_keepalive_plan(&uri);
-        assert_eq!(interval, Duration::from_secs(3));
-        assert_eq!(payload, Bytes::from_static(b"{\"Records\":[]}\n"));
-    }
-
-    #[test]
-    fn parse_listen_notification_filter_expands_event_mask_and_filters() {
-        let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:*&events=s3:ObjectRemoved:Delete&prefix=logs/&suffix=.json"
-            .parse()
-            .expect("uri should parse");
-
-        let filter = parse_listen_notification_filter(&uri, Some("demo-bucket")).expect("filter should parse");
-
-        assert_eq!(filter.bucket.as_deref(), Some("demo-bucket"));
-        assert_eq!(filter.prefix.as_deref(), Some("logs/"));
-        assert_eq!(filter.suffix.as_deref(), Some(".json"));
-        assert_ne!(filter.event_mask & EventName::ObjectCreatedPut.mask(), 0);
-        assert_ne!(filter.event_mask & EventName::ObjectRemovedDelete.mask(), 0);
-        assert_eq!(filter.event_mask & EventName::ObjectAccessedGet.mask(), 0);
-    }
-
-    #[test]
-    fn event_matches_listen_notification_respects_bucket_event_and_object_filters() {
-        let filter = ListenNotificationFilter {
-            bucket: Some("demo-bucket".to_string()),
-            event_mask: rustfs_s3_ops::put_object_created_event_mask(),
-            prefix: Some("logs/".to_string()),
-            suffix: Some(".json".to_string()),
-        };
-
-        let matched = NotificationEvent::new_test_event("demo-bucket", "logs/app.json", EventName::ObjectCreatedPut);
-        assert!(event_matches_listen_notification(&matched, &filter));
-
-        let wrong_bucket = NotificationEvent::new_test_event("other-bucket", "logs/app.json", EventName::ObjectCreatedPut);
-        assert!(!event_matches_listen_notification(&wrong_bucket, &filter));
-
-        let wrong_event = NotificationEvent::new_test_event("demo-bucket", "logs/app.json", EventName::ObjectRemovedDelete);
-        assert!(!event_matches_listen_notification(&wrong_event, &filter));
-
-        let wrong_prefix = NotificationEvent::new_test_event("demo-bucket", "archive/app.json", EventName::ObjectCreatedPut);
-        assert!(!event_matches_listen_notification(&wrong_prefix, &filter));
-
-        let wrong_suffix = NotificationEvent::new_test_event("demo-bucket", "logs/app.txt", EventName::ObjectCreatedPut);
-        assert!(!event_matches_listen_notification(&wrong_suffix, &filter));
-    }
-
-    #[test]
-    fn event_matches_listen_notification_decodes_object_key_before_filtering() {
-        let filter = ListenNotificationFilter {
-            bucket: Some("demo-bucket".to_string()),
-            event_mask: EventName::ObjectCreatedPut.mask(),
-            prefix: Some("logs/".to_string()),
-            suffix: Some(".json".to_string()),
-        };
-
-        let encoded = NotificationEvent::new_test_event("demo-bucket", "logs%2Fapp.json", EventName::ObjectCreatedPut);
-        assert!(event_matches_listen_notification(&encoded, &filter));
-    }
-
-    #[test]
-    fn serialize_listen_notification_event_wraps_records_payload() {
-        let event = NotificationEvent::new_test_event("demo-bucket", "logs/app.json", EventName::ObjectCreatedPut);
-
-        let payload = serialize_listen_notification_event(&event).expect("payload should serialize");
-        let body = std::str::from_utf8(payload.as_ref()).expect("payload should be utf-8");
-
-        assert!(body.contains("\"Records\":["));
-        assert!(body.contains("\"name\":\"demo-bucket\""));
-        assert!(body.contains("\"eventName\":\"ObjectCreatedPut\"") || body.contains("s3:ObjectCreated:Put"));
-        assert!(body.ends_with('\n'));
-    }
-
-    #[tokio::test]
-    async fn build_listen_notification_response_sets_event_stream_headers() {
-        let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put&ping=1"
-            .parse()
-            .expect("uri should parse");
-
-        let resp = build_listen_notification_response(&uri, Some("demo-bucket")).expect("response should build");
-
-        assert_eq!(
-            resp.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-            Some("text/event-stream")
-        );
-        assert_eq!(resp.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-cache"));
-        assert_eq!(resp.headers.get("x-accel-buffering").and_then(|v| v.to_str().ok()), Some("no"));
+        assert_eq!(err.code(), &s3s::S3ErrorCode::AccessDenied);
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct Extra {
     pub credentials: Option<s3s::auth::Credentials>,
@@ -6062,6 +3087,15 @@ pub struct Extra {
     pub service: Option<String>,
 }
 
+#[cfg(test)]
+fn legacy_admin_response(response: AdminResponse) -> S3Response<Body> {
+    let (status, headers, body) = response.into_parts();
+    let mut answer = S3Response::with_headers(Body::http_body(body), headers);
+    answer.status = Some(status);
+    answer
+}
+
+#[cfg(test)]
 fn convert_request(req: S3Request<Body>) -> http::Request<Body> {
     let (mut parts, _) = http::Request::new(Body::empty()).into_parts();
     parts.method = req.method;
@@ -6076,6 +3110,7 @@ fn convert_request(req: S3Request<Body>) -> http::Request<Body> {
     http::Request::from_parts(parts, req.input)
 }
 
+#[cfg(test)]
 fn convert_response(resp: http::Response<axum::body::Body>) -> S3Response<Body> {
     let (parts, body) = resp.into_parts();
     let mut s3_resp = S3Response::new(Body::http_body_unsync(body));
@@ -6083,4 +3118,155 @@ fn convert_response(resp: http::Response<axum::body::Body>) -> S3Response<Body> 
     s3_resp.headers = parts.headers;
     s3_resp.extensions = parts.extensions;
     s3_resp
+}
+
+#[cfg(test)]
+fn envelope_from_s3s<T>(req: &S3Request<T>) -> RequestEnvelope {
+    let credentials = req.credentials.as_ref().map(|credentials| {
+        let session_token = get_session_token(&req.uri, &req.headers).map(str::to_owned);
+        // An empty secret is not a key: carry it as absent so every reader fails closed.
+        RequestCredentials::new(
+            credentials.access_key.clone(),
+            credentials.secret_key.expose().to_owned(),
+            session_token.clone(),
+        )
+        .unwrap_or_else(|_| RequestCredentials::without_secret_key(credentials.access_key.clone(), session_token))
+    });
+    let head = RequestHead {
+        method: req.method.clone(),
+        uri: req.uri.clone(),
+        headers: req.headers.clone(),
+        credentials,
+        region: req.region.as_ref().map(|region| region.as_str().to_owned()),
+        service: req.service.clone(),
+    };
+    RequestEnvelope::from_parts(head, req.extensions.clone())
+}
+
+#[cfg(test)]
+mod legacy_envelope_tests {
+    use super::{RequestCredentials, S3Request, ServerContextSlot, envelope_from_s3s};
+    use crate::shared_types::{NativeTlsTransport, RemoteAddr};
+    use http::{Extensions, HeaderMap, HeaderValue, Method};
+    use s3s::auth::Credentials as S3sCredentials;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    const PEER: ([u8; 4], u16) = ([10, 0, 0, 7], 41000);
+
+    fn request(extensions: Extensions) -> S3Request<()> {
+        S3Request {
+            input: (),
+            method: Method::PUT,
+            uri: "/bucket/key".parse().expect("static uri"),
+            headers: HeaderMap::new(),
+            extensions,
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    fn credentials() -> Option<S3sCredentials> {
+        Some(S3sCredentials {
+            access_key: "AKIAENVELOPE".to_owned(),
+            secret_key: "envelope-secret".into(),
+        })
+    }
+
+    #[test]
+    fn from_s3s_copies_request_head_credentials_and_extensions() {
+        let server_context = ServerContextSlot::new();
+        let mut extensions = Extensions::new();
+        extensions.insert(Some(RemoteAddr(SocketAddr::from(PEER))));
+        extensions.insert(NativeTlsTransport(true));
+        extensions.insert(Arc::clone(&server_context));
+        let mut req = request(extensions);
+        req.method = Method::POST;
+        req.uri = "/bucket/key?uploads".parse().expect("static uri");
+        req.headers.insert("x-envelope-probe", HeaderValue::from_static("probe"));
+        req.headers
+            .insert("x-amz-security-token", HeaderValue::from_static("header-token"));
+        req.credentials = credentials();
+        req.region = Some("eu-west-3".parse().expect("valid region"));
+        req.service = Some("s3".to_owned());
+
+        let envelope = envelope_from_s3s(&req);
+
+        assert_eq!(envelope.method(), Method::POST);
+        assert_eq!(envelope.uri(), &req.uri);
+        assert_eq!(envelope.headers(), &req.headers);
+        let credentials = envelope.credentials().expect("credentials");
+        assert_eq!(credentials.access_key(), "AKIAENVELOPE");
+        assert_eq!(credentials.secret_key(), Some("envelope-secret"));
+        assert_eq!(credentials.session_token(), Some("header-token"));
+        assert_eq!(envelope.region(), Some("eu-west-3"));
+        assert_eq!(envelope.service(), Some("s3"));
+        assert_eq!(envelope.remote_addr(), Some(SocketAddr::from(PEER)));
+        assert_eq!(envelope.native_tls_transport(), Some(true));
+        assert!(
+            envelope
+                .server_context()
+                .is_some_and(|slot| Arc::ptr_eq(slot, &server_context))
+        );
+        assert!(envelope.residual_extensions().is_empty(), "residual bag");
+    }
+
+    #[test]
+    fn from_s3s_leaves_absent_payloads_none() {
+        let mut req = request(Extensions::new());
+        // A token on an anonymous request must not conjure credentials.
+        req.headers
+            .insert("x-amz-security-token", HeaderValue::from_static("anonymous-token"));
+
+        let envelope = envelope_from_s3s(&req);
+
+        assert!(envelope.credentials().is_none(), "credentials");
+        assert_eq!(envelope.region(), None, "region");
+        assert_eq!(envelope.service(), None, "service");
+        assert_eq!(envelope.remote_addr(), None, "remote_addr");
+        assert_eq!(envelope.native_tls_transport(), None, "native_tls_transport");
+        assert!(envelope.server_context().is_none(), "server_context");
+        assert!(envelope.residual_extensions().is_empty(), "residual bag");
+    }
+
+    #[test]
+    fn from_s3s_takes_the_session_token_from_the_query_without_a_header() {
+        let mut req = request(Extensions::new());
+        req.uri = "/bucket/key?X-Amz-Security-Token=query-token".parse().expect("static uri");
+        req.credentials = credentials();
+
+        let envelope = envelope_from_s3s(&req);
+
+        assert_eq!(envelope.credentials().and_then(RequestCredentials::session_token), Some("query-token"));
+    }
+
+    #[test]
+    fn from_s3s_leaves_the_session_token_none_when_the_request_carries_none() {
+        let mut req = request(Extensions::new());
+        req.credentials = credentials();
+
+        let envelope = envelope_from_s3s(&req);
+
+        let credentials = envelope.credentials().expect("credentials");
+        assert_eq!(credentials.access_key(), "AKIAENVELOPE");
+        assert_eq!(credentials.session_token(), None);
+    }
+
+    #[test]
+    fn from_s3s_keeps_empty_secret_key_absent() {
+        let mut req = request(Extensions::new());
+        req.credentials = Some(S3sCredentials {
+            access_key: "AKIAENVELOPE".to_owned(),
+            secret_key: "".into(),
+        });
+
+        let envelope = envelope_from_s3s(&req);
+
+        let credentials = envelope.credentials().expect("credentials");
+        assert_eq!(credentials.access_key(), "AKIAENVELOPE");
+        assert_eq!(credentials.secret_key(), None);
+        assert!(credentials.require_secret_key().is_err());
+    }
 }

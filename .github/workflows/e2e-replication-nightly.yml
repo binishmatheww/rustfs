@@ -38,8 +38,8 @@ name: e2e-nightly
 on:
   workflow_dispatch:
   schedule:
-    # 04:00 UTC nightly — staggered clear of fuzz/e2e-s3tests (02:00),
-    # stale (01:30) and performance-ab (06:00).
+    # 04:00 UTC nightly — staggered clear of fuzz/e2e-s3tests (02:00)
+    # and stale (01:30).
     - cron: "29 4 * * *"
 
 # Only alert-on-failure needs more than read access; it declares its own
@@ -50,6 +50,12 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+
+# Matches ci.yml and cache-warm.yml so all three jobs restore ci-dev on sm-standard-4
+# without writing separate multi-GB nightly caches into the 10GB repository quota.
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   repl-nightly:
@@ -72,9 +78,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-repl
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-dev-ea7eec74fe14
+          cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       # The STS dual-node test requires awscurl and fails if it is unavailable.
       - name: Set up Python
@@ -92,8 +99,10 @@ jobs:
 
       # Build once and carry its source/binary identity into the test invocation.
       - name: Build rustfs binary
+        env:
+          RUSTFS_BUILD_FEATURES: ""
         run: |
-          python3 scripts/e2e_binary.py build --bins
+          python3 scripts/e2e_binary.py build --bins --features "$RUSTFS_BUILD_FEATURES"
 
       - name: Verify replication e2e membership
         env:
@@ -104,8 +113,9 @@ jobs:
 
       - name: Run replication e2e nightly suite
         env:
+          RUSTFS_BUILD_FEATURES: ""
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-e2e-repl-nightly-logs
-        run: python3 scripts/e2e_binary.py run -- cargo nextest run --profile e2e-repl-nightly -p e2e_test
+        run: python3 scripts/e2e_binary.py run --features "$RUSTFS_BUILD_FEATURES" -- cargo nextest run --profile e2e-repl-nightly -p e2e_test
 
       - name: Upload nextest junit report
         if: always()
@@ -136,9 +146,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-nightly
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build rustfs binary
         run: |
@@ -176,7 +187,6 @@ jobs:
     timeout-minutes: 90
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-      RUSTFS_BUILD_FEATURES: ftps,webdav,sftp
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -187,9 +197,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-protocols
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Install and verify protocol socket oracle
         run: |
@@ -198,6 +209,8 @@ jobs:
           ss -tn state CLOSE-WAIT >/dev/null
 
       - name: Build protocol server
+        env:
+          RUSTFS_BUILD_FEATURES: ftps,webdav,sftp
         run: python3 scripts/e2e_binary.py build --features "$RUSTFS_BUILD_FEATURES"
 
       # The suite owns fixed protocol ports and serializes its internal cases.
@@ -210,9 +223,12 @@ jobs:
 
       - name: Run protocol e2e nightly suite
         env:
+          RUSTFS_BUILD_FEATURES: ftps,webdav,sftp
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-protocol-e2e-logs
-        run: >-
-          python3 scripts/e2e_binary.py run --features "$RUSTFS_BUILD_FEATURES" -- cargo nextest run -j 1 --profile e2e-protocols -p e2e_test --no-capture
+        run: |
+          set -o pipefail
+          mkdir -p "$RUSTFS_E2E_LOG_DIR"
+          python3 scripts/e2e_binary.py run --features "$RUSTFS_BUILD_FEATURES" -- cargo nextest run -j 1 --profile e2e-protocols -p e2e_test --no-capture 2>&1 | tee "$RUSTFS_E2E_LOG_DIR/nextest.log"
 
       - name: Upload protocol diagnostics
         if: always()

@@ -28,6 +28,10 @@ pub enum ScannerError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The selected disk failed or was replaced. Discard uncommitted walk state.
+    #[error("Scanner source unavailable: {0}")]
+    SourceUnavailable(#[source] Box<crate::StorageError>),
+
     /// Serialization error
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -35,6 +39,11 @@ pub enum ScannerError {
     /// Generic error
     #[error("Scanner error: {0}")]
     Other(String),
+
+    /// The persisted scanner cycle state could not be read (for example a lock timeout), so the
+    /// leader fence is unknown rather than known to have changed.
+    #[error("Scanner error: failed to read persisted scanner cycle state: {0}")]
+    CycleStateUnavailable(String),
 
     /// A remote namespace scanner request ID was already accepted.
     #[error("Remote namespace scanner request replay detected")]
@@ -48,6 +57,10 @@ pub enum ScannerError {
     #[error("Remote namespace scanner disk is already active")]
     RemoteDiskBusy,
 
+    /// Node resource pressure deferred work before its first storage poll.
+    #[error("Scanner node resource admission deferred")]
+    ResourceDeferred,
+
     /// Partial data usage cache produced before the scanner stopped.
     #[error("Scanner stopped with partial data usage cache")]
     PartialCache(Box<DataUsageCache>),
@@ -55,4 +68,10 @@ pub enum ScannerError {
     /// Partial cache retained because the bucket or scan root disappeared.
     #[error("Scanner namespace path disappeared during the scan")]
     NamespaceNotFoundCache(Box<DataUsageCache>),
+}
+
+impl ScannerError {
+    pub(crate) fn source_unavailable(error: crate::StorageError) -> Self {
+        Self::SourceUnavailable(Box::new(error))
+    }
 }

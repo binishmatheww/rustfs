@@ -23,14 +23,15 @@ const LOG_SUBSYSTEM_AUTH: &str = "auth";
 const EVENT_OIDC_BROWSER_REDIRECT_FALLBACK: &str = "oidc_browser_redirect_fallback";
 
 pub(crate) use context::{
-    AppContext, NotifyInterface, ServerContextSlot, default_notify_interface as fallback_notify_interface,
-    default_object_data_cache_handle as fallback_object_data_cache_handle,
+    AppContext, HealTopologyFingerprintCache, NotifyInterface, ServerContextSlot,
+    default_notify_interface as fallback_notify_interface, default_object_data_cache_handle as fallback_object_data_cache_handle,
     default_outbound_tls_runtime_interface as fallback_outbound_tls_runtime_interface,
     default_s3select_db_interface as fallback_s3select_db_interface,
     default_scanner_metrics_interface as fallback_scanner_metrics_interface,
     default_server_config_interface as fallback_server_config_interface,
     default_storage_class_interface as fallback_storage_class_interface, publish_server_config, publish_storage_class_config,
-    resolve_action_credentials as current_action_credentials, resolve_boot_time as current_boot_time,
+    resolve_action_credentials as current_action_credentials,
+    resolve_action_credentials_shared as current_action_credentials_shared, resolve_boot_time as current_boot_time,
     resolve_bucket_metadata_handle as current_bucket_metadata_handle,
     resolve_bucket_monitor_handle as current_bucket_monitor_handle, resolve_buffer_config as current_buffer_config,
     resolve_daily_tier_stats as current_daily_tier_stats, resolve_deployment_id as current_deployment_id,
@@ -39,7 +40,7 @@ pub(crate) use context::{
     resolve_iam_ready as current_iam_ready, resolve_internode_metrics as current_internode_metrics,
     resolve_kms_runtime_service_manager as current_kms_runtime_service_manager,
     resolve_local_node_name as current_local_node_name, resolve_lock_client as current_lock_client,
-    resolve_lock_clients_handle as current_lock_clients_handle, resolve_notification_system as current_notification_system,
+    resolve_lock_clients_snapshot as current_lock_clients_snapshot, resolve_notification_system as current_notification_system,
     resolve_notification_system_for_context as current_notification_system_for_context,
     resolve_notify_interface as current_notify_interface,
     resolve_notify_interface_for_context as current_notify_interface_for_context,
@@ -89,15 +90,19 @@ pub(crate) fn set_test_outbound_tls_generation(generation: u64) {
 }
 
 #[cfg(test)]
-pub(crate) use context::install_test_app_context;
-#[cfg(test)]
 pub(crate) use context::publish_global_app_context as publish_test_app_context;
+#[cfg(test)]
+pub(crate) use context::{install_test_app_context, with_test_global_app_context};
 
 #[cfg(test)]
 pub(crate) use context::{IamInterface, KmsInterface, NotificationSystemInterface, ServerConfigInterface, StorageClassInterface};
 
 pub(crate) fn current_app_context() -> Option<Arc<AppContext>> {
     context::get_global_app_context()
+}
+
+pub(crate) fn replace_global_app_context(app_context: Arc<AppContext>) -> Option<Arc<AppContext>> {
+    context::replace_global_app_context(app_context)
 }
 
 #[cfg(test)]

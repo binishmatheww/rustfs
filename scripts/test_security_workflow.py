@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise functional failures, chain dispatch, and security evidence without remote VMs."""
+"""Exercise functional failures, cleanup isolation, and evidence without remote VMs."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from functional_case_report import generate_report
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/rustfs-security-test.yml"
 CASE_ROW = "| IAM-101 | user CRUD lifecycle | PASS |"
+PERFORMANCE_REPORT_STEP = "Upload report to performance (reports/YYYY-MM-DD.md)"
 
 
 def named_steps(job: list[str]) -> dict[str, list[str]]:
@@ -261,6 +262,47 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
                 if missing:
                     self.assertIn(f"missing required STS field: {missing}", result.stderr)
 
+    def test_oidc_docker_access_and_cleanup_use_the_same_privileges(self):
+        tools = self.directory / "docker-tools"
+        tools.mkdir()
+        (tools / "docker").write_text(
+            '#!/bin/bash\n'
+            'printf "%s %s\\n" "${DOCKER_PRIVILEGED:-no}" "$*" >> "$DOCKER_CALLS"\n'
+            'case "$1" in\n'
+            '  info) [ "$DOCKER_MODE" = direct ] || '
+            '{ [ "$DOCKER_MODE" = sudo ] && [ "${DOCKER_PRIVILEGED:-no}" = yes ]; } ;;\n'
+            '  run) exit 43 ;;\n'
+            '  *) exit 0 ;;\n'
+            'esac\n'
+        )
+        (tools / "sudo").write_text(
+            '#!/bin/bash\n[ "$1" = -n ] || exit 92\nshift\n'
+            'export DOCKER_PRIVILEGED=yes\nexec "$@"\n'
+        )
+        for name in ("docker", "sudo"):
+            (tools / name).chmod(0o755)
+        (tools / "python3").symlink_to(sys.executable)
+        for name in ("aws", "curl"):
+            (tools / name).symlink_to("/usr/bin/true")
+        for mode in ("direct", "sudo", "unavailable"):
+            with self.subTest(mode=mode):
+                calls = self.directory / f"docker-{mode}.log"
+                result = subprocess.run(
+                    ["bash", str(ROOT / "scripts/test/oidc_keycloak_live.sh"), "/usr/bin/true"],
+                    env={**os.environ, "PATH": f"{tools}:/usr/bin:/bin", "RUNNER_TEMP": str(self.directory),
+                         "DOCKER_MODE": mode, "DOCKER_CALLS": str(calls)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                log = calls.read_text()
+                if mode == "unavailable":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(" run ", log)
+                else:
+                    self.assertEqual(result.returncode, 43, result.stderr)
+                    privilege = "yes" if mode == "sudo" else "no"
+                    for command in ("run", "logs", "rm -f"):
+                        self.assertIn(f"{privilege} {command} ", log)
+
     def test_existing_evidence_directory_is_rejected(self) -> None:
         for suffix in ("", "-scratch"):
             self.setUp()
@@ -298,7 +340,7 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
             self.assertFalse(body.exists())
 
     def test_all_suites_hold_the_expected_lock_for_manual_and_chain_runs(self) -> None:
-        for suite in ("upgrade", "s3-compat", "kms", "tier", "storage", "heal", "pool-expand", "security", "replication", "performance"):
+        for suite in (*FunctionalWorkflowTests.JOBS, "security"):
             with self.subTest(suite=suite):
                 source = (ROOT / f".github/workflows/rustfs-{suite}-test.yml").read_text().splitlines()
                 # Workflow-level concurrency covers every job, including cleanup,
@@ -312,88 +354,41 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
                     f"group: {expected_group}", "cancel-in-progress: false",
                 ])
                 self.assertIsNotNone(yaml_block(source, "workflow_dispatch", 2))
-                self.assertIsNotNone(yaml_block(source, "repository_dispatch", 2))
+                self.assertIsNotNone(yaml_block(source, "workflow_call", 2))
+                self.assertIsNone(yaml_block(source, "repository_dispatch", 2))
+                self.assertNotIn("Continue functional chain", "\n".join(source))
                 cleanup_name = "Reset test environment (after)" if suite == "performance" else "Cleanup environment (after)"
                 cleanup = named_steps(yaml_block(source, "jobs", 0))[cleanup_name]
                 self.assertTrue(any(line.startswith("        if:") and "always()" in line for line in cleanup))
 
-    def test_legacy_replication_hands_off_after_failure(self) -> None:
-        for failed_attempts, issue_exit, token in ((0, 0, "fixture"), (2, 0, "fixture"), (3, 0, "fixture"), (3, 7, "fixture"), (0, 0, "")):
-            with self.subTest(failed_attempts=failed_attempts, issue_exit=issue_exit, token=bool(token)):
-                self.setUp()
-                fake_bin = self.directory / "bin"
-                fake_bin.mkdir()
-                commands = {
-                    "gh": '''#!/usr/bin/env bash
-set -euo pipefail
-if [ "$1" = api ]; then
-  printf '%s\\n' "$*" >> "$DISPATCHES"
-  attempt=$(wc -l < "$DISPATCHES")
-  [ "$attempt" -gt "$FAILED_ATTEMPTS" ]
-elif [ "$1 $2" = 'issue create' ]; then
-  printf 'issue\\n' >> "$EXECUTED"
-  while [ "$#" -gt 0 ]; do
-    if [ "$1" = --body-file ]; then
-      cat "$2" > "$CAPTURE_BODY"
-      printf '%s\\n' "$2" > "$CAPTURE_BODY_PATH"
-    fi
-    shift
-  done
-  exit "$ISSUE_EXIT"
-else
-  exit 99
-fi
-''',
-                    "sleep": '#!/bin/sh\nprintf "sleep %s\\n" "$1" >> "$EXECUTED"\n',
-                    "ssh": '#!/bin/sh\nprintf "cleanup\\n" >> "$EXECUTED"\n',
-                }
-                for name, contents in commands.items():
-                    command = fake_bin / name
-                    command.write_text(contents)
-                    command.chmod(0o755)
-                dispatches = self.directory / "dispatches"
-                executed = self.directory / "executed"
-                body = self.directory / "issue-body.md"
-                body_path = self.directory / "issue-body-path"
-                self.env.update(
-                    PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}", DISPATCHES=str(dispatches),
-                    EXECUTED=str(executed), CAPTURE_BODY=str(body), CAPTURE_BODY_PATH=str(body_path),
-                    FAILED_ATTEMPTS="0", ISSUE_EXIT=str(issue_exit),
-                    RUSTFS_NODES="fixture-node", RUSTFS_SSH_USER="fixture-user",
-                    RUSTFS_NIGHTLY_PACKAGE_URL="https://example.invalid/package.deb",
+    def test_reusable_chain_continues_selected_suites_after_predecessor_failure(self) -> None:
+        source = (ROOT / ".github/workflows/rustfs-functional-chain.yml").read_text().splitlines()
+        ordered = ("upgrade", "s3", "kms", "tier", "storage", "heal", "pool", "security",
+                   "replication", "fault-tolerance", "table")
+        for index, suite in enumerate((*ordered, "performance")):
+            with self.subTest(suite=suite):
+                job = yaml_block(source, suite, 2)
+                self.assertIsNotNone(job)
+                dependencies = "prepare" if index == 0 or suite == "performance" else f"prepare, {ordered[index - 1]}"
+                self.assertIn(f"    needs: [{dependencies}]", job)
+                condition = (
+                    "    if: ${{ always() && needs.prepare.result == 'success' && "
+                    f"contains(fromJSON(needs.prepare.outputs.suites || '[]'), '{suite}')"
                 )
-                self.context.update({"secrets.PF_TESTING_GH_TOKEN": "fixture", "inputs.suite": "all"})
-                replication = (ROOT / ".github/workflows/rustfs-replication-test.yml").read_text()
-                job = yaml_block(replication.splitlines(), "replication-test", 2)
-                self.assertFalse(any(line.startswith("    continue-on-error:") for line in job))
-                self.steps = named_steps(job)
-                handoff = "Continue functional chain (next: Fault tolerance)"
-                self.assertIn("        if: ${{ always() && github.event_name == 'repository_dispatch' }}", self.steps[handoff])
-                self.assertFalse(any(line.strip().startswith("continue-on-error:") for line in self.steps[handoff]))
-                self.assertIn("        if: always()", self.steps["Cleanup environment (after)"])
-                self.assertLess(list(self.steps).index("Cleanup environment (after)"), list(self.steps).index(handoff))
-                initialized = self.run_step("Initialize functional evidence")
-                self.assertEqual(initialized.returncode, 0, initialized.stderr)
-                suite = self.directory / "auto-testing/rustfs-replication-test.sh"
-                suite.write_text('#!/bin/sh\nprintf "suite failed\\n" >> "$EXECUTED"\nexit 17\n')
-                failed = self.run_step("Run replication suite")
-                self.assertEqual(failed.returncode, 17, failed.stderr)
-                cleaned = self.run_step("Cleanup environment (after)")
-                self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
-                self.assertEqual(executed.read_text().splitlines(), ["suite failed", "cleanup"])
-                self.env["FAILED_ATTEMPTS"] = str(failed_attempts)
-                self.context["secrets.PF_TESTING_GH_TOKEN"] = token
-                forwarded = self.run_step(handoff)
-                self.assertEqual(forwarded.returncode == 0, bool(token) and failed_attempts < 3, forwarded.stderr)
-                calls = dispatches.read_text().splitlines() if dispatches.exists() else []
-                self.assertEqual(calls, [
-                    "api --method POST repos/rustfs/rustfs/dispatches -f event_type=rustfs-chain-fault-tolerance -F client_payload[from_suite]=replication",
-                ] * (min(failed_attempts + 1, 3) if token else 0))
-                if failed_attempts == 3:
-                    self.assertIn("could not hand off from **replication** to **Fault tolerance**", body.read_text())
-                    self.assertIn("rustfs-chain-fault-tolerance", body.read_text())
-                    self.assertEqual(executed.read_text().splitlines().count("issue"), 2 if issue_exit else 1)
-                    self.assertFalse(Path(body_path.read_text().strip()).exists())
+                if suite == "performance":
+                    condition += " && needs.prepare.outputs.performance_ready == 'online'"
+                self.assertIn(condition + " }}", job)
+                self.assertFalse(any("continue-on-error:" in line for line in job))
+                self.assertIn("      chain_manifest: ${{ needs.prepare.outputs.manifest }}", job)
+        aggregate = yaml_block(source, "complete-chain", 2)
+        self.assertIn("    if: ${{ always() && needs.prepare.result != 'skipped' }}", aggregate)
+        steps = named_steps(aggregate)
+        for name in ("Summarize every suite including failures and missing evidence",
+                     "Retain chain report regardless of test verdict", "Verify every required suite"):
+            self.assertIn("        if: always()", steps[name])
+        names = list(steps)
+        self.assertLess(names.index("Retain chain report regardless of test verdict"),
+                        names.index("Verify every required suite"))
 
 
 class FunctionalWorkflowTests(unittest.TestCase):
@@ -411,7 +406,7 @@ class FunctionalWorkflowTests(unittest.TestCase):
     }
 
     def test_failure_and_always_step_wiring(self) -> None:
-        for suite, job_id in self.JOBS.items():
+        for suite, job_id in {**self.JOBS, "security": "security-test"}.items():
             if suite in getattr(self, "EXCLUDED", ()):
                 continue
             with self.subTest(suite=suite):
@@ -422,57 +417,75 @@ class FunctionalWorkflowTests(unittest.TestCase):
                 steps = named_steps(job)
                 if suite in self.DIRECT_TESTS:
                     test = steps[self.DIRECT_TESTS[suite]]
-                    # Case failures keep the run green; the step records its
-                    # outcome for the report and the backlog issue manager.
+                    # Collect reports after a suite failure; the final verdict
+                    # still rejects failed, cancelled, and skipped suites.
                     self.assertRegex("\n".join(test), r'''(?m)^        continue-on-error: true$''')
                     self.assertIn("        if: ${{ always() && steps.evidence.outcome == 'success' }}", steps["Generate report"])
                 cleanup = steps["Reset test environment (after)" if suite == "performance" else "Cleanup environment (after)"]
                 condition = next(line.strip() for line in cleanup if line.startswith("        if:"))
                 if suite == "pool-expand":
-                    self.assertEqual(condition, "if: ${{ always() && steps.topology.outcome == 'success' && inputs.cleanup_after != 'false' }}")
+                    self.assertEqual(condition, "if: ${{ always() && steps.topology.outcome == 'success' && inputs.cleanup_after != 'false' && steps.environment.outcome == 'success' }}")
                     self.assertIn("        id: topology", steps["Validate pool topology before destructive cleanup"])
                     self.assertLess(list(steps).index("Validate pool topology before destructive cleanup"),
                                     list(steps).index("Cleanup environment (before)"))
                 else:
                     self.assertIn(condition, (
-                        "if: always()",
-                        "if: ${{ always() && inputs.cleanup_after != 'false' }}",
-                        "if: ${{ always() && (inputs.cleanup_after != 'false' || github.event_name != 'workflow_dispatch') }}",
+                        "if: ${{ always() && steps.environment.outcome == 'success' }}",
+                        "if: ${{ always() && inputs.cleanup_after != 'false' && steps.environment.outcome == 'success' }}",
+                        "if: ${{ always() && (inputs.cleanup_after != 'false' || github.event_name != 'workflow_dispatch') && steps.environment.outcome == 'success' }}",
                     ))
-                if suite != "performance":
-                    handoff = next(
-                        value for name, value in steps.items() if name.startswith("Continue functional chain")
-                    )
-                    self.assertIn("        if: ${{ always() && github.event_name == 'repository_dispatch' }}", handoff)
+                self.assertIn("        id: environment_cleanup", cleanup)
+                self.assertNotIn("        continue-on-error: true", cleanup)
+                release = steps["Release environment only after successful cleanup"]
+                self.assertIn("        if: ${{ always() && steps.environment.outcome == 'success' }}", release)
+                self.assertIn("          CLEANUP_OUTCOME: ${{ steps.environment_cleanup.outcome }}", release)
+                self.assertTrue(any('finish --suite ' in line and '--cleanup-outcome "$CLEANUP_OUTCOME"' in line
+                                    for line in release))
+                names = list(steps)
+                admission = next(name for name, lines in steps.items() if "        id: environment" in lines)
+                self.assertLess(names.index(admission), names.index("Reset test environment (before)" if suite == "performance" else "Cleanup environment (before)"))
+                self.assertLess(names.index("Reset test environment (after)" if suite == "performance" else "Cleanup environment (after)"),
+                                names.index("Release environment only after successful cleanup"))
+                verdict = steps["Enforce suite and report result"]
+                self.assertIn("        if: ${{ always() }}", verdict)
+                self.assertNotIn("        continue-on-error: true", verdict)
+                self.assertEqual(names[-1], "Enforce suite and report result")
+                self.assertLess(names.index("Upload chain evidence"), names.index("Enforce suite and report result"))
 
-    def test_failed_suite_preserves_exit_and_cleanup_and_dispatch_execute(self) -> None:
-        for suite, test_name in self.DIRECT_TESTS.items():
-            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as directory:
+    def test_failed_suite_preserves_exit_and_cleanup_failures(self) -> None:
+        for suite, test_name, cleanup_exit in ((suite, name, status)
+                                             for suite, name in self.DIRECT_TESTS.items() for status in (0, 23)):
+            with self.subTest(suite=suite, cleanup_exit=cleanup_exit), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "auto-testing").mkdir()
                 script = root / f"auto-testing/rustfs-{suite}-test.sh"
                 if suite == "fault-tolerance":
-                    # FT cleans up through the suite script itself (--cleanup), not ssh;
-                    # emit the marker so the ordering assertion holds
-                    script.write_text('#!/bin/sh\n[ "$1" = "--cleanup" ] && printf "cleanup\\n" >> "$EXECUTED"\nprintf "partial suite diagnostics\\n"\nexit 17\n')
+                    # FT cleanup must propagate its own status independently of
+                    # the preceding suite failure.
+                    script.write_text('#!/bin/sh\nif [ "$1" = "--cleanup" ]; then\n'
+                                      '  printf "cleanup\\n" >> "$EXECUTED"; exit "$CLEANUP_EXIT"\n'
+                                      'fi\nprintf "partial suite diagnostics\\n"\nexit 17\n')
                 else:
                     script.write_text('#!/bin/sh\nprintf "partial suite diagnostics\\n"\nexit 17\n')
                 script.chmod(0o755)
                 fake_bin = root / "bin"
                 fake_bin.mkdir()
-                for command, marker in (("ssh", "cleanup"), ("gh", "dispatch")):
-                    fake = fake_bin / command
-                    fake.write_text(f'#!/bin/sh\nprintf "{marker}\\n" >> "$EXECUTED"\n')
-                    fake.chmod(0o755)
+                fake = fake_bin / "ssh"
+                fake.write_text('#!/bin/sh\nprintf "cleanup\\n" >> "$EXECUTED"\n'
+                                'case "$*" in *fixture-user@clean-node*) exit 0 ;; esac\n'
+                                'exit "$CLEANUP_EXIT"\n')
+                fake.chmod(0o755)
+                nodes = "failure-node clean-node" if suite == "table" else "fixture-node"
                 env = {
                     **os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
-                    "EXECUTED": str(root / "executed"), "RUSTFS_NODES": "fixture-node",
+                    "EXECUTED": str(root / "executed"), "RUSTFS_NODES": nodes,
                     "RUSTFS_SSH_USER": "fixture-user", "RUSTFS_NIGHTLY_PACKAGE_URL": "https://example.invalid/package.deb",
-                    "GH_TOKEN": "local-fixture", "GITHUB_EVENT_NAME": "repository_dispatch", "GITHUB_RUN_ID": "314159",
+                    "GH_TOKEN": "local-fixture", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ID": "314159",
+                    "CLEANUP_EXIT": str(cleanup_exit),
                 }
                 source = (ROOT / f".github/workflows/rustfs-{suite}-test.yml").read_text()
                 steps = named_steps(yaml_block(source.splitlines(), self.JOBS[suite], 2))
-                context = {"github.event_name": "repository_dispatch", "steps.test.outcome": "failure"}
+                context = {"github.event_name": "workflow_dispatch", "steps.test.outcome": "failure"}
                 if suite == "table":
                     context["steps.chain_package.outputs.package_url || inputs.package_url"] = env["RUSTFS_NIGHTLY_PACKAGE_URL"]
                 for expression in re.findall(r"\$\{\{\s*(.*?)\s*\}\}", source):
@@ -496,14 +509,45 @@ class FunctionalWorkflowTests(unittest.TestCase):
                 self.assertEqual(failed.returncode, 17, failed.stderr)
                 self.assertIn("partial suite diagnostics", failed.stdout)
                 cleanup = execute("Cleanup environment (after)")
-                self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
-                handoff_name = next(
-                    name for name in steps if name.startswith("Continue functional chain")
-                )
-                handoff = execute(handoff_name)
-                self.assertEqual(handoff.returncode, 0, handoff.stderr)
-                markers = (root / "executed").read_text().splitlines()
-                self.assertEqual(markers, ["cleanup", "dispatch"])
+                self.assertEqual(cleanup.returncode, cleanup_exit, cleanup.stderr)
+                self.assertEqual((root / "executed").read_text().splitlines(), ["cleanup"] * len(nodes.split()))
+
+    def test_final_verdict_rejects_failed_outcomes_even_when_report_is_valid(self) -> None:
+        cases = [(suite_outcome, report_outcome, 0)
+                 for suite_outcome in ("success", "failure", "skipped", "cancelled")
+                 for report_outcome in ("success", "failure", "skipped", "cancelled")]
+        cases.append(("success", "success", 9))
+        for suite, job_id in {**self.JOBS, "security": "security-test"}.items():
+            source = (ROOT / f".github/workflows/rustfs-{suite}-test.yml").read_text().splitlines()
+            steps = named_steps(yaml_block(source, job_id, 2))
+            verdict = steps["Enforce suite and report result"]
+            report_name = PERFORMANCE_REPORT_STEP if suite == "performance" else "Generate report"
+            report_id = next(line.split(": ", 1)[1] for line in steps[report_name] if line.startswith("        id: "))
+            self.assertIn("          REPORT_OUTCOME: ${{ steps." + report_id + ".outcome }}", verdict)
+            suite_id = "benchmark" if suite == "performance" else "pool_test" if suite == "pool-expand" else "test"
+            self.assertIn("          SUITE_OUTCOME: ${{ steps." + suite_id + ".outcome }}", verdict)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                validator = root / "python3"
+                validator.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$VALIDATOR_CALL"\nexit "$VALIDATOR_EXIT"\n')
+                validator.chmod(0o755)
+                marker = root / "called"
+                for suite_outcome, report_outcome, report_exit in cases:
+                    with self.subTest(suite=suite, suite_outcome=suite_outcome,
+                                      report_outcome=report_outcome, report_exit=report_exit):
+                        marker.unlink(missing_ok=True)
+                        result = subprocess.run(
+                            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", shell_body(verdict)],
+                            env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                                 "SUITE_OUTCOME": suite_outcome, "REPORT_OUTCOME": report_outcome,
+                                 "VALIDATOR_CALL": str(marker), "VALIDATOR_EXIT": str(report_exit)},
+                            capture_output=True, text=True,
+                        )
+                        outcomes_passed = suite_outcome == report_outcome == "success"
+                        self.assertEqual(result.returncode == 0, outcomes_passed and report_exit == 0, result.stderr)
+                        self.assertEqual(marker.exists(), outcomes_passed)
+                        if marker.exists():
+                            self.assertIn("functional_chain_evidence.py verify-report --suite ", marker.read_text())
 
 
 class FaultToleranceWorkflowContractTests(unittest.TestCase):
@@ -538,10 +582,10 @@ class FaultToleranceWorkflowContractTests(unittest.TestCase):
             "GITHUB_RUN_ID": "314159",
         }
 
-    def write_result(self, *, seen: int = 44, complete: bool = True,
+    def write_result(self, *, seen: int = 54, complete: bool = True,
                      duplicate: bool = False, testing_sha: str | None = None,
                      unrelated_seen: bool = False, missing_verdict: bool = False) -> None:
-        expected = [f"CASE-{index:02d}" for index in range(44)]
+        expected = [f"CASE-{index:02d}" for index in range(54)]
         seen_cases = expected[:seen]
         if unrelated_seen:
             seen_cases = [f"OTHER-{index:02d}" for index in range(seen)]
@@ -553,14 +597,14 @@ class FaultToleranceWorkflowContractTests(unittest.TestCase):
         payload = {
             "schema_version": 1,
             "auto_testing_sha": testing_sha or self.TESTING_SHA,
-            "selected_scenarios": ["A", "B", "C", "C2", "D", "E"],
+            "selected_scenarios": ["A", "B", "C", "C2", "D", "E", "F"],
             "complete": complete,
             "expected_cases": expected,
             "seen_cases": seen_cases,
             "missing_cases": expected[seen:],
             "harness_errors": [],
             "counts": {
-                "expected": 44,
+                "expected": 54,
                 "seen": seen,
                 "unexpected": 1,
                 "known_divergence": 0,
@@ -721,7 +765,7 @@ class FunctionalEvidenceTests(WorkflowSteps, unittest.TestCase):
         self.context.update({
             "github.server_url": "https://github.com", "github.repository": "rustfs/rustfs",
             "github.run_id": "314159", "github.run_attempt": "2", "github.sha": "0123456789abcdef0123456789abcdef01234567",
-            "github.event_name": "repository_dispatch", "steps.test.outcome": "success",
+            "github.event_name": "workflow_dispatch", "steps.test.outcome": "success",
             "secrets.PF_TESTING_GH_TOKEN": "local-fixture", "env.PF_TESTING_GH_TOKEN": "local-fixture",
         })
         self.artifacts = self.directory / f"rustfs-{suite}-314159-2"
@@ -761,6 +805,13 @@ class FunctionalEvidenceTests(WorkflowSteps, unittest.TestCase):
                 if suite in FunctionalWorkflowTests.DIRECT_TESTS:
                     self.assertLess(names.index("Checkout repository (for report parser)"), names.index("Checkout auto-testing scripts"))
                 for name, lines in self.steps.items():
+                    if name == "Retain environment ownership and cleanup receipt":
+                        self.assertIn("        if: ${{ always() }}", lines)
+                        suite_id = "s3" if suite == "s3-compat" else suite
+                        self.assertIn("          path: ${{ runner.temp }}/environment-" + suite_id + ".json", lines)
+                        self.assertIn("          if-no-files-found: error", lines)
+                        self.assertFalse(any("*" in line for line in lines))
+                        continue
                     if name == "Upload chain evidence":
                         self.assertIn("        if: ${{ always() && steps.chain_record.outputs.written == 'true' }}", lines)
                         self.assertIn("        if: ${{ always() && inputs.chain_manifest != '' && steps.evidence.outcome == 'success' }}", self.steps["Record chain evidence"])
@@ -1094,23 +1145,103 @@ emit_step_result() {
         self.assertEqual(self.env["VERSION_FILE"], str(self.artifacts / "version.txt"))
         version = self.run_step("Collect RustFS version info")
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertIn("fixture-version", Path(self.env["VERSION_FILE"]).read_text())
+        self.assertEqual(Path(self.env["VERSION_FILE"]).read_text(), "fixture-version\n")
+        self.assertNotIn("rustfs/dashboard", self.source)
+        self.assertIn("repos/rustfs/performance/contents/${REPORT_PATH}", self.source)
         old_summary = self.directory / "old-results/summary.md"
         old_summary.parent.mkdir()
         old_summary.write_text("OLD RUN EVIDENCE")
-        upload = "Upload report to dashboard (reports/YYYY-MM-DD.md)"
-        self.assertNotEqual(self.run_step(upload).returncode, 0)
+        calls = self.directory / "gh-calls.txt"
+        self.env["CAPTURE_GH"] = str(calls)
+        (self.directory / "bin" / "gh").write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CAPTURE_GH\"\n"
+            "if [ \"$1 $2\" = \"api --method\" ]; then cat >/dev/null; fi\n"
+        )
+        self.assertNotEqual(self.run_step(PERFORMANCE_REPORT_STEP).returncode, 0)
         self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        self.assertFalse(calls.exists())
         results = Path(self.env["RUSTFS_RESULT_DIR"])
         results.mkdir()
-        (results / "summary.md").write_text("CURRENT PERFORMANCE RESULTS\n")
-        report = self.run_step(upload)
+        (results / "summary.md").write_text(
+            "CURRENT PERFORMANCE RESULTS\n"
+            "- Target: rustfs-node1:9000\n"
+            "- Address: 10.1.2.3\n"
+            "结果\n"
+        )
+        self.context["inputs.package_url || 'nightly (R2 latest)'"] = "https://10.9.8.7/package.deb"
+        report = self.run_step(PERFORMANCE_REPORT_STEP)
         self.assertEqual(report.returncode, 0, report.stderr)
         contents = Path(self.env["REPORT_FILE"]).read_text()
         for value in ("actions/runs/314159", "**Attempt**: 2", "**Workflow Commit**: " + self.context["github.sha"],
-                      "CURRENT PERFORMANCE RESULTS", "fixture-version"):
+                      "CURRENT PERFORMANCE RESULTS", "## Version info", "```text", "fixture-version",
+                      "**Package**: provided package"):
             self.assertIn(value, contents)
-        self.assertNotIn("OLD RUN EVIDENCE", contents)
+        for value in ("OLD RUN EVIDENCE", "## RustFS version", "rustfs-node", "10.1.2.3", "10.9.8.7", "结果",
+                      "fixture-node"):
+            self.assertNotIn(value, contents)
+        recorded = calls.read_text()
+        self.assertIn("repos/rustfs/performance/contents/reports/", recorded)
+        self.assertNotIn("dashboard", recorded)
+
+    def test_performance_version_collection_reads_the_installed_binary(self):
+        self.prepare("performance")
+        self.assertEqual(self.run_step("Initialize functional evidence").returncode, 0)
+        capture = self.directory / "ssh-calls.txt"
+        self.env.update(CAPTURE_SSH=str(capture), RUSTFS_NODES="alpha beta")
+        ssh = self.directory / "bin" / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CAPTURE_SSH\"\n"
+            "printf 'rustfs fixture-version\\nbuild time   : 2026-08-29 16:27:30 +00:00\\n'\n"
+        )
+        collected = self.run_step("Collect RustFS version info")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        calls = capture.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call.endswith("/usr/bin/rustfs --version") for call in calls))
+        version = Path(self.env["VERSION_FILE"]).read_text()
+        self.assertIn("fixture-version", version)
+        self.assertNotIn("alpha", version)
+        self.assertNotIn("beta", version)
+        ssh.write_text("#!/bin/sh\nprintf '   \\n'\n")
+        self.assertNotEqual(self.run_step("Collect RustFS version info").returncode, 0)
+        ssh.write_text("#!/bin/sh\nexit 9\n")
+        self.assertNotEqual(self.run_step("Collect RustFS version info").returncode, 0)
+        ssh.write_text(
+            "#!/bin/sh\ncase \"$*\" in\n"
+            "  *alpha*) printf 'rustfs one\\n' ;;\n"
+            "  *) printf 'rustfs two\\n' ;;\n"
+            "esac\n"
+        )
+        mismatched = self.run_step("Collect RustFS version info")
+        self.assertNotEqual(mismatched.returncode, 0, mismatched.stderr)
+        self.assertIn("differs", mismatched.stdout + mismatched.stderr)
+
+    def test_performance_upload_rejects_missing_or_unpublishable_version(self):
+        self.prepare("performance")
+        self.assertEqual(self.run_step("Initialize functional evidence").returncode, 0)
+        results = Path(self.env["RUSTFS_RESULT_DIR"])
+        results.mkdir()
+        (results / "summary.md").write_text("CURRENT PERFORMANCE RESULTS\n")
+        missing = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn("missing or empty", missing.stdout + missing.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        Path(self.env["VERSION_FILE"]).write_text(" \n\t\n")
+        blank = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(blank.returncode, 0, blank.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        Path(self.env["VERSION_FILE"]).write_text("rustfs vm001\n")
+        rejected = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(rejected.returncode, 0, rejected.stderr)
+        self.assertIn("not publishable", rejected.stderr)
+        self.assertNotIn("vm001", rejected.stdout + rejected.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        Path(self.env["VERSION_FILE"]).write_text("rustfs fixture-version\n")
+        (results / "summary.md").write_text("结果\n")
+        empty_summary = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(empty_summary.returncode, 0, empty_summary.stderr)
+        self.assertIn("no publishable content", empty_summary.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
 
     def test_performance_commands_bind_runner_selection_and_preserve_failures(self) -> None:
         self.prepare("performance")
@@ -1177,7 +1308,6 @@ class TableSuiteTests(unittest.TestCase):
         self.assertIn("runs-on: smoke-testing", source)
         # New gate semantics: case failures stay green, harness breakdowns red.
         self.assertRegex(source, r"(?m)^        continue-on-error: true")
-        self.assertIn("# Red only for harness/environment breakdowns; case failures stay green.", source)
         self.assertIn("HARNESS_OK", source)
         self.assertIn("Product result: ${CASES_PASS} passed, ${CASES_FAIL} failed", source)
         self.assertIn('python3 scripts/functional_case_report.py "${LOG_FILE}" "${CASE_TABLE}"', source)

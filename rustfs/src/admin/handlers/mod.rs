@@ -15,6 +15,7 @@
 pub mod account;
 pub(crate) mod account_audit;
 pub mod account_info;
+pub mod account_permissions;
 pub mod audit;
 mod audit_runtime_config;
 pub mod batch_job;
@@ -24,12 +25,14 @@ pub mod cluster_snapshot;
 pub mod config_admin;
 pub mod diagnostics;
 pub mod durability;
+pub mod etag;
 pub mod event;
 pub mod extensions;
 pub mod gateway_key_inventory;
 pub mod group;
 pub mod heal;
 pub mod health;
+pub(crate) mod hourly_lifecycle;
 pub(crate) mod iam_error;
 pub mod idp_compat;
 pub mod ilm_transition;
@@ -52,6 +55,8 @@ pub mod object_data_cache;
 pub mod object_zip_download;
 pub mod oidc;
 pub mod on_demand_migration;
+pub mod plugin_attempt;
+pub mod plugin_delegation;
 pub mod plugins_catalog;
 pub mod plugins_instances;
 pub mod policies;
@@ -62,13 +67,16 @@ pub mod quota;
 pub mod realtime;
 pub mod rebalance;
 pub mod replication;
+pub(crate) mod s3_extension;
 pub mod scanner;
 pub mod service_account;
 pub mod site_replication;
+pub mod storage_units;
 pub mod sts;
 pub mod system;
 pub mod table_catalog;
 mod target_descriptor;
+mod target_read;
 pub mod tier;
 pub mod tls_certificate;
 pub mod tls_debug;
@@ -78,6 +86,7 @@ pub mod user;
 pub mod user_iam;
 pub mod user_lifecycle;
 pub mod user_policy_binding;
+pub mod version_check;
 
 /// Serialize `payload` as the body of an admin JSON response.
 ///
@@ -85,37 +94,98 @@ pub mod user_policy_binding;
 /// body; `encode_compatible_admin_payload` decides that from the path, so every
 /// handler must go through here rather than serializing directly, or a
 /// MinIO client gets plaintext where it expects ciphertext.
-pub(crate) fn admin_json_response<T: serde::Serialize>(
+pub(crate) fn owned_admin_json_response<T: serde::Serialize>(
     path: &str,
     secret_key: &str,
     status: http::StatusCode,
     payload: &T,
-) -> s3s::S3Result<s3s::S3Response<(http::StatusCode, s3s::Body)>> {
-    let body = serde_json::to_vec(payload)
-        .map_err(|e| s3s::S3Error::with_message(s3s::S3ErrorCode::InternalError, format!("serialize error: {e}")))?;
+) -> rustfs_s3_types::S3Result<crate::admin::operation::AdminResponse> {
+    let body = serde_json::to_vec(payload).map_err(|e| {
+        rustfs_s3_types::S3Error::with_message(rustfs_s3_types::S3ErrorCode::InternalError, format!("serialize error: {e}"))
+    })?;
     let (body, content_type) = crate::admin::utils::encode_compatible_admin_payload(path, secret_key, body)?;
 
     let mut header = hyper::HeaderMap::new();
-    header.insert(s3s::header::CONTENT_TYPE, content_type.parse().expect("valid header value"));
-    Ok(s3s::S3Response::with_headers((status, s3s::Body::from(body)), header))
+    header.insert(http::header::CONTENT_TYPE, content_type.parse().expect("valid header value"));
+    Ok(crate::admin::operation::AdminResponse::with_headers(
+        status,
+        rustfs_s3_types::Body::from(body),
+        header,
+    ))
 }
 
-pub(crate) async fn supervise_admin_mutation<T>(
+fn supervise_admin_mutation_erased(
     operation: &'static str,
-    mutation: impl std::future::Future<Output = s3s::S3Result<T>> + Send + 'static,
-) -> s3s::S3Result<T>
+    mutation: futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>>,
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>> {
+    Box::pin(async move {
+        tokio::spawn(mutation).await.map_err(|err| {
+            let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
+            rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
+        })?
+    })
+}
+
+pub(crate) fn supervise_admin_mutation<T>(
+    operation: &'static str,
+    mutation: impl std::future::Future<Output = rustfs_s3_types::S3Result<T>> + Send + 'static,
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<T>>
 where
     T: Send + 'static,
 {
-    tokio::spawn(mutation).await.map_err(|err| {
-        let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
-        s3s::s3_error!(InternalError, "{} task {}", operation, outcome)
-    })?
+    use futures::FutureExt as _;
+
+    let erased = async move {
+        let value = mutation.await?;
+        Ok(Box::new(value) as Box<dyn std::any::Any + Send>)
+    }
+    .boxed();
+    async move {
+        let boxed = supervise_admin_mutation_erased(operation, erased).await?;
+        boxed
+            .downcast::<T>()
+            .map(|value| *value)
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError, "{} task type mismatch", operation))
+    }
+    .boxed()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owned_admin_json_response_encrypts_only_on_the_compat_prefix() {
+        let payload = serde_json::json!({"users": ["alice", "bob"]});
+        let plain = serde_json::to_vec(&payload).expect("payload serializes");
+
+        let (status, headers, mut body) =
+            owned_admin_json_response("/rustfs/admin/v3/list-users", "secret", http::StatusCode::OK, &payload)
+                .expect("serializes")
+                .into_parts();
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(body.store_all_limited(4096).await.expect("body reads").as_ref(), plain.as_slice());
+
+        let (status, headers, mut body) =
+            owned_admin_json_response("/minio/admin/v3/list-users", "secret", http::StatusCode::OK, &payload)
+                .expect("serializes compat payload")
+                .into_parts();
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let encrypted = body.store_all_limited(4096).await.expect("compat body reads");
+        assert_ne!(encrypted.as_ref(), plain.as_slice());
+        let decrypted = rustfs_crypto::decrypt_stream_io(b"secret", &encrypted).expect("compat payload decrypts");
+        assert_eq!(decrypted, plain);
+    }
 
     #[test]
     fn test_handler_struct_creation() {
@@ -129,6 +199,9 @@ mod tests {
         let _set_config_handler = config_admin::SetConfigHandler {};
         let _list_audit_targets = audit::ListAuditTargets {};
         let _get_module_switches = module_switch::GetModuleSwitchesHandler {};
+        let _get_storage_units = storage_units::GetStorageUnitsHandler {};
+        let _update_storage_units = storage_units::UpdateStorageUnitsHandler {};
+        let _get_version_check = version_check::GetVersionCheckHandler {};
         let _get_cluster_snapshot = cluster_snapshot::GetClusterSnapshotHandler {};
         let _get_extension_catalog = extensions::GetExtensionCatalogHandler {};
         let _list_extension_instances = extensions::ListExtensionInstancesHandler {};
@@ -215,7 +288,7 @@ mod tests {
     }
 
     // Note: Testing the actual async handler implementations requires:
-    // 1. S3Request setup with proper headers, URI, and credentials
+    // 1. Owned admin request setup with proper headers, URI, and credentials
     // 2. Global object store initialization
     // 3. IAM system initialization
     // 4. Mock or real backend services

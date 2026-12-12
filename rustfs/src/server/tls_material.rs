@@ -21,6 +21,10 @@
 //! TLS acceptor directly from the pre-loaded server material — no double reads.
 
 use crate::startup_runtime_sources;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use rustfs_common::MtlsIdentityPem;
 use rustfs_config::{
     DEFAULT_SERVER_MTLS_ENABLE, DEFAULT_TLS_KEYLOG, DEFAULT_TLS_RELOAD_ENABLE, DEFAULT_TLS_RELOAD_INTERVAL,
@@ -42,6 +46,7 @@ use std::sync::RwLock;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 const LOG_COMPONENT_TLS: &str = "tls";
@@ -70,28 +75,59 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 ///
 /// Returns the fully enriched snapshot ready for both outbound publishing and
 /// acceptor construction.
-pub async fn load_tls_material(tls_path: &str) -> Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError> {
-    if tls_path.is_empty() {
-        return Err(TlsMaterialError::Io("TLS path is empty".into()));
-    }
+pub fn load_tls_material<'a>(
+    tls_path: &'a str,
+) -> BoxFuture<'a, Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError>> {
+    load_tls_material_observed(
+        tls_path,
+        #[cfg(test)]
+        None,
+    )
+}
 
-    let tls_source = TlsSource::from_directory(tls_path);
-    let mut snapshot = tokio::task::spawn_blocking(move || {
-        let pinned_source = tls_source.snapshot().map_err(map_runtime_tls_error)?;
-        if let Some(snapshot) =
-            super::tls_publish::configured_server_snapshot(&tls_source.base_dir.to_string_lossy(), &pinned_source)
-                .map_err(|_| TlsMaterialError::Io("invalid certificate publication source".into()))?
-        {
-            return Ok(snapshot);
+fn load_tls_material_observed<'a>(
+    tls_path: &'a str,
+    #[cfg(test)] read_control: Option<Arc<ReloadReadTestControl>>,
+) -> BoxFuture<'a, Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError>> {
+    async move {
+        if tls_path.is_empty() {
+            return Err(TlsMaterialError::Io("TLS path is empty".into()));
         }
-        rustfs_tls_runtime::TlsMaterialSnapshot::load_from_snapshot(&pinned_source).map_err(map_runtime_tls_error)
-    })
-    .await
-    .map_err(|_| TlsMaterialError::Io("TLS material loader failed".into()))??;
 
-    enrich_outbound(&mut snapshot).await?;
+        let tls_source = TlsSource::from_directory(tls_path);
+        let mut snapshot = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(control) = &read_control {
+                control.entered.cancel();
+                let _ = control.release.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            }
+            let result = (|| {
+                let pinned_source = tls_source.snapshot().map_err(map_runtime_tls_error)?;
+                if let Some(snapshot) =
+                    super::tls_publish::configured_server_snapshot(&tls_source.base_dir.to_string_lossy(), &pinned_source)
+                        .map_err(|_| TlsMaterialError::Io("invalid certificate publication source".into()))?
+                {
+                    return Ok(snapshot);
+                }
+                rustfs_tls_runtime::TlsMaterialSnapshot::load_from_snapshot(&pinned_source).map_err(map_runtime_tls_error)
+            })();
+            #[cfg(test)]
+            if let Some(control) = &read_control {
+                control
+                    .result
+                    .store(if result.is_ok() { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                control.finished.cancel();
+            }
+            result
+        })
+        .await
+        .map_err(|_| TlsMaterialError::Io("TLS material loader failed".into()))??;
 
-    Ok(snapshot)
+        enrich_outbound(&mut snapshot).await?;
+
+        Ok(snapshot)
+    }
+    .boxed()
 }
 
 /// Build a TLS acceptor from pre-loaded server material.
@@ -280,125 +316,133 @@ pub(crate) async fn build_http3_server_config_from_loaded(
 /// 1. Optional: server leaf cert as root CA (`RUSTFS_TRUST_LEAF_CERT_AS_CA`)
 /// 2. Optional: system root CAs from platform paths (`RUSTFS_TRUST_SYSTEM_CA`)
 /// 3. Optional: mTLS identity from env-var-overridden paths
-async fn enrich_outbound(snapshot: &mut rustfs_tls_runtime::TlsMaterialSnapshot) -> Result<(), TlsMaterialError> {
-    let tls_dir = &snapshot.source.base_dir;
-    let outbound = &mut snapshot.outbound;
-    if get_env_bool(ENV_TRUST_LEAF_CERT_AS_CA, DEFAULT_TRUST_LEAF_CERT_AS_CA) {
-        let chains: Vec<_> = match &snapshot.server {
-            Some(RuntimeServerTlsMaterial::SingleCert { certs, .. }) => vec![certs],
-            Some(RuntimeServerTlsMaterial::MultiCert { cert_key_pairs }) => {
-                cert_key_pairs.values().map(|(certs, _)| certs).collect()
+fn enrich_outbound<'a>(snapshot: &'a mut rustfs_tls_runtime::TlsMaterialSnapshot) -> BoxFuture<'a, Result<(), TlsMaterialError>> {
+    async move {
+        let tls_dir = &snapshot.source.base_dir;
+        let outbound = &mut snapshot.outbound;
+        if get_env_bool(ENV_TRUST_LEAF_CERT_AS_CA, DEFAULT_TRUST_LEAF_CERT_AS_CA) {
+            let chains: Vec<_> = match &snapshot.server {
+                Some(RuntimeServerTlsMaterial::SingleCert { certs, .. }) => vec![certs],
+                Some(RuntimeServerTlsMaterial::MultiCert { cert_key_pairs }) => {
+                    cert_key_pairs.values().map(|(certs, _)| certs).collect()
+                }
+                None => Vec::new(),
+            };
+            let mut certificates = BTreeSet::new();
+            for chain in chains {
+                certificates.extend(chain.iter().map(|cert| cert.as_ref().to_vec()));
             }
-            None => Vec::new(),
-        };
-        let mut certificates = BTreeSet::new();
-        for chain in chains {
-            certificates.extend(chain.iter().map(|cert| cert.as_ref().to_vec()));
+            for certificate in certificates {
+                outbound.root_ca_pem.extend_from_slice(
+                    format!(
+                        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                        base64_simd::STANDARD.encode_to_string(&certificate),
+                    )
+                    .as_bytes(),
+                );
+            }
         }
-        for certificate in certificates {
-            outbound.root_ca_pem.extend_from_slice(
-                format!(
-                    "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                    base64_simd::STANDARD.encode_to_string(&certificate),
-                )
-                .as_bytes(),
-            );
-        }
-    }
 
-    // 2. Optional: load system root CAs
-    if get_env_bool(ENV_TRUST_SYSTEM_CA, DEFAULT_TRUST_SYSTEM_CA) {
-        let mut system_loaded = false;
-        for path in SYSTEM_CA_PATHS {
-            if load_cert_file(Path::new(path), &mut outbound.root_ca_pem, "system root certificates").await {
-                system_loaded = true;
-                info!(
+        // 2. Optional: load system root CAs
+        if get_env_bool(ENV_TRUST_SYSTEM_CA, DEFAULT_TRUST_SYSTEM_CA) {
+            let mut system_loaded = false;
+            for path in SYSTEM_CA_PATHS {
+                if load_cert_file(Path::new(path), &mut outbound.root_ca_pem, "system root certificates").await {
+                    system_loaded = true;
+                    info!(
+                        component = LOG_COMPONENT_TLS,
+                        subsystem = LOG_SUBSYSTEM_TLS,
+                        event = "tls_root_ca_enriched",
+                        source = "system_roots",
+                        path,
+                        "TLS root CA set enriched"
+                    );
+                    break;
+                }
+            }
+            if !system_loaded {
+                debug!(
                     component = LOG_COMPONENT_TLS,
                     subsystem = LOG_SUBSYSTEM_TLS,
                     event = "tls_root_ca_enriched",
                     source = "system_roots",
-                    path,
-                    "TLS root CA set enriched"
+                    state = "not_found",
+                    "No system root certificates were loaded"
                 );
-                break;
             }
-        }
-        if !system_loaded {
-            debug!(
+        } else {
+            info!(
                 component = LOG_COMPONENT_TLS,
                 subsystem = LOG_SUBSYSTEM_TLS,
                 event = "tls_root_ca_enriched",
                 source = "system_roots",
-                state = "not_found",
-                "No system root certificates were loaded"
+                state = "disabled",
+                "System root CA loading disabled"
             );
         }
-    } else {
-        info!(
-            component = LOG_COMPONENT_TLS,
-            subsystem = LOG_SUBSYSTEM_TLS,
-            event = "tls_root_ca_enriched",
-            source = "system_roots",
-            state = "disabled",
-            "System root CA loading disabled"
-        );
-    }
 
-    // 3. Optional: override mTLS identity from env-var paths
-    let env_cert = get_env_opt_str(ENV_MTLS_CLIENT_CERT);
-    let env_key = get_env_opt_str(ENV_MTLS_CLIENT_KEY);
-    if (env_cert.is_some() || env_key.is_some())
-        && let Some(identity) = load_mtls_identity_from_overridden_paths(env_cert.as_deref(), env_key.as_deref(), tls_dir).await?
-    {
-        outbound.mtls_identity = Some(identity);
-    }
+        // 3. Optional: override mTLS identity from env-var paths
+        let env_cert = get_env_opt_str(ENV_MTLS_CLIENT_CERT);
+        let env_key = get_env_opt_str(ENV_MTLS_CLIENT_KEY);
+        if (env_cert.is_some() || env_key.is_some())
+            && let Some(identity) =
+                load_mtls_identity_from_overridden_paths(env_cert.as_deref(), env_key.as_deref(), tls_dir).await?
+        {
+            outbound.mtls_identity = Some(identity);
+        }
 
-    Ok(())
+        Ok(())
+    }
+    .boxed()
 }
 
 /// Load mTLS client identity when env-var path overrides are set.
 /// If neither env var is set, returns Ok(None) (the tls-runtime already loaded
 /// identity from the default path).
-async fn load_mtls_identity_from_overridden_paths(
-    env_cert: Option<&str>,
-    env_key: Option<&str>,
-    tls_dir: &Path,
-) -> Result<Option<MtlsIdentityPem>, TlsMaterialError> {
-    let client_cert_path = match env_cert {
-        Some(p) => PathBuf::from(p),
-        None => tls_dir.join(RUSTFS_CLIENT_CERT_FILENAME),
-    };
-    let client_key_path = match env_key {
-        Some(p) => PathBuf::from(p),
-        None => tls_dir.join(RUSTFS_CLIENT_KEY_FILENAME),
-    };
+fn load_mtls_identity_from_overridden_paths<'a>(
+    env_cert: Option<&'a str>,
+    env_key: Option<&'a str>,
+    tls_dir: &'a Path,
+) -> BoxFuture<'a, Result<Option<MtlsIdentityPem>, TlsMaterialError>> {
+    async move {
+        let client_cert_path = match env_cert {
+            Some(p) => PathBuf::from(p),
+            None => tls_dir.join(RUSTFS_CLIENT_CERT_FILENAME),
+        };
+        let client_key_path = match env_key {
+            Some(p) => PathBuf::from(p),
+            None => tls_dir.join(RUSTFS_CLIENT_KEY_FILENAME),
+        };
 
-    let cert_pem = tokio::fs::read(&client_cert_path)
-        .await
-        .map_err(|e| TlsMaterialError::Io(format!("read client cert {client_cert_path:?}: {e}")))?;
-    let key_pem = tokio::fs::read(&client_key_path)
-        .await
-        .map_err(|e| TlsMaterialError::Io(format!("read client key {client_key_path:?}: {e}")))?;
+        let cert_pem = tokio::fs::read(&client_cert_path)
+            .await
+            .map_err(|e| TlsMaterialError::Io(format!("read client cert {client_cert_path:?}: {e}")))?;
+        let key_pem = tokio::fs::read(&client_key_path)
+            .await
+            .map_err(|e| TlsMaterialError::Io(format!("read client key {client_key_path:?}: {e}")))?;
 
-    let mut reader = std::io::Cursor::new(&cert_pem);
-    let certs = CertificateDer::pem_reader_iter(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| TlsMaterialError::Parse(format!("invalid client certificate: {e}")))?;
-    let mut reader = std::io::Cursor::new(&key_pem);
-    let key =
-        PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| TlsMaterialError::Parse(format!("invalid client key: {e}")))?;
-    rustfs_tls_runtime::validate_certified_key(&certs, &key, "client identity override", false).map_err(map_runtime_tls_error)?;
+        let mut reader = std::io::Cursor::new(&cert_pem);
+        let certs = CertificateDer::pem_reader_iter(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| TlsMaterialError::Parse(format!("invalid client certificate: {e}")))?;
+        let mut reader = std::io::Cursor::new(&key_pem);
+        let key = PrivateKeyDer::from_pem_reader(&mut reader)
+            .map_err(|e| TlsMaterialError::Parse(format!("invalid client key: {e}")))?;
+        rustfs_tls_runtime::validate_certified_key(&certs, &key, "client identity override", false)
+            .map_err(map_runtime_tls_error)?;
 
-    info!(
-        component = LOG_COMPONENT_TLS,
-        subsystem = LOG_SUBSYSTEM_TLS,
-        event = "mtls_identity_state",
-        state = "loaded",
-        cert_path = ?client_cert_path,
-        key_path = ?client_key_path,
-        "mTLS client identity loaded"
-    );
-    Ok(Some(MtlsIdentityPem { cert_pem, key_pem }))
+        info!(
+            component = LOG_COMPONENT_TLS,
+            subsystem = LOG_SUBSYSTEM_TLS,
+            event = "mtls_identity_state",
+            state = "loaded",
+            cert_path = ?client_cert_path,
+            key_path = ?client_key_path,
+            "mTLS client identity loaded"
+        );
+        Ok(Some(MtlsIdentityPem { cert_pem, key_pem }))
+    }
+    .boxed()
 }
 
 // ── Helpers ──
@@ -412,32 +456,38 @@ fn map_runtime_tls_error(err: rustfs_tls_runtime::TlsRuntimeError) -> TlsMateria
     }
 }
 
-pub(crate) async fn validate_configured_oidc_extra_ca_cert() -> Result<(), TlsMaterialError> {
-    if let Some(path) = configured_oidc_extra_ca_cert_path() {
-        let _ = load_configured_oidc_extra_ca_cert().await?;
-        info!(
-            component = LOG_COMPONENT_TLS,
-            subsystem = LOG_SUBSYSTEM_TLS,
-            event = "oidc_extra_ca_validated",
-            source = "oidc_extra_ca_bundle",
-            env_var = ENV_RUSTFS_EXTRA_CA_CERT,
-            path = ?path,
-            "OIDC extra root CA bundle validated"
-        );
+pub(crate) fn validate_configured_oidc_extra_ca_cert() -> BoxFuture<'static, Result<(), TlsMaterialError>> {
+    async move {
+        if let Some(path) = configured_oidc_extra_ca_cert_path() {
+            let _ = load_configured_oidc_extra_ca_cert().await?;
+            info!(
+                component = LOG_COMPONENT_TLS,
+                subsystem = LOG_SUBSYSTEM_TLS,
+                event = "oidc_extra_ca_validated",
+                source = "oidc_extra_ca_bundle",
+                env_var = ENV_RUSTFS_EXTRA_CA_CERT,
+                path = ?path,
+                "OIDC extra root CA bundle validated"
+            );
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
-pub(crate) async fn load_configured_oidc_extra_ca_cert() -> Result<Option<Vec<u8>>, TlsMaterialError> {
-    let Some(path) = configured_oidc_extra_ca_cert_path() else {
-        return Ok(None);
-    };
+pub(crate) fn load_configured_oidc_extra_ca_cert() -> BoxFuture<'static, Result<Option<Vec<u8>>, TlsMaterialError>> {
+    async move {
+        let Some(path) = configured_oidc_extra_ca_cert_path() else {
+            return Ok(None);
+        };
 
-    let data = tokio::fs::read(&path)
-        .await
-        .map_err(|e| TlsMaterialError::Io(format!("read extra CA bundle {path:?}: {e}")))?;
-    validate_cert_bundle(&data, &path)?;
-    Ok(Some(data))
+        let data = tokio::fs::read(&path)
+            .await
+            .map_err(|e| TlsMaterialError::Io(format!("read extra CA bundle {path:?}: {e}")))?;
+        validate_cert_bundle(&data, &path)?;
+        Ok(Some(data))
+    }
+    .boxed()
 }
 
 fn configured_oidc_extra_ca_cert_path() -> Option<PathBuf> {
@@ -468,48 +518,51 @@ fn validate_cert_bundle(data: &[u8], path: &Path) -> Result<(), TlsMaterialError
 
 /// Load a single certificate file and append PEM data.
 /// Returns true if the file was successfully loaded.
-async fn load_cert_file(path: &Path, pem_data: &mut Vec<u8>, desc: &str) -> bool {
-    if tokio::fs::metadata(path).await.is_err() {
-        debug!(
-            component = LOG_COMPONENT_TLS,
-            subsystem = LOG_SUBSYSTEM_TLS,
-            event = "tls_material_file_state",
-            description = desc,
-            path = ?path,
-            state = "missing",
-            "TLS material file state changed"
-        );
-        return false;
-    }
-    match tokio::fs::read(path).await {
-        Ok(data) => {
-            pem_data.extend_from_slice(&data);
-            pem_data.push(b'\n');
-            info!(
-                component = LOG_COMPONENT_TLS,
-                subsystem = LOG_SUBSYSTEM_TLS,
-                event = "tls_material_file_state",
-                description = desc,
-                path = ?path,
-                state = "loaded",
-                "TLS material file state changed"
-            );
-            true
-        }
-        Err(e) => {
+fn load_cert_file<'a>(path: &'a Path, pem_data: &'a mut Vec<u8>, desc: &'a str) -> BoxFuture<'a, bool> {
+    async move {
+        if tokio::fs::metadata(path).await.is_err() {
             debug!(
                 component = LOG_COMPONENT_TLS,
                 subsystem = LOG_SUBSYSTEM_TLS,
                 event = "tls_material_file_state",
                 description = desc,
                 path = ?path,
-                state = "read_failed",
-                error = %e,
+                state = "missing",
                 "TLS material file state changed"
             );
-            false
+            return false;
+        }
+        match tokio::fs::read(path).await {
+            Ok(data) => {
+                pem_data.extend_from_slice(&data);
+                pem_data.push(b'\n');
+                info!(
+                    component = LOG_COMPONENT_TLS,
+                    subsystem = LOG_SUBSYSTEM_TLS,
+                    event = "tls_material_file_state",
+                    description = desc,
+                    path = ?path,
+                    state = "loaded",
+                    "TLS material file state changed"
+                );
+                true
+            }
+            Err(e) => {
+                debug!(
+                    component = LOG_COMPONENT_TLS,
+                    subsystem = LOG_SUBSYSTEM_TLS,
+                    event = "tls_material_file_state",
+                    description = desc,
+                    path = ?path,
+                    state = "read_failed",
+                    error = %e,
+                    "TLS material file state changed"
+                );
+                false
+            }
         }
     }
+    .boxed()
 }
 
 /// Validity windows indexed by leaf certificate DER.
@@ -571,6 +624,13 @@ fn tls_key_log() -> bool {
 pub enum TlsMaterialError {
     Io(String),
     Parse(String),
+    ReloadStopping,
+    ReloadTaskFailed(Arc<tokio::task::JoinError>),
+    #[cfg(feature = "http3")]
+    ReloadStartupCleanup {
+        reload: Box<TlsMaterialError>,
+        http3_join_error: Arc<tokio::task::JoinError>,
+    },
 }
 
 impl std::fmt::Display for TlsMaterialError {
@@ -578,11 +638,34 @@ impl std::fmt::Display for TlsMaterialError {
         match self {
             TlsMaterialError::Io(msg) => write!(f, "TLS material I/O error: {msg}"),
             TlsMaterialError::Parse(msg) => write!(f, "TLS material parse error: {msg}"),
+            TlsMaterialError::ReloadStopping => write!(f, "TLS reload group is stopping"),
+            TlsMaterialError::ReloadTaskFailed(error) => {
+                write!(f, "TLS reload group {}", if error.is_cancelled() { "cancelled" } else { "panicked" })
+            }
+            #[cfg(feature = "http3")]
+            TlsMaterialError::ReloadStartupCleanup { http3_join_error, .. } => write!(
+                f,
+                "TLS reload startup failed; HTTP/3 outer join {}",
+                if http3_join_error.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "panicked"
+                }
+            ),
         }
     }
 }
 
-impl std::error::Error for TlsMaterialError {}
+impl std::error::Error for TlsMaterialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ReloadTaskFailed(error) => Some(error.as_ref()),
+            #[cfg(feature = "http3")]
+            Self::ReloadStartupCleanup { reload, .. } => Some(reload.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 // ── TLS Handshake Error Classification ──
 
@@ -634,19 +717,22 @@ pub(crate) enum TlsAcceptFailure {
 /// Security invariant: the peer is unauthenticated at this point and the connection cap is
 /// unlimited by default, so this deadline is the only control that sheds a client which opens a
 /// socket and then stalls the handshake forever.
-pub(crate) async fn accept_tls_with_deadline<IO>(
-    acceptor: &TlsAcceptor,
+pub(crate) fn accept_tls_with_deadline<'a, IO>(
+    acceptor: &'a TlsAcceptor,
     socket: IO,
     handshake_timeout: Duration,
-) -> Result<tokio_rustls::server::TlsStream<IO>, TlsAcceptFailure>
+) -> BoxFuture<'a, Result<tokio_rustls::server::TlsStream<IO>, TlsAcceptFailure>>
 where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'a,
 {
-    match tokio::time::timeout(handshake_timeout, acceptor.accept(socket)).await {
-        Ok(Ok(tls_socket)) => Ok(tls_socket),
-        Ok(Err(err)) => Err(TlsAcceptFailure::Handshake(err)),
-        Err(_) => Err(TlsAcceptFailure::Timeout),
+    async move {
+        match tokio::time::timeout(handshake_timeout, acceptor.accept(socket)).await {
+            Ok(Ok(tls_socket)) => Ok(tls_socket),
+            Ok(Err(err)) => Err(TlsAcceptFailure::Handshake(err)),
+            Err(_) => Err(TlsAcceptFailure::Timeout),
+        }
     }
+    .boxed()
 }
 
 // ── TLS Acceptor Holder (for hot reload) ──
@@ -723,11 +809,14 @@ async fn reload_acceptors(
 #[derive(Clone)]
 struct ReloadTarget {
     holder: Arc<TlsAcceptorHolder>,
+    rounds: TaskTracker,
     #[cfg(feature = "http3")]
     http3_endpoint: Option<quinn::Endpoint>,
 }
 
 struct ReloadState {
+    closing: bool,
+    round_tokens: Option<Vec<tokio_util::task::task_tracker::TaskTrackerToken>>,
     targets: HashMap<u64, ReloadTarget>,
     accepted: Arc<rustfs_tls_runtime::TlsMaterialSnapshot>,
     tcp: Arc<TlsAcceptor>,
@@ -741,6 +830,15 @@ struct ReloadGroup {
     state: Mutex<ReloadState>,
     changed: tokio::sync::Notify,
     next_id: std::sync::atomic::AtomicU64,
+    driver: std::sync::OnceLock<ReloadJoin>,
+    #[cfg(test)]
+    read_control: Mutex<Option<Arc<ReloadReadTestControl>>>,
+    #[cfg(test)]
+    panic_before_read: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    failure_entered: tokio_util::sync::CancellationToken,
+    #[cfg(test)]
+    driver_abort: std::sync::OnceLock<tokio::task::AbortHandle>,
     #[cfg(test)]
     pass_completed: tokio::sync::Notify,
 }
@@ -774,6 +872,14 @@ pub(crate) fn notify_server_publication(tls_path: &str) {
     }
 }
 
+#[cfg(test)]
+struct ReloadReadTestControl {
+    entered: tokio_util::sync::CancellationToken,
+    finished: tokio_util::sync::CancellationToken,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    result: std::sync::atomic::AtomicU8,
+}
+
 struct ReloadRegistration {
     group: Arc<ReloadGroup>,
     id: u64,
@@ -781,13 +887,123 @@ struct ReloadRegistration {
 
 impl Drop for ReloadRegistration {
     fn drop(&mut self) {
-        self.group
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .targets
-            .remove(&self.id);
+        {
+            let _registry = RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.group.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(target) = state.targets.remove(&self.id) {
+                // Round tokens are captured under this same lock before a read starts.
+                target.rounds.close();
+            }
+            if state.targets.is_empty() {
+                state.closing = true;
+            }
+        }
         self.group.changed.notify_one();
+    }
+}
+
+struct ReloadRound {
+    group: Arc<ReloadGroup>,
+}
+
+impl Drop for ReloadRound {
+    fn drop(&mut self) {
+        let tokens = self.group.state.lock().unwrap_or_else(|e| e.into_inner()).round_tokens.take();
+        drop(tokens);
+    }
+}
+
+type ReloadJoin = Shared<BoxFuture<'static, Result<(), Arc<tokio::task::JoinError>>>>;
+
+/// A stopped registration has drained every round captured before its stop fence.
+/// The shared result records the original group task's eventual join, including failures.
+#[derive(Clone)]
+pub(crate) struct TlsReloadRetirement {
+    joined: ReloadJoin,
+}
+
+impl std::fmt::Debug for TlsReloadRetirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsReloadRetirement")
+            .field("group_joined", &self.group_joined())
+            .finish()
+    }
+}
+
+impl TlsReloadRetirement {
+    pub(crate) fn group_joined(&self) -> bool {
+        matches!(self.joined.peek(), Some(Ok(())))
+    }
+
+    pub(crate) fn join_error(&self) -> Option<&Arc<tokio::task::JoinError>> {
+        self.joined.peek().and_then(|result| result.as_ref().err())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_from_task(task: tokio::task::JoinHandle<()>) -> TlsReloadRetirement {
+    TlsReloadRetirement {
+        joined: task.map(|result| result.map_err(Arc::new)).boxed().shared(),
+    }
+}
+
+#[cfg(test)]
+impl TlsReloadRetirement {
+    pub(crate) async fn test_observe_join(&self) {
+        let _ = self.joined.clone().await;
+    }
+}
+
+pub(crate) struct TlsReloadTask {
+    registration: Mutex<Option<ReloadRegistration>>,
+    group: Arc<ReloadGroup>,
+    rounds: TaskTracker,
+    joined: ReloadJoin,
+}
+
+impl TlsReloadTask {
+    pub(crate) fn request_stop(&self) {
+        // Handle registration -> registry -> group state; no inverse acquisition or await.
+        self.registration.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    pub(crate) fn wait_stopped(&self) -> BoxFuture<'_, TlsReloadRetirement> {
+        async move {
+            self.request_stop();
+            self.rounds.wait().await;
+            let _ = self.joined.clone().now_or_never();
+            let empty = self.group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty();
+            if empty {
+                // The same-lock last-stop fence marks this generation closing.
+                // New listeners cannot revive it; they receive ReloadStopping until it exits.
+                let _ = self.joined.clone().await;
+            }
+            TlsReloadRetirement {
+                joined: self.joined.clone(),
+            }
+        }
+        .boxed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn abort(&self) {
+        self.request_stop();
+    }
+}
+
+impl Drop for TlsReloadTask {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
+// Existing module tests request stop with abort(), then await the same real group.
+#[cfg(test)]
+impl std::future::Future for TlsReloadTask {
+    type Output = Result<(), Arc<tokio::task::JoinError>>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        self.get_mut().joined.poll_unpin(cx)
     }
 }
 
@@ -868,7 +1084,7 @@ pub(crate) fn spawn_reload_loop(
     initial: rustfs_tls_runtime::TlsMaterialSnapshot,
     prepared: PreparedServerTls,
     #[cfg(feature = "http3")] http3_endpoint: Option<quinn::Endpoint>,
-) -> Result<Option<tokio::task::JoinHandle<()>>, TlsMaterialError> {
+) -> Result<Option<TlsReloadTask>, TlsMaterialError> {
     if !get_env_bool(ENV_TLS_RELOAD_ENABLE, DEFAULT_TLS_RELOAD_ENABLE) {
         return Ok(None);
     }
@@ -877,11 +1093,24 @@ pub(crate) fn spawn_reload_loop(
     let mut registry = RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
     registry.retain(|_, group| group.strong_count() != 0);
     let existing = registry.get(&tls_path).and_then(Weak::upgrade);
+    if let Some(group) = &existing {
+        if group.state.lock().unwrap_or_else(|e| e.into_inner()).closing {
+            return Err(TlsMaterialError::ReloadStopping);
+        }
+        if let Some(result) = group.driver.get().and_then(|joined| joined.clone().now_or_never()) {
+            return Err(match result {
+                Ok(()) => TlsMaterialError::ReloadStopping,
+                Err(error) => TlsMaterialError::ReloadTaskFailed(error),
+            });
+        }
+    }
     let first = existing.is_none();
     let group = existing.unwrap_or_else(|| {
         Arc::new(ReloadGroup {
             required_startup_files,
             state: Mutex::new(ReloadState {
+                closing: false,
+                round_tokens: None,
                 targets: HashMap::new(),
                 accepted: initial.clone(),
                 tcp: holder.get(),
@@ -891,11 +1120,21 @@ pub(crate) fn spawn_reload_loop(
             }),
             changed: tokio::sync::Notify::new(),
             next_id: std::sync::atomic::AtomicU64::new(1),
+            driver: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            read_control: Mutex::new(None),
+            #[cfg(test)]
+            panic_before_read: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            failure_entered: tokio_util::sync::CancellationToken::new(),
+            #[cfg(test)]
+            driver_abort: std::sync::OnceLock::new(),
             #[cfg(test)]
             pass_completed: tokio::sync::Notify::new(),
         })
     });
     let id = group.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rounds = TaskTracker::new();
     {
         let mut state = group.state.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "http3")]
@@ -908,132 +1147,176 @@ pub(crate) fn spawn_reload_loop(
             endpoint.set_server_config(state.quic.clone());
         }
         holder.swap(&TlsAcceptorHolder::new(state.tcp.clone()));
+        if let Some(tokens) = &mut state.round_tokens {
+            // A listener joining mid-round can receive this publication too.
+            tokens.push(rounds.token());
+        }
         state.targets.insert(
             id,
             ReloadTarget {
                 holder,
+                rounds: rounds.clone(),
                 #[cfg(feature = "http3")]
                 http3_endpoint,
             },
         );
     }
     registry.insert(tls_path.clone(), Arc::downgrade(&group));
-    drop(registry);
     if first {
-        tokio::spawn(run_reload_group(tls_path, group.clone()));
+        let driver = tokio::spawn(run_reload_group(tls_path, group.clone()));
+        #[cfg(test)]
+        let _ = group.driver_abort.set(driver.abort_handle());
+        let joined = driver.map(|result| result.map_err(Arc::new)).boxed().shared();
+        let _ = group.driver.set(joined);
     }
+    let joined = group
+        .driver
+        .get()
+        .expect("registered group retains its original driver")
+        .clone();
+    drop(registry);
     group.changed.notify_one();
-    let registration = ReloadRegistration { group, id };
-    Ok(Some(tokio::spawn(async move {
-        let _registration = registration;
-        std::future::pending::<()>().await;
-    })))
+    let registration = ReloadRegistration {
+        group: group.clone(),
+        id,
+    };
+    Ok(Some(TlsReloadTask {
+        registration: Mutex::new(Some(registration)),
+        group,
+        rounds,
+        joined,
+    }))
 }
 
-async fn run_reload_group(tls_path: String, group: Arc<ReloadGroup>) {
-    let interval_secs = rustfs_utils::get_env_u64(ENV_TLS_RELOAD_INTERVAL, DEFAULT_TLS_RELOAD_INTERVAL).max(5);
-    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut generation = 1_u64;
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {},
-            _ = group.changed.notified() => {},
-        }
-        let (accepted, empty) = {
-            let state = group.state.lock().unwrap_or_else(|e| e.into_inner());
-            (state.accepted.clone(), state.targets.is_empty())
-        };
-        if empty {
-            let mut registry = RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-            if group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty() {
-                registry.remove(&tls_path);
-                return;
+fn run_reload_group(tls_path: String, group: Arc<ReloadGroup>) -> BoxFuture<'static, ()> {
+    async move {
+        let interval_secs = rustfs_utils::get_env_u64(ENV_TLS_RELOAD_INTERVAL, DEFAULT_TLS_RELOAD_INTERVAL).max(5);
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut generation = 1_u64;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {},
+                _ = group.changed.notified() => {},
             }
-            continue;
-        }
-        let result = async {
-            let candidate = load_tls_material(&tls_path).await?;
-            validate_candidate_replacement(&accepted, &candidate)?;
-            validate_required_material_files(&group.required_startup_files, &candidate)?;
-            // Listener initialization can load a newer bundle than startup published.
-            let published = startup_runtime_sources::current_outbound_tls_state().await;
-            let required_roots =
-                !accepted.outbound.root_ca_pem.is_empty() || published.root_ca_pem.as_ref().is_some_and(|pem| !pem.is_empty());
-            let required_identity = accepted.outbound.mtls_identity.is_some() || published.mtls_identity.is_some();
-            if (required_roots && candidate.outbound.root_ca_pem.is_empty())
-                || (required_identity && candidate.outbound.mtls_identity.is_none())
-            {
-                return Err(TlsMaterialError::Parse("required outbound TLS material disappeared".into()));
-            }
-            let outbound_changed = !outbound_material_matches(&accepted.outbound, &candidate.outbound)
-                || published.root_ca_pem.as_deref().unwrap_or_default() != candidate.outbound.root_ca_pem.as_slice()
-                || published.mtls_identity != candidate.outbound.mtls_identity;
-            if accepted.fingerprint == candidate.fingerprint && !outbound_changed {
-                startup_runtime_sources::record_tls_reload_skipped("rustfs_server_reload_loop", "unchanged");
-                return Ok(None);
-            }
-            let prepared = PreparedServerTls::from_snapshot(&candidate)?
-                .ok_or_else(|| TlsMaterialError::Parse("server certificate is missing".into()))?;
-            let tcp = prepared.tcp_acceptor()?;
-            #[cfg(feature = "http3")]
-            let quic = {
-                let mut config = prepared.http3_config()?;
-                config.migration(false);
-                config
-            };
-            let candidate = Arc::new(candidate);
-            let listeners = {
+            let (accepted, empty) = {
                 let mut state = group.state.lock().unwrap_or_else(|e| e.into_inner());
-                // Newly registered listeners join the same prepared generation under this lock.
-                for target in state.targets.values() {
-                    #[cfg(feature = "http3")]
-                    if let Some(endpoint) = &target.http3_endpoint {
-                        endpoint.set_server_config(Some(quic.clone()));
-                    }
-                    target.holder.swap(&tcp);
-                }
-                state.tcp = tcp.get();
-                state.prepared = prepared;
-                state.accepted = candidate.clone();
-                #[cfg(feature = "http3")]
-                {
-                    state.quic = Some(quic);
-                }
-                state.targets.len()
+                state.round_tokens = Some(state.targets.values().map(|target| target.rounds.token()).collect());
+                (state.accepted.clone(), state.targets.is_empty())
             };
-            if outbound_changed {
-                let next = startup_runtime_sources::current_outbound_tls_generation().saturating_add(1);
-                startup_runtime_sources::publish_outbound_tls_state(TlsGeneration(next), &candidate.outbound).await;
+            let round = ReloadRound { group: group.clone() };
+            if empty {
+                let mut registry = RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+                if group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty() {
+                    if registry
+                        .get(&tls_path)
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &group))
+                    {
+                        registry.remove(&tls_path);
+                    }
+                    return;
+                }
+                continue;
             }
-            Ok(Some(listeners))
+            #[cfg(test)]
+            if group.panic_before_read.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                group.failure_entered.cancel();
+                panic!("test TLS group driver failure");
+            }
+            let result = async {
+                #[cfg(test)]
+                let read_control = group.read_control.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let candidate = load_tls_material_observed(
+                    &tls_path,
+                    #[cfg(test)]
+                    read_control,
+                )
+                .await?;
+                validate_candidate_replacement(&accepted, &candidate)?;
+                validate_required_material_files(&group.required_startup_files, &candidate)?;
+                // Listener initialization can load a newer bundle than startup published.
+                let published = startup_runtime_sources::current_outbound_tls_state().await;
+                let required_roots = !accepted.outbound.root_ca_pem.is_empty()
+                    || published.root_ca_pem.as_ref().is_some_and(|pem| !pem.is_empty());
+                let required_identity = accepted.outbound.mtls_identity.is_some() || published.mtls_identity.is_some();
+                if (required_roots && candidate.outbound.root_ca_pem.is_empty())
+                    || (required_identity && candidate.outbound.mtls_identity.is_none())
+                {
+                    return Err(TlsMaterialError::Parse("required outbound TLS material disappeared".into()));
+                }
+                let outbound_changed = !outbound_material_matches(&accepted.outbound, &candidate.outbound)
+                    || published.root_ca_pem.as_deref().unwrap_or_default() != candidate.outbound.root_ca_pem.as_slice()
+                    || published.mtls_identity != candidate.outbound.mtls_identity;
+                if accepted.fingerprint == candidate.fingerprint && !outbound_changed {
+                    startup_runtime_sources::record_tls_reload_skipped("rustfs_server_reload_loop", "unchanged");
+                    return Ok(None);
+                }
+                let prepared = PreparedServerTls::from_snapshot(&candidate)?
+                    .ok_or_else(|| TlsMaterialError::Parse("server certificate is missing".into()))?;
+                let tcp = prepared.tcp_acceptor()?;
+                #[cfg(feature = "http3")]
+                let quic = {
+                    let mut config = prepared.http3_config()?;
+                    config.migration(false);
+                    config
+                };
+                let candidate = Arc::new(candidate);
+                let listeners = {
+                    let mut state = group.state.lock().unwrap_or_else(|e| e.into_inner());
+                    // Newly registered listeners join the same prepared generation under this lock.
+                    for target in state.targets.values() {
+                        #[cfg(feature = "http3")]
+                        if let Some(endpoint) = &target.http3_endpoint {
+                            endpoint.set_server_config(Some(quic.clone()));
+                        }
+                        target.holder.swap(&tcp);
+                    }
+                    state.tcp = tcp.get();
+                    state.prepared = prepared;
+                    state.accepted = candidate.clone();
+                    #[cfg(feature = "http3")]
+                    {
+                        state.quic = Some(quic);
+                    }
+                    state.targets.len()
+                };
+                if outbound_changed {
+                    let next = startup_runtime_sources::current_outbound_tls_generation().saturating_add(1);
+                    startup_runtime_sources::publish_outbound_tls_state(TlsGeneration(next), &candidate.outbound).await;
+                }
+                Ok(Some(listeners))
+            }
+            .await;
+            match result {
+                Ok(Some(listeners)) => {
+                    generation = generation.saturating_add(1);
+                    startup_runtime_sources::record_tls_generation("rustfs_server_reload_loop", generation);
+                    startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "ok", None, Some(generation));
+                    info!(
+                        event = "tls_reload_state",
+                        component = LOG_COMPONENT_TLS,
+                        subsystem = LOG_SUBSYSTEM_TLS,
+                        state = "reloaded",
+                        generation,
+                        listeners,
+                        "TLS material updated"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "rejected", None, None);
+                    warn!(event = "tls_reload_failed", component = LOG_COMPONENT_TLS, subsystem = LOG_SUBSYSTEM_TLS,
+                        result = "rejected", error = %error, "TLS material update rejected");
+                }
+            }
+            // Complete reads, parsing, publication and result processing before retiring this round.
+            drop(round);
+            #[cfg(test)]
+            group.pass_completed.notify_one();
         }
-        .await;
-        match result {
-            Ok(Some(listeners)) => {
-                generation = generation.saturating_add(1);
-                startup_runtime_sources::record_tls_generation("rustfs_server_reload_loop", generation);
-                startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "ok", None, Some(generation));
-                info!(
-                    event = "tls_reload_state",
-                    component = LOG_COMPONENT_TLS,
-                    subsystem = LOG_SUBSYSTEM_TLS,
-                    state = "reloaded",
-                    generation,
-                    listeners,
-                    "TLS material updated"
-                );
-            }
-            Ok(None) => {}
-            Err(error) => {
-                startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "rejected", None, None);
-                warn!(event = "tls_reload_failed", component = LOG_COMPONENT_TLS, subsystem = LOG_SUBSYSTEM_TLS,
-                    result = "rejected", error = %error, "TLS material update rejected");
-            }
-        }
-        #[cfg(test)]
-        group.pass_completed.notify_one();
     }
+    .boxed()
 }
 
 #[cfg(test)]
@@ -1058,6 +1341,342 @@ mod tests {
         let CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![subject.to_string()]).unwrap();
         fs::write(dir.join(RUSTFS_TLS_CERT), cert.pem()).unwrap();
         fs::write(dir.join(rustfs_config::RUSTFS_TLS_KEY), signing_key.serialize_pem()).unwrap();
+    }
+
+    fn register_test_reload(path: &str, initial: rustfs_tls_runtime::TlsMaterialSnapshot) -> TlsReloadTask {
+        let prepared = PreparedServerTls::from_snapshot(&initial)
+            .expect("prepare fixture")
+            .expect("server material");
+        let holder = prepared.tcp_acceptor().expect("fixture acceptor");
+        spawn_reload_loop(
+            path.into(),
+            holder,
+            initial,
+            prepared,
+            #[cfg(feature = "http3")]
+            None,
+        )
+        .expect("register actual reloader")
+        .expect("reload enabled")
+    }
+
+    async fn assert_owned_reload_stop(failed_read: bool, cancel_observer: bool, sharing: &str) {
+        ensure_rustls_crypto_provider();
+        temp_env::async_with_vars(
+            [
+                (ENV_TLS_RELOAD_ENABLE, Some("1")),
+                (ENV_SERVER_MTLS_ENABLE, Some("0")),
+                (ENV_TRUST_SYSTEM_CA, Some("0")),
+                (ENV_TRUST_LEAF_CERT_AS_CA, Some("0")),
+            ],
+            async {
+                let dir = TempDir::new().expect("owned TLS input");
+                write_test_cert_pair(dir.path(), "owned-stop.example");
+                let path = dir.path().to_str().expect("fixture path");
+                let initial = load_tls_material(path).await.expect("initial real material");
+                // Load the second owned input before any reload task or native pause exists.
+                let mut registration_snapshot = Some(load_tls_material(path).await.expect("second real registration snapshot"));
+                let task = register_test_reload(path, initial);
+                let existing_peer = (sharing == "existing")
+                    .then(|| register_test_reload(path, registration_snapshot.take().expect("preloaded existing registration")));
+                let group = task.group.clone();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let control = Arc::new(ReloadReadTestControl {
+                    entered: tokio_util::sync::CancellationToken::new(),
+                    finished: tokio_util::sync::CancellationToken::new(),
+                    release: Mutex::new(release_rx),
+                    result: std::sync::atomic::AtomicU8::new(0),
+                });
+                *group.read_control.lock().unwrap_or_else(|e| e.into_inner()) = Some(control.clone());
+                let entered = tokio::time::timeout(Duration::from_secs(5), control.entered.cancelled())
+                    .await
+                    .is_ok();
+                let mid = (sharing == "mid-round")
+                    .then(|| register_test_reload(path, registration_snapshot.take().expect("preloaded mid-round registration")));
+                let input_changed =
+                    !failed_read || fs::write(dir.path().join(RUSTFS_TLS_CERT), b"invalid certificate fixture").is_ok();
+                let first = mid.as_ref().unwrap_or(&task);
+                first.request_stop();
+                let mut observer = Box::pin(first.wait_stopped());
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(observer.as_mut(), cx).is_pending())
+                })
+                .await;
+                let native_still_running = !control.finished.is_cancelled();
+                let closing_rejection = if sharing.is_empty() {
+                    let initial = registration_snapshot.take().expect("preloaded closing registration");
+                    let prepared = PreparedServerTls::from_snapshot(&initial)
+                        .expect("same prepared input")
+                        .expect("server");
+                    let holder = prepared.tcp_acceptor().expect("same acceptor");
+                    Some(spawn_reload_loop(
+                        path.into(),
+                        holder,
+                        initial,
+                        prepared,
+                        #[cfg(feature = "http3")]
+                        None,
+                    ))
+                } else {
+                    None
+                };
+                // Disconnecting this sender also releases native work during assertion unwinding.
+                let first_receipt = if cancel_observer {
+                    drop(observer);
+                    drop(release_tx);
+                    tokio::time::timeout(Duration::from_secs(5), first.wait_stopped()).await
+                } else {
+                    drop(release_tx);
+                    tokio::time::timeout(Duration::from_secs(5), observer).await
+                };
+                let first_was_group_joined = first_receipt.as_ref().is_ok_and(|receipt| receipt.group_joined());
+                let closing_was_rejected =
+                    matches!(&closing_rejection, Some(Err(TlsMaterialError::ReloadStopping))) || !sharing.is_empty();
+                if let Some(Ok(Some(unexpected))) = closing_rejection {
+                    unexpected.request_stop();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), unexpected.wait_stopped()).await;
+                }
+                let remaining = if sharing == "mid-round" {
+                    Some(&task)
+                } else {
+                    existing_peer.as_ref()
+                };
+                let later_receipt = if let Some(remaining) = remaining {
+                    remaining.request_stop();
+                    Some(tokio::time::timeout(Duration::from_secs(5), remaining.wait_stopped()).await)
+                } else {
+                    None
+                };
+                // Cleanup observes the same actual driver even when a bounded test observation failed.
+                let final_join = group.driver.get().expect("same original driver").clone().await;
+                // The original selected native closure is joined by the original group, not a noop barrier.
+                let finished = control.finished.is_cancelled();
+                let result = control.result.load(std::sync::atomic::Ordering::Acquire);
+                let receipt = first_receipt.expect("original stopped registration drains");
+                if let Some(receipt) = later_receipt {
+                    assert!(receipt.expect("last group drains").group_joined());
+                }
+                assert!(final_join.is_ok(), "original group joined after all registrations stopped");
+                assert!(entered, "selected original native read entered");
+                assert!(pending && native_still_running, "stop cannot discard an entered native read");
+                assert!(finished);
+                assert!(input_changed, "actual parser failure input was installed");
+                assert!(closing_was_rejected, "a closing old group explicitly rejects new registrations");
+                assert_eq!(result, if failed_read { 2 } else { 1 }, "actual native result retained through stop");
+                assert!(receipt.group_joined(), "earlier receipt observes the same eventual real group join");
+                assert_eq!(
+                    first_was_group_joined,
+                    sharing.is_empty(),
+                    "an independent live registration remains active"
+                );
+                if cancel_observer {
+                    assert!(
+                        group
+                            .driver
+                            .get()
+                            .expect("same original driver")
+                            .peek()
+                            .is_some_and(Result::is_ok)
+                    );
+                }
+                assert!(!RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(path));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_stop_waits_for_original_native_success() {
+        assert_owned_reload_stop(false, false, "").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_stop_waits_for_original_native_error() {
+        assert_owned_reload_stop(true, false, "").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_cancelled_observer_retains_original_native_owner() {
+        assert_owned_reload_stop(false, true, "").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_mid_round_listener_waits_for_its_publication_round() {
+        assert_owned_reload_stop(false, false, "mid-round").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_existing_shared_listener_waits_for_its_captured_round() {
+        assert_owned_reload_stop(false, false, "existing").await;
+    }
+
+    async fn assert_owned_reload_retirement(release_at_deadline: bool) {
+        ensure_rustls_crypto_provider();
+        temp_env::async_with_vars(
+            [
+                (ENV_TLS_RELOAD_ENABLE, Some("1")),
+                (ENV_SERVER_MTLS_ENABLE, Some("0")),
+                (ENV_TRUST_SYSTEM_CA, Some("0")),
+                (ENV_TRUST_LEAF_CERT_AS_CA, Some("0")),
+            ],
+            async {
+                let dir = TempDir::new().expect("owned late observation input");
+                write_test_cert_pair(dir.path(), "late-stop.example");
+                let path = dir.path().to_str().expect("fixture path");
+                let initial = load_tls_material(path).await.expect("initial real material");
+                let task = register_test_reload(path, initial);
+                let group = task.group.clone();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let control = Arc::new(ReloadReadTestControl {
+                    entered: tokio_util::sync::CancellationToken::new(),
+                    finished: tokio_util::sync::CancellationToken::new(),
+                    release: Mutex::new(release_rx),
+                    result: std::sync::atomic::AtomicU8::new(0),
+                });
+                *group.read_control.lock().unwrap_or_else(|e| e.into_inner()) = Some(control.clone());
+                let entered = tokio::time::timeout(Duration::from_secs(5), control.entered.cancelled())
+                    .await
+                    .is_ok();
+                task.request_stop();
+                tokio::time::pause();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let mut outcome = super::super::http::test_retire_http12_scope(std::future::ready(()), deadline).await;
+                let pending;
+                let bounded;
+                {
+                    let mut observer = Box::pin(super::super::http::retire_tls_reloader(&task, &mut outcome, deadline));
+                    pending = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(std::future::Future::poll(observer.as_mut(), cx).is_pending())
+                    })
+                    .await;
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    // Tokio does not auto-advance a paused clock while the
+                    // blocking reader is active.
+                    tokio::time::resume();
+                    if release_at_deadline {
+                        drop(release_tx);
+                        // Leave the original observer unpolled until the join is ready.
+                        let _ = group.driver.get().expect("same actual driver").clone().await;
+                        observer.await;
+                        bounded = true;
+                    } else {
+                        bounded = tokio::time::timeout(Duration::from_secs(3), observer).await.is_ok()
+                            && !control.finished.is_cancelled();
+                        drop(release_tx);
+                    }
+                }
+                let joined =
+                    tokio::time::timeout(Duration::from_secs(5), group.driver.get().expect("same actual driver").clone())
+                        .await
+                        .expect("released reload completes");
+                assert!(entered && pending && bounded);
+                assert!(joined.is_ok() && control.finished.is_cancelled());
+                assert_eq!(control.result.load(std::sync::atomic::Ordering::Acquire), 1);
+                assert!(
+                    outcome.deadline_missed(),
+                    "late Ready cannot erase the original absolute 10-second observation failure"
+                );
+                assert_eq!(
+                    outcome.verified_scope_complete(),
+                    release_at_deadline,
+                    "only a captured TLS join may certify retirement"
+                );
+                let (shutdown, clears_marker) = crate::startup_shutdown::test_http12_front_disposition(outcome).await;
+                assert_eq!(
+                    shutdown.is_ok(),
+                    release_at_deadline,
+                    "the startup shutdown report permits exit only when it receives the completed join: {shutdown:?}"
+                );
+                assert!(
+                    !clears_marker,
+                    "the startup shutdown report must retain the marker after late TLS retirement"
+                );
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_late_ready_keeps_original_http_deadline_failed() {
+        assert_owned_reload_retirement(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_retirement_is_bounded_during_blocking_read() {
+        assert_owned_reload_retirement(false).await;
+    }
+
+    async fn assert_reload_driver_failure(cancel: bool) {
+        ensure_rustls_crypto_provider();
+        temp_env::async_with_vars(
+            [
+                (ENV_TLS_RELOAD_ENABLE, Some("1")),
+                (ENV_SERVER_MTLS_ENABLE, Some("0")),
+                (ENV_TRUST_SYSTEM_CA, Some("0")),
+                (ENV_TRUST_LEAF_CERT_AS_CA, Some("0")),
+            ],
+            async {
+                let dir = TempDir::new().expect("owned driver fixture");
+                write_test_cert_pair(dir.path(), "driver-stop.example");
+                let path = dir.path().to_str().expect("path");
+                let initial = load_tls_material(path).await.expect("initial material");
+                let task = register_test_reload(path, initial);
+                let group = task.group.clone();
+                let entered = if cancel {
+                    // This task has not been polled; no native read is detached by this error injection.
+                    group.driver_abort.get().expect("actual original task").abort();
+                    true
+                } else {
+                    group.panic_before_read.store(true, std::sync::atomic::Ordering::Release);
+                    tokio::time::timeout(Duration::from_secs(5), group.failure_entered.cancelled())
+                        .await
+                        .is_ok()
+                };
+                task.request_stop();
+                let receipt = tokio::time::timeout(Duration::from_secs(5), task.wait_stopped())
+                    .await
+                    .expect("actual failed driver joins");
+                let error = receipt.join_error().expect("actual typed JoinError retained");
+                assert!(entered, "actual driver reached the failure boundary");
+                assert_eq!(error.is_cancelled(), cancel);
+                assert_eq!(error.is_panic(), !cancel);
+                assert!(!receipt.group_joined());
+                let typed = TlsMaterialError::ReloadTaskFailed(error.clone());
+                assert_eq!(
+                    typed.to_string(),
+                    if cancel {
+                        "TLS reload group cancelled"
+                    } else {
+                        "TLS reload group panicked"
+                    }
+                );
+                let source = std::error::Error::source(&typed).expect("actual join source");
+                assert!(std::ptr::eq(
+                    source.downcast_ref::<tokio::task::JoinError>().expect("typed source"),
+                    error.as_ref()
+                ));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_original_driver_panic_remains_failure() {
+        assert_reload_driver_failure(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_original_driver_cancel_remains_failure() {
+        assert_reload_driver_failure(true).await;
     }
 
     #[tokio::test]
@@ -1698,7 +2317,25 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&real_dir, &symlink_dir).unwrap();
+        if let Err(err) = std::os::windows::fs::symlink_dir(&real_dir, &symlink_dir) {
+            // A directory symbolic link needs SeCreateSymbolicLinkPrivilege
+            // (ERROR_PRIVILEGE_NOT_HELD) unless Developer Mode is on. A
+            // directory junction is the unprivileged reparse point for the same
+            // redirect, so the load still goes through a linked root.
+            const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+            assert_eq!(err.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "create directory symlink: {err}");
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&symlink_dir)
+                .arg(&real_dir)
+                .output()
+                .expect("run mklink");
+            assert!(output.status.success(), "create directory junction: {output:?}");
+        }
+        assert!(
+            fs::symlink_metadata(&symlink_dir).unwrap().file_type().is_symlink(),
+            "the TLS root must be a link, not a plain directory"
+        );
 
         let snapshot = load_tls_material(symlink_dir.to_str().unwrap())
             .await
@@ -1813,6 +2450,7 @@ mod tests {
     #[serial_test::serial]
     async fn http3_certificate_reload_updates_handshakes_and_retains_valid_config() {
         use crate::server::http3::tests::{client_endpoint, connect};
+        ensure_rustls_crypto_provider();
         let dir = TempDir::new().expect("TLS directory");
         write_test_cert_pair(dir.path(), "localhost");
         let snapshot = load_tls_material(dir.path().to_str().expect("TLS path"))

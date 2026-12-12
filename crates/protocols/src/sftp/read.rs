@@ -23,8 +23,11 @@ use super::paths::parse_s3_path;
 use super::state::HandleState;
 use crate::common::client::s3::StorageBackend;
 use crate::common::gateway::S3Action;
-use futures_util::StreamExt;
+use futures_util::future::poll_fn;
 use russh_sftp::protocol::{Data, Handle, StatusCode};
+use rustfs_gateway_stream::{PayloadRead, PayloadStream};
+use std::collections::HashMap;
+use std::pin::Pin;
 
 impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// Read-side OPEN: authorise GetObject, HEAD the object to capture
@@ -51,9 +54,12 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         let size = head.content_length.unwrap_or(0).max(0) as u64;
         let mtime = timestamp_to_mtime(head.last_modified);
         let mut attrs = s3_attrs_to_sftp(size, mtime, false);
-        if let Some(metadata) = head.metadata {
-            apply_user_metadata_to_sftp_attrs(&mut attrs, &metadata);
-        }
+        let metadata: HashMap<_, _> = head
+            .metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        apply_user_metadata_to_sftp_attrs(&mut attrs, &metadata);
 
         let read_cache = self.new_read_cache();
         let handle = self.allocate_handle(HandleState::File {
@@ -63,7 +69,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             attrs,
             read_cache,
         })?;
-        Ok(Handle { id, handle })
+        Ok(Handle {
+            id,
+            handle: handle.into(),
+        })
     }
 
     /// Body of the SSH_FXP_READ handler. Returns up to len bytes starting
@@ -174,7 +183,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         let mut buf = Vec::with_capacity(usize::try_from(fetch_len).unwrap_or(0));
         loop {
             let chunk_timeout = std::time::Duration::from_secs(self.backend_op_timeout_secs);
-            let next = match tokio::time::timeout(chunk_timeout, body.next()).await {
+            let next = match tokio::time::timeout(chunk_timeout, poll_fn(|cx| Pin::new(&mut body).poll_read(cx))).await {
                 Ok(next) => next,
                 Err(_elapsed) => {
                     return Err(s3_error_to_sftp(
@@ -183,9 +192,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                     ));
                 }
             };
-            let Some(chunk) = next else { break };
-            let bytes = chunk.map_err(|e| s3_error_to_sftp("get_object_stream", e))?;
-            buf.extend_from_slice(&bytes);
+            match next.map_err(|e| s3_error_to_sftp("get_object_stream", e))? {
+                PayloadRead::Chunk(bytes) => buf.extend_from_slice(&bytes),
+                PayloadRead::Eof { .. } => break,
+            }
         }
         Ok(buf)
     }
@@ -249,7 +259,7 @@ mod tests {
             .allocate_handle(file_handle("bucket", "secret.txt", 4096, FileAttributes::default()))
             .expect("allocate read handle");
         driver.try_populate_read_cache(&handle, 0, vec![42; 4096]);
-        let error = with_test_auth_override(|_, _, _| true, driver.read(1, handle, 0, 1024))
+        let error = with_test_auth_override(|_, _, _| true, driver.read(1, handle.into(), 0, 1024))
             .await
             .expect_err("backend policy denial must prevent cached content disclosure");
         assert!(matches!(StatusCode::from(error), StatusCode::PermissionDenied));
@@ -260,10 +270,10 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         let mut driver = build_driver(backend, TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 100, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 100, FileAttributes::default()))
             .expect("allocate");
         let err = driver
-            .read(1, handle_id, 0, 0)
+            .read(1, handle_id.into(), 0, 0)
             .await
             .expect_err("len=0 must return BadMessage");
         assert!(matches!(StatusCode::from(err), StatusCode::BadMessage));
@@ -274,10 +284,10 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         let mut driver = build_driver(backend.clone(), TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 10, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 10, FileAttributes::default()))
             .expect("allocate");
         let err = driver
-            .read(2, handle_id, 10, 4)
+            .read(2, handle_id.into(), 10, 4)
             .await
             .expect_err("offset==size must return Eof");
         assert!(matches!(StatusCode::from(err), StatusCode::Eof));
@@ -289,10 +299,10 @@ mod tests {
         backend.queue_get_object_range_bytes(b"hello".to_vec());
         let mut driver = build_driver(backend, TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 5, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 5, FileAttributes::default()))
             .expect("allocate");
 
-        let data = with_test_auth_override(|_, _, _| true, driver.read(3, handle_id, 0, 1024))
+        let data = with_test_auth_override(|_, _, _| true, driver.read(3, handle_id.into(), 0, 1024))
             .await
             .expect("read must succeed");
         assert_eq!(data.data, b"hello".to_vec());
@@ -307,10 +317,10 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         let mut driver = build_driver(backend, TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 10, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 10, FileAttributes::default()))
             .expect("allocate");
 
-        let (result, captured) = capture_tracing_at(Level::ERROR, async { driver.read(11, handle_id, 10, 4).await }).await;
+        let (result, captured) = capture_tracing_at(Level::ERROR, async { driver.read(11, handle_id.into(), 10, 4).await }).await;
         let err = result.expect_err("offset==size must return Eof");
         assert!(matches!(StatusCode::from(err), StatusCode::Eof));
         assert!(
@@ -332,11 +342,14 @@ mod tests {
         backend.queue_get_object_range_err(DummyError::Injected("backend exploded".into()));
         let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 1024, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 1024, FileAttributes::default()))
             .expect("allocate");
 
-        let (result, captured) =
-            capture_tracing_at(Level::ERROR, with_test_auth_override(|_, _, _| true, driver.read(12, handle_id, 0, 256))).await;
+        let (result, captured) = capture_tracing_at(
+            Level::ERROR,
+            with_test_auth_override(|_, _, _| true, driver.read(12, handle_id.into(), 0, 256)),
+        )
+        .await;
         let err = result.expect_err("backend error must propagate as Err");
         assert!(!matches!(StatusCode::from(err), StatusCode::Eof), "backend error must not be Eof");
         assert!(
@@ -366,13 +379,13 @@ mod tests {
         let timeout_secs: u64 = 1;
         let mut driver = build_driver_with_timeout(Arc::clone(&backend), TEST_PART_SIZE, timeout_secs);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 4096, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 4096, FileAttributes::default()))
             .expect("allocate");
 
         let start = Instant::now();
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
-            with_test_auth_override(|_, _, _| true, driver.read(14, handle_id, 0, 4096)),
+            with_test_auth_override(|_, _, _| true, driver.read(14, handle_id.into(), 0, 4096)),
         )
         .await;
         let elapsed = start.elapsed();
@@ -410,7 +423,7 @@ mod tests {
 
         let mut driver = build_driver_with_read_cache(Arc::clone(&backend), TEST_PART_SIZE, window, 1024 * 1024 * 1024);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", object_size, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", object_size, FileAttributes::default()))
             .expect("allocate");
 
         let chunk: u32 = 8 * 1024;
@@ -418,7 +431,7 @@ mod tests {
         let mut assembled: Vec<u8> = Vec::with_capacity(object_size as usize);
         let mut reads: u32 = 0;
         while offset < object_size {
-            let data = with_test_auth_override(|_, _, _| true, driver.read(20 + reads, handle_id.clone(), offset, chunk))
+            let data = with_test_auth_override(|_, _, _| true, driver.read(20 + reads, handle_id.clone().into(), offset, chunk))
                 .await
                 .expect("read inside the cached window must succeed without a second backend call");
             assert!(!data.data.is_empty(), "non-empty hit");
@@ -450,25 +463,25 @@ mod tests {
 
         let mut driver = build_driver_with_read_cache(Arc::clone(&backend), TEST_PART_SIZE, window, 1024 * 1024 * 1024);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", object_size, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", object_size, FileAttributes::default()))
             .expect("allocate");
 
         // First read fetches from the backend and populates window 1.
-        let r1 = with_test_auth_override(|_, _, _| true, driver.read(30, handle_id.clone(), 0, 1024))
+        let r1 = with_test_auth_override(|_, _, _| true, driver.read(30, handle_id.clone().into(), 0, 1024))
             .await
             .expect("first read must succeed");
         assert!(r1.data.iter().all(|b| *b == 0xAA), "first read must come from window 1");
 
         // Second read inside the cached chunk is served from the
         // buffer. No second backend call yet.
-        let r2 = with_test_auth_override(|_, _, _| true, driver.read(31, handle_id.clone(), 1024, 1024))
+        let r2 = with_test_auth_override(|_, _, _| true, driver.read(31, handle_id.clone().into(), 1024, 1024))
             .await
             .expect("mid-window read must succeed from cache");
         assert!(r2.data.iter().all(|b| *b == 0xAA), "mid-window read still in window 1");
 
         // Reading at offset == window falls outside the cached chunk
         // and triggers the second backend call.
-        let r3 = with_test_auth_override(|_, _, _| true, driver.read(32, handle_id.clone(), window, 1024))
+        let r3 = with_test_auth_override(|_, _, _| true, driver.read(32, handle_id.clone().into(), window, 1024))
             .await
             .expect("read at offset=window must succeed via second backend call");
         assert!(r3.data.iter().all(|b| *b == 0xBB), "read at window boundary must come from window 2");
@@ -476,7 +489,7 @@ mod tests {
         // A read inside the second cached chunk is served from the
         // buffer. The queue is empty by now, so any third backend
         // call would fail.
-        let r4 = with_test_auth_override(|_, _, _| true, driver.read(33, handle_id, window + 1024, 1024))
+        let r4 = with_test_auth_override(|_, _, _| true, driver.read(33, handle_id.into(), window + 1024, 1024))
             .await
             .expect("mid-window-2 read must succeed from cache");
         assert!(r4.data.iter().all(|b| *b == 0xBB), "mid-window-2 read still in window 2");
@@ -500,17 +513,17 @@ mod tests {
 
         let mut driver = build_driver_with_read_cache(Arc::clone(&backend), TEST_PART_SIZE, window, 1024 * 1024 * 1024);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", object_size, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", object_size, FileAttributes::default()))
             .expect("allocate");
 
         // Populate window 1 with a full read.
-        let _ = with_test_auth_override(|_, _, _| true, driver.read(40, handle_id.clone(), 0, window as u32))
+        let _ = with_test_auth_override(|_, _, _| true, driver.read(40, handle_id.clone().into(), 0, window as u32))
             .await
             .expect("populate window 1");
 
         // Ask for 256 bytes starting 64 bytes before window end. Only
         // 64 bytes are in the window. The driver must return 64.
-        let edge = with_test_auth_override(|_, _, _| true, driver.read(41, handle_id, window - 64, 256))
+        let edge = with_test_auth_override(|_, _, _| true, driver.read(41, handle_id.into(), window - 64, 256))
             .await
             .expect("partial-hit read must succeed");
         assert_eq!(edge.data.len(), 64, "partial hit must return only the in-window portion");
@@ -540,14 +553,15 @@ mod tests {
         let mut driver =
             build_driver_with_read_cache(Arc::clone(&backend), TEST_PART_SIZE, READ_CACHE_DISABLED, 1024 * 1024 * 1024);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", object_size, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", object_size, FileAttributes::default()))
             .expect("allocate");
 
         for i in 0..read_count {
             let offset = (chunk_size as u64) * (i as u64);
-            let data = with_test_auth_override(|_, _, _| true, driver.read(50 + i, handle_id.clone(), offset, chunk_size as u32))
-                .await
-                .expect("each read must succeed via the backend");
+            let data =
+                with_test_auth_override(|_, _, _| true, driver.read(50 + i, handle_id.clone().into(), offset, chunk_size as u32))
+                    .await
+                    .expect("each read must succeed via the backend");
             assert_eq!(data.data.len(), chunk_size, "read must return full requested length");
             let expected_byte = (i + 1) as u8;
             assert!(

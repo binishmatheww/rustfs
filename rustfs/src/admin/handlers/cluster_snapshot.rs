@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::cluster::{CapabilityState, CapabilityStatus, ObservabilitySnapshot, TopologySnapshot};
 use crate::admin::{
-    auth::authorize_admin_request,
-    router::{AdminOperation, Operation, S3Router},
+    auth::authorize_admin_envelope,
+    router::{AdminOperation, S3Router},
     runtime_sources::default_admin_usecase,
     storage_api::cluster::{
         ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage, ClusterLocalNodeStorageSnapshot,
@@ -29,14 +30,15 @@ use crate::cluster_snapshot::{
     cluster_has_actionable_pressure,
 };
 use crate::server::{ADMIN_PREFIX, ReadinessDegradedReason};
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::Method;
 use matchit::Params;
 use rustfs_concurrency::AdmissionState as WorkloadAdmissionState;
 use rustfs_concurrency::{AdmissionState, WorkloadAdmissionRegistrySnapshot, WorkloadAdmissionSnapshot, WorkloadClass};
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::header::CONTENT_TYPE;
-use s3s::{Body, S3Request, S3Response, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Result, s3_error};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -71,73 +73,73 @@ pub(crate) struct ClusterSnapshotDiscoveryResponse {
 
 /// The pre-check keeps this endpoint's historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_cluster_snapshot_request(req: &S3Request<Body>) -> S3Result<()> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_cluster_snapshot_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_request(req, vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
+        Ok(())
+    })
 }
 
-fn build_json_response(
-    status: StatusCode,
-    body: &impl Serialize,
-    request_id: Option<&HeaderValue>,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
+fn build_json_response(status: StatusCode, body: &impl Serialize, request_id: Option<&HeaderValue>) -> S3Result<AdminResponse> {
     let data = serde_json::to_vec(body).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
     let mut header = HeaderMap::new();
     header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Some(value) = request_id {
         header.insert("x-request-id", value.clone());
     }
-    Ok(S3Response::with_headers((status, Body::from(data)), header))
+    Ok(AdminResponse::with_headers(status, Body::from(data), header))
 }
 
 pub struct GetClusterSnapshotHandler {}
 
 #[async_trait::async_trait]
 impl Operation for GetClusterSnapshotHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_cluster_snapshot_request(&req).await?;
         let snapshot = default_admin_usecase().execute_collect_cluster_read_only_snapshot().await;
         let server_info_endpoint = crate::runtime_sources::current_local_node_name().await;
         let snapshot = snapshot.map(|snapshot| ClusterSnapshotView::from_snapshot(snapshot, server_info_endpoint));
-        build_json_response(StatusCode::OK, &ClusterSnapshotResponse { snapshot }, req.headers.get("x-request-id"))
+        build_json_response(StatusCode::OK, &ClusterSnapshotResponse { snapshot }, req.headers().get("x-request-id"))
     }
 }
 
-pub(crate) async fn build_cluster_snapshot_discovery_response() -> ClusterSnapshotDiscoveryResponse {
-    let usecase = default_admin_usecase();
-    let path = usecase.cluster_snapshot_route().to_string();
-    let snapshot = usecase.execute_collect_cluster_read_only_snapshot().await;
+pub(crate) fn build_cluster_snapshot_discovery_response() -> BoxFuture<'static, ClusterSnapshotDiscoveryResponse> {
+    Box::pin(async move {
+        let usecase = default_admin_usecase();
+        let path = usecase.cluster_snapshot_route().to_string();
+        let snapshot = usecase.execute_collect_cluster_read_only_snapshot().await;
 
-    match snapshot {
-        Some(snapshot) => {
-            let components = ClusterComponentStatusView::from_snapshot(&snapshot);
-            let summary = ClusterSnapshotSummary::from_snapshot_and_components(&snapshot, &components);
-            ClusterSnapshotDiscoveryResponse {
-                path,
-                summary: Some(summary.actionable_pressure.clone()),
-                topology: Some(summary.topology),
-                peer_health: Some(summary.peer_health),
-                rpc_boundary: Some(summary.rpc_boundary),
-                workload_admission: Some(summary.workload_admission),
-                runtime: Some(summary.runtime),
-                components: Some(components),
+        match snapshot {
+            Some(snapshot) => {
+                let components = ClusterComponentStatusView::from_snapshot(&snapshot);
+                let summary = ClusterSnapshotSummary::from_snapshot_and_components(&snapshot, &components);
+                ClusterSnapshotDiscoveryResponse {
+                    path,
+                    summary: Some(summary.actionable_pressure.clone()),
+                    topology: Some(summary.topology),
+                    peer_health: Some(summary.peer_health),
+                    rpc_boundary: Some(summary.rpc_boundary),
+                    workload_admission: Some(summary.workload_admission),
+                    runtime: Some(summary.runtime),
+                    components: Some(components),
+                }
             }
+            None => ClusterSnapshotDiscoveryResponse {
+                path,
+                summary: None,
+                topology: None,
+                peer_health: None,
+                rpc_boundary: None,
+                workload_admission: None,
+                runtime: None,
+                components: None,
+            },
         }
-        None => ClusterSnapshotDiscoveryResponse {
-            path,
-            summary: None,
-            topology: None,
-            peer_health: None,
-            rpc_boundary: None,
-            workload_admission: None,
-            runtime: None,
-            components: None,
-        },
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -211,9 +213,7 @@ pub(crate) struct ClusterPoolMetaWriteGateView {
 
 impl From<ClusterPoolMetaWriteGateSnapshot> for ClusterPoolMetaWriteGateView {
     fn from(snapshot: ClusterPoolMetaWriteGateSnapshot) -> Self {
-        let state = if snapshot.check_timed_out {
-            "check_timeout"
-        } else if snapshot.writes_ready {
+        let state = if snapshot.writes_ready {
             "writable"
         } else if snapshot.write_blocked || snapshot.transaction_aborted {
             "blocked"
@@ -706,7 +706,6 @@ fn summarize_storage_readiness(snapshot: &ClusterReadOnlySnapshot) -> Capability
         .filter_map(|reason| match reason {
             ReadinessDegradedReason::StorageQuorumUnavailable
             | ReadinessDegradedReason::PoolMetaWriteBlocked
-            | ReadinessDegradedReason::PoolMetadataCheckTimeout
             | ReadinessDegradedReason::StorageAndIamUnavailable
             | ReadinessDegradedReason::StorageAndLockUnavailable
             | ReadinessDegradedReason::StorageIamAndLockUnavailable => Some(reason.as_str()),
@@ -720,44 +719,21 @@ fn summarize_storage_readiness(snapshot: &ClusterReadOnlySnapshot) -> Capability
     }
 }
 
-fn summarize_listing_readiness(snapshot: &ClusterReadOnlySnapshot) -> CapabilityStatus {
-    match snapshot
-        .workload_admission
-        .entries()
-        .iter()
-        .find(|entry| entry.class == WorkloadClass::ForegroundRead)
-    {
-        Some(entry) if entry.state == AdmissionState::Open => {
-            CapabilityStatus::supported().with_reason("foreground read admission is open")
-        }
-        Some(entry) => {
-            let mut reason = format!("foreground read admission is {}", admission_state_label(entry.state));
-            if let Some(detail) = entry.reason.as_deref() {
-                reason.push_str(": ");
-                reason.push_str(detail);
-            }
-            CapabilityStatus::unknown().with_reason(reason)
-        }
-        None => CapabilityStatus::unknown().with_reason("foreground read admission is not reported"),
-    }
-}
-
 fn summarize_listing_metacache(snapshot: &ClusterReadOnlySnapshot) -> ClusterListingMetacacheStatus {
     const HINT: &str = "bucket and prefix attribution is emitted through metacache quorum logs; inspect operation-labelled walk_dir metrics for internode traffic";
 
-    let admission = summarize_listing_readiness(snapshot);
-    let stalls = snapshot.listing_diagnostics.internode_stall_timeouts_total;
-    let (condition, status) = if admission.state == CapabilityState::Supported {
-        ("healthy", admission)
-    } else {
-        (condition_from_capability(&admission), admission)
+    let diagnostics = snapshot.listing_diagnostics;
+    let status = match diagnostics.local_budget_has_capacity {
+        Some(true) => CapabilityStatus::supported().with_reason("local listing budget has capacity"),
+        Some(false) => CapabilityStatus::unknown().with_reason("local listing budget cannot admit a full walk"),
+        None => CapabilityStatus::unknown().with_reason("local listing budget is not reported"),
     };
 
     ClusterListingMetacacheStatus {
-        source: "workload_admission+internode_metrics",
-        condition,
+        source: "local_listing_budget+internode_metrics",
+        condition: condition_from_capability(&status),
         status,
-        internode_stall_timeouts_total: stalls,
+        internode_stall_timeouts_total: diagnostics.internode_stall_timeouts_total,
         hint: HINT,
     }
 }
@@ -1034,13 +1010,13 @@ mod tests {
     };
     use crate::shared_types::{DependencyReadiness, ReadinessDegradedReason};
     use rustfs_concurrency::{AdmissionState, WorkloadAdmissionRegistrySnapshot, WorkloadAdmissionSnapshot, WorkloadClass};
+    use rustfs_s3_types::Body;
 
     #[test]
     fn cluster_snapshot_handler_requires_server_info_admin_permission() {
         let src = include_str!("cluster_snapshot.rs");
         let handler_block = extract_block_between_markers(src, "impl Operation for GetClusterSnapshotHandler", "#[cfg(test)]");
-        let auth_block =
-            extract_block_between_markers(src, "async fn authorize_cluster_snapshot_request", "fn build_json_response");
+        let auth_block = extract_block_between_markers(src, "fn authorize_cluster_snapshot_request", "fn build_json_response");
 
         assert!(
             handler_block.contains("authorize_cluster_snapshot_request(&req).await?;"),
@@ -1062,22 +1038,16 @@ mod tests {
     /// message it has always returned (rustfs/backlog#1829).
     #[tokio::test]
     async fn cluster_snapshot_gate_keeps_its_missing_credentials_message() {
-        let req = s3s::S3Request {
-            input: s3s::Body::from(String::new()),
-            method: http::Method::GET,
-            uri: http::Uri::from_static("/rustfs/admin/v4/cluster/snapshot"),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let req = crate::admin::operation::test_support::TestRequest::new(http::Method::GET, "/rustfs/admin/v4/cluster/snapshot")
+            .headers(http::HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::from(String::new()))
+            .build();
 
         let err = super::authorize_cluster_snapshot_request(&req)
             .await
             .expect_err("a request without credentials must be rejected");
-        assert_eq!(err.code(), &s3s::S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("authentication required"));
     }
 
@@ -1120,14 +1090,6 @@ mod tests {
 
         for (snapshot, state) in [
             (ClusterPoolMetaWriteGateSnapshot::default(), "writable"),
-            (
-                ClusterPoolMetaWriteGateSnapshot {
-                    writes_ready: false,
-                    check_timed_out: true,
-                    ..Default::default()
-                },
-                "check_timeout",
-            ),
             (
                 ClusterPoolMetaWriteGateSnapshot {
                     writes_ready: false,
@@ -1232,6 +1194,7 @@ mod tests {
                 ..Default::default()
             },
             listing_diagnostics: ClusterListingDiagnosticsSnapshot {
+                local_budget_has_capacity: None,
                 internode_stall_timeouts_total: 2,
             },
             pool_meta_write_gate: ClusterPoolMetaWriteGateSnapshot {
@@ -1252,7 +1215,7 @@ mod tests {
         assert_eq!(value["components"]["storage"]["source"], "runtime_readiness");
         assert_eq!(value["components"]["storage"]["condition"], "degraded");
         assert_eq!(value["components"]["peer_health"]["source"], "cluster_peer_health");
-        assert_eq!(value["components"]["listing"]["source"], "workload_admission+internode_metrics");
+        assert_eq!(value["components"]["listing"]["source"], "local_listing_budget+internode_metrics");
         assert_eq!(value["components"]["listing"]["condition"], "unknown");
         assert_eq!(value["components"]["listing"]["internode_stall_timeouts_total"], 2);
         assert_eq!(value["pool_meta_write_gate"]["writesReady"], false);
@@ -1328,8 +1291,8 @@ mod tests {
         assert_eq!(summary.storage.state, CapabilityState::Supported);
         assert_eq!(summary.storage.reason.as_deref(), Some("storage readiness reports ready"));
         assert_eq!(summary.peer_health.state, CapabilityState::Unknown);
-        assert_eq!(summary.listing.state, CapabilityState::Supported);
-        assert_eq!(summary.listing.reason.as_deref(), Some("foreground read admission is open"));
+        assert_eq!(summary.listing.state, CapabilityState::Unknown);
+        assert_eq!(summary.listing.reason.as_deref(), Some("local listing budget is not reported"));
         assert_eq!(summary.usage.state, CapabilityState::Unknown);
         assert_eq!(summary.usage.reason.as_deref(), Some("no usage cache save result has been reported"));
         assert_eq!(summary.rpc_boundary.state, CapabilityState::Supported);
@@ -1361,11 +1324,10 @@ mod tests {
             },
             rpc_boundary: sample_rpc_boundary_snapshot(),
             observability: ObservabilitySnapshot::default(),
-            workload_admission: WorkloadAdmissionRegistrySnapshot::new(vec![
-                WorkloadAdmissionSnapshot::new(WorkloadClass::ForegroundRead, AdmissionState::Throttled)
-                    .with_counts(Some(4), Some(8), Some(4))
-                    .with_reason("metacache listing backpressure"),
-            ]),
+            workload_admission: WorkloadAdmissionRegistrySnapshot::new(vec![WorkloadAdmissionSnapshot::new(
+                WorkloadClass::ForegroundRead,
+                AdmissionState::Open,
+            )]),
             runtime_status: ClusterRuntimeStatusSnapshot {
                 readiness: DependencyReadiness {
                     storage_ready: false,
@@ -1384,6 +1346,7 @@ mod tests {
                 ..Default::default()
             },
             listing_diagnostics: ClusterListingDiagnosticsSnapshot {
+                local_budget_has_capacity: Some(false),
                 internode_stall_timeouts_total: 0,
             },
             pool_meta_write_gate: ClusterPoolMetaWriteGateSnapshot::default(),
@@ -1402,7 +1365,7 @@ mod tests {
         assert_eq!(view.components.listing.status.state, CapabilityState::Unknown);
         assert_eq!(
             view.components.listing.status.reason.as_deref(),
-            Some("foreground read admission is throttled: metacache listing backpressure")
+            Some("local listing budget cannot admit a full walk")
         );
         assert_eq!(view.components.listing.condition, "unknown");
         assert_eq!(view.components.usage.status.state, CapabilityState::Unknown);
@@ -1452,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_snapshot_listing_component_keeps_historical_stalls_as_evidence() {
+    fn cluster_snapshot_listing_uses_its_own_budget_while_get_is_saturated() {
         let snapshot = ClusterReadOnlySnapshot {
             topology: TopologySnapshot::default(),
             membership: ClusterMembershipSnapshot::default(),
@@ -1463,7 +1426,7 @@ mod tests {
             observability: ObservabilitySnapshot::default(),
             workload_admission: WorkloadAdmissionRegistrySnapshot::new(vec![WorkloadAdmissionSnapshot::new(
                 WorkloadClass::ForegroundRead,
-                AdmissionState::Open,
+                AdmissionState::Saturated,
             )]),
             runtime_status: ClusterRuntimeStatusSnapshot {
                 readiness: DependencyReadiness::default(),
@@ -1472,6 +1435,7 @@ mod tests {
             },
             usage_freshness: ClusterUsageFreshnessSnapshot::default(),
             listing_diagnostics: ClusterListingDiagnosticsSnapshot {
+                local_budget_has_capacity: Some(true),
                 internode_stall_timeouts_total: 2,
             },
             pool_meta_write_gate: ClusterPoolMetaWriteGateSnapshot::default(),
@@ -1480,7 +1444,7 @@ mod tests {
         let component = super::summarize_listing_metacache(&snapshot);
 
         assert_eq!(component.status.state, CapabilityState::Supported);
-        assert_eq!(component.status.reason.as_deref(), Some("foreground read admission is open"));
+        assert_eq!(component.status.reason.as_deref(), Some("local listing budget has capacity"));
         assert_eq!(component.condition, "healthy");
         assert_eq!(component.internode_stall_timeouts_total, 2);
     }

@@ -60,7 +60,45 @@ pub enum Condition {
 }
 
 impl Condition {
+    pub(crate) fn keys(&self) -> Vec<&super::key::Key> {
+        use Condition::*;
+        match self {
+            StringEquals(s)
+            | StringNotEquals(s)
+            | StringEqualsIgnoreCase(s)
+            | StringNotEqualsIgnoreCase(s)
+            | StringLike(s)
+            | StringNotLike(s)
+            | ArnLike(s)
+            | ArnNotLike(s)
+            | ArnEquals(s)
+            | ArnNotEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            BinaryEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            IpAddress(s) | NotIpAddress(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            Null(s) | Bool(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            NumericEquals(s)
+            | NumericNotEquals(s)
+            | NumericLessThan(s)
+            | NumericLessThanEquals(s)
+            | NumericGreaterThan(s)
+            | NumericGreaterThanIfExists(s)
+            | NumericGreaterThanEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            DateEquals(s)
+            | DateNotEquals(s)
+            | DateLessThan(s)
+            | DateLessThanEquals(s)
+            | DateGreaterThan(s)
+            | DateGreaterThanEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            IfExists(inner) => inner.keys(),
+        }
+    }
+
     pub fn from_deserializer<'a, D: MapAccess<'a>>(key: &str, d: &mut D) -> Result<Self, D::Error> {
+        // Two suffixes are retained for existing serialized policies. Bound the
+        // chain before parsing so Clone, evaluation and Drop stay bounded too.
+        if key.ends_with("IfExistsIfExistsIfExists") {
+            return Err(Error::custom("condition operator has too many IfExists suffixes"));
+        }
         Ok(match key {
             "StringEquals" => Self::StringEquals(d.next_value()?),
             "StringNotEquals" => Self::StringNotEquals(d.next_value()?),
@@ -137,6 +175,39 @@ impl Condition {
         match self {
             Condition::IfExists(inner) => format!("{}IfExists", inner.to_key_with_suffix()),
             _ => self.to_key().to_owned(),
+        }
+    }
+
+    pub fn key_names(&self) -> Vec<String> {
+        use Condition::*;
+        match self {
+            StringEquals(s)
+            | StringNotEquals(s)
+            | StringEqualsIgnoreCase(s)
+            | StringNotEqualsIgnoreCase(s)
+            | StringLike(s)
+            | StringNotLike(s)
+            | ArnLike(s)
+            | ArnNotLike(s)
+            | ArnEquals(s)
+            | ArnNotEquals(s) => s.key_names().collect(),
+            BinaryEquals(s) => s.key_names().collect(),
+            IpAddress(s) | NotIpAddress(s) => s.key_names().collect(),
+            Null(s) | Bool(s) => s.key_names().collect(),
+            NumericEquals(s)
+            | NumericNotEquals(s)
+            | NumericLessThan(s)
+            | NumericLessThanEquals(s)
+            | NumericGreaterThan(s)
+            | NumericGreaterThanIfExists(s)
+            | NumericGreaterThanEquals(s) => s.key_names().collect(),
+            DateEquals(s)
+            | DateNotEquals(s)
+            | DateLessThan(s)
+            | DateLessThanEquals(s)
+            | DateGreaterThan(s)
+            | DateGreaterThanEquals(s) => s.key_names().collect(),
+            IfExists(inner) => inner.key_names(),
         }
     }
 
@@ -262,18 +333,18 @@ impl Condition {
                 Null(s) => s.evaluate_null(values),
                 Bool(s) => s.evaluate_bool(values),
                 NumericEquals(s) => s.evaluate(i64::eq, false, values),
-                NumericNotEquals(s) => s.evaluate(i64::ne, false, values),
+                NumericNotEquals(s) => s.evaluate(i64::ne, true, values),
                 NumericLessThan(s) => s.evaluate(i64::lt, false, values),
                 NumericLessThanEquals(s) => s.evaluate(i64::le, false, values),
                 NumericGreaterThan(s) => s.evaluate(i64::gt, false, values),
-                NumericGreaterThanIfExists(s) => s.evaluate(i64::ge, true, values),
+                NumericGreaterThanIfExists(s) => s.evaluate(i64::gt, true, values),
                 NumericGreaterThanEquals(s) => s.evaluate(i64::ge, false, values),
-                DateEquals(s) => s.evaluate(OffsetDateTime::eq, values),
-                DateNotEquals(s) => s.evaluate(OffsetDateTime::ne, values),
-                DateLessThan(s) => s.evaluate(OffsetDateTime::lt, values),
-                DateLessThanEquals(s) => s.evaluate(OffsetDateTime::le, values),
-                DateGreaterThan(s) => s.evaluate(OffsetDateTime::gt, values),
-                DateGreaterThanEquals(s) => s.evaluate(OffsetDateTime::ge, values),
+                DateEquals(s) => s.evaluate(OffsetDateTime::eq, false, values),
+                DateNotEquals(s) => s.evaluate(OffsetDateTime::ne, true, values),
+                DateLessThan(s) => s.evaluate(OffsetDateTime::lt, false, values),
+                DateLessThanEquals(s) => s.evaluate(OffsetDateTime::le, false, values),
+                DateGreaterThan(s) => s.evaluate(OffsetDateTime::gt, false, values),
+                DateGreaterThanEquals(s) => s.evaluate(OffsetDateTime::ge, false, values),
                 IfExists(inner) => {
                     if !inner.has_any_key_in(values) {
                         return true;
@@ -484,6 +555,59 @@ mod tests {
 
         let deserialized: Functions = serde_json::from_str(&json).unwrap();
         assert_eq!(functions, deserialized);
+    }
+
+    #[test]
+    fn repeated_if_exists_suffixes_are_rejected_before_recursion() {
+        for count in [3, 10_000] {
+            let key = format!("StringEquals{}", "IfExists".repeat(count));
+            let document = serde_json::json!({key: {"s3:x-amz-server-side-encryption": "aws:kms"}});
+            let result = serde_json::from_slice::<Functions>(&serde_json::to_vec(&document).expect("serialize condition"));
+            assert!(result.is_err(), "{count} suffixes must be rejected without constructing a deep chain");
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_and_date_not_equals_match_absent_keys() {
+        for (operator, key, value, absent) in [
+            ("NumericNotEquals", "s3:max-keys", "30", true),
+            ("NumericEquals", "s3:max-keys", "30", false),
+            ("DateNotEquals", "s3:object-lock-retain-until-date", "2030-01-01T00:00:00Z", true),
+            ("DateEquals", "s3:object-lock-retain-until-date", "2030-01-01T00:00:00Z", false),
+        ] {
+            let document = serde_json::json!({operator: {key: value}});
+            let functions: Functions =
+                serde_json::from_slice(&serde_json::to_vec(&document).expect("serialize condition")).expect("parse condition");
+            assert_eq!(functions.evaluate(&HashMap::new()).await, absent, "{operator}");
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_greater_than_if_exists_keeps_strict_comparison() {
+        // `NumericGreaterThanIfExists` is `NumericGreaterThan` with IfExists semantics:
+        // the comparison stays strict (`> 30`, not `>= 30`) and only key absence matches.
+        for (operator, value, expected) in [
+            ("NumericGreaterThanIfExists", "31", true),
+            ("NumericGreaterThanIfExists", "30", false),
+            ("NumericGreaterThanIfExists", "29", false),
+            ("NumericGreaterThan", "31", true),
+            ("NumericGreaterThan", "30", false),
+            ("NumericGreaterThanEquals", "30", true),
+        ] {
+            let document = serde_json::json!({operator: {"s3:max-keys": "30"}});
+            let functions: Functions =
+                serde_json::from_slice(&serde_json::to_vec(&document).expect("serialize condition")).expect("parse condition");
+            let values = HashMap::from([("max-keys".to_string(), vec![value.to_string()])]);
+            assert_eq!(functions.evaluate(&values).await, expected, "{operator} with max-keys={value}");
+        }
+
+        let document = serde_json::json!({"NumericGreaterThanIfExists": {"s3:max-keys": "30"}});
+        let functions: Functions =
+            serde_json::from_slice(&serde_json::to_vec(&document).expect("serialize condition")).expect("parse condition");
+        assert!(
+            functions.evaluate(&HashMap::new()).await,
+            "NumericGreaterThanIfExists must match when the key is absent"
+        );
     }
 
     #[test]

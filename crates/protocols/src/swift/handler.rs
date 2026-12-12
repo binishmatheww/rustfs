@@ -27,10 +27,11 @@ use super::tempurl;
 use super::{SwiftError, SwiftRoute, SwiftRouter};
 use axum::http::{Method, Request, Response, StatusCode};
 use futures::Future;
+use http_body_util::combinators::UnsyncBoxBody;
 use rustfs_credentials::Credentials;
 use rustfs_keystone::KEYSTONE_CREDENTIALS;
+use rustfs_s3_types::{Body, StdError};
 use rustfs_trusted_proxies::ClientInfo;
-use s3s::Body;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -51,7 +52,75 @@ fn trusted_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
-/// Swift-aware service that routes to Swift handlers or S3 service
+fn has_query_param(query: Option<&str>, name: &str) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    query.split('&').any(|segment| {
+        let key = segment.split_once('=').map_or(segment, |(k, _)| k);
+        key == name
+    })
+}
+
+fn query_param_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|segment| {
+        let (key, value) = segment.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+/// The request body as the Swift handlers read it: the body the server hands
+/// over, boxed without a `Sync` bound because the handlers only consume it and
+/// never pass it on.
+pub type SwiftRequestBody = UnsyncBoxBody<bytes::Bytes, StdError>;
+
+/// Fast-fail when a declared `Content-Length` header already exceeds `max_bytes`.
+///
+/// This is an optimization only; [`collect_limited_body`] enforces the actual
+/// byte ceiling frame-by-frame so chunked or absent-length requests cannot bypass it.
+pub(super) fn check_declared_body_limit(headers: &http::HeaderMap, max_bytes: usize, label: &str) -> Result<(), SwiftError> {
+    if let Some(len) = object::parse_content_length(headers)?
+        && len > max_bytes as u64
+    {
+        return Err(SwiftError::RequestEntityTooLarge(format!(
+            "{label} exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Collect an HTTP request body while enforcing a hard streaming byte cap.
+///
+/// Fails closed with `413 Payload Too Large` as soon as incoming frames exceed
+/// `max_bytes`, covering chunked and unknown-length transfer encodings.
+pub(super) async fn collect_limited_body(
+    mut body: SwiftRequestBody,
+    max_bytes: usize,
+    label: &str,
+) -> Result<bytes::Bytes, SwiftError> {
+    use http_body_util::BodyExt;
+
+    let mut out = bytes::BytesMut::new();
+    while let Some(frame_result) = body.frame().await {
+        let frame = frame_result.map_err(|err| SwiftError::BadRequest(format!("Failed to read {label}: {err}")))?;
+        if let Ok(data) = frame.into_data() {
+            let new_len = out.len().saturating_add(data.len());
+            if new_len > max_bytes {
+                return Err(SwiftError::RequestEntityTooLarge(format!(
+                    "{label} exceeds maximum size of {max_bytes} bytes"
+                )));
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(out.freeze())
+}
+
+/// Swift-aware service that routes to Swift handlers or S3 service.
+///
+/// Swift responses are built as [`Body`] and converted into the wrapped S3
+/// service's response body type, so the two kinds of response leave this
+/// service as one type.
 #[derive(Clone)]
 pub struct SwiftService<S> {
     /// Swift router for URL parsing
@@ -68,15 +137,16 @@ impl<S> SwiftService<S> {
     }
 }
 
-impl<S, B> Service<Request<B>> for SwiftService<S>
+impl<S, B, ResBody> Service<Request<B>> for SwiftService<S>
 where
-    S: Service<Request<B>, Response = Response<Body>> + Clone + Send + 'static,
+    S: Service<Request<B>, Response = Response<ResBody>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     B: axum::body::HttpBody<Data = bytes::Bytes> + Send + 'static,
     B::Error: std::error::Error + Send + Sync + 'static,
+    ResBody: From<Body> + Send + 'static,
 {
-    type Response = Response<Body>;
+    type Response = Response<ResBody>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -84,7 +154,7 @@ where
         self.s3_service.poll_ready(cx).map_err(Into::into)
     }
 
-    #[instrument(skip(self, req), fields(method = %req.method(), uri = %req.uri()))]
+    #[instrument(level = "trace", skip(self, req), fields(method = %req.method(), uri = %req.uri()))]
     fn call(&mut self, req: Request<B>) -> Self::Future {
         // Try to parse as Swift request - only clone method if needed
         let method = req.method();
@@ -104,19 +174,18 @@ where
             // This is consistent with how S3 auth handler retrieves Keystone credentials
             let credentials = KEYSTONE_CREDENTIALS.try_with(|creds| creds.clone()).ok().flatten();
 
-            // Convert Request<B> to Request<Body> for Swift handler
-            let req_body = req.map(|b| Body::http_body_unsync(b));
+            // Convert Request<B> to Request<SwiftRequestBody> for Swift handler
+            let req_body = req.map(|b| UnsyncBoxBody::new(http_body_util::BodyExt::map_err(b, StdError::from)));
 
             // Handle Swift operations with full request
             let response_future = handle_swift_request(req_body, route, credentials);
             return Box::pin(async move {
-                match response_future.await {
-                    Ok(response) => Ok(response),
-                    Err(swift_error) => {
-                        // Convert SwiftError to Response
-                        Ok(swift_error_to_response(swift_error))
-                    }
-                }
+                let response = match response_future.await {
+                    Ok(response) => response,
+                    // Convert SwiftError to Response
+                    Err(swift_error) => swift_error_to_response(swift_error),
+                };
+                Ok(response.map(ResBody::from))
             });
         }
 
@@ -135,7 +204,7 @@ where
 
 /// Handle Swift API requests with full access to request data
 async fn handle_swift_request(
-    req: Request<Body>,
+    req: Request<SwiftRequestBody>,
     route: SwiftRoute,
     credentials: Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
@@ -236,7 +305,7 @@ async fn handle_swift_request(
 }
 
 /// Handle TempURL-authenticated object requests
-async fn handle_tempurl_object_request(req: Request<Body>, route: SwiftRoute) -> Result<Response<Body>, SwiftError> {
+async fn handle_tempurl_object_request(req: Request<SwiftRequestBody>, route: SwiftRoute) -> Result<Response<Body>, SwiftError> {
     let SwiftRoute::Object {
         account,
         container,
@@ -269,7 +338,7 @@ async fn handle_tempurl_object_request(req: Request<Body>, route: SwiftRoute) ->
 
 /// Handle authenticated Swift API requests
 async fn handle_authenticated_request(
-    req: Request<Body>,
+    req: Request<SwiftRequestBody>,
     route: SwiftRoute,
     credentials: Credentials,
 ) -> Result<Response<Body>, SwiftError> {
@@ -280,23 +349,17 @@ async fn handle_authenticated_request(
 
     match route {
         SwiftRoute::Account { account, method } => {
-            // Check for bulk-delete query parameter
-            if method == Method::DELETE
-                && let Some(query) = uri_query
-                && query.contains("bulk-delete")
-            {
-                // Bulk delete operation
-                use http_body_util::BodyExt;
-                let body_bytes = body
-                    .collect()
-                    .await
-                    .map_err(|e| SwiftError::BadRequest(format!("Failed to read body: {}", e)))?
-                    .to_bytes();
+            // Check for bulk-delete query parameter (Swift accepts both DELETE and POST)
+            if (method == Method::DELETE || method == Method::POST) && has_query_param(uri_query, "bulk-delete") {
+                // Bulk delete operation — bound request body at the streaming boundary
+                check_declared_body_limit(&headers, super::bulk::MAX_BULK_DELETE_BODY_SIZE, "Bulk delete request body")?;
+                let body_bytes =
+                    collect_limited_body(body, super::bulk::MAX_BULK_DELETE_BODY_SIZE, "Bulk delete request body").await?;
 
-                let body_str = String::from_utf8(body_bytes.to_vec())
+                let body_str = String::from_utf8(Vec::from(body_bytes))
                     .map_err(|e| SwiftError::BadRequest(format!("Invalid UTF-8 in body: {}", e)))?;
 
-                return super::bulk::handle_bulk_delete(&account, body_str, &credentials).await;
+                return super::bulk::handle_bulk_delete_with_headers(&account, body_str, &credentials, &headers).await;
             }
 
             match method {
@@ -353,21 +416,25 @@ async fn handle_authenticated_request(
             match method {
                 Method::PUT => {
                     // Check for bulk extract query parameter
-                    if let Some(query) = uri_query
-                        && let Some(format_str) = query.strip_prefix("extract-archive=")
-                    {
-                        // Bulk extract operation
-                        use http_body_util::BodyExt;
+                    if let Some(format_str) = query_param_value(uri_query, "extract-archive") {
+                        // Bulk extract operation — validate format, declared body bound, and
+                        // container write ACL before buffering the compressed archive body.
                         let format = super::bulk::ArchiveFormat::from_query(format_str)?;
+                        check_declared_body_limit(&headers, super::bulk::MAX_BULK_EXTRACT_ARCHIVE_BYTES, "Bulk extract archive")?;
+                        check_container_acl(&account, &container, &credentials, true, &headers).await?;
+                        let body_bytes =
+                            collect_limited_body(body, super::bulk::MAX_BULK_EXTRACT_ARCHIVE_BYTES, "Bulk extract archive")
+                                .await?;
 
-                        let body_bytes = body
-                            .collect()
-                            .await
-                            .map_err(|e| SwiftError::BadRequest(format!("Failed to read body: {}", e)))?
-                            .to_bytes()
-                            .to_vec();
-
-                        return super::bulk::handle_bulk_extract(&account, &container, format, body_bytes, &credentials).await;
+                        return super::bulk::handle_bulk_extract_with_headers(
+                            &account,
+                            &container,
+                            format,
+                            Vec::from(body_bytes),
+                            &credentials,
+                            &headers,
+                        )
+                        .await;
                     }
 
                     // Check for versioning header
@@ -508,20 +575,29 @@ async fn handle_authenticated_request(
                         let tempurl_key = super::account::get_tempurl_key(&account, &Some(credentials.clone())).await?;
 
                         return if let Some(key) = tempurl_key {
-                            // Collect body for multipart parsing
-                            use http_body_util::BodyExt;
-                            let body_bytes = body
-                                .collect()
-                                .await
-                                .map_err(|e| SwiftError::BadRequest(format!("Failed to read body: {}", e)))?
-                                .to_bytes()
-                                .to_vec();
+                            // Collect body for multipart parsing under a hard streaming cap
+                            check_declared_body_limit(
+                                &headers,
+                                super::formpost::MAX_FORMPOST_BODY_SIZE,
+                                "FormPost request body",
+                            )?;
+                            let body_bytes =
+                                collect_limited_body(body, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body")
+                                    .await?;
 
                             // Build path for signature validation
                             let path = format!("/v1/{}/{}", account, container);
 
-                            super::formpost::handle_formpost(&account, &container, &path, ct_str, body_bytes, &key, &credentials)
-                                .await
+                            super::formpost::handle_formpost(
+                                &account,
+                                &container,
+                                &path,
+                                ct_str,
+                                Vec::from(body_bytes),
+                                &key,
+                                &credentials,
+                            )
+                            .await
                         } else {
                             Err(SwiftError::Unauthorized("TempURL key not configured for FormPost".to_string()))
                         };
@@ -634,11 +710,9 @@ async fn handle_authenticated_request(
                             .await;
                     }
 
-                    let object_size = headers
-                        .get("content-length")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<u64>().ok());
-                    super::quota::check_upload_quota(&account, &container, object_size, &credentials).await?;
+                    let object_size = object::parse_content_length(&headers)?;
+                    let quota_guard =
+                        super::quota::reserve_upload_quota(&account, &container, object_size, 1, &credentials).await?;
 
                     // Check if versioning is enabled for this container
                     if let Some(archive_container) = container::get_versions_location(&account, &container, &credentials).await? {
@@ -666,14 +740,24 @@ async fn handle_authenticated_request(
                         .into_data_stream()
                         .map(|result| result.map_err(|e| std::io::Error::other(e.to_string())));
 
-                    // Create streaming reader from the body stream
-                    let reader = StreamReader::new(stream);
+                    // Create streaming reader from the body stream; the storage
+                    // writer needs a Sync reader and the request body is only Send
+                    let reader = StreamReader::new(sync_wrapper::SyncStream::new(stream));
 
                     // Add buffering for optimal streaming performance (64KB buffer)
                     // This provides backpressure handling and reduces syscall overhead
                     let buffered_reader = tokio::io::BufReader::with_capacity(65536, reader);
 
-                    let etag = object::put_object(&account, &container, &object, &credentials, buffered_reader, &headers).await?;
+                    let etag = object::put_object_with_reservation(
+                        &account,
+                        &container,
+                        &object,
+                        &credentials,
+                        buffered_reader,
+                        &headers,
+                        quota_guard,
+                    )
+                    .await?;
 
                     let trans_id = generate_trans_id();
                     Response::builder()
@@ -726,6 +810,7 @@ async fn handle_authenticated_request(
                     // 3. Accept this extra HEAD call as the cost of proper Range validation
                     // Currently using option 3 for correctness over performance.
                     let info = object::head_object(&account, &container, &object, &credentials).await?;
+                    let object_size = info.get_actual_size().unwrap_or(info.size);
 
                     // Parse and validate Range header, returning 416 for invalid ranges
                     let parsed_range = if let Some(rh) = range_header {
@@ -741,7 +826,7 @@ async fn handle_authenticated_request(
                                     .header("x-trans-id", trans_id.clone())
                                     .header("x-openstack-request-id", trans_id)
                                     .header("accept-ranges", "bytes")
-                                    .header("content-range", format!("bytes */{}", info.size));
+                                    .header("content-range", format!("bytes */{}", object_size));
 
                                 if let Some(etag) = info.etag {
                                     response = response.header("etag", etag);
@@ -788,27 +873,27 @@ async fn handle_authenticated_request(
                         response = response.header("accept-ranges", "bytes");
                         if let Some(rh) = range_header {
                             // Parse Range header and calculate actual byte range
-                            if let Some((start, end)) = parse_range_header(rh, info.size as u64) {
+                            if let Some((start, end)) = parse_range_header(rh, u64::try_from(object_size).unwrap_or(0)) {
                                 let length = end - start + 1;
                                 response = response
-                                    .header("content-range", format!("bytes {}-{}/{}", start, end, info.size))
+                                    .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
                                     .header("content-length", length.to_string());
                             } else {
                                 // Invalid range - return full object with 200 OK
                                 response = response
                                     .status(StatusCode::OK)
-                                    .header("content-length", info.size.to_string());
+                                    .header("content-length", object_size.to_string());
                             }
                         } else {
                             // No valid range - should not happen since we set is_range_request
                             // But be defensive
-                            response = response.header("content-length", info.size.to_string());
+                            response = response.header("content-length", object_size.to_string());
                         }
                     } else {
                         // For full responses, set full length and advertise range support
                         response = response
                             .header("accept-ranges", "bytes")
-                            .header("content-length", info.size.to_string());
+                            .header("content-length", object_size.to_string());
                     }
 
                     // Add ETag if available
@@ -825,12 +910,8 @@ async fn handle_authenticated_request(
                         }
                     }
 
-                    // Convert GetObjectReader stream to Body
-                    // Use ReaderStream to convert AsyncRead to Stream
-                    let stream = tokio_util::io::ReaderStream::new(reader.stream);
-                    let axum_body = axum::body::Body::from_stream(stream);
-                    // Use http_body_unsync since axum Body doesn't implement Sync
-                    let body = Body::http_body_unsync(axum_body);
+                    // Stream the GetObjectReader through a ReaderStream
+                    let body = Body::from_stream(tokio_util::io::ReaderStream::new(reader.stream));
 
                     response
                         .body(body)
@@ -842,12 +923,13 @@ async fn handle_authenticated_request(
 
                     // Get object metadata
                     let info = object::head_object(&account, &container, &object, &credentials).await?;
+                    let object_size = info.get_actual_size().unwrap_or(info.size);
 
                     let trans_id = generate_trans_id();
                     let mut response = Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-                        .header("content-length", info.size.to_string())
+                        .header("content-length", object_size.to_string())
                         .header("x-trans-id", trans_id.clone())
                         .header("x-openstack-request-id", trans_id);
 
@@ -1149,6 +1231,7 @@ async fn handle_object_get(
         // In production, we'd need a special path for TempURL access
         return Err(SwiftError::InternalServerError("TempURL object access not fully implemented".to_string()));
     };
+    let object_size = info.get_actual_size().unwrap_or(info.size);
 
     // Parse and validate Range header, returning 416 for invalid ranges
     let parsed_range = if let Some(rh) = range_header {
@@ -1164,7 +1247,7 @@ async fn handle_object_get(
                     .header("x-trans-id", trans_id.clone())
                     .header("x-openstack-request-id", trans_id)
                     .header("accept-ranges", "bytes")
-                    .header("content-range", format!("bytes */{}", info.size));
+                    .header("content-range", format!("bytes */{}", object_size));
 
                 if let Some(etag) = info.etag {
                     response = response.header("etag", etag);
@@ -1224,12 +1307,12 @@ async fn handle_object_get(
             let end = range_spec.end;
             let length = end - start + 1;
             response = response
-                .header("content-range", format!("bytes {}-{}/{}", start, end, info.size))
+                .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
                 .header("content-length", length.to_string());
         }
     } else {
         response = response
-            .header("content-length", info.size.to_string())
+            .header("content-length", object_size.to_string())
             .header("accept-ranges", "bytes");
     }
 
@@ -1248,11 +1331,8 @@ async fn handle_object_get(
         }
     }
 
-    // Convert GetObjectReader AsyncRead stream to Body
-    // Use ReaderStream to convert AsyncRead to Stream
-    let stream = tokio_util::io::ReaderStream::new(reader.stream);
-    let axum_body = axum::body::Body::from_stream(stream);
-    let body = Body::http_body_unsync(axum_body);
+    // Stream the GetObjectReader through a ReaderStream
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(reader.stream));
 
     response
         .body(body)
@@ -1275,12 +1355,13 @@ async fn handle_object_head(
     } else {
         return Err(SwiftError::InternalServerError("TempURL object access not fully implemented".to_string()));
     };
+    let object_size = info.get_actual_size().unwrap_or(info.size);
 
     let trans_id = generate_trans_id();
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-        .header("content-length", info.size.to_string())
+        .header("content-length", object_size.to_string())
         .header("x-trans-id", trans_id.clone())
         .header("x-openstack-request-id", trans_id)
         .header("accept-ranges", "bytes");
@@ -1315,7 +1396,7 @@ async fn handle_object_put(
     account: &str,
     container: &str,
     object: &str,
-    body: Body,
+    body: SwiftRequestBody,
     headers: &http::HeaderMap,
     credentials: &Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
@@ -1332,8 +1413,9 @@ async fn handle_object_put(
         .into_data_stream()
         .map(|result| result.map_err(|e| std::io::Error::other(e.to_string())));
 
-    // Create streaming reader from the body stream
-    let reader = StreamReader::new(stream);
+    // Create streaming reader from the body stream; the storage writer needs a
+    // Sync reader and the request body is only Send
+    let reader = StreamReader::new(sync_wrapper::SyncStream::new(stream));
 
     // Add buffering for optimal streaming performance (64KB buffer)
     let buffered_reader = tokio::io::BufReader::with_capacity(65536, reader);
@@ -1365,27 +1447,33 @@ pub(super) fn generate_trans_id() -> String {
 /// Check container ACL for read or write access
 ///
 /// Returns Ok(()) if access is allowed, Err(SwiftError::Forbidden) if denied
-async fn check_container_acl(
+pub(super) async fn check_container_acl(
     account: &str,
     container: &str,
     credentials: &Credentials,
     is_write: bool,
     headers: &http::HeaderMap,
 ) -> Result<(), SwiftError> {
+    let caller_project_id = super::account::validate_account_access(account, credentials)?;
+    let caller_account = format!("AUTH_{caller_project_id}");
+    let request_user = credentials
+        .claims
+        .as_ref()
+        .and_then(|claims| claims.get("keystone_user_id"))
+        .and_then(|v| v.as_str());
+
     // Get container ACLs
     let acl = container::get_container_acl(account, container, credentials).await?;
 
     if is_write {
-        // Check write access
-        // For now, we don't have user ID in credentials, just account
-        if !acl.check_write_access(account, None) {
+        if !acl.check_write_access(&caller_account, request_user) {
             return Err(SwiftError::Forbidden("Write access denied by container ACL".to_string()));
         }
     } else {
         // Check read access
         let referrer = headers.get("referer").and_then(|h| h.to_str().ok());
 
-        if !acl.check_read_access(Some(account), None, referrer) {
+        if !acl.check_read_access(Some(&caller_account), request_user, referrer) {
             return Err(SwiftError::Forbidden("Read access denied by container ACL".to_string()));
         }
     }
@@ -1624,5 +1712,187 @@ mod tests {
             .insert(ClientInfo::direct("0.0.0.0:0".parse::<SocketAddr>().expect("unspecified fallback")));
 
         assert_eq!(trusted_client_ip(&request), None);
+    }
+
+    // ---- the service edge: request and response body types ----
+
+    use super::{Body, SwiftService};
+    use axum::http::{Response, StatusCode};
+    use bytes::Bytes;
+    use http_body_util::combinators::UnsyncBoxBody;
+    use http_body_util::{BodyExt, Full};
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt as _;
+
+    /// Stands in for the S3 service's response body type, which a Swift
+    /// response can only reach through `From<Body>`.
+    struct S3Body(Body);
+
+    impl From<Body> for S3Body {
+        fn from(body: Body) -> Self {
+            Self(body)
+        }
+    }
+
+    /// A Send-only request body, the kind the server may hand over.
+    type SendOnlyBody = UnsyncBoxBody<Bytes, std::io::Error>;
+
+    fn request(path: &str) -> Request<SendOnlyBody> {
+        let body = Full::new(Bytes::from_static(b"payload"))
+            .map_err(|never: Infallible| match never {})
+            .boxed_unsync();
+        Request::get(path).body(body).expect("a valid test request")
+    }
+
+    /// The S3 service behind the Swift one, counting the requests it gets.
+    fn s3_service(
+        calls: Arc<AtomicUsize>,
+    ) -> impl tower::Service<Request<SendOnlyBody>, Response = Response<S3Body>, Error = Infallible, Future: Send> + Clone + Send
+    {
+        tower::service_fn(move |request: Request<SendOnlyBody>| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let payload = request.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                Ok(Response::new(S3Body(Body::from(payload))))
+            }
+        })
+    }
+
+    async fn text(response: Response<S3Body>) -> String {
+        let bytes = response.into_body().0.collect().await.expect("an in-memory body").to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("a text body")
+    }
+
+    #[tokio::test]
+    async fn a_swift_error_leaves_as_the_s3_body_type_with_its_status_and_text() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = SwiftService::new(true, None, s3_service(Arc::clone(&calls)));
+        let response = service
+            .oneshot(request("/v1/AUTH_test/photos"))
+            .await
+            .expect("a Swift error is a response, not a service error");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+        assert!(response.headers().contains_key("x-trans-id"));
+        assert_eq!(text(response).await, "Authentication required");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a Swift route never reaches the S3 service");
+    }
+
+    #[tokio::test]
+    async fn a_non_swift_request_reaches_the_s3_service_with_its_body_untouched() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = SwiftService::new(true, None, s3_service(Arc::clone(&calls)));
+        let response = service.oneshot(request("/bucket/key")).await.expect("the S3 service answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(text(response).await, "payload", "the S3 service read the original request body");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_swift_router_hands_swift_paths_to_the_s3_service() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = SwiftService::new(false, None, s3_service(Arc::clone(&calls)));
+        let response = service
+            .oneshot(request("/v1/AUTH_test/photos"))
+            .await
+            .expect("the S3 service answers");
+        assert_eq!(text(response).await, "payload");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn check_declared_body_limit_enforces_bounds_and_rejects_malformed() {
+        use super::SwiftError;
+        use super::check_declared_body_limit;
+
+        let empty = http::HeaderMap::new();
+        assert!(check_declared_body_limit(&empty, 1024, "Test body").is_ok());
+
+        let mut at_limit = http::HeaderMap::new();
+        at_limit.insert("content-length", "1024".parse().expect("valid header"));
+        assert!(check_declared_body_limit(&at_limit, 1024, "Test body").is_ok());
+
+        let mut over_limit = http::HeaderMap::new();
+        over_limit.insert("content-length", "1025".parse().expect("valid header"));
+        assert!(matches!(
+            check_declared_body_limit(&over_limit, 1024, "Test body"),
+            Err(SwiftError::RequestEntityTooLarge(_))
+        ));
+
+        let mut negative = http::HeaderMap::new();
+        negative.insert("content-length", "-1".parse().expect("valid header"));
+        assert!(matches!(
+            check_declared_body_limit(&negative, 1024, "Test body"),
+            Err(SwiftError::BadRequest(_))
+        ));
+
+        let mut invalid = http::HeaderMap::new();
+        invalid.insert("content-length", "not-a-number".parse().expect("valid header"));
+        assert!(matches!(
+            check_declared_body_limit(&invalid, 1024, "Test body"),
+            Err(SwiftError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn collect_limited_body_accepts_payload_at_exact_limit() {
+        use super::{SwiftRequestBody, collect_limited_body};
+        use futures::stream;
+
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from(vec![b'a'; 512])), Ok(Bytes::from(vec![b'b'; 512]))];
+        let body: SwiftRequestBody = UnsyncBoxBody::new(Body::from_stream(stream::iter(chunks)).map_err(super::StdError::from));
+        let collected = collect_limited_body(body, 1024, "Test body")
+            .await
+            .expect("body at exact limit must succeed");
+        assert_eq!(collected.len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn collect_limited_body_aborts_oversized_chunked_stream_without_draining() {
+        use super::{SwiftError, SwiftRequestBody, collect_limited_body};
+        use futures::{StreamExt, stream};
+
+        let yielded = Arc::new(AtomicUsize::new(0));
+        let yielded_clone = Arc::clone(&yielded);
+        let chunk_stream = stream::iter(0..20usize).map(move |_| {
+            yielded_clone.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 1024]))
+        });
+        let body: SwiftRequestBody = UnsyncBoxBody::new(Body::from_stream(chunk_stream).map_err(super::StdError::from));
+
+        let err = collect_limited_body(body, 2048, "Test body")
+            .await
+            .expect_err("oversized stream must fail closed");
+        assert!(
+            matches!(err, SwiftError::RequestEntityTooLarge(_)),
+            "expected RequestEntityTooLarge, got {err:?}"
+        );
+        assert!(
+            yielded.load(Ordering::SeqCst) <= 4,
+            "stream must stop promptly at the limit, yielded {} chunks",
+            yielded.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn query_helpers_match_exact_parameter_names() {
+        use super::{has_query_param, query_param_value};
+
+        assert!(has_query_param(Some("bulk-delete"), "bulk-delete"));
+        assert!(has_query_param(Some("bulk-delete=1"), "bulk-delete"));
+        assert!(has_query_param(Some("foo=bar&bulk-delete"), "bulk-delete"));
+        assert!(!has_query_param(Some("not-bulk-delete=1"), "bulk-delete"));
+        assert!(!has_query_param(None, "bulk-delete"));
+
+        assert_eq!(query_param_value(Some("extract-archive=tar"), "extract-archive"), Some("tar"));
+        assert_eq!(
+            query_param_value(Some("foo=1&extract-archive=tar.gz&bar=2"), "extract-archive"),
+            Some("tar.gz")
+        );
+        assert_eq!(query_param_value(Some("extract-archive-extra=tar"), "extract-archive"), None);
+        assert_eq!(query_param_value(None, "extract-archive"), None);
     }
 }

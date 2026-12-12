@@ -21,15 +21,22 @@
 
 use super::super::{
     Arc, DiskError, DiskInfo, DiskInfoOptions, DiskOption, DiskStore, Endpoint, Error, FormatV3, HealChannelPriority, LockResult,
-    NamespaceLock, NamespaceLockWrapper, ObjectKey, Result, SetDisks, StorageError, debug, disk, info, load_format_erasure,
-    send_heal_replacement_disk, warn,
+    NamespaceLock, NamespaceLockWrapper, ObjectKey, Result, SetDisks, StorageError, debug, disk, load_format_erasure, warn,
 };
+use crate::cluster::rpc::remote_disk::RemoteDisk;
 use crate::disk::health_state::DriveMembershipSnapshot;
 use crate::disk::{DiskAPI, new_disk};
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::runtime::sources as runtime_sources;
+use futures::{StreamExt, stream, stream::FuturesUnordered};
 use rand::prelude::SliceRandom;
+use rustfs_heal_contracts::heal_channel::{create_auto_replacement_disks_request, send_heal_request};
+use rustfs_utils::path::object_name_disk_identity;
 #[cfg(test)]
 use uuid::Uuid;
+
+// Bound batching when another reconnect is still pending.
+const REPLACEMENT_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[async_trait::async_trait]
 impl crate::storage_api_contracts::namespace::NamespaceLocking for SetDisks {
@@ -38,6 +45,21 @@ impl crate::storage_api_contracts::namespace::NamespaceLocking for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<NamespaceLockWrapper> {
+        // Lock the file the disk resolves, not the spelling: on Windows `a\b`
+        // and `a/b` share one xl.meta, so they must share one lock. The key is
+        // folded by the requesting node only; lock servers compare it verbatim.
+        let resource = ObjectKey {
+            bucket: Arc::from(bucket),
+            object: Arc::from(object_name_disk_identity(object).as_ref()),
+            version: None,
+        };
+
+        Ok(self.namespace_lock_for_key(resource).await)
+    }
+}
+
+impl SetDisks {
+    async fn namespace_lock_for_key(&self, resource: ObjectKey) -> NamespaceLockWrapper {
         // Resolved from this set's own instance context (backlog#1052), not the
         // ambient facade: the facade tracks whichever context is currently
         // published process-wide, so a second instance (or, in tests, another
@@ -59,22 +81,131 @@ impl crate::storage_api_contracts::namespace::NamespaceLocking for SetDisks {
             let lockers_count = lockers.len();
             let write_quorum = if lockers_count > 1 { (lockers_count / 2) + 1 } else { 1 };
             NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
+                .with_canonical_coordinator(true)
         } else {
             NamespaceLock::with_local_manager_shared(self.set_lock_namespace.clone(), self.local_lock_manager.clone())
         };
 
-        let resource = ObjectKey {
-            bucket: Arc::from(bucket),
-            object: Arc::from(object),
-            version: None,
-        };
-
-        Ok(NamespaceLockWrapper::new(set_lock, resource, self.locker_owner.clone()))
+        NamespaceLockWrapper::new(set_lock, resource, self.locker_owner.clone())
     }
-}
 
-impl SetDisks {
-    #[allow(dead_code, reason = "lock diagnostics formatter with no caller in this port (backlog#1823)")]
+    /// Raw object locks precede this set-local transaction lock. Its versioned
+    /// resource cannot collide with normal namespace keys, which use None.
+    /// Keeping the target set's clients avoids nesting overlapping raw quorums.
+    pub(in crate::set_disk) async fn acquire_delete_transaction_lock(
+        &self,
+        bucket: &str,
+        object: &str,
+    ) -> Result<Arc<rustfs_lock::NamespaceLockGuard>> {
+        let resource =
+            ObjectKey::with_version(bucket, object_name_disk_identity(object).as_ref(), self.delete_transaction_version());
+        let guard = self
+            .namespace_lock_for_key(resource)
+            .await
+            .get_write_lock(super::super::get_lock_acquire_timeout())
+            .await
+            .map_err(|error| self.map_namespace_lock_error(bucket, object, "delete_transaction", error))?;
+        #[cfg(test)]
+        super::delete_recovery::test_hooks::run_after_transaction_lock_acquired(bucket, object, &guard);
+        Ok(Arc::new(guard))
+    }
+
+    fn delete_transaction_version(&self) -> Arc<str> {
+        Arc::from(format!("rustfs:delete-transaction:{}:{}", self.pool_index, self.set_index))
+    }
+
+    /// Batched write-lock acquisition for the whole key set of one bulk
+    /// mutation: one lock round instead of one quorum round-trip per key.
+    ///
+    /// Bulk delete is the only multi-key write-lock holder. The batched round
+    /// is deadlock-free by construction (a single `lock_batch` RPC per lock
+    /// client, and every lock server orders concurrent batches by the same
+    /// global (shard, key) order), so unlike an optimistic probe wave it
+    /// needs no canonical serial fallback. Outcomes are per key and use the
+    /// same error shape as the single-key paths.
+    async fn namespace_write_locks_batch(
+        &self,
+        bucket: &str,
+        resources: &[ObjectKey],
+        timeout: std::time::Duration,
+        mode: &'static str,
+    ) -> Vec<Result<rustfs_lock::NamespaceLockGuard>> {
+        if resources.is_empty() {
+            return Vec::new();
+        }
+        let lock = self.namespace_lock_for_key(resources[0].clone()).await;
+        lock.get_write_locks_batch(resources, timeout)
+            .await
+            .into_iter()
+            .zip(resources)
+            .map(|(result, resource)| {
+                result.map_err(|error| self.map_namespace_lock_error(bucket, resource.object.as_ref(), mode, error))
+            })
+            .collect()
+    }
+
+    /// Batched raw namespace write locks for a bulk delete's key set. The
+    /// resource keys use the same disk-identity folding as `new_ns_lock`, so
+    /// aliases (`a\b` vs `a/b`) still share one lock.
+    pub(crate) async fn acquire_object_write_locks_batch(
+        &self,
+        bucket: &str,
+        objects: &[&str],
+        timeout: std::time::Duration,
+    ) -> Vec<Result<rustfs_lock::NamespaceLockGuard>> {
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let bucket_key: Arc<str> = Arc::from(bucket);
+        let resources: Vec<ObjectKey> = objects
+            .iter()
+            .map(|object| ObjectKey {
+                bucket: Arc::clone(&bucket_key),
+                object: Arc::from(object_name_disk_identity(object).as_ref()),
+                version: None,
+            })
+            .collect();
+        self.namespace_write_locks_batch(bucket, &resources, timeout, "write").await
+    }
+
+    /// Batched delete-transaction locks for a bulk delete's key set; see
+    /// [`Self::acquire_delete_transaction_lock`] for the resource shape.
+    pub(in crate::set_disk) async fn acquire_delete_transaction_locks_batch(
+        &self,
+        bucket: &str,
+        objects: &[&str],
+        timeout: std::time::Duration,
+    ) -> Vec<Result<Arc<rustfs_lock::NamespaceLockGuard>>> {
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let bucket_key: Arc<str> = Arc::from(bucket);
+        let version = self.delete_transaction_version();
+        let resources: Vec<ObjectKey> = objects
+            .iter()
+            .map(|object| {
+                ObjectKey::with_version(Arc::clone(&bucket_key), object_name_disk_identity(object).as_ref(), Arc::clone(&version))
+            })
+            .collect();
+        let mut guards = Vec::with_capacity(resources.len());
+        for (object, result) in objects.iter().zip(
+            self.namespace_write_locks_batch(bucket, &resources, timeout, "delete_transaction")
+                .await,
+        ) {
+            match result {
+                Ok(guard) => {
+                    #[cfg(test)]
+                    super::delete_recovery::test_hooks::run_after_transaction_lock_acquired(bucket, object, &guard);
+                    let _ = object;
+                    guards.push(Ok(Arc::new(guard)));
+                }
+                Err(error) => guards.push(Err(error)),
+            }
+        }
+        guards
+    }
+
+    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
     pub(in crate::set_disk) fn format_lock_error(&self, bucket: &str, object: &str, mode: &str, err: &LockResult) -> String {
         match err {
             LockResult::Timeout => {
@@ -88,7 +219,7 @@ impl SetDisks {
         }
     }
 
-    #[allow(dead_code, reason = "lock diagnostics formatter with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
     pub(in crate::set_disk) fn format_lock_error_from_error(
         &self,
         bucket: &str,
@@ -164,10 +295,7 @@ impl SetDisks {
         disks
     }
 
-    #[allow(
-        dead_code,
-        reason = "local-only sibling of the test-covered get_online_disks; no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "local-disk variant of get_online_disks (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_local_disks(&self) -> Vec<Option<DiskStore>> {
         let snapshot = self.drive_membership_snapshot().await;
         let mut disks = snapshot
@@ -314,31 +442,103 @@ impl SetDisks {
     }
 
     pub async fn connect_disks(&self) {
-        let rl = self.disks.read().await;
+        let active_monitoring = rustfs_utils::get_env_bool(
+            disk::disk_store::ENV_RUSTFS_DRIVE_ACTIVE_MONITORING,
+            disk::disk_store::DEFAULT_RUSTFS_DRIVE_ACTIVE_MONITORING,
+        );
+        self.connect_disks_with_active_monitoring(active_monitoring).await;
+    }
 
-        let disks = rl.clone();
+    async fn connect_disks_with_active_monitoring(&self, active_monitoring: bool) {
+        let disks = self.get_disks_internal().await;
+        // Reconnect drives concurrently without holding the inventory lock.
+        let mut reconnects = stream::iter(disks.into_iter().enumerate())
+            .map(|(i, opdisk)| async move {
+                if let Some(disk) = opdisk {
+                    let local_retired = disk.local_retirement_token().is_some_and(|token| token.is_cancelled());
+                    if !local_retired
+                        && !active_monitoring
+                        && disk.get_disk_location().set_idx.is_some()
+                        && let disk::Disk::Local(local) = disk.as_ref()
+                        && local.can_skip_background_probe().await
+                    {
+                        return None;
+                    }
+                    if !local_retired
+                        && disk.get_disk_location().set_idx.is_some()
+                        && let disk::Disk::Local(local) = disk.as_ref()
+                        && local.is_fault_recovery_active()
+                    {
+                        return None;
+                    }
+                    if !local_retired && disk.is_online().await && disk.get_disk_location().set_idx.is_some() {
+                        return None;
+                    }
 
-        // Explicitly release the lock
-        drop(rl);
-
-        for (i, opdisk) in disks.iter().enumerate() {
-            if let Some(disk) = opdisk {
-                if disk.is_online().await && disk.get_disk_location().set_idx.is_some() {
-                    info!("Disk {:?} is online", disk.to_string());
-                    continue;
+                    // A failed remote reconnect must retain its existing recovery monitor.
+                    if disk.is_local() && !local_retired {
+                        let _ = disk.close().await;
+                    }
                 }
 
-                let _ = disk.close().await;
+                let endpoint = self.set_endpoints.get(i)?;
+                self.reconnect_disk(endpoint).await.then(|| endpoint.to_string())
+            })
+            .buffer_unordered(MAX_ERASURE_SET_DRIVE_COUNT);
+        let mut submissions = FuturesUnordered::new();
+        let mut batch = Vec::new();
+        let mut deadline = None;
+        let mut reconnects_done = false;
+        loop {
+            if reconnects_done && submissions.is_empty() {
+                break;
             }
-
-            if let Some(endpoint) = self.set_endpoints.get(i) {
-                info!("will renew disk, opdisk: {:?}", opdisk);
-                self.renew_disk(endpoint).await;
+            tokio::select! {
+                result = reconnects.next(), if !reconnects_done => match result {
+                    Some(Some(endpoint)) => {
+                        batch.push(endpoint);
+                        deadline.get_or_insert_with(|| tokio::time::Instant::now() + REPLACEMENT_BATCH_WAIT);
+                    }
+                    Some(None) => {}
+                    None => {
+                        reconnects_done = true;
+                        if !batch.is_empty() {
+                            submissions.push(self.submit_replacement_heal(std::mem::take(&mut batch)));
+                        }
+                        deadline = None;
+                    }
+                },
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                    submissions.push(self.submit_replacement_heal(std::mem::take(&mut batch)));
+                    deadline = None;
+                }
+                _ = submissions.next(), if !submissions.is_empty() => {}
             }
         }
     }
 
+    async fn submit_replacement_heal(&self, replacements: Vec<String>) {
+        if replacements.is_empty() {
+            return;
+        }
+        // Queue admission deduplicates by set, so publish ready targets together.
+        let request = create_auto_replacement_disks_request(
+            self.pool_index,
+            self.set_index,
+            replacements,
+            Some(HealChannelPriority::Normal),
+        );
+        let _ = send_heal_request(request).await;
+    }
+
     pub async fn renew_disk(&self, ep: &Endpoint) {
+        if self.reconnect_disk(ep).await {
+            self.submit_replacement_heal(vec![ep.to_string()]).await;
+        }
+    }
+
+    /// Return whether this reconnect attached a verified unformatted target.
+    async fn reconnect_disk(&self, ep: &Endpoint) -> bool {
         debug!("renew_disk: start {:?}", ep);
 
         let previous_disk = {
@@ -353,33 +553,23 @@ impl SetDisks {
             .as_ref()
             .and_then(|disk| disk.local_health_tracker_epoch_for_reconnect());
 
-        let (new_disk, fm) = match Self::connect_endpoint(ep, previous_health).await {
-            Ok(res) => res,
+        let (local_disk, fm) = match self.probe_endpoint(ep, previous_health).await {
+            Ok(Some(result)) => result,
+            Ok(None) => return false,
             Err(e) => {
                 warn!("renew_disk: connect_endpoint err {:?}", &e);
                 if !matches!(e, DiskError::UnformattedDisk | DiskError::Io(_)) {
-                    return;
+                    return false;
                 }
 
-                let attached = match self.attach_unformatted_replacement_disk(ep).await {
+                let attached = match self.attach_unformatted_replacement_disk(ep, previous_disk.as_ref()).await {
                     Ok(attached) => attached,
                     Err(err) => {
                         warn!(endpoint = %ep, error = ?err, "renew_disk: unformatted replacement probe failed");
-                        return;
+                        return false;
                     }
                 };
-                if !attached {
-                    return;
-                }
-
-                info!("renew_disk attached unformatted replacement and will trigger heal_disk, {:?}", ep);
-                let (Ok(pool_index), Ok(set_index)) = (usize::try_from(ep.pool_idx), usize::try_from(ep.set_idx)) else {
-                    warn!("renew_disk: replacement target has invalid pool or set index, {:?}", ep);
-                    return;
-                };
-                let _ =
-                    send_heal_replacement_disk(pool_index, set_index, ep.to_string(), Some(HealChannelPriority::Normal)).await;
-                return;
+                return attached;
             }
         };
 
@@ -387,7 +577,7 @@ impl SetDisks {
             Ok(res) => res,
             Err(e) => {
                 warn!("renew_disk: find_disk_index err {:?}", e);
-                return;
+                return false;
             }
         };
 
@@ -405,55 +595,115 @@ impl SetDisks {
                 expected_set_index = self.set_index,
                 "renew_disk rejected a drive whose endpoint and format do not identify the same topology slot"
             );
-            return;
+            return false;
         }
 
+        let new_disk = match local_disk {
+            Some(disk) => disk,
+            None => match self.new_reconnect_disk(ep, None).await {
+                Ok(disk) => disk,
+                Err(err) => {
+                    warn!("renew_disk: new_reconnect_disk err {:?}", err);
+                    return false;
+                }
+            },
+        };
         let _ = new_disk.set_disk_id(Some(fm.erasure.this)).await;
 
         if !new_disk.is_local() {
-            let mut disks = self.disks.write().await;
-            let slot = &mut disks[disk_idx];
-            let unchanged = match (slot.as_ref(), previous_disk.as_ref()) {
-                (None, None) => true,
-                (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
-                _ => false,
+            let displaced = {
+                let mut disks = self.disks.write().await;
+                let slot = &mut disks[disk_idx];
+                let unchanged = match (slot.as_ref(), previous_disk.as_ref()) {
+                    (None, None) => true,
+                    (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+                    _ => false,
+                };
+                // A GET probe or another reconnect may have filled this slot while
+                // format I/O was pending. Only the successful publisher owns the
+                // displaced monitor; a failed or superseded probe must retain it.
+                if unchanged {
+                    new_disk.enable_health_check();
+                    slot.replace(new_disk)
+                } else {
+                    None
+                }
             };
-            // A GET probe or another reconnect may have filled this slot while
-            // format I/O was pending. Do not replace its handle or start a
-            // second health monitor for an unpublished handle.
-            if unchanged {
-                new_disk.enable_health_check();
-                *slot = Some(new_disk);
+            if let Some(disk) = displaced {
+                let _ = disk.close().await;
             }
-            return;
+            return false;
         }
 
-        new_disk.enable_health_check();
+        self.publish_local_reconnect(disk_idx, previous_disk.as_ref(), new_disk, true)
+            .await;
+        false
+    }
 
-        if new_disk.is_local() {
-            let local_disk_map = runtime_sources::local_disk_map_handle();
-            let mut global_local_disk_map = local_disk_map.write().await;
-            let path = new_disk.endpoint().to_string();
-            global_local_disk_map.insert(path, Some(new_disk.clone()));
-
-            if runtime_sources::setup_is_dist_erasure().await {
-                let local_disk_set_drives = runtime_sources::local_disk_set_drives_handle();
-                let mut local_set_drives = local_disk_set_drives.write().await;
-                local_set_drives[self.pool_index][set_idx][disk_idx] = Some(new_disk.clone());
-            }
+    async fn publish_local_reconnect(
+        &self,
+        disk_idx: usize,
+        previous: Option<&DiskStore>,
+        replacement: DiskStore,
+        formatted: bool,
+    ) -> bool {
+        let set_drives = self.ctx.local_disk_set_drives();
+        let map = self.ctx.local_disk_map();
+        // Take the registry locks in startup order, then the set slot. No
+        // publisher can expose a different wrapper while this slot is replaced.
+        let mut registered_drives = if self.ctx.is_dist_erasure().await {
+            Some(set_drives.write().await)
+        } else {
+            None
+        };
+        let registered_slot = if let Some(registered_drives) = registered_drives.as_mut() {
+            let Some(slot) = registered_drives
+                .get_mut(self.pool_index)
+                .and_then(|sets| sets.get_mut(self.set_index))
+                .and_then(|disks| disks.get_mut(disk_idx))
+            else {
+                return false;
+            };
+            Some(slot)
+        } else {
+            None
+        };
+        let mut registered_disks = map.write().await;
+        let mut disks = self.disks.write().await;
+        let slot = &mut disks[disk_idx];
+        let unchanged = match (slot.as_ref(), previous) {
+            (None, None) => true,
+            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+            _ => false,
+        };
+        if !unchanged {
+            return false;
         }
-
-        debug!("renew_disk: update {:?}", fm.erasure.this);
-
-        let mut disk_lock = self.disks.write().await;
-        disk_lock[disk_idx] = Some(new_disk);
+        if let disk::Disk::Local(wrapper) = replacement.as_ref() {
+            wrapper.get_disk().usage_watch_binding.bind(&self.ctx.usage_watches);
+        }
+        if formatted {
+            replacement.enable_health_check();
+        }
+        registered_disks.insert(replacement.endpoint().to_string(), Some(replacement.clone()));
+        if let Some(registered_slot) = registered_slot {
+            *registered_slot = Some(replacement.clone());
+        }
+        if let Some(disk::Disk::Local(displaced)) = slot.replace(replacement).as_deref() {
+            displaced.retire_handle();
+        }
+        true
     }
 
     /// Attach a replacement target only after proving that the exact local slot
     /// is present and unformatted. A health-checked reconnect may reject a
     /// blank target before it reaches the format-heal path; that target still
     /// has to be visible in this set for the formatter to claim it safely.
-    async fn attach_unformatted_replacement_disk(&self, ep: &Endpoint) -> disk::error::Result<bool> {
+    async fn attach_unformatted_replacement_disk(
+        &self,
+        ep: &Endpoint,
+        previous: Option<&DiskStore>,
+    ) -> disk::error::Result<bool> {
         if !ep.is_local
             || usize::try_from(ep.pool_idx).ok() != Some(self.pool_index)
             || usize::try_from(ep.set_idx).ok() != Some(self.set_index)
@@ -479,28 +729,7 @@ impl SetDisks {
             Err(err) => return Err(err),
         }
 
-        {
-            let mut disks = self.disks.write().await;
-            if disks[disk_idx].as_ref().is_some_and(|existing| existing.endpoint() != *ep) {
-                warn!(endpoint = %ep, disk_idx, "renew_disk rejected unformatted replacement for an occupied foreign slot");
-                return Ok(false);
-            }
-            disks[disk_idx] = Some(replacement.clone());
-        }
-
-        let local_disk_map = runtime_sources::local_disk_map_handle();
-        local_disk_map
-            .write()
-            .await
-            .insert(replacement.endpoint().to_string(), Some(replacement.clone()));
-
-        if runtime_sources::setup_is_dist_erasure().await {
-            let local_disk_set_drives = runtime_sources::local_disk_set_drives_handle();
-            let mut local_set_drives = local_disk_set_drives.write().await;
-            local_set_drives[self.pool_index][self.set_index][disk_idx] = Some(replacement);
-        }
-
-        Ok(true)
+        Ok(self.publish_local_reconnect(disk_idx, previous, replacement, false).await)
     }
 
     pub(in crate::set_disk) fn find_disk_index(&self, fm: &FormatV3) -> Result<(usize, usize)> {
@@ -510,9 +739,10 @@ impl SetDisks {
             return Err(Error::other("DriveID: offline"));
         }
 
-        for i in 0..self.format.erasure.sets.len() {
-            for j in 0..self.format.erasure.sets[0].len() {
-                if fm.erasure.this == self.format.erasure.sets[i][j] {
+        let set_drive_count = self.format.erasure.sets[0].len();
+        for (i, set) in self.format.erasure.sets.iter().enumerate() {
+            for (j, drive) in set.iter().enumerate().take(set_drive_count) {
+                if fm.erasure.this == *drive {
                     return Ok((i, j));
                 }
             }
@@ -521,29 +751,40 @@ impl SetDisks {
         Err(Error::other("DriveID: not found"))
     }
 
-    pub(in crate::set_disk) async fn connect_endpoint(
-        ep: &Endpoint,
+    async fn probe_endpoint(
+        &self,
+        endpoint: &Endpoint,
         reconnect: Option<disk::disk_store::ReconnectDiskHealthState>,
-    ) -> disk::error::Result<(DiskStore, FormatV3)> {
-        let disk = crate::disk::new_disk_with_health_tracker(
-            ep,
+    ) -> disk::error::Result<Option<(Option<DiskStore>, FormatV3)>> {
+        if endpoint.is_local {
+            let disk = self.new_reconnect_disk(endpoint, reconnect).await?;
+            let format = load_format_erasure(&disk, false).await?;
+            return Ok(Some((Some(disk), format)));
+        }
+
+        let format = RemoteDisk::probe_reconnect_format(endpoint).await?;
+        Ok(format.map(|format| (None, format)))
+    }
+
+    async fn new_reconnect_disk(
+        &self,
+        endpoint: &Endpoint,
+        reconnect: Option<disk::disk_store::ReconnectDiskHealthState>,
+    ) -> disk::error::Result<DiskStore> {
+        crate::disk::new_disk_with_health_tracker(
+            endpoint,
             &DiskOption {
                 cleanup: false,
                 health_check: true,
             },
             reconnect,
+            #[cfg(feature = "internode-transport")]
+            Some(&self.ctx),
         )
-        .await?;
-
-        let fm = load_format_erasure(&disk, false).await?;
-
-        Ok((disk, fm))
+        .await
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity healing-disk accessor with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "online disk lookup with aggregate healing status (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_disk_with_healing(
         &self,
         incl_healing: bool,
@@ -552,10 +793,7 @@ impl SetDisks {
         Ok((new_disks, healing > 0))
     }
 
-    #[allow(
-        dead_code,
-        reason = "reached only from get_online_disk_with_healing, itself uncalled in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "disk lookup used by get_online_disk_with_healing (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_disk_with_healing_and_info(
         &self,
         incl_healing: bool,
@@ -642,6 +880,221 @@ mod tests {
             .expect("format should be saved");
 
         (dir, endpoint, disk)
+    }
+
+    #[tokio::test]
+    async fn quiet_monitor_skips_idle_format_stat_but_request_detects_removal() {
+        let format = FormatV3::new(1, 1);
+        let (dir, endpoint, disk) = make_formatted_local_disk(0, &format).await;
+        assert!(disk.is_online().await, "initialize the expected disk identity");
+        let disk::Disk::Local(wrapper) = disk.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        let local = wrapper.get_disk();
+        let set = SetDisks::new(
+            "quiet-monitor".to_owned(),
+            Arc::new(RwLock::new(vec![Some(disk.clone())])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint],
+            format,
+            Vec::new(),
+        )
+        .await;
+        let format_path = dir.path().join(disk::RUSTFS_META_BUCKET).join(disk::FORMAT_CONFIG_FILE);
+        let saved_path = dir.path().join("saved-format.json");
+        tokio::fs::rename(&format_path, &saved_path)
+            .await
+            .expect("hide format for the idle probe");
+        local.format_info.write().await.last_check = None;
+
+        set.connect_disks_with_active_monitoring(false).await;
+        assert!(
+            local.format_info.read().await.last_check.is_none(),
+            "idle monitoring must not stat format.json"
+        );
+        assert!(
+            local.format_info.read().await.id.is_some(),
+            "idle monitoring must leave the cache untouched"
+        );
+        assert!(
+            matches!(disk.disk_info(&DiskInfoOptions::default()).await, Err(DiskError::UnformattedDisk)),
+            "a foreground request must still reject the missing format"
+        );
+        assert!(
+            local.format_info.read().await.id.is_none(),
+            "the request must invalidate the stale identity"
+        );
+
+        tokio::fs::rename(&saved_path, &format_path)
+            .await
+            .expect("restore the same disk format");
+        set.connect_disks_with_active_monitoring(false).await;
+        assert!(
+            local.format_info.read().await.last_check.is_some(),
+            "invalidated disks must still be reprobed"
+        );
+        assert!(disk.is_online().await, "the restored disk must recover without a restart");
+    }
+
+    #[tokio::test]
+    async fn quiet_monitor_still_probes_unhealthy_disks_and_active_monitoring() {
+        use disk::health_state::RuntimeDriveHealthState;
+
+        let format = FormatV3::new(1, 1);
+        let (_dir, endpoint, disk) = make_formatted_local_disk(0, &format).await;
+        assert!(disk.is_online().await, "initialize the expected disk identity");
+        let set = SetDisks::new(
+            "quiet-monitor".to_owned(),
+            Arc::new(RwLock::new(vec![Some(disk.clone())])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint],
+            format,
+            Vec::new(),
+        )
+        .await;
+        for (active, state) in [
+            (true, RuntimeDriveHealthState::Online),
+            (false, RuntimeDriveHealthState::Suspect),
+            (false, RuntimeDriveHealthState::Offline),
+            (false, RuntimeDriveHealthState::Returning),
+        ] {
+            let disk = set.get_disks_internal().await[0].clone().expect("current drive");
+            let disk::Disk::Local(wrapper) = disk.as_ref() else {
+                panic!("fixture must use a local disk");
+            };
+            let local = wrapper.get_disk();
+            disk.force_runtime_state_for_test(state);
+            local.format_info.write().await.last_check = None;
+            set.connect_disks_with_active_monitoring(active).await;
+            let current = set.get_disks_internal().await[0].clone().expect("probed or renewed drive");
+            let disk::Disk::Local(wrapper) = current.as_ref() else {
+                panic!("fixture must use a local disk");
+            };
+            assert!(
+                wrapper.get_disk().format_info.read().await.last_check.is_some(),
+                "probe required for active={active}, state={state:?}"
+            );
+            current
+                .disk_info(&DiskInfoOptions::default())
+                .await
+                .expect("the probed or renewed drive must admit real I/O");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_reconnect_restores_ec4_io_without_all_disks_returning() {
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO;
+        use disk::health_state::RuntimeDriveHealthState;
+        use http::HeaderMap;
+        use tokio::io::AsyncReadExt;
+
+        for active_monitoring in [true, false] {
+            let format = FormatV3::new(1, 16);
+            let mut dirs = Vec::new();
+            let mut endpoints = Vec::new();
+            let mut disks = Vec::new();
+            for index in 0..16 {
+                let (dir, endpoint, disk) = make_formatted_local_disk(index, &format).await;
+                assert!(disk.is_online().await, "initialize the original drive identity");
+                dirs.push(dir);
+                endpoints.push(endpoint);
+                disks.push(Some(disk));
+            }
+            let set = SetDisks::new(
+                "partial-reconnect".to_owned(),
+                Arc::new(RwLock::new(disks.clone())),
+                16,
+                4,
+                0,
+                0,
+                endpoints,
+                format,
+                Vec::new(),
+            )
+            .await;
+            let bucket = "partial-reconnect";
+            let opts = ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            };
+            set.make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket before the outage");
+            let payload = vec![b'r'; 1_300_000];
+            set.put_object(bucket, "before", &mut PutObjReader::from_vec(payload.clone()), &opts)
+                .await
+                .expect("write the original object");
+
+            let mut saved_formats = Vec::new();
+            for (dir, disk) in dirs.iter().zip(&disks).take(8) {
+                let disk = disk.as_ref().expect("original disk");
+                disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+                let path = dir.path().join(disk::RUSTFS_META_BUCKET).join(disk::FORMAT_CONFIG_FILE);
+                saved_formats.push(tokio::fs::read(&path).await.expect("save original format"));
+                // A corrupt format makes reconnect fail without admitting a blank replacement.
+                tokio::fs::write(&path, b"invalid-format")
+                    .await
+                    .expect("make the original drive unavailable");
+                let disk::Disk::Local(local) = disk.as_ref() else {
+                    panic!("fixture must use local drives");
+                };
+                local.get_disk().format_info.write().await.last_check = None;
+            }
+            set.connect_disks_with_active_monitoring(active_monitoring).await;
+            let unavailable = set.get_disks_internal().await;
+            for (original, retained) in disks.iter().zip(&unavailable).take(8) {
+                assert!(
+                    Arc::ptr_eq(original.as_ref().expect("original"), retained.as_ref().expect("retained")),
+                    "failed reconnect must leave the old handle to exercise subsequent recovery"
+                );
+            }
+            assert!(
+                set.put_object(bucket, "during", &mut PutObjReader::from_vec(payload.clone()), &opts)
+                    .await
+                    .is_err(),
+                "eight available drives must not satisfy a 16-drive EC:4 write"
+            );
+
+            for (dir, saved) in dirs.iter().zip(&saved_formats).take(4) {
+                let path = dir.path().join(disk::RUSTFS_META_BUCKET).join(disk::FORMAT_CONFIG_FILE);
+                tokio::fs::write(path, saved)
+                    .await
+                    .expect("restore four original drive identities");
+            }
+            set.connect_disks_with_active_monitoring(active_monitoring).await;
+            assert_eq!(
+                set.drive_membership_snapshot().await.online.len(),
+                12,
+                "the four restored drives must be usable while four others remain unavailable"
+            );
+            set.put_object(bucket, "after", &mut PutObjReader::from_vec(payload.clone()), &opts)
+                .await
+                .expect("write at the restored EC:4 quorum");
+            for object in ["before", "after"] {
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("read at the restored EC:4 quorum");
+                let mut actual = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut actual)
+                    .await
+                    .expect("read every reconstructed byte");
+                assert_eq!(actual, payload, "the complete object must survive partial recovery");
+            }
+            for disk in set.get_disks_internal().await.into_iter().flatten() {
+                disk.close().await.expect("stop the recovered drive monitors");
+            }
+        }
     }
 
     #[tokio::test]
@@ -852,6 +1305,9 @@ mod tests {
             .await
             .expect("renewed disk_info should record a drive API metric");
         renewed_disk.force_runtime_state_for_test(disk::health_state::RuntimeDriveHealthState::Offline);
+        assert!(
+            matches!(renewed_disk.as_ref(), disk::Disk::Local(local) if matches!(local.check_scanner_handle(), Err(DiskError::FaultyDisk)))
+        );
 
         set_disks.renew_disk(&endpoints[0]).await;
 
@@ -859,6 +1315,13 @@ mod tests {
         let renewed_again = disks[0]
             .as_ref()
             .expect("second renew_disk should keep the recovered disk attached");
+        let (disk::Disk::Local(retired), disk::Disk::Local(current)) = (renewed_disk.as_ref(), renewed_again.as_ref()) else {
+            panic!("local reconnect fixture must retain a local slot");
+        };
+        assert!(matches!(retired.check_scanner_handle(), Err(DiskError::DiskNotFound)));
+        current
+            .check_scanner_handle()
+            .expect("reconnected scanner handle must be usable");
         assert_eq!(
             renewed_again
                 .metrics_snapshot()
@@ -867,7 +1330,203 @@ mod tests {
             "disk reconnect must preserve the local drive metrics tracker epoch"
         );
 
+        assert!(
+            !set_disks
+                .publish_local_reconnect(0, Some(renewed_disk), renewed_disk.clone(), true)
+                .await,
+            "a probe based on the retired handle cannot replace the newer wrapper"
+        );
+        let registered = set_disks
+            .ctx
+            .local_disk_map()
+            .read()
+            .await
+            .get(&endpoints[0].to_string())
+            .cloned()
+            .flatten()
+            .expect("renewed disk registry entry");
+        assert!(Arc::ptr_eq(&registered, renewed_again));
+        assert!(!current.retirement_token().is_cancelled());
+
+        // Simulate a transient drive fault where a failed reconnect attempt
+        // retired the attached local wrapper before the underlying directory
+        // became accessible again and runtime health returned to Online.
+        renewed_again.close().await.expect("retire attached local wrapper");
+        assert!(current.retirement_token().is_cancelled());
+        assert!(renewed_again.is_online().await);
+
+        set_disks.connect_disks_with_active_monitoring(false).await;
+
+        let disks_after_recover = set_disks.get_disks_internal().await;
+        let recovered = disks_after_recover[0]
+            .as_ref()
+            .expect("connect_disks must replace a retired local wrapper once accessible");
+        assert!(!Arc::ptr_eq(recovered, renewed_again));
+        let disk::Disk::Local(recovered_local) = recovered.as_ref() else {
+            panic!("recovered slot must remain local");
+        };
+        assert!(!recovered_local.retirement_token().is_cancelled());
+        recovered_local
+            .check_scanner_handle()
+            .expect("recovered local wrapper must be usable by the data scanner");
+
         drop(temp_dirs);
+    }
+
+    #[tokio::test]
+    async fn reconnect_sweep_collects_all_blank_targets_and_excludes_original_disks() {
+        use rustfs_heal_contracts::heal_channel::{HealAdmissionResult, HealChannelCommand, init_heal_channel};
+
+        const CHILD: &str = "RUSTFS_TEST_GROUPED_RECONNECT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The heal sender is process-global; keep this receiver isolated.
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "set_disk::ops::locking::tests::reconnect_sweep_collects_all_blank_targets_and_excludes_original_disks",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("isolated reconnect test should run");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "isolated reconnect test failed: {stdout} {stderr}");
+            assert!(stdout.contains("1 passed"), "child must execute the reconnect test: {stdout}");
+            return;
+        }
+        let mut heal_rx = init_heal_channel().expect("isolated heal receiver");
+        let disk_count = 4;
+        let format = FormatV3::new(1, disk_count);
+        let mut directories = Vec::new();
+        let mut endpoints = Vec::new();
+        let mut disks = Vec::new();
+        for disk_idx in 0..2 {
+            let (directory, endpoint, disk) = make_formatted_local_disk(disk_idx, &format).await;
+            directories.push(directory);
+            endpoints.push(endpoint);
+            disks.push(Some(disk));
+        }
+        for disk_idx in 2..disk_count {
+            let directory = tempfile::tempdir().expect("replacement directory");
+            let mut endpoint =
+                Endpoint::try_from(directory.path().to_str().expect("UTF-8 replacement path")).expect("replacement endpoint");
+            endpoint.set_pool_index(0);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(disk_idx);
+            directories.push(directory);
+            endpoints.push(endpoint);
+            disks.push(None);
+        }
+        let mut ready_targets = endpoints[2..].iter().map(ToString::to_string).collect::<Vec<_>>();
+        ready_targets.sort_unstable();
+        // Disk 1 returns with its format and data; disks 2 and 3 are blank.
+        disks[1]
+            .take()
+            .expect("original disk handle")
+            .close()
+            .await
+            .expect("close original disk");
+        let retained_data = directories[1].path().join("retained-data");
+        tokio::fs::write(&retained_data, b"original data")
+            .await
+            .expect("write original data");
+        let set = Arc::new(
+            SetDisks::new(
+                "reconnect-sweep".to_string(),
+                Arc::new(RwLock::new(disks)),
+                disk_count,
+                2,
+                0,
+                0,
+                endpoints.clone(),
+                format,
+                Vec::new(),
+            )
+            .await,
+        );
+
+        // Block disk 0's format check, then make it a late blank replacement.
+        let slow = set.get_disks_internal().await[0].clone().expect("original disk");
+        assert!(slow.is_online().await, "initialize original disk identity");
+        let disk::Disk::Local(wrapper) = slow.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        let slow_local = wrapper.get_disk();
+        let mut slow_format_guard = slow_local.format_info.write().await;
+        slow_format_guard.last_check = None;
+        std::fs::remove_file(
+            directories[0]
+                .path()
+                .join(disk::RUSTFS_META_BUCKET)
+                .join(disk::FORMAT_CONFIG_FILE),
+        )
+        .expect("make the blocked disk a blank replacement");
+        let sweep = tokio::spawn({
+            let set = set.clone();
+            async move { set.connect_disks_with_active_monitoring(true).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let attached = set.get_disks_internal().await;
+                if attached[1..].iter().all(Option::is_some) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("other drives must reconnect while the first drive is blocked");
+        let command = tokio::time::timeout(std::time::Duration::from_secs(10), heal_rx.recv())
+            .await
+            .expect("ready targets must be submitted while a drive is blocked")
+            .expect("heal receiver should remain open");
+        let HealChannelCommand::Start { request, response_tx } = command else {
+            panic!("expected a replacement heal request");
+        };
+        assert_eq!(request.heal_endpoints, ready_targets, "ready blank disks must share one request");
+        assert!(!sweep.is_finished(), "the blocked drive must still be pending");
+        drop(slow_format_guard);
+        // Do not acknowledge the first request yet: a delayed admission
+        // response must not stop the late drive reconnecting and submitting.
+        let late_command = tokio::time::timeout(std::time::Duration::from_secs(10), heal_rx.recv())
+            .await
+            .expect("late target must be submitted while the first response is pending")
+            .expect("heal receiver should remain open");
+        let HealChannelCommand::Start {
+            request: late_request,
+            response_tx: late_response,
+        } = late_command
+        else {
+            panic!("expected a late replacement heal request");
+        };
+        assert_eq!(late_request.heal_endpoints, [endpoints[0].to_string()]);
+        response_tx
+            .send(Ok(HealAdmissionResult::Accepted))
+            .expect("acknowledge ready targets");
+        late_response
+            .send(Ok(HealAdmissionResult::Accepted))
+            .expect("acknowledge late target");
+        sweep.await.expect("reconnect sweep should finish");
+        assert!(heal_rx.try_recv().is_err(), "no duplicate request should be sent");
+        let attached = set.get_disks_internal().await;
+        for (index, disk) in attached.iter().enumerate() {
+            let disk = disk.as_ref().expect("each verified endpoint should be attached");
+            let format = load_format_erasure(disk, false).await;
+            if index == 1 {
+                assert!(format.is_ok(), "original disk must retain its format");
+            } else {
+                assert_eq!(format.expect_err("replacement must remain unformatted"), DiskError::UnformattedDisk);
+                assert!(!disk.health_check_enabled_for_test(), "format must precede replacement health checks");
+            }
+            disk.close().await.expect("close test disk");
+        }
+        assert_eq!(tokio::fs::read(&retained_data).await.expect("read original data"), b"original data");
+        let local_map = runtime_sources::local_disk_map_handle();
+        let mut local_map = local_map.write().await;
+        for endpoint in endpoints {
+            local_map.remove(&endpoint.to_string());
+        }
     }
 
     #[tokio::test]
@@ -911,7 +1570,7 @@ mod tests {
 
         assert!(
             set_disks
-                .attach_unformatted_replacement_disk(&replacement_endpoint)
+                .attach_unformatted_replacement_disk(&replacement_endpoint, None)
                 .await
                 .expect("a blank local replacement should be admitted")
         );
@@ -1103,5 +1762,68 @@ mod tests {
             .expect("delete_all public entry should stay in sync");
 
         drop(temp_dirs);
+    }
+
+    #[tokio::test]
+    async fn connect_disks_skips_closing_and_reconnecting_local_disk_with_active_fault_recovery() {
+        use disk::health_state::RuntimeDriveHealthState;
+
+        let format = FormatV3::new(1, 1);
+        let (_dir, endpoint, disk) = make_formatted_local_disk(0, &format).await;
+        assert!(disk.is_online().await, "initialize disk identity before fault injection");
+        let set = SetDisks::new(
+            "local-fault-recovery".to_owned(),
+            Arc::new(RwLock::new(vec![Some(disk.clone())])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint.clone()],
+            format,
+            Vec::new(),
+        )
+        .await;
+
+        let disk::Disk::Local(local) = disk.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        assert!(!local.is_fault_recovery_active());
+        let monitor_guard = local.enter_fault_recovery_monitor_for_test();
+        assert!(local.is_fault_recovery_active());
+        assert!(!disk.is_online().await);
+
+        for active_monitoring in [true, false] {
+            set.connect_disks_with_active_monitoring(active_monitoring).await;
+            let current = set.get_disks_internal().await[0]
+                .clone()
+                .expect("quarantined local disk must remain attached");
+            assert!(
+                Arc::ptr_eq(&current, &disk),
+                "active_monitoring={active_monitoring}: connect_disks must not close/replace a local disk with active fault recovery"
+            );
+            assert!(
+                !local.retirement_token().is_cancelled(),
+                "active_monitoring={active_monitoring}: quarantined local wrapper must not be retired"
+            );
+            assert_eq!(current.runtime_state(), RuntimeDriveHealthState::Offline);
+            assert!(local.is_fault_recovery_active());
+        }
+
+        // Once the recovery monitor stops (e.g. yielded on missing/unformatted disk),
+        // connect_disks resumes normal reconnect ownership.
+        drop(monitor_guard);
+        assert!(!local.is_fault_recovery_active());
+
+        set.connect_disks_with_active_monitoring(true).await;
+        let recovered = set.get_disks_internal().await[0]
+            .clone()
+            .expect("disk should reconnect after recovery monitor stops");
+        assert!(!Arc::ptr_eq(&recovered, &disk), "reconnect should install a fresh wrapper");
+        assert!(recovered.is_online().await);
+        recovered.close().await.expect("close reconnected disk");
+        runtime_sources::local_disk_map_handle()
+            .write()
+            .await
+            .remove(&endpoint.to_string());
     }
 }

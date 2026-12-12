@@ -29,8 +29,10 @@ documentation = "https://docs.rs/rustfs-rio/latest/rustfs_rio/"
 workspace = true
 
 [features]
+internode-transport = []
 default = []
 hotpath = [
+    "dep:hotpath",
     "hotpath/hotpath",
     "hotpath/tokio",
     "hotpath/futures",
@@ -58,28 +60,27 @@ hotpath-cpu = [
 ]
 
 [dependencies]
-hotpath.workspace = true
+# Feature-gated in src (measure_block!); optional so default builds do not warn.
+hotpath = { workspace = true, optional = true }
 arc-swap.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 rand = { workspace = true, features = ["serde"] }
 http.workspace = true
 hyper.workspace = true
-aes-gcm = { workspace = true, features = ["rand_core"] }
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
 crc-fast = { workspace = true }
 pin-project-lite.workspace = true
 serde = { workspace = true, features = ["derive"] }
 bytes = { workspace = true, features = ["serde"] }
-reqwest = { workspace = true, features = ["stream"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "stream"] }
 rustls-pki-types.workspace = true
 tokio-util = { workspace = true, features = ["io", "compat"] }
-faster-hex.workspace = true
 futures.workspace = true
 rustfs-config = { workspace = true, features = ["constants"] }
 rustfs-io-metrics.workspace = true
 rustfs-tls-runtime.workspace = true
 rustfs-utils = { workspace = true, features = ["io", "hash", "compress"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-md-5 = { workspace = true }
 hmac.workspace = true
 minlz.workspace = true
 tracing.workspace = true
@@ -90,7 +91,16 @@ sha2.workspace = true
 xxhash-rust = { workspace = true, features = ["xxh64", "xxh3"] }
 hex-simd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
+# Builds frames with an independent AES-GCM implementation in tests.
+aes-gcm = { workspace = true }
+md-5 = { workspace = true }
+faster-hex.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
 temp-env = { workspace = true, features = ["async_closure"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-test = { workspace = true }

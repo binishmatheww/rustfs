@@ -26,8 +26,8 @@
 //! channel and await a checkpoint receipt; ordinary complete writes do not use
 //! it.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -172,11 +172,41 @@ pub struct MrfUnverifiedLegacyEvent {
     pub anchor: MrfDurableRepairAnchor,
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedMrfRepairIdentity {
+    version_id: Option<[u8; 16]>,
+    scope: Option<MrfScope>,
+    delete_marker_purge: Option<MrfDeleteMarkerPurgeIdentity>,
+    lease: MrfIngressLease,
+    bucket_incarnation_id: Uuid,
+}
+
 impl MrfDurableRepairAnchor {
     /// Build a dischargeable anchor only when the caller supplies the storage
     /// incarnation and the original ingress lease. Legacy replay records lack
     /// both pieces and therefore remain fail-closed.
     pub fn from_intent(intent: &MrfIntent, bucket_incarnation_id: Uuid) -> Option<Self> {
+        let identity = Self::resolve_identity(intent, bucket_incarnation_id)?;
+        Some(Self {
+            kind: intent.kind,
+            bucket: intent.bucket.clone(),
+            object: intent.object.clone(),
+            version_id: identity.version_id,
+            scope: identity.scope,
+            delete_marker_purge: identity.delete_marker_purge,
+            lease: identity.lease,
+            bucket_incarnation_id: identity.bucket_incarnation_id,
+        })
+    }
+
+    /// Check whether the intent can form an anchor for this exact source,
+    /// without retaining its bucket/object handles. This checks identity shape,
+    /// not storage verification or retirement authority.
+    pub fn is_eligible_for_source(intent: &MrfIntent, source: Uuid) -> bool {
+        Self::resolve_identity(intent, source).is_some_and(|identity| identity.bucket_incarnation_id == source)
+    }
+
+    fn resolve_identity(intent: &MrfIntent, bucket_incarnation_id: Uuid) -> Option<ResolvedMrfRepairIdentity> {
         let lease = intent.lease?;
         let (version_id, scope) = canonical_identity(intent.kind, intent.version_id, intent.scope);
         let delete_marker_purge = canonical_delete_marker_purge_identity(intent)?;
@@ -186,10 +216,7 @@ impl MrfDurableRepairAnchor {
         if bucket_incarnation_id.is_nil() {
             return None;
         }
-        Some(Self {
-            kind: intent.kind,
-            bucket: intent.bucket.clone(),
-            object: intent.object.clone(),
+        Some(ResolvedMrfRepairIdentity {
             version_id,
             scope,
             delete_marker_purge,
@@ -198,60 +225,123 @@ impl MrfDurableRepairAnchor {
         })
     }
 
-    pub fn is_proven_by(&self, event: &MrfVerifiedRepairEvent) -> bool {
-        let Some(lease) = event.lease else {
-            return false;
-        };
-        self.kind == event.kind
-            && self.bucket == event.bucket
-            && self.object == event.object
-            && self.version_id == event.version_id
-            && self.scope == event.scope
-            && self.delete_marker_purge == event.delete_marker_purge
-            && self.lease == lease
-            && self.bucket_incarnation_id == event.bucket_incarnation_id
+    fn proof_identity(&self) -> MrfProofIdentity<'_> {
+        MrfProofIdentity {
+            kind: self.kind,
+            bucket: &self.bucket,
+            object: &self.object,
+            version_id: self.version_id,
+            scope: self.scope,
+            delete_marker_purge: self.delete_marker_purge,
+            lease: self.lease,
+            bucket_incarnation_id: self.bucket_incarnation_id,
+        }
     }
+
+    pub fn is_proven_by(&self, event: &MrfVerifiedRepairEvent) -> bool {
+        event.proof_identity() == Some(self.proof_identity())
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MrfProofIdentity<'a> {
+    kind: MrfKind,
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<[u8; 16]>,
+    scope: Option<MrfScope>,
+    delete_marker_purge: Option<MrfDeleteMarkerPurgeIdentity>,
+    lease: MrfIngressLease,
+    bucket_incarnation_id: Uuid,
 }
 
 /// Consume only anchors proven by a complete verified-repair identity. The
 /// caller remains responsible for persisting the resulting anchor set before
 /// deleting older replay files.
 pub fn consume_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnchor>, events: &[MrfVerifiedRepairEvent]) -> usize {
+    if anchors.is_empty() || events.is_empty() {
+        return 0;
+    }
     let before = anchors.len();
     anchors.retain(|anchor| !events.iter().any(|event| anchor.is_proven_by(event)));
     before.saturating_sub(anchors.len())
 }
 
-/// Consume recorded verified repairs for one bucket without draining
-/// unrelated or still-unmatched proofs. If the caller crashes before
-/// persisting the retained anchor set, the proof may be replayed by repair
-/// instead of silently deleting the old responsibility.
+/// Consume recorded verified repairs for one bucket, retaining unmatched events.
 pub fn consume_recorded_verified_mrf_repair_events_for(bucket: &str, anchors: &mut Vec<MrfDurableRepairAnchor>) -> usize {
+    consume_recorded_verified_mrf_repairs(anchors, Some(bucket))
+}
+
+/// Match recorded receipts across all supplied anchors in one pass.
+/// Only the first exact receipt for each identity is consumed. The caller
+/// persists the successor checkpoint before cleaning up older replay files.
+pub fn consume_recorded_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnchor>) -> usize {
+    consume_recorded_verified_mrf_repairs(anchors, None)
+}
+
+fn consume_recorded_verified_mrf_repairs(anchors: &mut Vec<MrfDurableRepairAnchor>, bucket: Option<&str>) -> usize {
     let Some(registry) = MRF_VERIFIED_REPAIR_EVENTS.get() else {
         return 0;
     };
-    let Ok(mut events) = registry.lock() else {
-        return 0;
+    let leases: HashSet<_> = {
+        let Ok(mut events) = registry.lock() else {
+            return 0;
+        };
+        if events.is_empty() {
+            events.shrink_to_fit();
+            return 0;
+        }
+        events
+            .iter()
+            .filter(|event| bucket.is_none_or(|bucket| event.bucket.as_ref() == bucket))
+            .filter_map(|event| event.lease)
+            .collect()
     };
-    let before = anchors.len();
-    let mut retained = std::collections::VecDeque::with_capacity(events.len());
-    while let Some(event) = events.pop_front() {
-        if event.bucket.as_ref() != bucket {
-            retained.push_back(event);
-            continue;
-        }
-        let mut matched = false;
-        anchors.retain(|anchor| {
-            let proven = anchor.is_proven_by(&event);
-            matched |= proven;
-            !proven
-        });
-        if !matched {
-            retained.push_back(event);
-        }
+    let proved = {
+        // The queue bounds the relevant leases. Scan the journal outside the
+        // lock and hash full identities only for those leases.
+        let pending = anchors
+            .iter()
+            .filter(|anchor| leases.contains(&anchor.lease) && bucket.is_none_or(|bucket| anchor.bucket.as_ref() == bucket))
+            .map(|anchor| (anchor.proof_identity(), anchor))
+            .collect();
+        let matched = {
+            let Ok(mut events) = registry.lock() else {
+                return 0;
+            };
+            match_recorded_verified_mrf_repairs(&mut events, &pending)
+        };
+        matched.into_iter().cloned().collect()
+    };
+    remove_proved_anchors(anchors, &proved)
+}
+
+fn match_recorded_verified_mrf_repairs<'a>(
+    events: &mut VecDeque<MrfVerifiedRepairEvent>,
+    pending: &HashMap<MrfProofIdentity<'_>, &'a MrfDurableRepairAnchor>,
+) -> HashSet<&'a MrfDurableRepairAnchor> {
+    let previous_event_count = events.len();
+    let mut proved = HashSet::new();
+    events.retain(|event| {
+        let Some(anchor) = event.proof_identity().and_then(|identity| pending.get(&identity)) else {
+            return true;
+        };
+        !proved.insert(*anchor)
+    });
+    // Release the backing buffer on an empty pass and keep all unmatched
+    // notices in FIFO order.
+    events.shrink_to(previous_event_count);
+    proved
+}
+
+fn remove_proved_anchors(anchors: &mut Vec<MrfDurableRepairAnchor>, proved: &HashSet<MrfDurableRepairAnchor>) -> usize {
+    if proved.is_empty() {
+        return 0;
     }
-    *events = retained;
-    before.saturating_sub(anchors.len())
+    let before = anchors.len();
+    let leases: HashSet<_> = proved.iter().map(|anchor| anchor.lease).collect();
+    anchors.retain(|anchor| !leases.contains(&anchor.lease) || !proved.contains(anchor));
+    before - anchors.len()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -366,8 +456,29 @@ pub async fn persist_partial_write_intent_with_incarnation(
     scope: MrfScope,
     source_bucket_incarnation_id: Option<Uuid>,
 ) -> Result<(), MrfDurableAdmissionError> {
+    enqueue_partial_write_intent_with_incarnation(bucket, object, version_id, scope, source_bucket_incarnation_id)?
+        .wait()
+        .await
+}
+
+/// Enqueue in storage commit order while the caller still holds its write fence.
+/// Wait on the returned receipt after releasing the fence. Dropping the receipt
+/// leaves the submission with the MRF consumer.
+///
+/// # Errors
+/// Returns an admission error for an invalid intent or an unavailable, disabled, or full queue.
+pub fn enqueue_partial_write_intent_with_incarnation(
+    bucket: &str,
+    object: &str,
+    version_id: Option<Uuid>,
+    scope: MrfScope,
+    source_bucket_incarnation_id: Option<Uuid>,
+) -> Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
     if source_bucket_incarnation_id.is_some_and(|incarnation| incarnation.is_nil()) {
         return Err(MrfDurableAdmissionError::InvalidIdentity);
+    }
+    if !mrf_delivery_enabled() {
+        return Err(MrfDurableAdmissionError::Disabled);
     }
     let intent = MrfIntent {
         bucket: Arc::from(bucket),
@@ -380,7 +491,7 @@ pub async fn persist_partial_write_intent_with_incarnation(
         enqueued_at_ms: unix_now_ms(),
         attempts: 0,
     };
-    persist_durable_intent(intent, source_bucket_incarnation_id).await
+    enqueue_durable_intent(intent, source_bucket_incarnation_id)
 }
 
 pub async fn persist_delete_marker_purge_intent(
@@ -405,23 +516,35 @@ pub async fn persist_delete_marker_purge_intent(
         enqueued_at_ms: unix_now_ms(),
         attempts: 0,
     };
-    persist_durable_intent_unconditionally(intent, Some(source_bucket_incarnation_id)).await
+    enqueue_durable_intent(intent, Some(source_bucket_incarnation_id))?
+        .wait()
+        .await
 }
 
-async fn persist_durable_intent(
-    intent: MrfIntent,
-    source_bucket_incarnation_id: Option<Uuid>,
-) -> Result<(), MrfDurableAdmissionError> {
-    if !mrf_delivery_enabled() {
-        return Err(MrfDurableAdmissionError::Disabled);
+/// Receipt for a queued durable MRF submission. The deadline starts at enqueue.
+pub struct MrfDurableAdmissionReceipt {
+    receipt: oneshot::Receiver<Result<(), MrfDurableAdmissionError>>,
+    deadline: tokio::time::Instant,
+}
+
+impl MrfDurableAdmissionReceipt {
+    /// Wait for the consumer's checkpoint result within the admission deadline.
+    ///
+    /// # Errors
+    /// Returns the checkpoint error, or an admission error if the deadline expires
+    /// or the consumer drops the reply.
+    pub async fn wait(self) -> Result<(), MrfDurableAdmissionError> {
+        tokio::time::timeout_at(self.deadline, self.receipt)
+            .await
+            .map_err(|_| MrfDurableAdmissionError::Timeout)?
+            .map_err(|_| MrfDurableAdmissionError::Unavailable)?
     }
-    persist_durable_intent_unconditionally(intent, source_bucket_incarnation_id).await
 }
 
-async fn persist_durable_intent_unconditionally(
+fn enqueue_durable_intent(
     mut intent: MrfIntent,
     source_bucket_incarnation_id: Option<Uuid>,
-) -> Result<(), MrfDurableAdmissionError> {
+) -> Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
     if intent.bucket.is_empty()
         || intent.object.is_empty()
         || intent.bucket.len() > MRF_MAX_IDENTITY_COMPONENT
@@ -442,13 +565,17 @@ async fn persist_durable_intent_unconditionally(
             response,
         })
         .map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => MrfDurableAdmissionError::Full,
+            mpsc::error::TrySendError::Full(_) => {
+                metrics::counter!("rustfs_heal_mrf_durable_capacity_rejected_total", "reason" => "submission_channel")
+                    .increment(1);
+                MrfDurableAdmissionError::Full
+            }
             mpsc::error::TrySendError::Closed(_) => MrfDurableAdmissionError::Unavailable,
         })?;
-    tokio::time::timeout(Duration::from_secs(10), receipt)
-        .await
-        .map_err(|_| MrfDurableAdmissionError::Timeout)?
-        .map_err(|_| MrfDurableAdmissionError::Unavailable)?
+    Ok(MrfDurableAdmissionReceipt {
+        receipt,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -555,27 +682,31 @@ fn coalescer_admit(key: MrfIdentityKey) -> Result<MrfIngressLease, MrfIngressRes
         .lock()
         .map_err(|_| MrfIngressResult::Dropped(MrfDropReason::CoalescerFull))?;
     let now = Instant::now();
-    let before = entries.len();
-    let mut expired_bytes = 0usize;
-    entries.retain(|_, entry| {
-        if entry.expires_at > now {
-            true
-        } else {
-            expired_bytes = expired_bytes.saturating_add(entry.bytes);
-            false
-        }
-    });
-    let evicted = before.saturating_sub(entries.len());
-    if evicted > 0 {
-        MRF_COALESCER_COUNT.fetch_sub(evicted, Ordering::Relaxed);
-        MRF_COALESCER_BYTES.fetch_sub(expired_bytes, Ordering::Relaxed);
-        let evicted = u64::try_from(evicted).unwrap_or(u64::MAX);
-        metrics::counter!("rustfs_heal_mrf_coalescer_expired_total").increment(evicted);
-        metrics::counter!("rustfs_heal_mrf_coalescer_evictions_total").increment(evicted);
-    }
-    if entries.contains_key(&key) {
+    if let Some(existing) = entries.get(&key)
+        && existing.expires_at > now
+    {
         metrics::counter!("rustfs_heal_mrf_coalesced_total").increment(1);
         return Err(MrfIngressResult::Coalesced);
+    }
+    if !entries.is_empty() {
+        let before = entries.len();
+        let mut expired_bytes = 0usize;
+        entries.retain(|_, entry| {
+            if entry.expires_at > now {
+                true
+            } else {
+                expired_bytes = expired_bytes.saturating_add(entry.bytes);
+                false
+            }
+        });
+        let evicted = before.saturating_sub(entries.len());
+        if evicted > 0 {
+            MRF_COALESCER_COUNT.fetch_sub(evicted, Ordering::Relaxed);
+            MRF_COALESCER_BYTES.fetch_sub(expired_bytes, Ordering::Relaxed);
+            let evicted = u64::try_from(evicted).unwrap_or(u64::MAX);
+            metrics::counter!("rustfs_heal_mrf_coalescer_expired_total").increment(evicted);
+            metrics::counter!("rustfs_heal_mrf_coalescer_evictions_total").increment(evicted);
+        }
     }
     let bytes = identity_estimated_bytes(&key);
     let count_reserved = reserve(&MRF_COALESCER_COUNT, MRF_COALESCER_MAX_KEYS, 1);
@@ -636,6 +767,24 @@ pub fn mrf_delivery_enabled() -> bool {
     MRF_DELIVERY_ENABLED.load(Ordering::Relaxed)
 }
 
+static MRF_PEER_RECOVERY_WAKER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Register a callback invoked whenever an authenticated peer rejoins or rotates its boot epoch,
+/// allowing the MRF consumer to immediately wake backed-off repair attempts.
+pub fn register_mrf_peer_recovery_waker(waker: Arc<dyn Fn() + Send + Sync>) {
+    if let Ok(mut slot) = MRF_PEER_RECOVERY_WAKER.lock() {
+        *slot = Some(waker);
+    }
+}
+
+/// Notify any registered MRF consumer that a peer has recovered or rejoined.
+pub fn notify_mrf_peer_recovered() {
+    let waker = MRF_PEER_RECOVERY_WAKER.lock().ok().and_then(|slot| slot.clone());
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
 /// Create the global MRF channel and return the consumer half. Fails if the
 /// channel is already initialized (the heal runtime is a singleton).
 pub fn init_mrf_channel() -> Result<mpsc::Receiver<MrfIntent>, &'static str> {
@@ -684,21 +833,23 @@ pub fn try_send_mrf_intent_typed(
         return MrfIngressResult::Dropped(MrfDropReason::OversizedIdentity);
     }
     let (version_id, scope) = canonical_identity(kind, canonical_version(version_id), scope);
+    let bucket: Arc<str> = Arc::from(bucket);
+    let object: Arc<str> = Arc::from(object);
     let key = MrfIdentityKey {
         kind,
-        bucket: Arc::from(bucket),
-        object: Arc::from(object),
+        bucket: Arc::clone(&bucket),
+        object: Arc::clone(&object),
         version_id,
         scope,
     };
-    let lease = match coalescer_admit(key.clone()) {
+    let lease = match coalescer_admit(key) {
         Ok(lease) => lease,
         Err(result) => return result,
     };
     let intent = MrfIntent {
-        bucket: key.bucket.clone(),
-        object: key.object.clone(),
-        version_id: key.version_id,
+        bucket,
+        object,
+        version_id,
         kind,
         delete_marker_purge: None,
         scope,
@@ -708,13 +859,13 @@ pub fn try_send_mrf_intent_typed(
     };
     match sender.try_send(intent) {
         Ok(()) => MrfIngressResult::Enqueued,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            coalescer_release(&key, Some(lease));
+        Err(mpsc::error::TrySendError::Full(intent)) => {
+            release_mrf_intent(&intent);
             metrics::counter!("rustfs_heal_mrf_dropped_total", "reason" => "channel_full").increment(1);
             MrfIngressResult::Dropped(MrfDropReason::Full)
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            coalescer_release(&key, Some(lease));
+        Err(mpsc::error::TrySendError::Closed(intent)) => {
+            release_mrf_intent(&intent);
             MrfIngressResult::Dropped(MrfDropReason::Uninitialized)
         }
     }
@@ -746,7 +897,20 @@ pub fn try_rearm_mrf_replay_intent(intent: &mut MrfIntent) -> MrfIngressResult {
 
 /// Release the ingress key once the consumer owns the intent.
 pub fn release_mrf_intent(intent: &MrfIntent) {
-    release_mrf_identity(intent.kind, &intent.bucket, &intent.object, intent.version_id, intent.scope, intent.lease);
+    if intent.lease.is_none() {
+        return;
+    }
+    let (version_id, scope) = canonical_identity(intent.kind, intent.version_id, intent.scope);
+    coalescer_release(
+        &MrfIdentityKey {
+            kind: intent.kind,
+            bucket: Arc::clone(&intent.bucket),
+            object: Arc::clone(&intent.object),
+            version_id,
+            scope,
+        },
+        intent.lease,
+    );
 }
 
 pub fn release_mrf_identity(
@@ -757,6 +921,9 @@ pub fn release_mrf_identity(
     scope: Option<MrfScope>,
     lease: Option<MrfIngressLease>,
 ) {
+    if lease.is_none() {
+        return;
+    }
     let (version_id, scope) = canonical_identity(kind, version_id, scope);
     coalescer_release(
         &MrfIdentityKey {
@@ -810,6 +977,21 @@ pub struct MrfVerifiedRepairEvent {
     pub disposition: MrfVerifiedRepairDisposition,
 }
 
+impl MrfVerifiedRepairEvent {
+    fn proof_identity(&self) -> Option<MrfProofIdentity<'_>> {
+        Some(MrfProofIdentity {
+            kind: self.kind,
+            bucket: &self.bucket,
+            object: &self.object,
+            version_id: self.version_id,
+            scope: self.scope,
+            delete_marker_purge: self.delete_marker_purge,
+            lease: self.lease?,
+            bucket_incarnation_id: self.bucket_incarnation_id,
+        })
+    }
+}
+
 /// Bound on the repaired-event backlog. Notices are best-effort hints; when
 /// the ring is full the oldest are dropped and the affected ledger entries
 /// simply expire through their own attempts/age limits.
@@ -820,6 +1002,21 @@ static MRF_VERIFIED_REPAIR_EVENTS: OnceLock<std::sync::Mutex<std::collections::V
     OnceLock::new();
 static MRF_UNVERIFIED_LEGACY_EVENTS: OnceLock<std::sync::Mutex<std::collections::VecDeque<MrfUnverifiedLegacyEvent>>> =
     OnceLock::new();
+
+/// Whether durable repair events may need consumption. This is only a work
+/// hint: either queue can receive an event after its empty observation, and a
+/// bounded queue can evict that event before the next consumer invocation.
+/// An unavailable lock is unknown, so callers must keep their normal path.
+/// An allocated empty verified queue also needs the normal consumer pass to
+/// release its buffer; this hint must not extend that buffer's lifetime.
+pub fn mrf_durable_repair_events_may_be_pending() -> bool {
+    MRF_VERIFIED_REPAIR_EVENTS
+        .get()
+        .is_some_and(|registry| registry.try_lock().map_or(true, |events| events.capacity() != 0))
+        || MRF_UNVERIFIED_LEGACY_EVENTS
+            .get()
+            .is_some_and(|registry| registry.try_lock().map_or(true, |events| !events.is_empty()))
+}
 
 /// Record a legacy notification for compatibility. This is not an
 /// acknowledgement of storage verification or durable repair completion.
@@ -917,6 +1114,15 @@ pub fn note_mrf_unverified_legacy(event: MrfUnverifiedLegacyEvent) {
 /// Take held-legacy notices for one bucket. The durable ledger still verifies
 /// the full anchor before changing the journal entry to its held state.
 pub fn take_mrf_unverified_legacy_events_for(bucket: &str) -> Vec<MrfUnverifiedLegacyEvent> {
+    take_mrf_unverified_legacy_events_matching(|candidate| candidate == bucket)
+}
+
+/// Take held-legacy notices for the supplied buckets in queue order.
+pub fn take_mrf_unverified_legacy_events_for_buckets(buckets: &HashSet<&str>) -> Vec<MrfUnverifiedLegacyEvent> {
+    take_mrf_unverified_legacy_events_matching(|bucket| buckets.contains(bucket))
+}
+
+fn take_mrf_unverified_legacy_events_matching(mut matches: impl FnMut(&str) -> bool) -> Vec<MrfUnverifiedLegacyEvent> {
     let Some(registry) = MRF_UNVERIFIED_LEGACY_EVENTS.get() else {
         return Vec::new();
     };
@@ -925,7 +1131,7 @@ pub fn take_mrf_unverified_legacy_events_for(bucket: &str) -> Vec<MrfUnverifiedL
     };
     let mut taken = Vec::new();
     events.retain(|event| {
-        if event.anchor.bucket.as_ref() == bucket {
+        if matches(&event.anchor.bucket) {
             taken.push(event.clone());
             false
         } else {
@@ -934,6 +1140,15 @@ pub fn take_mrf_unverified_legacy_events_for(bucket: &str) -> Vec<MrfUnverifiedL
     });
     taken
 }
+
+#[cfg(test)]
+mod event_presence_tests;
+
+#[cfg(test)]
+mod proof_queue_tests;
+
+#[cfg(test)]
+mod repair_identity_tests;
 
 #[cfg(test)]
 mod tests {

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) use rustfs_replication::resync::RESYNC_SCAN_INCOMPLETE_ERROR;
+pub(crate) use rustfs_replication::{DeleteRetryRecord, DeleteRetryTarget};
+
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::MrfReplicateEntry;
 
@@ -26,34 +29,19 @@ pub(crate) use rustfs_replication::{
     should_auto_resume_resync,
 };
 
-#[allow(
-    dead_code,
-    reason = "declared boundary surface for the ECStore replication split plan; no caller in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "resync metadata format identifier (backlog#1823)")]
 pub(crate) const RESYNC_META_FORMAT: u16 = rustfs_replication::resync::RESYNC_META_FORMAT;
-#[allow(
-    dead_code,
-    reason = "declared boundary surface for the ECStore replication split plan; no caller in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "resync metadata version (backlog#1823)")]
 pub(crate) const RESYNC_META_VERSION: u16 = rustfs_replication::resync::RESYNC_META_VERSION;
 pub(crate) const RESYNC_FILE_MAX_BYTES: usize = rustfs_replication::RESYNC_FILE_MAX_BYTES;
-#[allow(
-    dead_code,
-    reason = "declared boundary surface for the ECStore replication split plan; no caller in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "zero timestamp in replication metadata (backlog#1823)")]
 pub(crate) const WIRE_ZERO_TIME_UNIX: i64 = rustfs_replication::resync::WIRE_ZERO_TIME_UNIX;
-#[allow(
-    dead_code,
-    reason = "declared boundary surface for the ECStore replication split plan; no caller in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "MRF metadata format identifier (backlog#1823)")]
 pub(crate) const MRF_META_FORMAT: u16 = rustfs_replication::mrf::MRF_META_FORMAT;
-#[allow(
-    dead_code,
-    reason = "declared boundary surface for the ECStore replication split plan; no caller in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "MRF metadata version (backlog#1823)")]
 pub(crate) const MRF_META_VERSION: u16 = rustfs_replication::mrf::MRF_META_VERSION;
 
-fn map_replication_error(err: rustfs_replication::ResyncStateError) -> Error {
+pub(crate) fn map_replication_error(err: rustfs_replication::ResyncStateError) -> Error {
     match err {
         rustfs_replication::ResyncStateError::CorruptedFormat => Error::CorruptedFormat,
         // Keep the io error typed so its kind survives into StorageError::Io

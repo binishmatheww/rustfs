@@ -1,0 +1,181 @@
+// Copyright 2026 RustFS Team
+// Licensed under the Apache License, Version 2.0.
+
+use super::*;
+
+impl DirectoryCheckpoint {
+    pub(crate) async fn wide_storage_fixture(info: &DataUsageCacheInfo) -> [Self; 2] {
+        Self::storage_fixture(info, 300_000, [121_034, 121_035]).await
+    }
+
+    pub(crate) async fn storage_fixture(info: &DataUsageCacheInfo, width: usize, completed: [usize; 2]) -> [Self; 2] {
+        let scope = Scope {
+            bucket: info.name.clone(),
+            source: info.source.expect("fixture source"),
+            identity: info.scan_identity.expect("fixture identity"),
+            progress: info.scan_progress.expect("fixture coverage plan"),
+            mode: 0,
+            prefixes: None,
+            watch: None,
+        };
+        let slot = Saved::default();
+        let endpoint = info.scan_directory_source.clone().expect("fixture physical source");
+        let physical = Physical {
+            endpoint: endpoint.clone(),
+            device: 1,
+            inode: 2,
+            changed: (123, 0),
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut recorder = Recorder::new(slot.clone(), &info.name, scope, endpoint, Some(physical), None);
+        recorder.entries_read = u64::try_from(width).expect("fixture width");
+        let mut work = DirectoryWork {
+            compacted: true,
+            ..Default::default()
+        };
+        for i in 0..width {
+            work.names.add(format!("obj-{i:06}"));
+            work.names.flush_full().await.expect("record real immutable name page");
+        }
+        work.names.finish();
+        completed.map(|objects| {
+            work.names.seek_after(Some(&format!("obj-{:06}", objects - 1)));
+            work.compacted_total.objects = objects;
+            work.compacted_total.size = objects * 1024;
+            work.measured_at = info
+                .last_update
+                .and_then(crate::data_usage_define::scan_measurement_time_millis);
+            recorder.save(&work);
+            slot.lock()
+                .expect("fixture slot")
+                .take()
+                .expect("sealed directory checkpoint")
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyCheckpoint {
+    version: u8,
+    parent: String,
+    scope: Scope,
+    physical: Option<Physical>,
+    pages: Vec<NamePage>,
+    anchor: Option<native_io::DirectoryAnchor>,
+    entries_read: u64,
+    sealed: bool,
+    part: Option<String>,
+    metadata: bool,
+    aggregate: Option<Aggregate>,
+    endpoint: String,
+    digest: [u8; 32],
+}
+
+fn checkpoint_info() -> DataUsageCacheInfo {
+    let plan = crate::DataUsageScanPlanDigest([1; 32]);
+    DataUsageCacheInfo {
+        name: "bucket".into(),
+        source: Some(DataUsageCacheSource::new(0, 0)),
+        scan_identity: Some(DataUsageScanIdentity {
+            version: crate::data_usage_define::DATA_USAGE_SCAN_CHECKPOINT_VERSION,
+            bucket_incarnation: uuid::Uuid::from_u128(1),
+            set_layout: crate::DataUsageScanPlanDigest([7; 32]),
+            publication_epoch: 0,
+            tier_registry_generation: 1,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Normal,
+        }),
+        scan_progress: Some(DataUsageScanProgress {
+            started_plan: plan,
+            requested_plan: plan,
+        }),
+        scan_directory_source: Some("disk-a".into()),
+        last_update: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10)),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_compatibility() {
+    let info = checkpoint_info();
+    let [checkpoint, _] = DirectoryCheckpoint::storage_fixture(&info, 4, [2, 3]).await;
+    assert_eq!(checkpoint.measured_at, Some(10_000));
+    let bytes = rmp_serde::to_vec(&checkpoint).expect("encode additive named checkpoint");
+    let legacy: LegacyCheckpoint = rmp_serde::from_slice(&bytes).expect("version-one reader ignores measurement metadata");
+    let old_bytes = rmp_serde::to_vec(&legacy).expect("encode legacy positional checkpoint");
+    let recovered: DirectoryCheckpoint = rmp_serde::from_slice(&old_bytes).expect("new reader accepts legacy receipt");
+    assert_eq!(recovered.measured_at, None);
+    assert_eq!(
+        rmp_serde::to_vec(&recovered).expect("encode receipt without measurement metadata"),
+        old_bytes,
+        "receipts without diagnostic metadata keep the compact legacy encoding"
+    );
+    assert!(
+        recovered.is_bound_to(&info),
+        "diagnostic metadata must not change the version-one coverage checksum"
+    );
+    let (listing, compacted) = recovered.scheduling_progress(&info);
+    assert!(listing.is_some(), "valid receipt proves listing progress");
+    let compacted = compacted.expect("valid receipt proves compacted progress");
+    let (display, value, _) = recovered
+        .display_usage(&info)
+        .expect("same validated receipt provides display usage");
+    assert!(compacted.extends(&display) && display.extends(&compacted));
+    assert_eq!(value.objects, 2);
+    let covered = "bucket/obj-000001/nested";
+    assert!(recovered.covers_bound_path(&info, covered));
+    assert!(!recovered.covers_bound_path(&info, "bucket/obj-000002/nested"));
+    assert!(!recovered.covers_bound_path(&info, "bucket-sibling/obj-000001"));
+    let other_incarnation = DataUsageCacheInfo {
+        scan_identity: info.scan_identity.map(|identity| DataUsageScanIdentity {
+            bucket_incarnation: uuid::Uuid::from_u128(2),
+            ..identity
+        }),
+        ..info.clone()
+    };
+    assert!(!recovered.covers_bound_path(&other_incarnation, covered));
+
+    let mut damaged = recovered;
+    damaged.digest[0] ^= 1;
+    assert!(matches!(damaged.scheduling_progress(&info), (None, None)));
+    assert!(!damaged.covers_bound_path(&info, covered));
+    assert!(damaged.display_usage(&info).is_none());
+}
+
+#[tokio::test]
+async fn durable_progress_checks_unordered_paths_and_each_replica() {
+    let mut cache = crate::DataUsageCache {
+        info: checkpoint_info(),
+        ..Default::default()
+    };
+    let [earlier, later] = DirectoryCheckpoint::storage_fixture(&cache.info, 4, [2, 3]).await;
+    let receipt = |parent: &str, endpoint: &str| {
+        let mut receipt = earlier.clone();
+        receipt.parent = parent.to_owned();
+        receipt.endpoint = endpoint.to_owned();
+        receipt.physical.as_mut().expect("fixture source").endpoint = receipt.endpoint.clone();
+        receipt.digest = receipt.checksum(receipt.manifest()).expect("fixture checksum");
+        receipt
+    };
+    let covered = receipt("bucket/obj-000000/child", "disk-a");
+    let uncovered = receipt("bucket/obj-000003/child", "disk-a");
+    let replica = receipt("bucket", "disk-b");
+    cache.info.scan_directory_work = vec![uncovered.clone(), replica.clone(), covered, earlier];
+    let before = cache.durable_scan_progress();
+
+    cache.info.scan_directory_work = vec![uncovered, later, replica];
+    assert!(
+        cache.durable_scan_progress().advanced_from(&before),
+        "the advanced root still covers a removed descendant and retains the other replica"
+    );
+    let unrelated = cache.info.scan_directory_work.remove(0);
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "the root frontier does not cover every sibling directory"
+    );
+    cache.info.scan_directory_work.pop();
+    cache.info.scan_directory_work.push(unrelated);
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "the root on one replica cannot replace the same path on another"
+    );
+}

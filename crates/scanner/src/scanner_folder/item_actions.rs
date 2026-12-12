@@ -31,6 +31,7 @@ pub type GetSizeFn = Box<dyn Fn(ScannerItem) -> Result<SizeSummary, StorageError
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum GetSizeFailureAction {
     Skip,
+    AbandonSource,
     RecordFailed,
     HealMetadata { object: String },
 }
@@ -279,9 +280,28 @@ fn lifecycle_event_allowed(resolution: &SizeResolution, event: &Event, lifecycle
         // rule actually depends on that size. Time/version-only actions retain
         // their existing semantics, including intrinsic events without a rule ID.
         SizeResolution::Unknown { .. } | SizeResolution::Corrupt { .. } => {
-            !lifecycle_rule_has_size_filter(lifecycle, &event.rule_id)
+            if let Some(policy) = event
+                .expiry_policy
+                .as_ref()
+                .filter(|snapshot| snapshot.hourly_revision().is_some())
+            {
+                !policy.hourly_size_filtered()
+            } else {
+                !lifecycle_rule_has_size_filter(lifecycle, &event.rule_id)
+            }
         }
         SizeResolution::Known { .. } => true,
+    }
+}
+
+/// Split one evaluated batch into ILM-checked versions and versions skipped
+/// because their remote copy is already transitioned under a transition-only
+/// policy.
+pub(super) fn lifecycle_source_work(total: usize, skipped: usize) -> ScannerSourceWorkUpdate {
+    ScannerSourceWorkUpdate {
+        checked: total.saturating_sub(skipped) as u64,
+        skipped: skipped as u64,
+        ..Default::default()
     }
 }
 
@@ -474,14 +494,31 @@ pub(super) fn record_heal_candidate_admission(
     }
 }
 
+pub(crate) fn scanner_disk_heal_scope(disk: &Disk) -> Option<DataUsageCacheSource> {
+    let location = disk.get_disk_location();
+    location.valid().then_some(())?;
+    Some(DataUsageCacheSource::new(location.pool_idx?, location.set_idx?))
+}
+
 pub(super) async fn send_scanner_heal_request(
     candidate_type: &'static str,
-    request: HealChannelRequest,
+    mut request: HealChannelRequest,
+    data_dir: Option<uuid::Uuid>,
+    scope: Option<DataUsageCacheSource>,
 ) -> Result<HealAdmissionResult, ScannerError> {
+    if request.object_prefix.as_deref().is_some_and(|object| !object.is_empty()) {
+        let scope = scope
+            .ok_or_else(|| ScannerError::Other("scanner object heal requires the scanning disk's pool and set".to_string()))?;
+        request.pool_index = Some(scope.pool_index);
+        request.set_index = Some(scope.set_index);
+    }
     let priority = request.priority;
     let trace_context = scanner_heal_candidate_trace_context(&request);
-    match send_heal_request_with_admission(request).await {
-        Ok(result) => {
+    let candidate = crate::heal_completion::prepare(&request, data_dir);
+    match send_heal_request_with_receipt(request).await {
+        Ok(receipt) => {
+            crate::heal_completion::observe(candidate, Ok(&receipt));
+            let result = receipt.result;
             record_heal_candidate_admission(candidate_type, priority, result);
             if let Some(trace_context) = trace_context.as_ref() {
                 emit_scanner_heal_candidate_trace(ScannerHealCandidateTrace {
@@ -498,6 +535,7 @@ pub(super) async fn send_scanner_heal_request(
             Ok(result)
         }
         Err(err) => {
+            crate::heal_completion::observe(candidate, Err(()));
             counter!(
                 "rustfs_heal_candidate_enqueue_total",
                 "type" => candidate_type.to_string(),
@@ -531,11 +569,15 @@ pub struct ScannerItem {
     pub object_name: String,
     pub file_type: FileType,
     pub lifecycle: Option<Arc<BucketLifecycleConfiguration>>,
+    pub hourly_lifecycle: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     pub object_lock: Option<Arc<ObjectLockConfiguration>>,
     pub replication: Option<Arc<ReplicationConfig>>,
+    /// Actual scanning-disk location; refreshed by the disk reader before actions.
+    pub heal_scope: Option<DataUsageCacheSource>,
     pub heal_enabled: bool,
     pub heal_bitrot: bool,
     pub debug: bool,
+    pub notification_bucket_incarnation: Option<uuid::Uuid>,
 }
 
 impl ScannerItem {
@@ -624,6 +666,23 @@ impl ScannerItem {
         tier_names: &[String],
         size_summary: &mut SizeSummary,
     ) {
+        self.apply_actions_cancellable(object_infos, lock_retention, versioning_config, tier_names, size_summary, None)
+            .await;
+    }
+
+    pub(crate) async fn apply_actions_cancellable(
+        &mut self,
+        object_infos: Vec<ObjectInfo>,
+        lock_retention: Option<Arc<ObjectLockConfiguration>>,
+        versioning_config: VersioningConfiguration,
+        tier_names: &[String],
+        size_summary: &mut SizeSummary,
+        cancellation: Option<&CancellationToken>,
+    ) {
+        let notification_bucket_incarnation = self.notification_bucket_incarnation;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
         let object_path = self.object_path();
         if object_infos.is_empty() {
             debug!(
@@ -664,9 +723,12 @@ impl ScannerItem {
         // `versioning_config` is resolved once per object by the caller
         // (`get_size`) and handed in; only `prefix_enabled` is consulted here.
 
-        let Some(lifecycle) = self.lifecycle.clone() else {
+        if self.lifecycle.is_none() && self.hourly_lifecycle.is_none() {
             let mut cumulative_size: i64 = 0;
             for (oi, resolved_size) in object_infos.iter().zip(resolved_sizes.iter()) {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return;
+                }
                 let accounting_size = match resolved_size {
                     SizeResolution::Known { logical, .. } => *logical,
                     // A valid compressed legacy sentinel has no logical size,
@@ -674,7 +736,7 @@ impl ScannerItem {
                     // physical size is only an input to those operations; it
                     // is not folded into the logical total below.
                     SizeResolution::Unknown { physical, .. } => {
-                        self.heal_actions(oi, *physical, size_summary).await;
+                        self.heal_actions(oi, *physical, size_summary, cancellation).await;
                         size_summary.actions_accounting_unknown(oi);
                         continue;
                     }
@@ -684,14 +746,17 @@ impl ScannerItem {
                     }
                 };
 
-                let size = self.heal_actions(oi, accounting_size, size_summary).await;
+                let size = self.heal_actions(oi, accounting_size, size_summary, cancellation).await;
 
                 size_summary.actions_accounting(oi, size, accounting_size);
 
                 cumulative_size = cumulative_size.saturating_add(size);
             }
 
-            self.alert_excessive_versions(object_infos.len(), cumulative_size);
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return;
+            }
+            self.alert_excessive_versions(object_infos.len(), cumulative_size, notification_bucket_incarnation);
 
             debug!(
                 target: "rustfs::scanner::folder",
@@ -703,19 +768,32 @@ impl ScannerItem {
                 "Scanner lifecycle action finished without lifecycle rules"
             );
             return;
-        };
+        }
 
+        let lifecycle = self.lifecycle.clone().unwrap_or_default();
         let object_opts = object_infos
             .iter()
-            .map(crate::ecstore_object_opts_from_object_info)
+            .zip(&resolved_sizes)
+            .map(|(object, resolution)| {
+                let mut opts = crate::ecstore_object_opts_from_object_info(object);
+                opts.hourly_logical_size = resolution.known_size();
+                opts
+            })
             .collect::<Vec<ObjectOpts>>();
 
-        let events = match Evaluator::new(lifecycle.clone())
+        let evaluator = Evaluator::new(lifecycle.clone())
+            .with_hourly(self.hourly_lifecycle.clone())
             .with_lock_retention(lock_retention)
-            .with_replication_config(scanner_replication_config_for_lifecycle_eval(self.replication.clone()))
-            .eval(&object_opts)
-            .await
-        {
+            .with_replication_config(scanner_replication_config_for_lifecycle_eval(self.replication.clone()));
+        // Under transition-only rules an already-transitioned version has
+        // nothing left to evaluate; keep paying for it only when a rule or a
+        // restore can still change the outcome.
+        let skipped_already_transitioned = object_opts
+            .iter()
+            .filter(|object| evaluator.skips_already_transitioned(object))
+            .count();
+
+        let events = match evaluator.eval(&object_opts).await {
             Ok(events) => events,
             Err(e) => {
                 warn!(
@@ -732,12 +810,20 @@ impl ScannerItem {
             }
         };
 
-        // Every version handed to the evaluator counts as an ILM-checked
-        // version, whether or not a rule matched (NoneAction included). This is
-        // reached only for buckets with lifecycle rules; it feeds
-        // rustfs_ilm_versions_scanned_total via the Lifecycle source's checked
-        // counter.
-        global_metrics().record_scanner_source_checked(ScannerWorkSource::Lifecycle, object_opts.len() as u64);
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+
+        // Versions skipped by the already-transitioned fast path are reported
+        // separately. Every other version handed to the evaluator counts as an
+        // ILM-checked version, whether or not a rule matched (NoneAction
+        // included). This is reached only for buckets with lifecycle rules; it
+        // feeds rustfs_ilm_versions_scanned_total via the Lifecycle source's
+        // checked counter.
+        global_metrics().record_scanner_source_work(
+            ScannerWorkSource::Lifecycle,
+            lifecycle_source_work(object_opts.len(), skipped_already_transitioned),
+        );
 
         let mut to_delete_objs: Vec<ObjectToDelete> = Vec::new();
         let mut noncurrent_events: Vec<Event> = Vec::new();
@@ -750,6 +836,9 @@ impl ScannerItem {
             .all(|candidate| Self::tier_is_known(candidate, tier_names));
         'eventLoop: {
             for (i, event) in events.iter().enumerate() {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return;
+                }
                 let oi = &object_infos[i];
                 let known_size = resolved_sizes[i].known_size();
                 if has_corrupt_size
@@ -768,7 +857,7 @@ impl ScannerItem {
                     // accounting. Size-filtered or deferred events remain
                     // pending, so retain the version-only physical counters.
                     if let SizeResolution::Unknown { physical, .. } = &resolved_sizes[i] {
-                        self.heal_actions(oi, *physical, size_summary).await;
+                        self.heal_actions(oi, *physical, size_summary, cancellation).await;
                         size_summary.actions_accounting_unknown(oi);
                     }
                     continue;
@@ -792,6 +881,10 @@ impl ScannerItem {
                                         || event.action == IlmAction::DelMarkerDeleteAllVersionsAction
                                     {
                                         remaining_versions = 0;
+                                    } else if !versioning_config.prefix_enabled(&object_path)
+                                        && event.action == IlmAction::DeleteAction
+                                    {
+                                        remaining_versions = remaining_versions.saturating_sub(1);
                                     }
                                 } else if matches!(
                                     event.action,
@@ -825,14 +918,15 @@ impl ScannerItem {
                                     noncurrent_unknown.push(oi);
                                 } else {
                                     if let SizeResolution::Unknown { physical, .. } = &resolved_sizes[i] {
-                                        self.heal_actions(oi, *physical, size_summary).await;
+                                        self.heal_actions(oi, *physical, size_summary, cancellation).await;
                                     }
                                     size_summary.actions_accounting_unknown(oi);
                                 }
                             }
                             IlmAction::TransitionAction | IlmAction::TransitionVersionAction => {
                                 let trace_started_at = trace_start_instant();
-                                let queued = apply_transition_rule(event, &LcEventSrc::Scanner, oi).await;
+                                let queued =
+                                    apply_transition_rule(event, &LcEventSrc::Scanner, oi, notification_bucket_incarnation).await;
                                 emit_scanner_ilm_action_trace(&self.bucket, &oi.name, event.action, 1, queued, trace_started_at);
                                 if record_scanner_ilm_action_if_queued(global_metrics(), event.action, 1, queued) {
                                     let done_ilm = Metrics::time_ilm(event.action);
@@ -842,7 +936,7 @@ impl ScannerItem {
                             }
                             IlmAction::NoneAction | IlmAction::ActionCount => {
                                 if let SizeResolution::Unknown { physical, .. } = &resolved_sizes[i] {
-                                    self.heal_actions(oi, *physical, size_summary).await;
+                                    self.heal_actions(oi, *physical, size_summary, cancellation).await;
                                 }
                                 size_summary.actions_accounting_unknown(oi);
                             }
@@ -860,7 +954,7 @@ impl ScannerItem {
                 // side-effecting tier actions fail closed until the registry
                 // recognizes the source again.
                 if Self::action_blocked_by_unknown_tier(event.action, oi, all_versions_known, tier_names, &event.storage_class) {
-                    size = self.heal_actions(oi, actual_size, size_summary).await;
+                    size = self.heal_actions(oi, actual_size, size_summary, cancellation).await;
                     size_summary.actions_accounting(oi, size, actual_size);
                     cumulative_size += size;
                     continue;
@@ -928,8 +1022,9 @@ impl ScannerItem {
                         if record_scanner_ilm_action_if_queued(global_metrics(), event.action, 1, queued) {
                             done_ilm(1)();
                             if !versioning_config.prefix_enabled(&object_path) && event.action == IlmAction::DeleteAction {
-                                remaining_versions -= 1;
+                                remaining_versions = remaining_versions.saturating_sub(1);
                                 size = 0;
+                                account_now = false;
                             }
                         }
                     }
@@ -961,7 +1056,8 @@ impl ScannerItem {
                         );
                         let done_ilm = Metrics::time_ilm(event.action);
                         let trace_started_at = trace_start_instant();
-                        let queued = apply_transition_rule(event, &LcEventSrc::Scanner, oi).await;
+                        let queued =
+                            apply_transition_rule(event, &LcEventSrc::Scanner, oi, notification_bucket_incarnation).await;
                         emit_scanner_ilm_action_trace(&self.bucket, &oi.name, event.action, 1, queued, trace_started_at);
                         if record_scanner_ilm_action_if_queued(global_metrics(), event.action, 1, queued) {
                             done_ilm(1)();
@@ -969,7 +1065,7 @@ impl ScannerItem {
                     }
 
                     IlmAction::NoneAction | IlmAction::ActionCount => {
-                        size = self.heal_actions(oi, actual_size, size_summary).await;
+                        size = self.heal_actions(oi, actual_size, size_summary, cancellation).await;
                     }
                 }
 
@@ -980,6 +1076,9 @@ impl ScannerItem {
             }
         }
 
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
         if !to_delete_objs.is_empty()
             && let Some(event) = noncurrent_events.first().cloned()
         {
@@ -987,7 +1086,8 @@ impl ScannerItem {
             let count = u64::try_from(to_delete_objs.len()).unwrap_or(u64::MAX);
             let done_ilm = Metrics::time_ilm(action);
             let trace_started_at = trace_start_instant();
-            let queued = enqueue_runtime_newer_noncurrent(&self.bucket, to_delete_objs, event, &LcEventSrc::Scanner).await;
+            let queued =
+                enqueue_runtime_newer_noncurrent(&self.bucket, to_delete_objs, event, &LcEventSrc::Scanner, cancellation).await;
             if let Some(trace_started_at) = trace_started_at {
                 let state = if queued { "queued" } else { "not_queued" };
                 trace_emit(|| {
@@ -1018,21 +1118,41 @@ impl ScannerItem {
                 }
             }
         }
-        self.alert_excessive_versions(remaining_versions, cumulative_size);
+        if !object_infos.is_empty() && remaining_versions == 0 {
+            size_summary.all_versions_queued_for_delete = true;
+        }
+        if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+            self.alert_excessive_versions(remaining_versions, cumulative_size, notification_bucket_incarnation);
+        }
     }
 
-    pub(super) async fn heal_actions(&mut self, oi: &ObjectInfo, actual_size: i64, size_summary: &mut SizeSummary) -> i64 {
+    pub(super) async fn heal_actions(
+        &mut self,
+        oi: &ObjectInfo,
+        actual_size: i64,
+        size_summary: &mut SizeSummary,
+        cancellation: Option<&CancellationToken>,
+    ) -> i64 {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return actual_size;
+        }
         if self.heal_enabled {
-            self.enqueue_heal(oi).await;
+            self.enqueue_heal(oi, cancellation).await;
         }
 
-        self.heal_replication(oi, size_summary).await;
+        if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+            self.heal_replication(oi, size_summary).await;
+        }
 
         actual_size
     }
 
     pub(super) async fn heal_replication(&mut self, oi: &ObjectInfo, size_summary: &mut SizeSummary) {
-        if oi.version_id.is_none_or(|version| version.is_nil()) && !oi.delete_marker && oi.version_purge_status.is_empty() {
+        // Only an unversioned listing (no version id) carries nothing to
+        // replicate. A versioned or suspended bucket lists its null version as
+        // the nil UUID — MinIO's "null" — and it is an existing object like
+        // any other (rustfs/rustfs#8747).
+        if oi.version_id.is_none() && !oi.delete_marker && oi.version_purge_status.is_empty() {
             return;
         }
 
@@ -1046,12 +1166,28 @@ impl ScannerItem {
             None if !oi.version_purge_status.is_empty() => ReplicationConfig::new(None, None),
             None => return,
         };
+        let has_site_targets = replication.has_site_replication_targets();
+        let has_bucket_targets = replication.has_bucket_replication_targets() || !has_site_targets;
 
-        let done_replication = Metrics::time(Metric::CheckReplication);
+        let done_replication = if has_bucket_targets {
+            Some(Metrics::time(Metric::CheckReplication))
+        } else {
+            None
+        };
+        if has_site_targets {
+            global_metrics().record_scanner_source_checked(ScannerWorkSource::SiteReplication, 1);
+        }
         let replication_result = queue_replication_heal(&oi.bucket, oi.clone(), replication, 0).await;
-        done_replication();
+        if let Some(done_replication) = done_replication {
+            done_replication();
+        }
         let roi = replication_result.object_info;
-        record_scanner_replication_admission(global_metrics(), &roi, replication_result.admission);
+        if has_bucket_targets {
+            record_scanner_replication_admission(global_metrics(), &roi, replication_result.admission);
+        }
+        if has_site_targets {
+            record_scanner_site_replication_admission(global_metrics(), &roi, replication_result.admission);
+        }
         if !Self::should_account_replication_stats(oi) {
             return;
         }
@@ -1099,7 +1235,50 @@ impl ScannerItem {
         !oi.delete_marker && oi.version_purge_status.is_empty()
     }
 
-    pub(super) async fn enqueue_heal(&mut self, oi: &ObjectInfo) {
+    fn has_external_erasure_shards(oi: &ObjectInfo) -> bool {
+        !oi.inlined
+            && !oi.delete_marker
+            && oi.size > 0
+            && oi.data_dir.is_some_and(|id| !id.is_nil())
+            && oi.transitioned_object.status != crate::TRANSITION_COMPLETE
+    }
+
+    fn should_skip_inline_structural_heal(
+        has_recent_foreground: bool,
+        mod_time: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+        heal_bitrot: bool,
+        has_heal_scope: bool,
+        last_inline_heal_unix_secs: &std::sync::atomic::AtomicU64,
+    ) -> bool {
+        if !has_recent_foreground {
+            return false;
+        }
+        let recently_modified = mod_time.is_some_and(|mod_time| mod_time > now - time::Duration::seconds(30));
+        if recently_modified {
+            return true;
+        }
+        if heal_bitrot && has_heal_scope {
+            let now_secs = u64::try_from(now.unix_timestamp().max(0)).unwrap_or(0);
+            let prev = last_inline_heal_unix_secs.load(std::sync::atomic::Ordering::Relaxed);
+            if now_secs < prev.saturating_add(8)
+                || last_inline_heal_unix_secs
+                    .compare_exchange(prev, now_secs, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                    .is_err()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) async fn enqueue_heal(&mut self, oi: &ObjectInfo, cancellation: Option<&CancellationToken>) {
+        static LAST_INLINE_STRUCTURAL_HEAL_UNIX_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+
         let done_heal = Metrics::time(Metric::HealAbandonedObject);
         let object = if oi.name.is_empty() {
             self.object_path()
@@ -1119,8 +1298,28 @@ impl ScannerItem {
         );
 
         let now = OffsetDateTime::now_utc();
-        let scan_mode = effective_object_heal_scan_mode(self.heal_bitrot, oi.mod_time, now);
-        if self.heal_bitrot && scan_mode != HealScanMode::Deep {
+        let has_external_shards = Self::has_external_erasure_shards(oi);
+        let scan_mode = if has_external_shards {
+            effective_object_heal_scan_mode(self.heal_bitrot, oi.mod_time, now)
+        } else {
+            HealScanMode::Normal
+        };
+        global_metrics().record_scanner_source_checked(scanner_heal_source(scan_mode), 1);
+
+        if !has_external_shards {
+            let has_recent_foreground =
+                crate::workload_admission::has_recent_foreground_activity(crate::workload_admission::FOREGROUND_ACTIVITY_WINDOW);
+            if Self::should_skip_inline_structural_heal(
+                has_recent_foreground,
+                oi.mod_time,
+                now,
+                self.heal_bitrot,
+                self.heal_scope.is_some(),
+                &LAST_INLINE_STRUCTURAL_HEAL_UNIX_SECS,
+            ) {
+                return;
+            }
+        } else if self.heal_bitrot && scan_mode != HealScanMode::Deep {
             let cooldown = deep_verify_cooldown();
             let age_secs = oi.mod_time.map(|mod_time| {
                 let age = now - mod_time;
@@ -1143,23 +1342,95 @@ impl ScannerItem {
             );
         }
 
-        let result = send_scanner_heal_request(
+        let version_id_opt = oi
+            .version_id
+            .and_then(|v| if v.is_nil() { None } else { Some(v.to_string()) });
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut result = send_scanner_heal_request(
             "object",
             build_object_heal_request(
                 self.bucket.clone(),
                 object.clone(),
-                oi.version_id
-                    .and_then(|v| if v.is_nil() { None } else { Some(v.to_string()) }),
+                version_id_opt.clone(),
                 scan_mode,
                 HealChannelPriority::Low,
             ),
+            oi.data_dir,
+            self.heal_scope,
         )
         .await;
+        #[cfg(not(test))]
+        for _ in 0..4 {
+            if !matches!(
+                result,
+                Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull))
+            ) {
+                break;
+            }
+            if let Some(token) = cancellation {
+                if token.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            result = send_scanner_heal_request(
+                "object",
+                build_object_heal_request(
+                    self.bucket.clone(),
+                    object.clone(),
+                    version_id_opt.clone(),
+                    scan_mode,
+                    HealChannelPriority::Low,
+                ),
+                oi.data_dir,
+                self.heal_scope,
+            )
+            .await;
+        }
 
+        let cancelled_or_stopping = cancellation.is_some_and(CancellationToken::is_cancelled)
+            || result.as_ref().err().is_some_and(is_heal_channel_shutdown_error);
         let admission = result.as_ref().copied().map_err(|_| ());
-        let admitted = record_scanner_heal_admission(global_metrics(), scan_mode, admission);
+        let admitted = record_scanner_heal_admission_with_shutdown(global_metrics(), scan_mode, admission, cancelled_or_stopping);
         match result {
             Ok(HealAdmissionResult::Accepted | HealAdmissionResult::Merged) => {}
+            Ok(
+                result @ HealAdmissionResult::Dropped(
+                    HealAdmissionDropReason::PolicyDropped
+                    | HealAdmissionDropReason::AlreadyRunning
+                    | HealAdmissionDropReason::OverlappingPaths,
+                ),
+            ) => {
+                debug!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_HEAL_ADMISSION,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    bucket = %self.bucket,
+                    object = %object,
+                    admission = %describe_heal_admission(result),
+                    state = "skipped_by_policy",
+                    "Scanner heal admission skipped already-covered low-priority request"
+                );
+            }
+            Ok(result @ (HealAdmissionResult::Full | HealAdmissionResult::Dropped(_))) if cancelled_or_stopping => {
+                debug!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_HEAL_ADMISSION,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    bucket = %self.bucket,
+                    object = %object,
+                    admission = %describe_heal_admission(result),
+                    state = "skipped_on_shutdown",
+                    "Scanner heal admission skipped during shutdown"
+                );
+            }
             Ok(result @ (HealAdmissionResult::Full | HealAdmissionResult::Dropped(_))) => {
                 warn!(
                     target: "rustfs::scanner::folder",
@@ -1173,6 +1444,17 @@ impl ScannerItem {
                     "Scanner heal admission rejected low-priority request"
                 );
             }
+            Err(e) if cancelled_or_stopping => debug!(
+                target: "rustfs::scanner::folder",
+                event = EVENT_SCANNER_HEAL_ADMISSION,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_HEAL,
+                bucket = %self.bucket,
+                object = %object,
+                state = "skipped_on_shutdown",
+                error = %e,
+                "Scanner heal admission skipped during shutdown"
+            ),
             Err(e) => warn!(
                 target: "rustfs::scanner::folder",
                 event = EVENT_SCANNER_HEAL_ADMISSION,
@@ -1190,7 +1472,12 @@ impl ScannerItem {
         }
     }
 
-    pub(super) fn alert_excessive_versions(&self, remaining_versions: usize, cumulative_size: i64) {
+    pub(super) fn alert_excessive_versions(
+        &self,
+        remaining_versions: usize,
+        cumulative_size: i64,
+        notification_bucket_incarnation: Option<uuid::Uuid>,
+    ) {
         ensure_scanner_alert_metrics_registered();
         let (too_many_versions, too_large_versions) = should_alert_excessive_versions(remaining_versions, cumulative_size);
         // Threshold check first so healthy objects never pay for the
@@ -1213,6 +1500,7 @@ impl ScannerItem {
                     &self.bucket,
                     &object_path,
                     cumulative_size,
+                    notification_bucket_incarnation,
                     &[
                         ("versions", remaining_versions.to_string()),
                         ("threshold", scanner_excess_versions_threshold().to_string()),
@@ -1250,6 +1538,7 @@ impl ScannerItem {
                     &self.bucket,
                     &object_path,
                     cumulative_size,
+                    notification_bucket_incarnation,
                     &[
                         ("versions", remaining_versions.to_string()),
                         ("cumulativeSize", cumulative_size.to_string()),
@@ -1275,58 +1564,23 @@ impl ScannerItem {
 }
 
 pub(super) fn classify_get_size_failure(item: &ScannerItem, err: &StorageError) -> GetSizeFailureAction {
-    if matches!(err, StorageError::Io(io) if io.to_string() == SCANNER_SKIP_FILE_ERROR) {
-        return GetSizeFailureAction::Skip;
-    }
-
-    if is_scanner_metadata_corrupt_error(err) {
-        return GetSizeFailureAction::HealMetadata {
+    match err {
+        err if is_scanner_source_unavailable(err) => GetSizeFailureAction::AbandonSource,
+        StorageError::FileNotFound | StorageError::FileVersionNotFound | StorageError::VolumeNotFound => {
+            GetSizeFailureAction::Skip
+        }
+        StorageError::IsNotRegular if !is_xl_meta_path(&item.path) => GetSizeFailureAction::Skip,
+        StorageError::FileCorrupt => GetSizeFailureAction::HealMetadata {
             object: item.metadata_object_path(),
-        };
+        },
+        _ => GetSizeFailureAction::RecordFailed,
     }
-
-    if is_scanner_metadata_transient_error(err) {
-        return GetSizeFailureAction::RecordFailed;
-    }
-
-    GetSizeFailureAction::RecordFailed
 }
 
-pub(super) async fn contains_erasure_part_file(path: &str) -> Result<bool, ScannerError> {
-    let mut entries = match tokio::fs::read_dir(path).await {
-        Ok(entries) => entries,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(false),
-        Err(err) => return Err(ScannerError::Io(err)),
-    };
-
-    for _ in 0..ERASURE_DATA_DIR_PROBE_ENTRY_LIMIT {
-        let entry = match entries.next_entry().await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return Ok(false),
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(false),
-            Err(err) => return Err(ScannerError::Io(err)),
-        };
-        let file_name = entry.file_name();
-        let Some(part_number) = file_name
-            .to_str()
-            .and_then(|name| name.strip_prefix("part."))
-            .and_then(|number| number.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if part_number == 0 {
-            continue;
-        }
-
-        match entry.file_type().await {
-            Ok(file_type) if file_type.is_file() => return Ok(true),
-            Ok(_) => {}
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::TooManyLinks) => {}
-            Err(err) => return Err(ScannerError::Io(err)),
-        }
-    }
-
-    Ok(false)
+pub(super) fn is_erasure_part_name(name: &str) -> bool {
+    name.strip_prefix("part.")
+        .and_then(|number| number.parse::<u32>().ok())
+        .is_some_and(|number| number > 0)
 }
 
 #[cfg(test)]
@@ -1343,11 +1597,14 @@ mod tests {
                 .expect("temp dir metadata should be readable")
                 .file_type(),
             lifecycle: None,
+            hourly_lifecycle: None,
             object_lock: None,
             replication: None,
+            heal_scope: None,
             heal_enabled: false,
             heal_bitrot: false,
             debug: false,
+            notification_bucket_incarnation: None,
         }
     }
 
@@ -1642,7 +1899,7 @@ mod tests {
     fn malformed_size_blocks_size_dependent_transition_but_allows_time_only_expiry() {
         let size_filtered = BucketLifecycleConfiguration {
             rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+                status: "Enabled".to_owned(),
                 expiration: None,
                 abort_incomplete_multipart_upload: None,
                 del_marker_expiration: None,
@@ -1681,7 +1938,7 @@ mod tests {
             rules: vec![
                 size_filtered.rules[0].clone(),
                 LifecycleRule {
-                    status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+                    status: "Enabled".to_owned(),
                     expiration: None,
                     abort_incomplete_multipart_upload: None,
                     del_marker_expiration: None,
@@ -1738,7 +1995,7 @@ mod tests {
         assert!(lifecycle_rule_has_size_filter(
             &BucketLifecycleConfiguration {
                 rules: vec![LifecycleRule {
-                    status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+                    status: "Enabled".to_owned(),
                     expiration: None,
                     abort_incomplete_multipart_upload: None,
                     del_marker_expiration: None,
@@ -1806,5 +2063,43 @@ mod tests {
         assert_eq!(summary.size_reconciliation[0].object, bounded_object);
         assert_eq!(summary.versions, 1);
         assert_eq!(summary.total_size, 0);
+    }
+
+    #[test]
+    fn inline_structural_heal_gating_protects_active_foreground_and_stays_unthrottled_when_idle() {
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).expect("valid unix timestamp");
+        let recent = Some(now - time::Duration::seconds(10));
+        let older = Some(now - time::Duration::seconds(60));
+        let throttle = std::sync::atomic::AtomicU64::new(0);
+
+        // Idle cluster: neither recent objects nor repeated inline heals are throttled.
+        assert!(!ScannerItem::should_skip_inline_structural_heal(
+            false, recent, now, true, true, &throttle
+        ));
+        assert!(!ScannerItem::should_skip_inline_structural_heal(
+            false, recent, now, true, true, &throttle
+        ));
+        assert_eq!(throttle.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Active foreground traffic: skip recently modified inline keys (<30s).
+        assert!(ScannerItem::should_skip_inline_structural_heal(true, recent, now, true, true, &throttle));
+        // Older inline keys are eligible and then throttled to an 8s interval.
+        assert!(!ScannerItem::should_skip_inline_structural_heal(true, older, now, true, true, &throttle));
+        assert!(ScannerItem::should_skip_inline_structural_heal(
+            true,
+            older,
+            now + time::Duration::seconds(7),
+            true,
+            true,
+            &throttle
+        ));
+        assert!(!ScannerItem::should_skip_inline_structural_heal(
+            true,
+            older,
+            now + time::Duration::seconds(8),
+            true,
+            true,
+            &throttle
+        ));
     }
 }

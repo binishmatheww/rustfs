@@ -105,6 +105,30 @@ pub const AMZ_RUSTFS_SNOWBALL_PREFIX: &str = "X-Amz-Meta-Rustfs-Snowball-Prefix"
 pub const AMZ_RUSTFS_SNOWBALL_IGNORE_DIRS: &str = "X-Amz-Meta-Rustfs-Snowball-Ignore-Dirs";
 pub const AMZ_RUSTFS_SNOWBALL_IGNORE_ERRORS: &str = "X-Amz-Meta-Rustfs-Snowball-Ignore-Errors";
 
+/// Transport controls must not become commands when stored metadata is sent to a tier.
+/// Accepts both persisted metadata names and their HTTP header spellings.
+pub fn is_snowball_transport_key(key: &str) -> bool {
+    let name = if key.len() >= "x-amz-meta-".len()
+        && key
+            .get(.."x-amz-meta-".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-amz-meta-"))
+    {
+        &key["x-amz-meta-".len()..]
+    } else {
+        key
+    };
+    name.eq_ignore_ascii_case("snowball-auto-extract")
+        || key.eq_ignore_ascii_case("x-amz-snowball-auto-extract")
+        || ["snowball-prefix", "snowball-ignore-dirs", "snowball-ignore-errors"]
+            .iter()
+            .any(|suffix| {
+                name.len() >= suffix.len()
+                    && name
+                        .get(name.len() - suffix.len()..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            })
+}
+
 // Object lock enabled
 pub const AMZ_OBJECT_LOCK_ENABLED: &str = "x-amz-bucket-object-lock-enabled";
 
@@ -182,6 +206,8 @@ pub const AMZ_META_UNENCRYPTED_CONTENT_LENGTH: &str = "X-Amz-Meta-X-Amz-Unencryp
 pub const AMZ_META_UNENCRYPTED_CONTENT_MD5: &str = "X-Amz-Meta-X-Amz-Unencrypted-Content-Md5";
 
 pub const AMZ_TAGGING_DIRECTIVE: &str = "X-Amz-Tagging-Directive";
+/// Lowercase wire form of [`AMZ_TAGGING_DIRECTIVE`] for `HeaderMap` insertion.
+pub const AMZ_TAGGING_DIRECTIVE_LOWER: &str = "x-amz-tagging-directive";
 
 // SSEC encryption header constants
 pub const SSEC_ALGORITHM_HEADER: &str = "x-amz-server-side-encryption-customer-algorithm";
@@ -196,14 +222,24 @@ pub trait HeaderExt {
 
 impl HeaderExt for HashMap<String, String> {
     fn lookup(&self, s: &str) -> Option<&str> {
-        let train = s.to_case(Case::Train);
+        if self.is_empty() {
+            return None;
+        }
+        if let Some(v) = self.get(s) {
+            return Some(v);
+        }
         let lower = s.to_ascii_lowercase();
-        let keys = [s, lower.as_str(), train.as_str()];
-
-        for key in keys {
-            if let Some(v) = self.get(key) {
-                return Some(v);
-            }
+        if lower != s
+            && let Some(v) = self.get(lower.as_str())
+        {
+            return Some(v);
+        }
+        let train = s.to_case(Case::Train);
+        if train != s
+            && train != lower
+            && let Some(v) = self.get(train.as_str())
+        {
+            return Some(v);
         }
 
         None
@@ -238,34 +274,68 @@ static SUPPORTED_HEADERS: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
     m.insert("x-amz-replication-status".to_string(), true);
     m
 });
-static SSE_HEADERS: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
-    let mut m = HashMap::new();
-    m.insert("x-amz-server-side-encryption".to_string(), true);
-    m.insert("x-amz-server-side-encryption-aws-kms-key-id".to_string(), true);
-    m.insert("x-amz-server-side-encryption-context".to_string(), true);
-    m.insert("x-amz-server-side-encryption-customer-algorithm".to_string(), true);
-    m.insert("x-amz-server-side-encryption-customer-key".to_string(), true);
-    m.insert("x-amz-server-side-encryption-customer-key-md5".to_string(), true);
-    m
-});
+const SUPPORTED_HEADER_NAMES: &[&str] = &[
+    "content-type",
+    "cache-control",
+    "content-encoding",
+    "content-disposition",
+    "content-language",
+    "x-amz-website-redirect-location",
+    "x-amz-object-lock-mode",
+    "x-amz-metadata-directive",
+    "x-amz-object-lock-retain-until-date",
+    "expires",
+    "x-amz-replication-status",
+];
+const SSE_HEADERS: &[&str] = &[
+    AMZ_SERVER_SIDE_ENCRYPTION,
+    AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID,
+    AMZ_SERVER_SIDE_ENCRYPTION_KMS_CONTEXT,
+    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
+    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
+    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
+];
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
 
 pub fn is_standard_query_value(qs_key: &str) -> bool {
     *SUPPORTED_QUERY_VALUES.get(qs_key).unwrap_or(&false)
 }
 
 pub fn is_storageclass_header(header_key: &str) -> bool {
-    header_key.to_lowercase() == AMZ_STORAGE_CLASS.to_lowercase()
+    header_key.eq_ignore_ascii_case(AMZ_STORAGE_CLASS)
+        || (!header_key.is_ascii() && header_key.to_lowercase() == AMZ_STORAGE_CLASS)
 }
 
 pub fn is_standard_header(header_key: &str) -> bool {
+    if header_key.is_ascii() {
+        if !header_key.bytes().any(|b| b.is_ascii_uppercase()) {
+            return SUPPORTED_HEADERS.contains_key(header_key);
+        }
+        return SUPPORTED_HEADER_NAMES
+            .iter()
+            .any(|header| header_key.eq_ignore_ascii_case(header));
+    }
     *SUPPORTED_HEADERS.get(&header_key.to_lowercase()).unwrap_or(&false)
 }
 
 pub fn is_sse_header(header_key: &str) -> bool {
-    *SSE_HEADERS.get(&header_key.to_lowercase()).unwrap_or(&false)
+    let matches = |key: &str| SSE_HEADERS.iter().any(|header| key.eq_ignore_ascii_case(header));
+    // Stored metadata retains the historical Unicode case-folding behavior.
+    matches(header_key) || (!header_key.is_ascii() && matches(&header_key.to_lowercase()))
 }
 
 pub fn is_amz_header(header_key: &str) -> bool {
+    if header_key.is_ascii() {
+        return starts_with_ignore_ascii_case(header_key, "x-amz-meta-")
+            || starts_with_ignore_ascii_case(header_key, "x-amz-grant-")
+            || header_key.eq_ignore_ascii_case("x-amz-acl")
+            || is_sse_header(header_key)
+            || starts_with_ignore_ascii_case(header_key, "x-amz-checksum-");
+    }
     let key = header_key.to_lowercase();
     key.starts_with("x-amz-meta-")
         || key.starts_with("x-amz-grant-")
@@ -275,9 +345,78 @@ pub fn is_amz_header(header_key: &str) -> bool {
 }
 
 pub fn is_rustfs_header(header_key: &str) -> bool {
-    header_key.to_lowercase().starts_with("x-rustfs-")
+    starts_with_ignore_ascii_case(header_key, "x-rustfs-")
+        || (!header_key.is_ascii() && header_key.to_lowercase().starts_with("x-rustfs-"))
 }
 
 pub fn is_minio_header(header_key: &str) -> bool {
-    header_key.to_lowercase().starts_with("x-minio-")
+    starts_with_ignore_ascii_case(header_key, "x-minio-")
+        || (!header_key.is_ascii() && header_key.to_lowercase().starts_with("x-minio-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_snowball_transport_key, is_sse_header};
+    use proptest::prelude::*;
+
+    #[test]
+    fn snowball_transport_keys_cover_header_and_stored_aliases() {
+        for key in [
+            "snowball-auto-extract",
+            "X-Amz-Meta-Snowball-Auto-Extract",
+            "X-Amz-Snowball-Auto-Extract",
+            "snowball-prefix",
+            "minio-snowball-ignore-dirs",
+            "rustfs-snowball-ignore-errors",
+            "x-amz-meta-other-vendor-snowball-prefix",
+            "other-vendor-snowball-ignore-errors",
+        ] {
+            assert!(is_snowball_transport_key(key), "{key}");
+        }
+        for key in [
+            "owner",
+            "snowball-auto-extract-extra",
+            "snowball-prefix-extra",
+            "content-type",
+        ] {
+            assert!(!is_snowball_transport_key(key), "{key}");
+        }
+    }
+
+    const STORED_SSE_HEADERS: &[&str] = &[
+        "x-amz-server-side-encryption",
+        "x-amz-server-side-encryption-aws-kms-key-id",
+        "x-amz-server-side-encryption-context",
+        "x-amz-server-side-encryption-customer-algorithm",
+        "x-amz-server-side-encryption-customer-key",
+        "x-amz-server-side-encryption-customer-key-md5",
+    ];
+
+    #[test]
+    fn sse_header_matching_preserves_stored_names_and_unicode_case_folding() {
+        for header in STORED_SSE_HEADERS {
+            assert!(is_sse_header(header), "stored SSE header: {header}");
+            assert!(is_sse_header(&header.to_uppercase()), "uppercase SSE header: {header}");
+            assert!(!is_sse_header(&format!("{header}-extra")), "unrecognized suffix: {header}");
+        }
+        assert!(is_sse_header("X-Amz-Server-Side-Encryption-Customer-Key"));
+        assert!(is_sse_header("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"));
+        for header in [
+            "",
+            "content-type",
+            "x-amz-server-side-encryption-customer-original-size",
+            "x-amz-copy-source-server-side-encryption-customer-key",
+            "x-amz-server-side-encryptİon",
+        ] {
+            assert!(!is_sse_header(header), "non-SSE header: {header}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn sse_header_matching_agrees_with_unicode_lowercase_lookup(header in ".*") {
+            let normalized = header.to_lowercase();
+            prop_assert_eq!(is_sse_header(&header), STORED_SSE_HEADERS.contains(&normalized.as_str()));
+        }
+    }
 }

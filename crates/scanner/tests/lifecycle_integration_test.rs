@@ -16,13 +16,13 @@
 
 use futures::FutureExt;
 use rustfs_config::ENV_TEST_FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT;
+use rustfs_lifecycle::RestoreRequest;
 use rustfs_scanner::scanner_folder::ScannerItem;
 use rustfs_scanner::scanner_io::ScannerIODisk;
 use rustfs_scanner::{
     ScannerObjectInfo as ObjectInfo, ScannerObjectOptions as ObjectOptions, ScannerPutObjReader as PutObjReader,
     scanner::init_data_scanner,
 };
-use s3s::dto::RestoreRequest;
 use serial_test::serial;
 use std::{
     collections::HashMap,
@@ -37,7 +37,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use uuid::Uuid;
 
+mod heal_generation_observation;
 mod storage_api;
+
+#[path = "lifecycle/scanner_heal_scope.rs"]
+mod scanner_heal_scope;
 
 use storage_api::lifecycle::{
     BUCKET_LIFECYCLE_CONFIG, BUCKET_VERSIONING_CONFIG, BucketOperations, BucketOptions, BucketVersioningSys, CompletePart,
@@ -465,11 +469,14 @@ async fn scan_object_with_lifecycle(disk_path: &Path, bucket: &str, object: &str
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
+        heal_scope: None,
         heal_enabled: false,
         heal_bitrot: false,
         debug: false,
+        notification_bucket_incarnation: None,
     };
     disk.get_size(item).await.expect("scanner get_size should succeed");
 }
@@ -502,11 +509,14 @@ async fn scan_object_metadata(disk_path: &Path, bucket: &str, object: &str) {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
+        heal_scope: None,
         heal_enabled: false,
         heal_bitrot: false,
         debug: false,
+        notification_bucket_incarnation: None,
     };
     disk.get_size(item).await.expect("scanner get_size should succeed");
 }
@@ -663,14 +673,42 @@ mod serial_tests {
         );
 
         ExpiryState::resize_workers(1, ecstore.clone()).await;
+        set_bucket_lifecycle(bucket_name.as_str())
+            .await
+            .expect("install the expiration policy");
         let lc_event = LcEvent {
             action: IlmAction::DeleteAction,
+            expiry_policy: get_bucket_metadata(bucket_name.as_str())
+                .await
+                .expect("load expiration policy")
+                .lifecycle_config
+                .clone()
+                .map(|configuration| Arc::new(configuration).into()),
             ..Default::default()
         };
         let bucket_incarnation_id = ecstore
             .bucket_incarnation_id(bucket_name.as_str())
             .await
             .expect("read bucket incarnation");
+
+        update_bucket_metadata(bucket_name.as_str(), BUCKET_LIFECYCLE_CONFIG, Vec::new())
+            .await
+            .expect("withdraw the queued expiration policy");
+        assert!(
+            expire_transitioned_object(ecstore.clone(), &oi, &lc_event, &LcEventSrc::Scanner, bucket_incarnation_id)
+                .await
+                .is_err(),
+            "a withdrawn policy must retain both local metadata and remote data"
+        );
+        assert_eq!(backend.remove_count().await, 0);
+        assert!(backend.contains(&remote_object).await);
+        ecstore
+            .get_object_info(bucket_name.as_str(), object_name, &ObjectOptions::default())
+            .await
+            .expect("withdrawn expiration must retain transition metadata");
+        set_bucket_lifecycle(bucket_name.as_str())
+            .await
+            .expect("restore the expiration policy");
 
         // Pause one real tier GET after it has resolved local transition
         // metadata. The reader still owns the object read lock, so local expiry
@@ -2451,6 +2489,9 @@ mod serial_tests {
 
         // The scanner's restore-expiry action removes only the local restored
         // copy (same direct-drive pattern as the ilm-2 expiry test).
+        update_bucket_metadata(bucket_name.as_str(), BUCKET_LIFECYCLE_CONFIG, Vec::new())
+            .await
+            .expect("restore-copy cleanup must not require a lifecycle policy");
         let lc_event = LcEvent {
             action: IlmAction::DeleteRestoredAction,
             ..Default::default()

@@ -22,8 +22,8 @@ pub(crate) use crate::runtime_sources::{
     current_notification_system_for_context, current_object_data_cache_handle_for_context,
     current_object_store_handle_for_context,
 };
+use rustfs_s3select_api::request::SelectObjectContentInput;
 use rustfs_s3select_api::{QueryResult, server::dbms::DatabaseManagerSystem};
-use s3s::dto::SelectObjectContentInput;
 use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::RwLock;
@@ -67,3 +67,24 @@ pub(crate) fn current_tier_config_handle() -> Arc<RwLock<TierConfigMgr>> {
 /// (rustfs/backlog#1148 ilm-1).
 #[cfg(test)]
 pub(crate) use crate::runtime_sources::install_test_app_context;
+
+pub(crate) fn current_object_store_handle() -> Option<Arc<crate::app::storage_api::table_usecase::ECStore>> {
+    let context = current_app_context();
+    current_object_store_handle_for_context(context.as_deref())
+}
+
+pub(crate) fn app_context_from_envelope(envelope: &crate::app::RequestEnvelope) -> Option<Arc<AppContext>> {
+    match envelope.server_context() {
+        Some(slot) => slot.installed_app_context(),
+        None => current_app_context(),
+    }
+}
+
+pub(crate) fn object_store_from_envelope(
+    envelope: &crate::app::RequestEnvelope,
+) -> Option<Arc<crate::app::storage_api::table_usecase::ECStore>> {
+    match envelope.server_context() {
+        Some(slot) => slot.installed_object_store(),
+        None => current_object_store_handle(),
+    }
+}

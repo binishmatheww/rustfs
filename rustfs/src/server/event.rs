@@ -46,6 +46,9 @@ static ECSTORE_EVENT_DISPATCH_HOOK: OnceLock<()> = OnceLock::new();
 static NOTIFY_RUNTIME_RECONCILE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
 const EVENT_NOTIFIER_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const LARGE_CLUSTER_EVENT_NOTIFIER_RECONCILE_INTERVAL: Duration = Duration::from_secs(120);
+const LARGE_CLUSTER_EVENT_NOTIFIER_STARTUP_DELAY: Duration = Duration::from_secs(30);
+const LARGE_CLUSTER_DRIVE_THRESHOLD: usize = 256;
 const EVENT_NOTIFIER_RECONCILE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 const EVENT_NOTIFY_RUNTIME_RECONCILE: &str = "notify_runtime_reconcile";
 
@@ -79,6 +82,9 @@ fn mark_bucket_notification_rules_reconciled() {
 }
 
 fn should_reconcile_bucket_notification_rules(runtime_changed: bool, notify_enabled: bool) -> bool {
+    // Dispatch follows store-owned metadata snapshots, including the periodic
+    // metadata refresh that repairs lost peer signals. Startup validation need
+    // not rescan all buckets on every five-second target-runtime tick.
     notify_enabled && (runtime_changed || !are_bucket_notification_rules_reconciled())
 }
 
@@ -111,6 +117,8 @@ fn convert_ecstore_event_args(args: EcstoreEventArgs) -> Option<NotifyEventArgs>
     };
 
     Some(NotifyEventArgs {
+        bucket_incarnation_id: args.bucket_incarnation_id,
+        bucket_removed_targets: None,
         event_name,
         bucket_name: args.bucket_name,
         object: convert_ecstore_object_info(args.object),
@@ -164,6 +172,10 @@ fn ensure_live_events_initialized() -> std::sync::Arc<NotificationSystem> {
     system
 }
 
+/// A published lifecycle generation is usable even when some targets are
+/// quarantined: healthy targets already carry events and per-target health is
+/// reported by the admin target list. Only an unpublished generation means the
+/// runtime is not available yet.
 fn ensure_event_notifier_converged(system: &NotificationSystem) -> Result<(), NotificationError> {
     if system.runtime_lifecycle_is_converged() {
         Ok(())
@@ -186,6 +198,7 @@ async fn reconcile_event_notifier_from_store_unlocked(
     let result = async {
         validate_notify_module_env().map_err(NotificationError::Initialization)?;
         let system = ensure_live_events_initialized();
+        system.bind_bucket_metadata_source(&store);
         let transition_system = system.clone();
         let transition_store = store.clone();
         let transition = with_refreshed_notify_module_state_from(store.clone(), move |resolution| async move {
@@ -250,25 +263,55 @@ pub(crate) fn start_persisted_event_notifier_reconciler(
     store: std::sync::Arc<rustfs_notify::NotifyStore>,
     cancellation: CancellationToken,
 ) -> JoinHandle<()> {
-    spawn(run_persisted_event_notifier_reconciler(
+    let total_drives = store.active_topology_node_and_drive_counts().map_or(0, |(_, drives)| drives);
+    let (initial_delay, reconcile_interval) = if total_drives >= LARGE_CLUSTER_DRIVE_THRESHOLD {
+        // Stagger large-cluster reconcilers across the full 120s window so
+        // hundreds of nodes do not lock `module_switches.json` and `config.json`
+        // in 5s lockstep waves.
+        let jitter_ms =
+            (uuid::Uuid::new_v4().as_u128() as u64) % (LARGE_CLUSTER_EVENT_NOTIFIER_RECONCILE_INTERVAL.as_millis() as u64);
+        (
+            LARGE_CLUSTER_EVENT_NOTIFIER_STARTUP_DELAY + Duration::from_millis(jitter_ms),
+            LARGE_CLUSTER_EVENT_NOTIFIER_RECONCILE_INTERVAL,
+        )
+    } else {
+        (EVENT_NOTIFIER_RECONCILE_INTERVAL, EVENT_NOTIFIER_RECONCILE_INTERVAL)
+    };
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
+    spawn(run_persisted_event_notifier_reconciler_with_delay(
         cancellation,
-        EVENT_NOTIFIER_RECONCILE_INTERVAL,
+        initial_delay,
+        reconcile_interval,
         move || {
-            let store = store.clone();
+            let store = dynamic_store.current();
             async move { reconcile_event_notifier_from_store(store).await }
         },
     ))
 }
 
+#[cfg(test)]
 async fn run_persisted_event_notifier_reconciler<Reconcile, ReconcileFuture>(
     cancellation: CancellationToken,
+    reconcile_interval: Duration,
+    reconcile: Reconcile,
+) where
+    Reconcile: FnMut() -> ReconcileFuture,
+    ReconcileFuture: Future<Output = Result<(), NotificationError>>,
+{
+    run_persisted_event_notifier_reconciler_with_delay(cancellation, reconcile_interval, reconcile_interval, reconcile).await
+}
+
+async fn run_persisted_event_notifier_reconciler_with_delay<Reconcile, ReconcileFuture>(
+    cancellation: CancellationToken,
+    initial_delay: Duration,
     reconcile_interval: Duration,
     mut reconcile: Reconcile,
 ) where
     Reconcile: FnMut() -> ReconcileFuture,
     ReconcileFuture: Future<Output = Result<(), NotificationError>>,
 {
-    let first_tick = Instant::now() + reconcile_interval;
+    let first_tick = Instant::now() + initial_delay;
     let mut ticker = tokio::time::interval_at(first_tick, reconcile_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut failure_reported = false;
@@ -352,6 +395,8 @@ where
         initialize_live_event_support(&system, None).await?;
         return Ok(());
     };
+
+    system.bind_bucket_metadata_source(&store);
 
     refresh_persisted_module_switches_from(store.clone())
         .await

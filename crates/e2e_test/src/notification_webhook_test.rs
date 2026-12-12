@@ -864,6 +864,70 @@ async fn test_webhook_event_delivery_and_filtering() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_webhook_subscriptions_follow_bucket_incarnation() -> TestResult {
+    init_logging();
+
+    let (endpoint, mut rx, collector) = spawn_event_collector().await?;
+    let allowed_origin = endpoint_origin(&endpoint)?;
+    let mut env = RustFSTestEnvironment::new().await?;
+    env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
+        .await?;
+    enable_notify_module(&env).await?;
+    let target = "incarnation";
+    configure_webhook_target(&env, target, &endpoint).await?;
+    wait_for_target_registered(&env, target).await?;
+
+    let client = env.create_s3_client();
+    let bucket = "notify-incarnation";
+    let control_bucket = "notify-incarnation-control";
+    for name in [bucket, control_bucket] {
+        client.create_bucket().bucket(name).send().await?;
+        put_notification_config(&client, name, target, "events/", ".txt").await?;
+    }
+    let put = |bucket, key| {
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"event fixture"))
+            .send()
+    };
+    let wait = Duration::from_secs(20);
+    let original_key = "events/original.txt";
+    put(bucket, original_key).await?;
+    wait_for_event(&mut rx, original_key, "s3:ObjectCreated:", wait).await?;
+
+    assert!(client.delete_bucket().bucket(bucket).send().await.is_err());
+    let after_failed_delete = "events/retained.txt";
+    put(bucket, after_failed_delete).await?;
+    wait_for_event(&mut rx, after_failed_delete, "s3:ObjectCreated:", wait).await?;
+
+    for key in [original_key, after_failed_delete] {
+        client.delete_object().bucket(bucket).key(key).send().await?;
+    }
+    client.delete_bucket().bucket(bucket).send().await?;
+    client.create_bucket().bucket(bucket).send().await?;
+    let config = client.get_bucket_notification_configuration().bucket(bucket).send().await?;
+    assert!(config.queue_configurations().is_empty());
+
+    let new_key = "events/fresh.txt";
+    let sentinel_key = "events/sentinel.txt";
+    put(bucket, new_key).await?;
+    put(control_bucket, sentinel_key).await?;
+    let events = collect_until(&mut rx, sentinel_key, wait, Duration::from_secs(2)).await;
+    assert!(events.iter().any(|event| event_key(event).as_deref() == Some(sentinel_key)));
+    assert!(events.iter().all(|event| event_key(event).as_deref() != Some(new_key)));
+
+    put_notification_config(&client, bucket, target, "events/", ".txt").await?;
+    let subscribed_key = "events/subscribed.txt";
+    put(bucket, subscribed_key).await?;
+    wait_for_event(&mut rx, subscribed_key, "s3:ObjectCreated:", wait).await?;
+    env.stop_server();
+    collector.abort();
+    Ok(())
+}
+
 /// An event queued while the target endpoint rejects delivery survives on the
 /// durable store and is redelivered once the endpoint comes back.
 #[tokio::test]
@@ -960,5 +1024,275 @@ async fn test_webhook_redelivers_event_after_target_recovers() -> TestResult {
 
     env.stop_server();
     handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_webhook_metadata_mutations_keep_verified_bucket_identity() -> TestResult {
+    init_logging();
+    let (endpoint, mut rx, collector) = spawn_event_collector().await?;
+    let allowed_origin = endpoint_origin(&endpoint)?;
+    let mut env = RustFSTestEnvironment::new().await?;
+    env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
+        .await?;
+    enable_notify_module(&env).await?;
+    let target = "metadata-events";
+    configure_webhook_target(&env, target, &endpoint).await?;
+    wait_for_target_registered(&env, target).await?;
+    let client = env.create_s3_client();
+    let bucket = "metadata-event-identity";
+    let key = "object";
+    client.create_bucket().bucket(bucket).send().await?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"metadata"))
+        .send()
+        .await?;
+    let queue = QueueConfiguration::builder()
+        .id("metadata-events")
+        .queue_arn(target_arn(target))
+        .events(Event::from("s3:ObjectTagging:*"))
+        .events(Event::from("s3:ObjectAcl:Put"))
+        .events(Event::from("s3:BucketRemoved:*"))
+        .build()?;
+    client
+        .put_bucket_notification_configuration()
+        .bucket(bucket)
+        .notification_configuration(NotificationConfiguration::builder().queue_configurations(queue).build())
+        .send()
+        .await?;
+    let tagging = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("kind").value("test").build()?)
+        .build()?;
+    client
+        .put_object_tagging()
+        .bucket(bucket)
+        .key(key)
+        .tagging(tagging)
+        .send()
+        .await?;
+    assert_eq!(
+        client
+            .get_object_tagging()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await?
+            .tag_set()
+            .len(),
+        1
+    );
+    wait_for_event(&mut rx, key, "s3:ObjectTagging:Put", Duration::from_secs(20)).await?;
+    client.delete_object_tagging().bucket(bucket).key(key).send().await?;
+    assert!(
+        client
+            .get_object_tagging()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await?
+            .tag_set()
+            .is_empty()
+    );
+    wait_for_event(&mut rx, key, "s3:ObjectTagging:Delete", Duration::from_secs(20)).await?;
+    client
+        .put_object_acl()
+        .bucket(bucket)
+        .key(key)
+        .acl(aws_sdk_s3::types::ObjectCannedAcl::Private)
+        .send()
+        .await?;
+    wait_for_event(&mut rx, key, "s3:ObjectAcl:Put", Duration::from_secs(20)).await?;
+    client.delete_object().bucket(bucket).key(key).send().await?;
+    client.delete_bucket().bucket(bucket).send().await?;
+    let removed = timeout(Duration::from_secs(20), async {
+        loop {
+            let event = rx.recv().await.expect("bucket-event collector remains open");
+            if event["EventName"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("s3:BucketRemoved:"))
+            {
+                break event;
+            }
+        }
+    })
+    .await?;
+    assert_eq!(removed["Records"][0]["s3"]["bucket"]["name"].as_str(), Some(bucket));
+    env.stop_server();
+    collector.abort();
+    Ok(())
+}
+
+/// Sending `16x(k, None) + (k, Some(v1))` in a single versioned `DeleteObjects`
+/// request must persist exactly 1 delete marker, echo that single marker version ID
+/// across all 16 versionless response slots, leave `v2` intact, and deliver
+/// exactly 1 `s3:ObjectRemoved:DeleteMarkerCreated` webhook event (never 16).
+#[tokio::test]
+async fn test_repeated_hotkey_versionless_bulk_delete_commits_one_marker_and_one_webhook_event() -> TestResult {
+    init_logging();
+
+    let (endpoint, mut rx, collector) = spawn_event_collector().await?;
+    let allowed_origin = endpoint_origin(&endpoint)?;
+    let mut env = RustFSTestEnvironment::new().await?;
+    env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
+        .await?;
+    enable_notify_module(&env).await?;
+
+    let target = "hotkeydedup";
+    configure_webhook_target(&env, target, &endpoint).await?;
+    wait_for_target_registered(&env, target).await?;
+
+    let client = env.create_s3_client();
+    let bucket = "hotkey-bulk-delete-webhook";
+    client.create_bucket().bucket(bucket).send().await?;
+    enable_versioning(&client, bucket).await?;
+    put_notification_config(&client, bucket, target, "events/", ".txt").await?;
+
+    let key = "events/hotkey.txt";
+    let sentinel = "events/sentinel.txt";
+    let v1_body = b"hotkey-v1-to-purge";
+    let v2_body = b"hotkey-v2-must-survive";
+
+    let v1_id = client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(v1_body))
+        .send()
+        .await?
+        .version_id()
+        .ok_or("v1 PUT omitted version ID")?
+        .to_string();
+    let v2_id = client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(v2_body))
+        .send()
+        .await?
+        .version_id()
+        .ok_or("v2 PUT omitted version ID")?
+        .to_string();
+
+    let wait = Duration::from_secs(20);
+    // Drain both initial PUT notifications before executing the bulk delete.
+    wait_for_event(&mut rx, key, "s3:ObjectCreated:", wait).await?;
+    wait_for_event(&mut rx, key, "s3:ObjectCreated:", wait).await?;
+
+    let mut objects = Vec::with_capacity(17);
+    for _ in 0..16 {
+        objects.push(ObjectIdentifier::builder().key(key).build()?);
+    }
+    objects.push(ObjectIdentifier::builder().key(key).version_id(&v1_id).build()?);
+
+    let response = client
+        .delete_objects()
+        .bucket(bucket)
+        .delete(Delete::builder().set_objects(Some(objects)).build()?)
+        .send()
+        .await?;
+    assert!(
+        response.errors().is_empty(),
+        "repeated hot-key DeleteObjects must not return errors: {:?}",
+        response.errors()
+    );
+    assert_eq!(response.deleted().len(), 17, "every request slot must report Deleted");
+
+    let mut marker_ids = std::collections::BTreeSet::new();
+    let mut versionless_slots = 0usize;
+    let mut explicit_v1_slots = 0usize;
+    for entry in response.deleted() {
+        assert_eq!(entry.key(), Some(key));
+        if entry.version_id() == Some(v1_id.as_str()) {
+            explicit_v1_slots += 1;
+            assert_ne!(entry.delete_marker(), Some(true));
+        } else {
+            versionless_slots += 1;
+            assert_eq!(entry.delete_marker(), Some(true));
+            let marker_id = entry
+                .delete_marker_version_id()
+                .ok_or("versionless bulk-delete slot omitted delete_marker_version_id")?;
+            assert!(!uuid::Uuid::parse_str(marker_id)?.is_nil());
+            marker_ids.insert(marker_id.to_string());
+        }
+    }
+    assert_eq!(versionless_slots, 16);
+    assert_eq!(explicit_v1_slots, 1);
+    assert_eq!(
+        marker_ids.len(),
+        1,
+        "all 16 versionless slots must match one committed delete marker ID, got: {marker_ids:?}"
+    );
+    let committed_marker_id = marker_ids.into_iter().next().expect("single marker id");
+
+    // Verify persisted state: 1 delete marker (latest), v1 purged, v2 surviving intact.
+    let listed = client.list_object_versions().bucket(bucket).prefix(key).send().await?;
+    let persisted_markers: Vec<_> = listed.delete_markers().iter().filter(|m| m.key() == Some(key)).collect();
+    assert_eq!(
+        persisted_markers.len(),
+        1,
+        "exactly 1 delete marker must be persisted on disk: {listed:?}"
+    );
+    assert_eq!(persisted_markers[0].version_id(), Some(committed_marker_id.as_str()));
+    assert_eq!(persisted_markers[0].is_latest(), Some(true));
+
+    let persisted_versions: Vec<_> = listed.versions().iter().filter(|v| v.key() == Some(key)).collect();
+    assert_eq!(persisted_versions.len(), 1, "only v2 must survive: {listed:?}");
+    assert_eq!(persisted_versions[0].version_id(), Some(v2_id.as_str()));
+    assert_eq!(persisted_versions[0].is_latest(), Some(false));
+
+    let v2_read = client.get_object().bucket(bucket).key(key).version_id(&v2_id).send().await?;
+    assert_eq!(v2_read.body.collect().await?.into_bytes().as_ref(), v2_body);
+
+    // Emit a sentinel object event and collect everything through a grace window
+    // so any spurious duplicate DeleteMarkerCreated webhook deliveries are caught.
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(sentinel)
+        .body(ByteStream::from_static(b"sentinel"))
+        .send()
+        .await?;
+    let events = collect_until(&mut rx, sentinel, wait, Duration::from_secs(2)).await;
+    assert!(
+        events.iter().any(|e| event_key(e).as_deref() == Some(sentinel)),
+        "sentinel event did not arrive within wait window"
+    );
+
+    let marker_created_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            event_key(e).as_deref() == Some(key) && e["EventName"].as_str() == Some("s3:ObjectRemoved:DeleteMarkerCreated")
+        })
+        .collect();
+    assert_eq!(
+        marker_created_events.len(),
+        1,
+        "webhook must receive exactly 1 DeleteMarkerCreated event (not 16): {marker_created_events:?}"
+    );
+    assert_eq!(
+        marker_created_events[0]["Records"][0]["s3"]["object"]["versionId"].as_str(),
+        Some(committed_marker_id.as_str()),
+        "DeleteMarkerCreated webhook event must carry the single committed marker versionId"
+    );
+
+    let explicit_delete_events: Vec<_> = events
+        .iter()
+        .filter(|e| event_key(e).as_deref() == Some(key) && e["EventName"].as_str() == Some("s3:ObjectRemoved:Delete"))
+        .collect();
+    assert_eq!(
+        explicit_delete_events.len(),
+        1,
+        "webhook must receive exactly 1 explicit-version Delete event for v1: {explicit_delete_events:?}"
+    );
+    assert_eq!(
+        explicit_delete_events[0]["Records"][0]["s3"]["object"]["versionId"].as_str(),
+        Some(v1_id.as_str())
+    );
+
+    env.stop_server();
+    collector.abort();
     Ok(())
 }

@@ -22,6 +22,7 @@ mod oidc;
 mod scanner;
 pub mod storageclass;
 mod target_defaults;
+mod vector_maintenance;
 
 use crate::error::Result;
 use crate::store::ECStore;
@@ -63,6 +64,12 @@ impl ConfigSys {
     }
     pub async fn init(&self, api: Arc<ECStore>) -> Result<()> {
         let mut cfg = read_config_without_migrate_with_recovery(api.clone()).await?;
+        let sc_kvs = cfg
+            .get_value(STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER)
+            .unwrap_or_default();
+        let set_drive_counts = crate::storage_api_contracts::admin::StorageAdminApi::set_drive_counts(api.as_ref());
+        let resolved_sc = storageclass::lookup_config_for_pools(&sc_kvs, &set_drive_counts)?;
+        api.enforce_and_persist_erasure_policy_lock(&resolved_sc).await?;
 
         lookup_configs(&mut cfg, api).await?;
 
@@ -246,6 +253,10 @@ pub async fn try_migrate_server_config(api: Arc<ECStore>, decrypt_fn: Option<cra
 
 pub fn init() {
     let mut kvs = HashMap::new();
+    kvs.insert(
+        rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS.to_owned(),
+        vector_maintenance::DEFAULT_KVS.clone(),
+    );
     // Load storageclass default configuration
     kvs.insert(STORAGE_CLASS_SUB_SYS.to_owned(), storageclass::DEFAULT_KVS.clone());
     kvs.insert(rustfs_config::SCANNER_SUB_SYS.to_owned(), scanner::DEFAULT_KVS.clone());
@@ -314,6 +325,16 @@ mod tests {
         assert_eq!(scanner_kvs.get(SCANNER_DELAY), "");
         assert_eq!(scanner_kvs.get(SCANNER_MAX_WAIT), "");
         assert_eq!(scanner_kvs.get(SCANNER_CYCLE_MAX_OBJECTS), "0");
+        for key in [
+            rustfs_config::SCANNER_BUCKET_QUANTUM_DURATION,
+            rustfs_config::SCANNER_BUCKET_QUANTUM_OBJECTS,
+            rustfs_config::SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+            rustfs_config::SCANNER_BUCKET_QUANTUM_ENTRIES,
+            rustfs_config::SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+        ] {
+            assert!(rustfs_config::SCANNER_KEYS.contains(&key), "admin key {key} is registered");
+            assert_eq!(scanner_kvs.get(key), "0", "quantum dimension {key} stays disabled until rollout");
+        }
 
         let heal_kvs = cfg
             .get_value(HEAL_SUB_SYS, DEFAULT_DELIMITER)

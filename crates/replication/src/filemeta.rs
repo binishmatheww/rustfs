@@ -435,6 +435,9 @@ pub struct ReplicatedTargetInfo {
     pub endpoint: String,
     pub secure: bool,
     pub error: Option<String>,
+    /// Source retention deadline the target refused, published with FAILED.
+    #[serde(skip)]
+    pub expired_retention_rejection: Option<String>,
     /// Version the target assigned to the delete marker it just created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_delete_marker_version_id: Option<String>,
@@ -881,7 +884,7 @@ pub fn parse_replicate_decision(_bucket: &str, s: &str) -> std::io::Result<Repli
 /// writers may use different textual representations. `invalid` preserves the
 /// distinction between truly absent legacy metadata and corrupt/conflicting
 /// compatibility aliases.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReplicationGenerationSnapshot {
     pub timestamp: Option<String>,
     pub mutation_id: Option<String>,
@@ -891,6 +894,10 @@ pub struct ReplicationGenerationSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReplicateObjectInfo {
+    /// The originating mutation's bucket instance, retained across in-process retries.
+    /// Replay without this identity leaves it absent and cannot deliver external notifications.
+    #[serde(skip)]
+    pub notification_bucket_incarnation: Option<Uuid>,
     pub name: String,
     pub size: i64,
     pub actual_size: i64,
@@ -996,8 +1003,8 @@ impl ReplicateObjectInfo {
 
     /// Returns replication status of a target
     pub fn target_replication_status(&self, arn: &str) -> ReplicationStatusType {
-        let binding = self.replication_status_internal.clone().unwrap_or_default();
-        let captures = REPL_STATUS_REGEX.captures_iter(&binding);
+        let binding = self.replication_status_internal.as_deref().unwrap_or_default();
+        let captures = REPL_STATUS_REGEX.captures_iter(binding);
         for cap in captures {
             if cap.len() == 3 && &cap[1] == arn {
                 return ReplicationStatusType::from(&cap[2]);

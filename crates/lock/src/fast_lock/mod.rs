@@ -31,10 +31,14 @@ pub mod manager_trait;
 pub mod metrics;
 pub mod object_pool;
 pub mod optimized_notify;
+pub(crate) mod publication;
+pub(crate) use publication::applies as is_publication_fence;
 pub mod shard;
 pub mod state;
 pub mod types;
 
+#[cfg(test)]
+mod publication_tests;
 #[cfg(test)]
 mod tests;
 

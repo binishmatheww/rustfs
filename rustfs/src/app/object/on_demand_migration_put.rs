@@ -32,6 +32,7 @@
 //! `odm-source-etag`.
 
 use super::*;
+use rustfs_s3_types::S3ErrorCode;
 
 use crate::app::storage_api::multipart_usecase::contract::multipart::CompletePart;
 use crate::on_demand_migration::{
@@ -298,16 +299,18 @@ impl OdmWriteBack for OnDemandMigrationWriteBack {
 mod tests {
     use super::*;
     use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartOperations as _;
-    use crate::app::storage_api::s3::{
-        BucketVersioningStatus, DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination, ReplicationConfiguration,
-        ReplicationRule, ReplicationRuleFilter, ReplicationRuleStatus, ServerSideEncryptionByDefault,
-        ServerSideEncryptionConfiguration, ServerSideEncryptionRule, Tag, VersioningConfiguration,
-    };
     use crate::app::storage_api::test::bucket::utils::serialize;
     use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
     use crate::app::storage_api::test::{get_global_bucket_metadata_sys, set_bucket_metadata};
+    use crate::app::test_seams::{get_envelope, get_object_gateway, get_object_input, read_get_body};
     use crate::on_demand_migration::{PullFailureReason, SourceSse};
-    use http::Method;
+    use rustfs_gateway_types::dto::Status;
+    use rustfs_gateway_types::persistence::{
+        PersistedBucketEncryptionConfiguration as ServerSideEncryptionConfiguration,
+        PersistedBucketEncryptionRule as ServerSideEncryptionRule, PersistedEncryptionByDefault as ServerSideEncryptionByDefault,
+        PersistedOptionalReplicationStatus, PersistedReplicationConfiguration, PersistedReplicationDestination,
+        PersistedReplicationFilter, PersistedReplicationRule, PersistedReplicationTag,
+    };
     use rustfs_utils::http::{MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX, contains_key_str, get_str};
     use sha2::{Digest as Sha256Digest, Sha256};
     use std::time::SystemTime;
@@ -416,22 +419,15 @@ mod tests {
     }
 
     async fn get_via_app(bucket: &str, key: &str) -> Vec<u8> {
-        let input = GetObjectInput::builder()
-            .bucket(bucket.to_string())
-            .key(key.to_string())
-            .build()
-            .expect("GET input must build");
-        let req = build_request(input, Method::GET);
-        let mut response = DefaultObjectUsecase::from_global()
-            .execute_get_object(req)
-            .await
-            .expect("app-layer GET must succeed");
-        let mut body = response.output.body.take().expect("GET response must include a body");
-        let mut actual = Vec::new();
-        while let Some(chunk) = body.next().await {
-            actual.extend_from_slice(&chunk.expect("GET body chunk"));
-        }
-        actual
+        let response = get_object_gateway(
+            &DefaultObjectUsecase::from_global(),
+            get_envelope(HeaderMap::new(), http::Extensions::new()),
+            get_object_input(bucket, key, None),
+        )
+        .await
+        .expect("app-layer GET must succeed");
+        let body = response.output.body.expect("GET response must include a body");
+        read_get_body(body).await.to_vec()
     }
 
     fn assert_provenance(metadata: &HashMap<String, String>, head: &SourceHead) {
@@ -499,7 +495,7 @@ mod tests {
         assert_eq!(metadata.get("content-type").map(String::as_str), Some("text/plain; charset=utf-8"));
         assert_eq!(metadata.get("cache-control").map(String::as_str), Some("max-age=60"));
         assert_eq!(metadata.get("content-language").map(String::as_str), Some("en"));
-        assert_eq!(metadata.get("origin").map(String::as_str), Some("legacy"));
+        assert_eq!(visible_user_metadata(metadata, "origin").as_deref(), Some("legacy"));
         assert!(
             !metadata.keys().any(|key| key.eq_ignore_ascii_case("x-amz-storage-class")),
             "source storage class is not copied: {metadata:?}"
@@ -747,9 +743,16 @@ mod tests {
         assert_eq!(raw_object_bytes(&store, &bucket, "race").await, b"client");
     }
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn write_back_preserves_delete_markers_unless_policy_allows_revival() {
+    fn write_back_preserves_delete_markers_unless_policy_allows_revival() {
+        crate::app::gating_test_env::run_large_stack_test(
+            "odm-write-back-delete-marker-revival",
+            write_back_preserves_delete_markers_unless_policy_allows_revival_inner,
+        );
+    }
+
+    async fn write_back_preserves_delete_markers_unless_policy_allows_revival_inner() {
         for multipart in [false, true] {
             let (store, bucket) = write_back_test_bucket("odm-wb-tombstone", true).await;
             let write_back = OnDemandMigrationWriteBack::new();
@@ -850,9 +853,18 @@ mod tests {
         assert_nothing_left(&store, &bucket, "short.bin").await;
     }
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn write_back_multipart_path_matches_the_source_digest() {
+    fn write_back_multipart_path_matches_the_source_digest() {
+        // The multipart commit path's futures exceed the 4 MiB test-thread stack
+        // CI configures; production worker threads are sized by the runtime.
+        crate::app::gating_test_env::run_large_stack_test(
+            "odm-write-back-multipart-digest",
+            write_back_multipart_path_matches_the_source_digest_inner,
+        );
+    }
+
+    async fn write_back_multipart_path_matches_the_source_digest_inner() {
         const PART_SIZE: usize = 5 * 1024 * 1024;
         let (store, bucket) = write_back_test_bucket("odm-wb-mpu", false).await;
         let body: Vec<u8> = (0..PART_SIZE + 4096).map(|i| (i % 253) as u8).collect();
@@ -920,7 +932,7 @@ mod tests {
         let config = ServerSideEncryptionConfiguration {
             rules: vec![ServerSideEncryptionRule {
                 apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                    sse_algorithm: ServerSideEncryption::from_static(ServerSideEncryption::AES256),
+                    sse_algorithm: "AES256".to_owned(),
                     kms_master_key_id: None,
                 }),
                 blocked_encryption_types: None,
@@ -1026,24 +1038,24 @@ mod tests {
         };
         let mut metadata = (*metadata).clone();
         metadata.versioning_config_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
-        metadata.versioning_config = Some(VersioningConfiguration {
-            status: Some(BucketVersioningStatus::from_static(BucketVersioningStatus::ENABLED)),
+        metadata.versioning_config = Some(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+            status: Some("Enabled".to_owned()),
             ..Default::default()
         });
-        let config = ReplicationConfiguration {
+        let config = PersistedReplicationConfiguration {
             role: String::new(),
-            rules: vec![ReplicationRule {
-                delete_marker_replication: Some(DeleteMarkerReplication {
-                    status: Some(DeleteMarkerReplicationStatus::from_static(DeleteMarkerReplicationStatus::DISABLED)),
+            rules: vec![PersistedReplicationRule {
+                delete_marker_replication: Some(PersistedOptionalReplicationStatus {
+                    status: Some(Status::DISABLED.to_string()),
                 }),
                 delete_replication: None,
-                destination: Destination {
+                destination: PersistedReplicationDestination {
                     bucket: "arn:aws:s3:::target-bucket".to_string(),
                     ..Default::default()
                 },
                 existing_object_replication: None,
-                filter: required_tag.map(|(key, value)| ReplicationRuleFilter {
-                    tag: Some(Tag {
+                filter: required_tag.map(|(key, value)| PersistedReplicationFilter {
+                    tag: Some(PersistedReplicationTag {
                         key: Some(key.to_string()),
                         value: Some(value.to_string()),
                     }),
@@ -1053,7 +1065,7 @@ mod tests {
                 prefix: Some(String::new()),
                 priority: Some(1),
                 source_selection_criteria: None,
-                status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+                status: Status::ENABLED.to_string(),
             }],
         };
         metadata.replication_config_xml = serialize(&config).expect("replication config serializes");
@@ -1168,7 +1180,7 @@ mod tests {
             &stored.user_defined,
             "replicate=yes".to_string(),
             stored.replication_status.clone(),
-            ObjectOptions::default(),
+            false,
         )
         .await;
         assert!(

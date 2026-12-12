@@ -19,6 +19,8 @@ use rustfs_data_usage::{ReplicationAllStats, ReplicationTargetUsage, TierAccount
 const TEST_PLAN_DIGEST: DataUsageScanPlanDigest = DataUsageScanPlanDigest([7; 32]);
 const TEST_COVERAGE_DIGEST: DataUsageScanPlanDigest = DataUsageScanPlanDigest([6; 32]);
 
+mod structural_changes;
+
 #[test]
 fn partial_progress_requires_complete_scope_and_no_hard_failure() {
     for plan_complete in [false, true] {
@@ -81,13 +83,12 @@ fn scanner_bucket_inventory_requires_exact_unique_set_union() {
 }
 
 #[test]
-fn should_publish_completed_snapshot_requires_full_clean_cycle() {
-    assert!(should_publish_completed_snapshot(3, 3, false, false));
-    assert!(!should_publish_completed_snapshot(2, 3, false, false));
-    assert!(!should_publish_completed_snapshot(3, 3, true, false));
-    assert!(!should_publish_completed_snapshot(3, 3, false, true));
+fn should_publish_completed_snapshot_requires_full_coverage_and_cycle_owner() {
+    assert!(should_publish_completed_snapshot(3, 3, false));
+    assert!(!should_publish_completed_snapshot(2, 3, false));
+    assert!(!should_publish_completed_snapshot(3, 3, true));
     assert!(
-        should_publish_completed_snapshot(0, 0, false, false),
+        should_publish_completed_snapshot(0, 0, false),
         "a completed empty namespace is an authoritative zero snapshot"
     );
 }
@@ -164,14 +165,116 @@ fn completed_root_cache(bucket: &str, objects: usize, update_secs: u64, source: 
     cache
 }
 
+fn partial_bucket_snapshot_fixture() -> (DataUsageCache, DataUsageInfo, ScannerBucketCompletions) {
+    let source = DataUsageCacheSource::new(0, 0);
+    let mut cache = completed_root_cache("small", 1, 10, source);
+    cache.info.snapshot_complete = false;
+    cache.info.next_cycle = 3;
+    cache.info.leader_epoch = 1;
+    let large_id = uuid::Uuid::from_u128(1);
+    let small_id = uuid::Uuid::from_u128(2);
+    cache.info.scan_bucket_incarnations = HashMap::from([("large".into(), large_id), ("small".into(), small_id)]);
+    let mut large = rustfs_data_usage::BucketUsageInfo {
+        objects_count: 10,
+        bucket_incarnation: Some(large_id.to_string()),
+        ..Default::default()
+    };
+    large.certify(rustfs_data_usage::BucketUsageCertification {
+        epoch: 1,
+        cycle: 2,
+        certified_at: SystemTime::UNIX_EPOCH,
+    });
+    let baseline = DataUsageInfo {
+        last_update: Some(SystemTime::UNIX_EPOCH),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(2),
+        usage_snapshot_complete: true,
+        buckets_count: 1,
+        buckets_usage: HashMap::from([("large".into(), large)]),
+        ..Default::default()
+    };
+    let completions = HashMap::from([(source, HashMap::from([("small".into(), small_id)]))]);
+    (cache, baseline, completions)
+}
+
+fn partial_bucket_snapshot(
+    cache: DataUsageCache,
+    baseline: &DataUsageInfo,
+    completions: &ScannerBucketCompletions,
+) -> Option<DataUsageInfo> {
+    let source = DataUsageCacheSource::new(0, 0);
+    let sources = HashSet::from([source]);
+    let buckets = vec!["large".into(), "small".into()];
+    let scope = ScannerSnapshotScope {
+        sources: &sources,
+        buckets: &buckets,
+        identity: ScannerSnapshotIdentity {
+            cycle: 3,
+            leader_epoch: 1,
+            plan_digest: TEST_PLAN_DIGEST,
+            coverage_digest: TEST_COVERAGE_DIGEST,
+            tier_registry_generation: None,
+        },
+    };
+    cache::certified_buckets_candidate(
+        &[cache],
+        &scope,
+        completions,
+        &HashSet::new(),
+        baseline,
+        cache::CertifiedBucketPublicationScope {
+            sources: vec![rustfs_data_usage::CertifiedBucketsSource {
+                pool_index: 0,
+                set_index: 0,
+                layout: [1; 32],
+            }],
+            movement_generation: 0,
+        },
+        &[],
+    )
+}
+
+#[test]
+fn completed_bucket_snapshot_publishes_small_bucket_while_retaining_large_bucket_measurement() {
+    let (cache, baseline, completions) = partial_bucket_snapshot_fixture();
+    let snapshot = partial_bucket_snapshot(cache, &baseline, &completions).expect("small bucket is complete");
+    assert_eq!(snapshot.objects_total_count, 11);
+    assert_eq!(
+        snapshot.buckets_usage["large"].usage_certification,
+        baseline.buckets_usage["large"].usage_certification
+    );
+    assert_eq!(
+        snapshot.buckets_usage["small"]
+            .usage_certification
+            .expect("small certificate")
+            .cycle,
+        3
+    );
+    assert!(!snapshot.is_complete_bucket_usage_snapshot());
+}
+
+#[test]
+fn completed_bucket_snapshot_requires_actual_completion_and_matching_plan() {
+    let (mut cache, baseline, completions) = partial_bucket_snapshot_fixture();
+    assert!(partial_bucket_snapshot(cache.clone(), &baseline, &HashMap::new()).is_none());
+    cache.info.scan_plan_digest = Some(DataUsageScanPlanDigest([9; 32]));
+    assert!(partial_bucket_snapshot(cache, &baseline, &completions).is_none());
+}
+
+#[test]
+fn completed_bucket_snapshot_rejects_overflow_when_carrying_a_large_prior_bucket() {
+    let (cache, mut baseline, completions) = partial_bucket_snapshot_fixture();
+    baseline.buckets_usage.get_mut("large").expect("large baseline").objects_count = u64::MAX;
+    assert!(partial_bucket_snapshot(cache, &baseline, &completions).is_none());
+}
+
 fn completed_data_usage_info_for_test(
     results: &[DataUsageCache],
     all_buckets: &[String],
-    budget_elapsed: bool,
     cancelled: bool,
 ) -> Option<(DataUsageInfo, SystemTime)> {
     let expected_sources = results.iter().filter_map(|result| result.info.source).collect::<HashSet<_>>();
-    completed_usage_for_scope(results, &expected_sources, all_buckets, &[], true, budget_elapsed, cancelled)
+    completed_usage_for_scope(results, &expected_sources, all_buckets, &[], true, cancelled)
 }
 
 fn completed_usage_for_scope(
@@ -180,7 +283,6 @@ fn completed_usage_for_scope(
     all_buckets: &[String],
     tier_registry_names: &[String],
     bucket_plan_complete: bool,
-    budget_elapsed: bool,
     cancelled: bool,
 ) -> Option<(DataUsageInfo, SystemTime)> {
     let first = results.first()?;
@@ -199,7 +301,6 @@ fn completed_usage_for_scope(
         },
         tier_registry_names,
         bucket_plan_complete,
-        budget_elapsed,
         cancelled,
     )
 }
@@ -208,7 +309,7 @@ fn completed_usage_for_scope(
 fn completed_data_usage_info_rejects_duplicate_bucket_inventory() {
     let set = completed_root_cache("bucket", 2, 10, DataUsageCacheSource::new(0, 0));
     let buckets = vec!["bucket".to_string(), "bucket".to_string()];
-    assert!(completed_data_usage_info_for_test(&[set], &buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &buckets, false).is_none());
 }
 
 #[test]
@@ -224,9 +325,8 @@ fn completed_data_usage_info_carries_segment_invalidation_proof_to_set_state() {
     let mut set = completed_root_cache("bucket", 2, 10, source);
     set.info.segment_invalidation_proof = Some(proof.clone());
 
-    let (usage, _) =
-        completed_usage_for_scope(&[set], &HashSet::from([source]), &["bucket".to_string()], &[], true, false, false)
-            .expect("complete set should publish root usage");
+    let (usage, _) = completed_usage_for_scope(&[set], &HashSet::from([source]), &["bucket".to_string()], &[], true, false)
+        .expect("complete set should publish root usage");
 
     assert_eq!(usage.usage_snapshot_set_states.len(), 1);
     assert_eq!(usage.usage_snapshot_set_states[0].segment_invalidation_proof, Some(proof));
@@ -244,14 +344,14 @@ fn completed_data_usage_info_rejects_extra_or_detached_bucket_data() {
             ..Default::default()
         },
     );
-    assert!(completed_data_usage_info_for_test(&[set.clone()], &buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set.clone()], &buckets, false).is_none());
     set.cache
         .get_mut(DATA_USAGE_ROOT)
         .expect("set root")
         .children
         .remove(&hash_path("unlisted").key());
     assert!(
-        completed_data_usage_info_for_test(&[set], &buckets, false, false).is_none(),
+        completed_data_usage_info_for_test(&[set], &buckets, false).is_none(),
         "orphaned data must not disappear from authoritative accounting"
     );
 }
@@ -261,7 +361,7 @@ fn completed_data_usage_info_rejects_disconnected_expected_bucket() {
     let buckets = vec!["bucket".to_string()];
     let mut set = completed_root_cache("bucket", 2, 10, DataUsageCacheSource::new(0, 0));
     set.cache.get_mut(DATA_USAGE_ROOT).expect("set root").children.clear();
-    assert!(completed_data_usage_info_for_test(&[set], &buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &buckets, false).is_none());
 }
 
 #[test]
@@ -270,10 +370,10 @@ fn completed_data_usage_info_rejects_root_scalar_data_and_unknown_key_format() {
     let set = completed_root_cache("bucket", 2, 10, DataUsageCacheSource::new(0, 0));
     let mut scalar_root = set.clone();
     scalar_root.cache.get_mut(DATA_USAGE_ROOT).expect("set root").size = 10;
-    assert!(completed_data_usage_info_for_test(&[scalar_root], &buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[scalar_root], &buckets, false).is_none());
     let mut future_format = set;
     future_format.info.cache_key_format = DATA_USAGE_CACHE_KEY_FORMAT + 1;
-    assert!(completed_data_usage_info_for_test(&[future_format], &buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[future_format], &buckets, false).is_none());
 }
 
 #[test]
@@ -314,15 +414,15 @@ fn completed_data_usage_info_binds_all_results_to_requested_identity() {
             buckets: &buckets,
             identity: expected,
         };
-        assert!(completed_data_usage_info(&results, &scope, &[], true, false, false).is_none());
+        assert!(completed_data_usage_info(&results, &scope, &[], true, false).is_none());
     }
     let scope = ScannerSnapshotScope {
         sources: &sources,
         buckets: &buckets,
         identity,
     };
-    let (usage, _) = completed_data_usage_info(&results, &scope, &[], true, false, false)
-        .expect("the requested complete scope remains publishable");
+    let (usage, _) =
+        completed_data_usage_info(&results, &scope, &[], true, false).expect("the requested complete scope remains publishable");
     assert_eq!(usage.objects_total_count, 2);
     assert!(usage.is_complete_bucket_usage_snapshot());
 }
@@ -351,10 +451,7 @@ fn partial_usage_is_observational_not_authoritative_for_quota() {
     let stalled = lkg_root_cache("bucket", 1, stalled_source);
     let expected = HashSet::from([current_source, stalled_source]);
 
-    assert!(
-        completed_usage_for_scope(&[current.clone(), stalled.clone()], &expected, &all_buckets, &[], true, false, false)
-            .is_none()
-    );
+    assert!(completed_usage_for_scope(&[current.clone(), stalled.clone()], &expected, &all_buckets, &[], true, false).is_none());
     let (observed, _) = observational_data_usage_info(&[current, stalled], &expected, &all_buckets, &[], TEST_PLAN_DIGEST, 8, 3)
         .expect("a completed set should produce an observational view");
     assert!(observed.usage_snapshot_partial);
@@ -406,6 +503,7 @@ fn set_membership_add_remove_uses_generation_and_tombstone() {
         scan_plan_digest: Some(TEST_PLAN_DIGEST.0),
         complete: false,
         tombstone: true,
+        observation_only: false,
         segment_invalidation_proof: None,
     };
     let encoded = serde_json::to_vec(&state).expect("set state should serialize");
@@ -428,6 +526,7 @@ fn set_membership_add_remove_uses_generation_and_tombstone() {
                 scan_plan_digest: Some(TEST_PLAN_DIGEST.0),
                 complete: true,
                 tombstone: false,
+                observation_only: false,
                 segment_invalidation_proof: None,
             },
             state,
@@ -518,7 +617,7 @@ fn completed_data_usage_info_publishes_tier_stats_across_sets() {
     });
     second_set.replace("bucket-a", DATA_USAGE_ROOT, tiered);
 
-    let (data_usage_info, _) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false)
+    let (data_usage_info, _) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false)
         .expect("completed sets should publish a snapshot");
 
     assert_eq!(
@@ -555,7 +654,7 @@ fn completed_data_usage_info_rejects_logical_proof_mismatch() {
         ..Default::default()
     });
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -580,7 +679,7 @@ fn completed_data_usage_info_rejects_logical_total_size_mismatch() {
         ..Default::default()
     });
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -604,7 +703,7 @@ fn completed_data_usage_info_rejects_physical_proof_mismatch() {
         ..Default::default()
     });
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -632,7 +731,7 @@ fn completed_data_usage_info_rejects_unknown_physical_double_accounting() {
         ..Default::default()
     });
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -645,7 +744,7 @@ fn completed_data_usage_info_rejects_unknown_counter_overflow() {
         ..Default::default()
     });
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -653,7 +752,7 @@ fn completed_data_usage_info_accepts_no_tier_standard_empty_map_with_proof() {
     let all_buckets = vec!["bucket-a".to_string()];
     let set = completed_root_cache("bucket-a", 1, 10, DataUsageCacheSource::new(0, 0));
 
-    let (info, _) = completed_data_usage_info_for_test(&[set], &all_buckets, false, false)
+    let (info, _) = completed_data_usage_info_for_test(&[set], &all_buckets, false)
         .expect("no-tier STANDARD/RRS usage does not require a tier map");
     assert!(info.tier_stats.is_none());
 }
@@ -687,7 +786,7 @@ fn completed_data_usage_info_accepts_no_tier_unknown_and_standard_shape() {
         ..Default::default()
     });
 
-    let (info, _) = completed_data_usage_info_for_test(&[set], &all_buckets, false, false)
+    let (info, _) = completed_data_usage_info_for_test(&[set], &all_buckets, false)
         .expect("no-tier STANDARD plus UNKNOWN should remain publishable");
     assert_eq!(
         info.tier_stats.expect("unknown bucket should be retained").tiers[UNKNOWN_TIER].total_size,
@@ -726,9 +825,7 @@ fn completed_data_usage_info_accepts_unknown_only_with_current_registry_generati
     });
 
     let expected_sources = HashSet::from([DataUsageCacheSource::new(0, 0)]);
-    assert!(
-        completed_usage_for_scope(&[set], &expected_sources, &all_buckets, &["WARM".to_string()], true, false, false,).is_some()
-    );
+    assert!(completed_usage_for_scope(&[set], &expected_sources, &all_buckets, &["WARM".to_string()], true, false,).is_some());
 }
 
 #[test]
@@ -764,9 +861,7 @@ fn completed_data_usage_info_rejects_non_registry_tier_in_current_generation() {
     });
 
     let expected_sources = HashSet::from([DataUsageCacheSource::new(0, 0)]);
-    assert!(
-        completed_usage_for_scope(&[set], &expected_sources, &all_buckets, &["WARM".to_string()], true, false, false,).is_none()
-    );
+    assert!(completed_usage_for_scope(&[set], &expected_sources, &all_buckets, &["WARM".to_string()], true, false,).is_none());
 }
 
 #[test]
@@ -784,7 +879,7 @@ fn completed_data_usage_info_rejects_legacy_proof_missing_when_tier_accounted() 
     )]));
     entry.tier_accounting_proof = None;
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -794,7 +889,7 @@ fn completed_data_usage_info_rejects_legacy_proof_missing_for_scalar_usage() {
     let entry = set.cache.get_mut(&hash_path("bucket-a").key()).expect("bucket entry");
     entry.tier_accounting_proof = None;
 
-    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -803,7 +898,7 @@ fn completed_data_usage_info_omits_tier_stats_without_tiered_objects() {
     let set = completed_root_cache("bucket-a", 1, 10, DataUsageCacheSource::new(0, 0));
 
     let (data_usage_info, _) =
-        completed_data_usage_info_for_test(&[set], &all_buckets, false, false).expect("completed set should publish a snapshot");
+        completed_data_usage_info_for_test(&[set], &all_buckets, false).expect("completed set should publish a snapshot");
 
     assert!(data_usage_info.tier_stats.is_none());
 }
@@ -816,7 +911,7 @@ fn completed_data_usage_info_rejects_legacy_and_new_tier_generations_mixed() {
     current.info.tier_registry_generation = Some(42);
 
     assert!(
-        completed_data_usage_info_for_test(&[legacy, current], &all_buckets, false, false).is_none(),
+        completed_data_usage_info_for_test(&[legacy, current], &all_buckets, false).is_none(),
         "legacy and generation-tagged sets must not publish a mixed snapshot"
     );
 }
@@ -838,6 +933,8 @@ fn current_cache_root_with_new_tier_generation_resets_old_cache() {
             require_source: false,
             tier_registry_generation: Some(2),
             checkpoint_identity: None,
+            checkpoint_plan_digest: None,
+            completed_checkpoint_cycle_floor: None,
         },
     );
 
@@ -864,13 +961,10 @@ fn completed_data_usage_info_requires_every_set_before_publish() {
     second_set.replace("bucket-a", DATA_USAGE_ROOT, DataUsageEntry::default());
     second_set.replace("bucket-empty", DATA_USAGE_ROOT, DataUsageEntry::default());
 
-    assert!(
-        completed_data_usage_info_for_test(&[first_set.clone(), DataUsageCache::default()], &all_buckets, false, false).is_none()
-    );
-    assert!(completed_data_usage_info_for_test(&[first_set.clone(), second_set.clone()], &all_buckets, true, false).is_none());
-    assert!(completed_data_usage_info_for_test(&[first_set.clone(), second_set.clone()], &all_buckets, false, true).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set.clone(), DataUsageCache::default()], &all_buckets, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set.clone(), second_set.clone()], &all_buckets, true).is_none());
 
-    let (data_usage_info, last_update) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false)
+    let (data_usage_info, last_update) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false)
         .expect("all completed sets should produce a publishable data usage snapshot");
     assert_eq!(last_update, SystemTime::UNIX_EPOCH + Duration::from_secs(20));
     assert_eq!(data_usage_info.scanner_cycle, Some(0));
@@ -925,7 +1019,7 @@ fn completed_data_usage_info_publishes_confirmed_empty_namespace() {
     };
     completed_set.replace(DATA_USAGE_ROOT, "", DataUsageEntry::default());
 
-    let (data_usage_info, _) = completed_data_usage_info_for_test(&[completed_set], &[], false, false)
+    let (data_usage_info, _) = completed_data_usage_info_for_test(&[completed_set], &[], false)
         .expect("a completed empty namespace should produce an authoritative snapshot");
 
     assert!(data_usage_info.is_complete_bucket_usage_snapshot());
@@ -934,20 +1028,31 @@ fn completed_data_usage_info_publishes_confirmed_empty_namespace() {
 }
 
 #[test]
-fn complete_usage_candidate_with_changed_generation_is_superseded() {
+fn complete_usage_candidate_with_changed_generation_is_certified_per_bucket() {
     let all_buckets = vec!["bucket".to_string()];
     let completed_set = completed_root_cache("bucket", 2, 10, DataUsageCacheSource::new(0, 0));
-    let completed_usage = completed_data_usage_info_for_test(&[completed_set], &all_buckets, false, false);
+    let completed_usage = completed_data_usage_info_for_test(&[completed_set], &all_buckets, false);
 
     assert!(completed_usage.is_some());
+    // A moved dirty generation shades buckets for the next cycle; only a
+    // guardrail veto supersedes a structurally complete candidate.
     assert_eq!(
         classify_nsscanner_cycle(
             completed_usage.is_some(),
             false,
-            false,
             ScannerBucketScanStatus::Complete,
             DirtyUsageSnapshotStatus::Changed,
             ScannerCycleActivityStatus::Unchanged,
+        ),
+        ScannerCycleStatus::Complete
+    );
+    assert_eq!(
+        classify_nsscanner_cycle(
+            completed_usage.is_some(),
+            false,
+            ScannerBucketScanStatus::Complete,
+            DirtyUsageSnapshotStatus::Changed,
+            ScannerCycleActivityStatus::Changed,
         ),
         ScannerCycleStatus::Superseded
     );
@@ -969,7 +1074,7 @@ fn completed_data_usage_info_adds_same_bucket_across_unique_sets() {
         },
     );
 
-    let (data_usage_info, last_update) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false)
+    let (data_usage_info, last_update) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false)
         .expect("unique completed set snapshots should be aggregated");
     let bucket = data_usage_info.buckets_usage.get("bucket").expect("merged bucket usage");
 
@@ -980,6 +1085,230 @@ fn completed_data_usage_info_adds_same_bucket_across_unique_sets() {
     assert_eq!(bucket.size, 50);
     assert_eq!(bucket.versions_count, 4);
     assert_eq!(bucket.delete_markers_count, 1);
+}
+
+#[test]
+fn bucket_usage_incarnation_is_optional_and_old_readers_ignore_it() {
+    #[derive(serde::Deserialize)]
+    struct LegacyBucketUsage {
+        size: u64,
+    }
+    let legacy = BucketUsageInfo {
+        size: 42,
+        ..Default::default()
+    };
+    let without = serde_json::to_value(&legacy).expect("encode legacy usage");
+    assert!(without.get("bucket_incarnation").is_none());
+    let restored: BucketUsageInfo = serde_json::from_value(without).expect("decode old usage");
+    assert_eq!(restored.bucket_incarnation, None);
+    let certified = BucketUsageInfo {
+        size: 42,
+        bucket_incarnation: Some(uuid::Uuid::from_u128(7).to_string()),
+        ..Default::default()
+    };
+    let encoded = serde_json::to_vec(&certified).expect("encode certified usage");
+    let old: LegacyBucketUsage = serde_json::from_slice(&encoded).expect("old schema ignores additive field");
+    assert_eq!(old.size, 42);
+    let named = rmp_serde::to_vec_named(&certified).expect("encode certified named msgpack");
+    let old: LegacyBucketUsage = rmp_serde::from_slice(&named).expect("old named reader ignores additive field");
+    assert_eq!(old.size, 42);
+    let old_bytes = rmp_serde::to_vec_named(&legacy).expect("encode old shape");
+    let new: BucketUsageInfo = rmp_serde::from_slice(&old_bytes).expect("new reader accepts old shape");
+    assert_eq!(new.bucket_incarnation, None);
+}
+
+#[test]
+fn completed_usage_certifies_only_matching_non_nil_bucket_incarnations() {
+    let buckets = vec!["bucket".to_string()];
+    let id = uuid::Uuid::from_u128(7);
+    let mut a = completed_root_cache("bucket", 2, 10, DataUsageCacheSource::new(0, 0));
+    let mut b = completed_root_cache("bucket", 3, 20, DataUsageCacheSource::new(1, 0));
+    a.info.scan_bucket_incarnations.insert("bucket".to_string(), id);
+    b.info.scan_bucket_incarnations.insert("bucket".to_string(), id);
+    let published = completed_data_usage_info_for_test(&[a.clone(), b.clone()], &buckets, false)
+        .unwrap()
+        .0;
+    assert_eq!(
+        published.buckets_usage["bucket"].bucket_incarnation.as_deref(),
+        Some(id.to_string().as_str())
+    );
+    let encoded = serde_json::to_vec(&published).expect("serialize certified usage");
+    let decoded: DataUsageInfo = serde_json::from_slice(&encoded).expect("read certified usage");
+    assert_eq!(decoded.buckets_usage["bucket"].bucket_incarnation, Some(id.to_string()));
+    b.info
+        .scan_bucket_incarnations
+        .insert("bucket".to_string(), uuid::Uuid::from_u128(8));
+    let mismatch = completed_data_usage_info_for_test(&[a.clone(), b.clone()], &buckets, false)
+        .unwrap()
+        .0;
+    assert_eq!(mismatch.buckets_usage["bucket"].bucket_incarnation, None);
+    b.info.scan_bucket_incarnations.remove("bucket");
+    let missing = completed_data_usage_info_for_test(&[a.clone(), b.clone()], &buckets, false)
+        .unwrap()
+        .0;
+    assert_eq!(missing.buckets_usage["bucket"].bucket_incarnation, None);
+    b.info
+        .scan_bucket_incarnations
+        .insert("bucket".to_string(), uuid::Uuid::nil());
+    let nil = completed_data_usage_info_for_test(&[a, b], &buckets, false).unwrap().0;
+    assert_eq!(nil.buckets_usage["bucket"].bucket_incarnation, None);
+}
+
+#[test]
+fn checked_bucket_usage_info_moves_replication_keys_and_preserves_the_snapshot() {
+    let first_target = "arn:rustfs:replication:local::target-a".to_string();
+    let zero_target = "arn:rustfs:replication:local::zero-counters".to_string();
+    let mut entry = DataUsageEntry {
+        size: 32768,
+        objects: 9,
+        versions: 14,
+        delete_markers: 2,
+        replication_stats: Some(ReplicationAllStats {
+            replica_size: 777,
+            replica_count: 3,
+            targets: HashMap::from([
+                (
+                    first_target.clone(),
+                    ReplicationTargetUsage {
+                        pending_size: 101,
+                        replicated_size: 102,
+                        failed_size: 103,
+                        failed_count: 104,
+                        pending_count: 105,
+                        missed_threshold_size: 106,
+                        after_threshold_size: 107,
+                        missed_threshold_count: 108,
+                        after_threshold_count: 109,
+                        replicated_count: 110,
+                    },
+                ),
+                (zero_target.clone(), ReplicationTargetUsage::default()),
+            ]),
+        }),
+        ..Default::default()
+    };
+    entry.obj_sizes.add(2048);
+    entry.obj_sizes.add(32768);
+    entry.obj_versions.add(0);
+    entry.obj_versions.add(3);
+    let target_allocations = entry
+        .replication_stats
+        .as_ref()
+        .expect("replication fixture")
+        .targets
+        .keys()
+        .map(|target| (target.clone(), target.as_ptr()))
+        .collect::<Vec<_>>();
+
+    let usage = checked_bucket_usage_info(entry).expect("owned usage entry remains representable");
+    for (target, allocation) in target_allocations {
+        assert_eq!(
+            usage
+                .replication_info
+                .get_key_value(&target)
+                .expect("retained replication target")
+                .0
+                .as_ptr(),
+            allocation,
+            "the target key must move from the consumed entry without cloning its allocation"
+        );
+    }
+    let expected = BucketUsageInfo {
+        usage_value_state: None,
+        usage_certification: None,
+        size: 32768,
+        bucket_incarnation: None,
+        replication_pending_size_v1: 0,
+        replication_failed_size_v1: 0,
+        replicated_size_v1: 0,
+        replication_pending_count_v1: 0,
+        replication_failed_count_v1: 0,
+        objects_count: 9,
+        object_size_histogram: HashMap::from([
+            ("LESS_THAN_1024_B".to_string(), 0),
+            ("BETWEEN_1024_B_AND_64_KB".to_string(), 2),
+            ("BETWEEN_64_KB_AND_256_KB".to_string(), 0),
+            ("BETWEEN_256_KB_AND_512_KB".to_string(), 0),
+            ("BETWEEN_512_KB_AND_1_MB".to_string(), 0),
+            ("BETWEEN_1024B_AND_1_MB".to_string(), 2),
+            ("BETWEEN_1_MB_AND_10_MB".to_string(), 0),
+            ("BETWEEN_10_MB_AND_64_MB".to_string(), 0),
+            ("BETWEEN_64_MB_AND_128_MB".to_string(), 0),
+            ("BETWEEN_128_MB_AND_512_MB".to_string(), 0),
+            ("GREATER_THAN_512_MB".to_string(), 0),
+        ]),
+        object_versions_histogram: HashMap::from([
+            ("UNVERSIONED".to_string(), 1),
+            ("SINGLE_VERSION".to_string(), 0),
+            ("BETWEEN_2_AND_10".to_string(), 1),
+            ("BETWEEN_10_AND_100".to_string(), 0),
+            ("BETWEEN_100_AND_1000".to_string(), 0),
+            ("BETWEEN_1000_AND_10000".to_string(), 0),
+            ("GREATER_THAN_10000".to_string(), 0),
+        ]),
+        versions_count: 14,
+        delete_markers_count: 2,
+        replica_size: 777,
+        replica_count: 3,
+        replication_info: HashMap::from([
+            (
+                first_target,
+                BucketTargetUsageInfo {
+                    replication_pending_size: 101,
+                    replication_failed_size: 103,
+                    replicated_size: 102,
+                    replica_size: 0,
+                    replication_pending_count: 105,
+                    replication_failed_count: 104,
+                    replicated_count: 110,
+                },
+            ),
+            (zero_target, BucketTargetUsageInfo::default()),
+        ]),
+    };
+    assert_eq!(usage, expected);
+    assert_eq!(
+        serde_json::to_value(&usage).expect("serialize owned usage"),
+        serde_json::to_value(&expected).expect("serialize expected snapshot")
+    );
+}
+
+#[test]
+fn checked_bucket_usage_info_keeps_missing_empty_and_zero_replication_values() {
+    for replication_stats in [
+        None,
+        Some(ReplicationAllStats::default()),
+        Some(ReplicationAllStats {
+            targets: HashMap::from([(String::new(), ReplicationTargetUsage::default())]),
+            ..Default::default()
+        }),
+    ] {
+        let has_empty_target = replication_stats.as_ref().is_some_and(|stats| !stats.targets.is_empty());
+        let usage = checked_bucket_usage_info(DataUsageEntry {
+            replication_stats,
+            ..Default::default()
+        })
+        .expect("zero usage remains representable");
+        assert_eq!(usage.object_size_histogram.len(), 11);
+        assert!(usage.object_size_histogram.values().all(|value| *value == 0));
+        assert_eq!(usage.object_versions_histogram.len(), 7);
+        assert!(usage.object_versions_histogram.values().all(|value| *value == 0));
+        let expected = BucketUsageInfo {
+            object_size_histogram: usage.object_size_histogram.clone(),
+            object_versions_histogram: usage.object_versions_histogram.clone(),
+            replication_info: if has_empty_target {
+                HashMap::from([(String::new(), BucketTargetUsageInfo::default())])
+            } else {
+                HashMap::new()
+            },
+            ..Default::default()
+        };
+        assert_eq!(usage, expected);
+        assert_eq!(
+            serde_json::to_value(&usage).expect("serialize zero usage"),
+            serde_json::to_value(&expected).expect("serialize expected zero snapshot")
+        );
+    }
 }
 
 #[test]
@@ -1016,7 +1345,8 @@ fn completed_data_usage_info_flattens_nested_bucket_entries() {
     first_set.replace("bucket/prefix", "bucket", nested);
     let second_set = completed_root_cache("bucket", 3, 20, DataUsageCacheSource::new(1, 0));
 
-    let (data_usage_info, _) = completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false)
+    let mut results = [first_set, second_set];
+    let (data_usage_info, _) = completed_data_usage_info_for_test(&results, &all_buckets, false)
         .expect("nested bucket entries should be flattened before aggregation");
     let bucket = data_usage_info.buckets_usage.get("bucket").expect("merged bucket usage");
 
@@ -1030,6 +1360,30 @@ fn completed_data_usage_info_flattens_nested_bucket_entries() {
     assert_eq!(bucket.replica_count, 2);
     assert_eq!(bucket.replication_info["arn:target"].replicated_size, 2048);
     assert_eq!(bucket.replication_info["arn:target"].replicated_count, 2);
+
+    let sources = results.iter().filter_map(|result| result.info.source).collect::<HashSet<_>>();
+    let (observed, _) = observational_data_usage_info(&results, &sources, &all_buckets, &[], TEST_PLAN_DIGEST, 0, 0)
+        .expect("current snapshots retain the same bucket usage on the observational path");
+    assert_eq!(observed.buckets_usage, data_usage_info.buckets_usage);
+    assert_eq!(observed.bucket_sizes, data_usage_info.bucket_sizes);
+    assert!(!observed.usage_snapshot_complete);
+    assert_eq!(observed.usage_snapshot_converged, Some(false));
+
+    for result in &mut results {
+        result.info.snapshot_complete = false;
+        result.info.lkg_snapshot_complete = true;
+        result.info.lkg_next_cycle = Some(0);
+        result.info.lkg_leader_epoch = Some(0);
+        result.info.lkg_last_update = result.info.last_update;
+        result.info.lkg_scan_plan_digest = Some(TEST_PLAN_DIGEST);
+    }
+    let (observed_lkg, _) = observational_data_usage_info(&results, &sources, &all_buckets, &[], TEST_PLAN_DIGEST, 1, 1)
+        .expect("LKG snapshots retain the same bucket usage after leader change");
+    assert_eq!(observed_lkg.buckets_usage, data_usage_info.buckets_usage);
+    assert_eq!(observed_lkg.bucket_sizes, data_usage_info.bucket_sizes);
+    assert!(!observed_lkg.usage_snapshot_complete);
+    assert_eq!(observed_lkg.usage_snapshot_converged, Some(false));
+    assert!(observed_lkg.usage_snapshot_set_states.iter().all(|state| !state.complete));
 }
 
 #[test]
@@ -1051,7 +1405,7 @@ fn completed_data_usage_info_rejects_cyclic_bucket_entries() {
         .expect("nested entry")
         .add_child(&crate::hash_path("bucket"));
 
-    assert!(completed_data_usage_info_for_test(&[cache], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[cache], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1061,11 +1415,11 @@ fn completed_data_usage_info_rejects_duplicate_or_incomplete_set_sources() {
     let first_set = completed_root_cache("bucket", 2, 10, source);
     let duplicate_set = completed_root_cache("bucket", 3, 20, source);
 
-    assert!(completed_data_usage_info_for_test(&[first_set.clone(), duplicate_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set.clone(), duplicate_set], &all_buckets, false).is_none());
 
     let mut incomplete_set = completed_root_cache("bucket", 3, 20, DataUsageCacheSource::new(1, 0));
     incomplete_set.info.snapshot_complete = false;
-    assert!(completed_data_usage_info_for_test(&[first_set, incomplete_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set, incomplete_set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1075,10 +1429,7 @@ fn completed_data_usage_info_requires_exact_topology_sources() {
     let unexpected_set = completed_root_cache("bucket", 3, 20, DataUsageCacheSource::new(99, 99));
     let expected_sources = HashSet::from([DataUsageCacheSource::new(0, 0), DataUsageCacheSource::new(1, 0)]);
 
-    assert!(
-        completed_usage_for_scope(&[first_set, unexpected_set], &expected_sources, &all_buckets, &[], true, false, false)
-            .is_none()
-    );
+    assert!(completed_usage_for_scope(&[first_set, unexpected_set], &expected_sources, &all_buckets, &[], true, false).is_none());
 }
 
 #[test]
@@ -1087,7 +1438,7 @@ fn completed_data_usage_info_rejects_incomplete_bucket_plan() {
     let set = completed_root_cache("bucket", 2, 10, DataUsageCacheSource::new(0, 0));
     let expected_sources = HashSet::from([DataUsageCacheSource::new(0, 0)]);
 
-    assert!(completed_usage_for_scope(&[set], &expected_sources, &all_buckets, &[], false, false, false).is_none());
+    assert!(completed_usage_for_scope(&[set], &expected_sources, &all_buckets, &[], false, false).is_none());
 }
 
 #[test]
@@ -1097,7 +1448,7 @@ fn completed_data_usage_info_rejects_missing_bucket_from_any_set() {
     complete_set.replace("bucket-b", DATA_USAGE_ROOT, DataUsageEntry::default());
     let missing_bucket_set = completed_root_cache("bucket-a", 3, 20, DataUsageCacheSource::new(1, 0));
 
-    assert!(completed_data_usage_info_for_test(&[complete_set, missing_bucket_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[complete_set, missing_bucket_set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1107,7 +1458,7 @@ fn completed_data_usage_info_rejects_mixed_scan_plans() {
     let mut second_set = completed_root_cache("bucket", 3, 20, DataUsageCacheSource::new(1, 0));
     second_set.info.scan_plan_digest = Some(DataUsageScanPlanDigest([8; 32]));
 
-    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1118,7 +1469,7 @@ fn completed_data_usage_info_rejects_mixed_scanner_cycles() {
     first_set.info.next_cycle = 12;
     second_set.info.next_cycle = 13;
 
-    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1129,7 +1480,7 @@ fn completed_data_usage_info_rejects_mixed_leader_epochs() {
     first_set.info.leader_epoch = 11;
     second_set.info.leader_epoch = 12;
 
-    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1138,7 +1489,7 @@ fn completed_data_usage_info_rejects_counter_overflow() {
     let first_set = completed_root_cache("bucket", usize::MAX, 10, DataUsageCacheSource::new(0, 0));
     let second_set = completed_root_cache("bucket", 1, 20, DataUsageCacheSource::new(1, 0));
 
-    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false, false).is_none());
+    assert!(completed_data_usage_info_for_test(&[first_set, second_set], &all_buckets, false).is_none());
 }
 
 #[test]
@@ -1304,17 +1655,28 @@ fn current_cache_snapshot_rejects_current_bucket_cache_with_detached_entry() {
 #[test]
 fn namespace_scanner_worker_selection_keeps_coordinator_fallback_disks() {
     let server_epoch = uuid::Uuid::new_v4();
-    let workers = namespace_scanner_workers(vec!["local", "legacy-remote"], vec![("v4", server_epoch)]);
+    let capabilities = crate::storage_api::scanner_io::NsScannerCapabilities {
+        server_epoch,
+        supports_durable_progress: false,
+        supports_complete_observation: false,
+        supports_usage_watch: false,
+        supports_tier_registry_preflight: false,
+    };
+    let workers = namespace_scanner_workers(
+        vec!["local", "legacy-remote"],
+        vec![("v4", capabilities)],
+        &ScannerCycleBudgetConfig::default(),
+    );
 
     assert_eq!(
         workers,
         vec![
             ("local", NamespaceScannerWorkerMode::Coordinator),
             ("legacy-remote", NamespaceScannerWorkerMode::Coordinator),
-            ("v4", NamespaceScannerWorkerMode::RemoteV4(server_epoch)),
+            ("v4", NamespaceScannerWorkerMode::RemoteV4(capabilities)),
         ]
     );
-    assert!(namespace_scanner_workers::<()>(Vec::new(), Vec::new()).is_empty());
+    assert!(namespace_scanner_workers::<()>(Vec::new(), Vec::new(), &ScannerCycleBudgetConfig::default()).is_empty());
 }
 
 #[test]
@@ -1474,10 +1836,7 @@ fn scoped_scan_complete_root_requires_current_coverage_from_every_set() {
         let mut second = completed_root_cache("bucket", 3, 10, DataUsageCacheSource::new(1, 0));
         first.info.scan_coverage_digest = first_coverage;
         second.info.scan_coverage_digest = second_coverage;
-        assert_eq!(
-            completed_data_usage_info(&[first, second], &scope, &[], true, false, false).is_some(),
-            valid
-        );
+        assert_eq!(completed_data_usage_info(&[first, second], &scope, &[], true, false).is_some(), valid);
     }
 }
 
@@ -1614,4 +1973,110 @@ fn replication_execution_digest_is_canonical_and_tracks_statistics() {
         .expect("target stats")
         .failed_count = 1;
     assert_ne!(super::cache::scanner_replication_execution_digest(execution, &cache), digest);
+}
+
+#[path = "usage_candidate_metrics_tests.rs"]
+mod usage_candidate_metrics_tests;
+
+#[path = "usage_observation_tests.rs"]
+mod usage_observation_tests;
+
+#[tokio::test(start_paused = true)]
+async fn usage_quantum_real_remote_wire_and_entry_fallback_preserve_parent_limits() {
+    use crate::scanner_budget::ScannerBucketQuantum;
+    let owner = CancellationToken::new();
+    let cycle = ScannerCycleBudget::new_with_progress_tracking(
+        &owner,
+        ScannerCycleBudgetConfig {
+            max_duration: Some(Duration::from_secs(10)),
+            max_objects: Some(5),
+            max_directories: Some(6),
+            bucket_quantum: Some(ScannerBucketQuantum {
+                max_duration: Some(Duration::from_secs(20)),
+                max_objects: Some(10),
+                max_directories: Some(10),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    cycle.record_object_scanned();
+    assert!(cycle.try_start_directory());
+    let (source, source_token) = cycle.for_source(&owner);
+    let (bucket, _) = source.for_bucket(&source_token);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let remaining = bucket.remaining_config();
+    let wire = crate::remote_scanner::remote_scanner_budget_wire_round_trip_for_test(remaining);
+    assert_eq!(wire.max_duration, Some(Duration::from_secs(8)));
+    assert_eq!(wire.max_objects, Some(4));
+    assert_eq!(wire.max_directories, Some(5));
+    assert!(wire.max_duration <= cycle.remaining_config().max_duration);
+    assert!(wire.max_objects <= cycle.remaining_config().max_objects);
+    assert!(wire.max_directories <= cycle.remaining_config().max_directories);
+    let capabilities = crate::storage_api::scanner_io::NsScannerCapabilities {
+        server_epoch: uuid::Uuid::new_v4(),
+        supports_durable_progress: true,
+        supports_complete_observation: true,
+        supports_usage_watch: true,
+        supports_tier_registry_preflight: false,
+    };
+    let ordinary = namespace_scanner_workers(vec!["local"], vec![("remote", capabilities)], &remaining);
+    assert_eq!(ordinary[1].1, NamespaceScannerWorkerMode::RemoteV4(capabilities));
+    let mut entry_modes = Vec::new();
+    for (entries, names) in [(Some(7), None), (None, Some(8)), (Some(7), Some(8))] {
+        let cycle = ScannerCycleBudget::new_with_progress_tracking(
+            &owner,
+            ScannerCycleBudgetConfig {
+                max_entries: entries,
+                max_entry_name_bytes: names,
+                bucket_quantum: Some(ScannerBucketQuantum {
+                    max_entries: Some(10),
+                    max_entry_name_bytes: Some(10),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let (source, source_token) = cycle.for_source(&owner);
+        let (bucket, _) = source.for_bucket(&source_token);
+        let workers = namespace_scanner_workers(vec!["local"], vec![("remote", capabilities)], &bucket.remaining_config());
+        assert_eq!(workers[1].1, NamespaceScannerWorkerMode::Coordinator);
+        let walkers = namespace_scanner_walkers(workers, 2, |disk| *disk == "local");
+        assert_eq!(walkers.iter().filter(|walker| walker.disk == "remote").count(), 1);
+        assert!(bucket.try_charge_raw_entry(3, 1));
+        if let Some(limit) = entries {
+            assert_eq!(cycle.remaining_config().max_entries, Some(limit - 1));
+            assert_eq!(bucket.remaining_config().max_entries, Some(limit - 1));
+        }
+        if let Some(limit) = names {
+            assert_eq!(cycle.remaining_config().max_entry_name_bytes, Some(limit - 3));
+            assert_eq!(bucket.remaining_config().max_entry_name_bytes, Some(limit - 3));
+        }
+        entry_modes.push(serde_json::json!({
+            "entries_limit": entries, "name_bytes_limit": names, "mode": "coordinator",
+            "parent_entries_remaining": cycle.remaining_config().max_entries,
+            "parent_name_bytes_remaining": cycle.remaining_config().max_entry_name_bytes,
+        }));
+    }
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({
+            "case_id": "USAGE-13", "assertion_id": "USAGE-13-A02", "status": "PASS",
+            "evidence": {"encoded_duration_ms": wire.max_duration.map(|duration| duration.as_millis()),
+                "encoded_objects": wire.max_objects, "encoded_directories": wire.max_directories,
+                "entry_budget_fallbacks": entry_modes}
+        })
+    );
+    cycle.token().cancel();
+    source.token().cancel();
+    bucket.token().cancel();
+    owner.cancel();
+    assert!(owner.is_cancelled());
+    println!(
+        "usage_cleanup: {}",
+        serde_json::json!({
+            "case_id": "USAGE-13", "status": "PASS", "scope": "process-local budget and worker selection",
+            "owner_cancelled": owner.is_cancelled(),
+        })
+    );
 }

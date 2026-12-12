@@ -25,13 +25,16 @@
 //! credentials but must *not* be allowed to rewrite the parent's secret. This
 //! module is the single place those distinctions are made.
 
-use crate::admin::auth::authenticate_request;
+use crate::admin::auth::{
+    action_credentials_from_envelope, authenticate_envelope_credentials, authenticate_envelope_credentials_with_context,
+};
 use crate::admin::runtime_sources::current_action_credentials;
-use crate::admin::storage_api::s3::{self, Body, S3ErrorCode, S3Request, S3Result};
+use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
+use crate::app::RequestEnvelope;
 use crate::auth::constant_time_eq;
 use rustfs_credentials::Credentials;
-use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
-use rustfs_iam::sys::is_rustfs_oidc_claims;
+use rustfs_iam::federation::{FederatedProfile, OIDC_PROFILE_CLAIM, OIDC_VIRTUAL_PARENT_CLAIM};
+use rustfs_iam::sys::{claims_have_policy_boundary, is_rustfs_oidc_claims};
 use rustfs_madmin::account::{AccountMutability, CredentialsSource, IdentityType};
 use serde_json::Value;
 
@@ -55,21 +58,49 @@ pub(crate) fn session_parent_identity(credentials: &Credentials) -> Option<&str>
         .and_then(|value| value.as_str())
 }
 
+/// Human-readable OIDC identity metadata for self-service responses.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct OidcProfileFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) picture: Option<String>,
+}
+
 /// Human-readable OIDC identity metadata for self-service responses. These
 /// values never replace the issuer-scoped virtual parent used for authorization.
-pub(crate) fn oidc_profile_fields(credentials: &Credentials) -> (Option<String>, Option<String>) {
+///
+/// The top-level `preferred_username` and `email` claims come from the verified
+/// ID token and take precedence. The nested display profile fills what the ID
+/// token lacked (typically from the provider's UserInfo endpoint) and carries
+/// the full name and avatar URL.
+pub(crate) fn oidc_profile_fields(credentials: &Credentials) -> OidcProfileFields {
     let Some(claims) = credentials.claims.as_ref().filter(|claims| is_rustfs_oidc_claims(claims)) else {
-        return (None, None);
+        return OidcProfileFields::default();
     };
     let string_claim = |name| {
         claims
             .get(name)
             .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
     };
+    let profile = claims
+        .get(OIDC_PROFILE_CLAIM)
+        .map(FederatedProfile::from_claim_value)
+        .unwrap_or_default();
 
-    (string_claim("preferred_username"), string_claim("email"))
+    OidcProfileFields {
+        username: string_claim("preferred_username").or_else(|| profile.username().map(ToOwned::to_owned)),
+        email: string_claim("email").or_else(|| profile.email().map(ToOwned::to_owned)),
+        display_name: profile.name().map(ToOwned::to_owned),
+        picture: profile.picture().map(ToOwned::to_owned),
+    }
 }
 
 /// Why a credential may not change its own authentication material.
@@ -84,8 +115,15 @@ pub(crate) enum CredentialMutationDenial {
     /// Machine credentials must not be able to take over the human identity
     /// they were minted from.
     ServiceAccount,
+    /// A session narrowed by a session policy (`AssumeRole` with a `Policy`
+    /// parameter) is a delegated credential just like a service account: it was
+    /// minted to hand a third party a subset of the parent's rights, so it must
+    /// not be able to change its parent's credentials or second factor.
+    RestrictedSession,
     /// A derived credential whose parent could not be determined.
     UnresolvedParent,
+    /// A storage delegation has no account-management authority.
+    TableStorageSession,
 }
 
 impl CredentialMutationDenial {
@@ -96,6 +134,10 @@ impl CredentialMutationDenial {
             }
             Self::FederatedIdentity => "federated identities are managed by their identity provider",
             Self::ServiceAccount => "service account credentials cannot change the credentials of their parent identity",
+            Self::RestrictedSession => {
+                "sessions restricted by a session policy cannot change the credentials of their parent identity"
+            }
+            Self::TableStorageSession => "table-scoped storage credentials cannot manage account credentials",
             Self::UnresolvedParent => "the parent identity of this session could not be resolved",
         }
     }
@@ -128,25 +170,48 @@ pub(crate) struct CallerIdentity {
 }
 
 impl CallerIdentity {
-    /// Authenticate the request and resolve who it acts as.
+    /// Authenticate the request against the process-ambient IAM domain and
+    /// resolve who it acts as.
     ///
-    /// Authentication only: callers that need an authorization decision must
-    /// still gate on an admin action. Self-service endpoints deliberately do
-    /// not, because every authenticated identity may inspect and manage itself.
-    pub(crate) async fn resolve(req: &S3Request<Body>) -> S3Result<Self> {
-        let Some(input_cred) = req.credentials.as_ref() else {
+    /// Use this for ambient-store handlers (such as `account.rs`) so auth,
+    /// authz, and IAM mutation share the same server domain. Handlers that
+    /// execute against the request's `ServerContextSlot` must call
+    /// [`Self::resolve_envelope_with_context`] instead.
+    pub(crate) async fn resolve_envelope(envelope: &RequestEnvelope) -> S3Result<Self> {
+        let Some(input_cred) = envelope.credentials() else {
             return Err(s3::error(S3ErrorCode::InvalidRequest, "authentication required"));
         };
 
-        let (credentials, is_owner) = authenticate_request(&req.headers, &req.uri, input_cred).await?;
-        Ok(Self::from_credentials(credentials, is_owner))
+        let (credentials, is_owner) = authenticate_envelope_credentials(input_cred).await?;
+        let root_cred = current_action_credentials();
+        Ok(Self::from_credentials_with_root(credentials, is_owner, root_cred.as_ref()))
     }
 
+    /// Authenticate the request against its `ServerContextSlot` (when present)
+    /// and resolve who it acts as against that server context's root identity.
+    pub(crate) async fn resolve_envelope_with_context(envelope: &RequestEnvelope) -> S3Result<Self> {
+        let Some(input_cred) = envelope.credentials() else {
+            return Err(s3::error(S3ErrorCode::InvalidRequest, "authentication required"));
+        };
+
+        let (credentials, is_owner) = authenticate_envelope_credentials_with_context(input_cred, envelope).await?;
+        let root_cred = action_credentials_from_envelope(envelope);
+        Ok(Self::from_credentials_with_root(credentials, is_owner, root_cred.as_ref()))
+    }
+
+    #[cfg(test)]
     fn from_credentials(credentials: Credentials, is_owner: bool) -> Self {
+        let root_cred = current_action_credentials();
+        Self::from_credentials_with_root(credentials, is_owner, root_cred.as_ref())
+    }
+
+    fn from_credentials_with_root(credentials: Credentials, is_owner: bool, root_cred: Option<&Credentials>) -> Self {
         let presented_access_key = credentials.access_key.clone();
         let is_service_account = credentials.is_service_account();
         let is_temp = credentials.is_temp();
         let federated = is_federated_session(&credentials);
+        let restricted_session =
+            !credentials.session_token.is_empty() && claims_have_policy_boundary(credentials.claims_or_empty());
 
         let parent = session_parent_identity(&credentials).map(str::to_owned);
 
@@ -168,7 +233,7 @@ impl CallerIdentity {
             (IdentityType::Iam, presented_access_key.clone(), false)
         };
 
-        let is_root = current_action_credentials().is_some_and(|root| constant_time_eq(&root.access_key, &access_key));
+        let is_root = root_cred.is_some_and(|root| constant_time_eq(&root.access_key, &access_key));
 
         let identity_type = if is_root && matches!(identity_type, IdentityType::Iam) {
             IdentityType::Root
@@ -187,15 +252,25 @@ impl CallerIdentity {
         // root", and an unresolved parent must never fall through to a
         // permissive answer.
         //
-        // These three denials apply to both capabilities: a machine credential
-        // must not take over its parent, a federated identity is owned by its
-        // IdP, and an unresolvable parent fails closed.
+        // These denials apply to both capabilities: a machine credential must
+        // not take over its parent, a federated identity is owned by its IdP,
+        // table storage sessions and policy-restricted STS sessions hold
+        // delegated subsets of their parent's rights, and an unresolvable
+        // parent fails closed. A plain unrestricted STS session (such as a
+        // Console login) passes.
         let shared_denial = if unresolved_parent {
             Some(CredentialMutationDenial::UnresolvedParent)
         } else if is_service_account {
             Some(CredentialMutationDenial::ServiceAccount)
         } else if federated {
             Some(CredentialMutationDenial::FederatedIdentity)
+        } else if ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"]
+            .iter()
+            .any(|claim| credentials.claims_or_empty().contains_key(*claim))
+        {
+            Some(CredentialMutationDenial::TableStorageSession)
+        } else if restricted_session {
+            Some(CredentialMutationDenial::RestrictedSession)
         } else {
             None
         };
@@ -263,6 +338,14 @@ impl CallerIdentity {
             Some(denial) => Err(s3::error(S3ErrorCode::InvalidRequest, denial.message())),
         }
     }
+
+    pub(crate) fn ensure_active_mfa_parent(&self, parent: Option<&Credentials>) -> S3Result<()> {
+        if parent.is_some_and(|p| p.access_key == self.access_key && p.is_valid() && !p.is_temp() && !p.is_service_account()) {
+            Ok(())
+        } else {
+            Err(s3::error(S3ErrorCode::AccessDenied, "an active IAM parent is required"))
+        }
+    }
 }
 
 /// Whether the session was minted by an external identity provider.
@@ -284,6 +367,19 @@ mod tests {
     use rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA;
     use serde_json::Value;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn resolve_envelope_rejects_a_missing_identity() {
+        let req =
+            crate::admin::operation::test_support::TestRequest::new(http::Method::GET, "/rustfs/admin/v3/accountinfo").build();
+
+        let owned = CallerIdentity::resolve_envelope(req.envelope())
+            .await
+            .expect_err("no credentials");
+
+        assert_eq!(owned.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(owned.message(), Some("authentication required"));
+    }
 
     fn long_term(access_key: &str) -> Credentials {
         Credentials {
@@ -314,6 +410,16 @@ mod tests {
             claims: Some(claims),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn sts_mfa_requires_active_regular_parent() {
+        let caller = CallerIdentity::from_credentials(sts_session("temporary", "parent"), false);
+        let mut parent = long_term("parent");
+        assert!(caller.ensure_active_mfa_parent(Some(&parent)).is_ok());
+        parent.status = "off".to_owned();
+        assert!(caller.ensure_active_mfa_parent(Some(&parent)).is_err());
+        assert!(caller.ensure_active_mfa_parent(None).is_err());
     }
 
     #[test]
@@ -429,7 +535,11 @@ mod tests {
 
         assert_eq!(
             oidc_profile_fields(&credentials),
-            (Some("j.bruijns@pay.nl".to_string()), Some("fallback@pay.nl".to_string()))
+            OidcProfileFields {
+                username: Some("j.bruijns@pay.nl".to_string()),
+                email: Some("fallback@pay.nl".to_string()),
+                ..Default::default()
+            }
         );
     }
 
@@ -444,7 +554,7 @@ mod tests {
             ("email".to_string(), Value::Array(vec![Value::String("user@example.test".to_string())])),
         ]));
 
-        assert_eq!(oidc_profile_fields(&credentials), (None, None));
+        assert_eq!(oidc_profile_fields(&credentials), OidcProfileFields::default());
     }
 
     #[test]
@@ -453,9 +563,59 @@ mod tests {
         credentials.claims = Some(HashMap::from([
             ("preferred_username".to_string(), Value::String("attacker".to_string())),
             ("email".to_string(), Value::String("attacker@example.test".to_string())),
+            (
+                OIDC_PROFILE_CLAIM.to_string(),
+                serde_json::json!({ "username": "attacker", "picture": "https://attacker.example.test/a.png" }),
+            ),
         ]));
 
-        assert_eq!(oidc_profile_fields(&credentials), (None, None));
+        assert_eq!(oidc_profile_fields(&credentials), OidcProfileFields::default());
+    }
+
+    #[test]
+    fn oidc_profile_fields_fill_gaps_from_display_profile_claim() {
+        let mut credentials = sts_session("TEMPKEY", "oidc-parent");
+        credentials.claims = Some(HashMap::from([
+            ("iss".to_string(), Value::String("rustfs-oidc".to_string())),
+            ("oidc_provider".to_string(), Value::String("authelia".to_string())),
+            ("sub".to_string(), Value::String("subject-123".to_string())),
+            ("email".to_string(), Value::String("token@example.test".to_string())),
+            (
+                OIDC_PROFILE_CLAIM.to_string(),
+                serde_json::json!({
+                    "username": "jane",
+                    "email": "userinfo@example.test",
+                    "name": "Jane Doe",
+                    "picture": "https://idp.example.test/jane.png",
+                }),
+            ),
+        ]));
+
+        assert_eq!(
+            oidc_profile_fields(&credentials),
+            OidcProfileFields {
+                username: Some("jane".to_string()),
+                email: Some("token@example.test".to_string()),
+                display_name: Some("Jane Doe".to_string()),
+                picture: Some("https://idp.example.test/jane.png".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn oidc_profile_fields_drop_unsafe_display_profile_values() {
+        let mut credentials = sts_session("TEMPKEY", "oidc-parent");
+        credentials.claims = Some(HashMap::from([
+            ("iss".to_string(), Value::String("rustfs-oidc".to_string())),
+            ("oidc_provider".to_string(), Value::String("authelia".to_string())),
+            ("sub".to_string(), Value::String("subject-123".to_string())),
+            (
+                OIDC_PROFILE_CLAIM.to_string(),
+                serde_json::json!({ "name": "Jane\u{0}Doe", "picture": "javascript:alert(1)" }),
+            ),
+        ]));
+
+        assert_eq!(oidc_profile_fields(&credentials), OidcProfileFields::default());
     }
 
     #[test]
@@ -468,6 +628,64 @@ mod tests {
         let caller = CallerIdentity::from_credentials(credentials, false);
 
         assert_eq!(caller.mutation_denial, Some(CredentialMutationDenial::FederatedIdentity));
+    }
+
+    #[test]
+    fn table_storage_sessions_cannot_manage_parent_credentials() {
+        for claim in ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"] {
+            let mut credentials = sts_session("TABLEKEY", "table-owner");
+            credentials.claims = Some(HashMap::from([
+                (claim.to_string(), Value::String("scope".to_string())),
+                (
+                    rustfs_iam::sys::SESSION_POLICY_NAME.to_string(),
+                    Value::String("eyJWZXJzaW9uIjoiMjAxMi0xMC0xNyJ9".to_string()),
+                ),
+            ]));
+            let caller = CallerIdentity::from_credentials(credentials, false);
+
+            assert_eq!(caller.mutation_denial, Some(CredentialMutationDenial::TableStorageSession));
+            assert_eq!(caller.mfa_denial, Some(CredentialMutationDenial::TableStorageSession));
+            assert!(!caller.mutability().password);
+            assert!(caller.ensure_credential_mutation_allowed().is_err());
+            assert!(caller.ensure_mfa_management_allowed().is_err());
+        }
+    }
+
+    #[test]
+    fn session_confined_by_session_policy_may_manage_neither() {
+        for (claim_key, claim_val) in [
+            (
+                rustfs_iam::sys::SESSION_POLICY_NAME,
+                "eyJWZXJzaW9uIjoiMjAxMi0xMC0xNyIsIlN0YXRlbWVudCI6W3siRWZmZWN0IjoiQWxsb3ciLCJBY3Rpb24iOlsiczM6R2V0T2JqZWN0Il0sIlJlc291cmNlIjpbImFybjphd3M6czM6OjpwdWJsaWMtZGF0YS8qIl19XX0",
+            ),
+            (
+                rustfs_iam::sys::SESSION_POLICY_NAME_EXTRACTED,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::public-data/*"]}]}"#,
+            ),
+        ] {
+            let mut credentials = sts_session("TEMPKEY", "sinan");
+            credentials.claims = Some(HashMap::from([(claim_key.to_string(), Value::String(claim_val.to_string()))]));
+
+            let caller = CallerIdentity::from_credentials(credentials, false);
+
+            assert_eq!(caller.access_key, "sinan");
+            assert_eq!(caller.identity_type, IdentityType::Sts);
+            assert_eq!(caller.mfa_denial, Some(CredentialMutationDenial::RestrictedSession));
+            assert_eq!(caller.mutation_denial, Some(CredentialMutationDenial::RestrictedSession));
+            assert!(!caller.mutability().password);
+            assert!(caller.ensure_mfa_management_allowed().is_err());
+            assert!(caller.ensure_credential_mutation_allowed().is_err());
+        }
+    }
+
+    #[test]
+    fn plain_sts_session_may_still_manage_both() {
+        let caller = CallerIdentity::from_credentials(sts_session("TEMPKEY", "sinan"), false);
+
+        assert!(caller.mfa_denial.is_none());
+        assert!(caller.mutation_denial.is_none());
+        assert!(caller.ensure_mfa_management_allowed().is_ok());
+        assert!(caller.ensure_credential_mutation_allowed().is_ok());
     }
 
     #[test]

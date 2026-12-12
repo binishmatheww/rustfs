@@ -14,7 +14,10 @@
 
 //! Periodic snapshots captured while nested traversal frames are still active.
 
+use super::super::enumeration_restart::{REQUEST_ENV, read_bounded};
 use super::*;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use tokio::sync::Notify;
 
 const OBJECTS: u64 = 8;
@@ -22,11 +25,8 @@ const OBJECTS: u64 = 8;
 fn prepare_scanner(scanner: &mut FolderScanner, cache: DataUsageCache) {
     scanner.resume_frontier = cache.validated_scan_frontier().map(str::to_owned);
     scanner.coverage_frontier = scanner.resume_frontier.clone();
+    scanner.resume_failed_paths = failed_scan_paths(&cache);
     scanner.new_cache = DataUsageCache {
-        info: cache.info.clone(),
-        ..Default::default()
-    };
-    scanner.update_cache = DataUsageCache {
         info: cache.info.clone(),
         ..Default::default()
     };
@@ -52,14 +52,20 @@ async fn nested_periodic_snapshot(
     if corrupt_first {
         write_test_object_metadata_bytes(&root, "bucket", "prefix/a/0000", b"not-valid-filemeta").await;
     }
-    let (_, identity) = bound_checkpoint();
+    let identity = crate::DataUsageScanIdentity {
+        tier_registry_generation: crate::runtime_tier_registry_for_cycle(11, 7).await.generation,
+        ..bound_checkpoint().1
+    };
     let mut cache = DataUsageCache::default();
     cache.prepare_bucket_checkpoint("bucket", 11, 7, SOURCE, PLAN, identity);
     prepare_scanner(&mut scanner, cache);
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 2;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("seed elapsed checkpoint interval");
     let paused = Arc::new(Notify::new());
@@ -147,7 +153,7 @@ async fn nested_periodic_snapshot(
         .await
         .expect("initial periodic fixture revisions");
     snapshot
-        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0)
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
         .await
         .expect("persist real mid-walk periodic snapshot");
     let mut loaded = DataUsageCache::default();
@@ -172,7 +178,10 @@ async fn nested_periodic_snapshot(
     (loaded, identity, scanner, guard)
 }
 
-async fn finish_resumed_walk(cache: DataUsageCache, original: &FolderScanner) -> (DataUsageCache, u64, TestGuard) {
+async fn finish_resumed_walk_scanner(
+    cache: DataUsageCache,
+    original: &FolderScanner,
+) -> (FolderScanner, DataUsageEntry, TestGuard) {
     let (mut scanner, unused_root) = build_test_scanner().await;
     let guard = TestGuard {
         temp_dir: Some(unused_root),
@@ -180,6 +189,8 @@ async fn finish_resumed_walk(cache: DataUsageCache, original: &FolderScanner) ->
     scanner.root = original.root.clone();
     scanner.local_disk = original.local_disk.clone();
     prepare_scanner(&mut scanner, cache);
+    scanner.failed_object_ttl_secs = original.failed_object_ttl_secs;
+    scanner.failed_objects_max = original.failed_objects_max;
     let parent = CancellationToken::new();
     scanner.budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
     let mut entry = DataUsageEntry::default();
@@ -195,8 +206,158 @@ async fn finish_resumed_walk(cache: DataUsageCache, original: &FolderScanner) ->
         )
         .await
         .expect("finish resumed nested periodic walk");
+    (scanner, entry, guard)
+}
+
+async fn finish_resumed_walk(cache: DataUsageCache, original: &FolderScanner) -> (DataUsageCache, u64, TestGuard) {
+    let (scanner, _entry, guard) = finish_resumed_walk_scanner(cache, original).await;
     let visits = scanner.budget.progress().0;
     (scanner.new_cache, visits, guard)
+}
+
+#[tokio::test]
+#[serial]
+async fn periodic_mixed_tail_requires_terminal_persistence_before_fresh_certification() {
+    let (directory, backend) = crate::scanner_io::tests::setup_local_scanner_store(1, 1).await;
+    let store = backend.pools[0].disk_set[0].clone();
+    let epoch = crate::ScannerConfigObjectDelete::scanner_data_usage_movement_generation(store.as_ref())
+        .await
+        .expect("physical cache owner epoch");
+    let (periodic, identity, scanner, guard) = nested_periodic_snapshot(false, (0, 0)).await;
+    assert!(periodic.has_scan_position(), "real periodic snapshot retains traversal position");
+    let initial = DataUsageCache::default()
+        .load_with_revisions(store.clone(), CACHE_NAME)
+        .await
+        .expect("initial periodic fixture revisions");
+    periodic
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &initial, epoch, CancellationToken::new())
+        .await
+        .expect("seed durable periodic snapshot");
+
+    let mut delayed_writer = None;
+    let mut snapshots = Vec::new();
+    for round in 0..3 {
+        let cycle = 12 + round;
+        let leader_epoch = 9 + round;
+        let plan = crate::scanner_io::checkpoint_fixture_bucket_digest(PLAN, Some(cycle));
+        write_checkpoint_object(std::path::Path::new(&scanner.root), "prefix/b/0003", &[(None, 1)]).await;
+        let mut cache = DataUsageCache::default();
+        let revisions = cache
+            .load_with_revisions(store.clone(), CACHE_NAME)
+            .await
+            .expect("reload last successful save");
+        cache.prepare_bucket_checkpoint("bucket", cycle, leader_epoch, SOURCE, plan, identity);
+        assert_eq!(
+            cache.has_scan_position(),
+            round < 2,
+            "only a saved terminal clears the inherited position"
+        );
+        assert_eq!(
+            cache
+                .info
+                .scan_progress
+                .is_some_and(|progress| progress.started_plan != progress.requested_plan),
+            round < 2,
+            "a surviving periodic prefix must remain mixed under a changed plan"
+        );
+        cache.info.skip_healing = true;
+        let parent = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+        let outcome = scanner
+            .local_disk
+            .clone()
+            .nsscanner_disk(
+                budget.token(),
+                budget.clone(),
+                vec![scanner.local_disk.clone()],
+                cache,
+                None,
+                scan_options(HealScanMode::Normal),
+            )
+            .await
+            .expect("finish the periodic tail or fresh verification sweep");
+        let (terminal, complete) = match outcome {
+            ScannerDiskScanOutcome::Partial(cache) => (cache, false),
+            ScannerDiskScanOutcome::Complete(cache) => (cache, true),
+            ScannerDiskScanOutcome::NamespaceNotFound(_) => panic!("fixture namespace exists"),
+        };
+        assert!(!budget.budget_elapsed());
+        assert_eq!(complete, round == 2);
+        assert!(!terminal.has_scan_position(), "completed traversal clears every position before saving");
+        let totals = terminal.checked_flatten("bucket").expect("connected terminal root");
+        assert_eq!(totals.objects, usize::try_from(OBJECTS).expect("fixture count"));
+        assert_eq!(totals.size, usize::try_from(OBJECTS).expect("fixture bytes"));
+
+        // Reject the first candidate before its terminal CAS can become durable.
+        let expected = if round == 0 { &initial } else { &revisions };
+        let saved = terminal
+            .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, expected, epoch, CancellationToken::new())
+            .await;
+        let mut retained = DataUsageCache::default();
+        let durable = retained
+            .load_with_revisions(store.clone(), CACHE_NAME)
+            .await
+            .expect("reopen the committed cache");
+        if round == 0 {
+            assert!(matches!(saved, Err(crate::StorageError::PreconditionFailed)));
+            assert!(terminal.completed_bucket_observation().is_some());
+            assert_eq!(durable, revisions);
+            assert!(
+                retained.info.scan_bucket_observations.is_empty(),
+                "a failed CAS cannot publish the terminal companion"
+            );
+            assert_eq!(retained.info.scan_coverage_receipt, periodic.info.scan_coverage_receipt);
+            assert_eq!(retained.info.scan_checkpoint, periodic.info.scan_checkpoint);
+            assert!(
+                retained.has_scan_position(),
+                "failed terminal save must leave periodic recovery state intact"
+            );
+            delayed_writer = Some((terminal, revisions));
+        } else {
+            saved.expect("persist terminal sweep");
+            assert!(!retained.has_scan_position());
+            assert_eq!(retained.info.snapshot_complete, round == 2);
+            assert_eq!(retained.completed_bucket_observation().is_some(), round == 1);
+            if round == 1 {
+                let observation = retained.completed_bucket_observation().expect("successor's observation");
+                assert_eq!(observation.completed_epoch, leader_epoch);
+                assert!(retained.info.scan_progress.is_some(), "mixed EOF keeps fresh-sweep responsibility");
+                let (old, old_revisions) = delayed_writer.take().expect("previous owner's uncommitted terminal");
+                assert!(old.completed_bucket_observation().unwrap().completed_epoch < leader_epoch);
+                let late = old
+                    .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &old_revisions, epoch, CancellationToken::new())
+                    .await;
+                assert!(matches!(late, Err(crate::StorageError::PreconditionFailed)));
+                let mut restarted = DataUsageCache::default();
+                assert_eq!(restarted.load_with_revisions(store.clone(), CACHE_NAME).await.unwrap(), durable);
+                assert_eq!(
+                    serde_json::to_value(restarted.completed_bucket_observation().expect("recovered observation")).unwrap(),
+                    serde_json::to_value(observation).unwrap()
+                );
+                assert_eq!(restarted.info.scan_progress, retained.info.scan_progress);
+            }
+        }
+        snapshots.push(serde_json::json!({"leader_epoch": leader_epoch, "cursor": retained.has_scan_position(),
+            "observation": retained.completed_bucket_observation().is_some(), "fresh_sweep_debt": retained.info.scan_progress.is_some(),
+            "complete": retained.info.snapshot_complete}));
+    }
+    let walked_path = guard.temp_dir.as_ref().unwrap().clone();
+    drop(scanner);
+    drop(guard);
+    drop(store);
+    drop(backend);
+    let path = directory.path().to_path_buf();
+    directory.close().expect("remove checkpoint storage");
+    assert!(!walked_path.exists() && !path.exists());
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A01","status":"PASS","evidence":{"disk_reloads":snapshots}})
+    );
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A02","status":"PASS","evidence":{"delayed_writer_rejected":true,"successor_kept_mixed_observation":true,"fresh_objects":OBJECTS}})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-10","status":"PASS"}));
 }
 
 #[tokio::test]
@@ -216,20 +377,22 @@ async fn periodic_nested_snapshot_resumes_after_leader_handoff_with_exact_totals
 
 #[tokio::test]
 #[serial]
-async fn periodic_nested_snapshot_keeps_failed_prefix_outside_resume_frontier() {
+async fn periodic_nested_snapshot_resumes_healthy_progress_after_a_failed_object() {
     let (loaded, _, original, _guard) = nested_periodic_snapshot(true, (0, 0)).await;
-    assert!(
-        loaded.validated_scan_frontier().is_none(),
-        "an earlier corrupt object must block subtree skipping"
+    assert_eq!(
+        loaded.validated_scan_frontier(),
+        Some("bucket/prefix/a/0001"),
+        "object health debt must not freeze completed traversal coverage"
     );
     assert!(!loaded.info.failed_objects.is_empty(), "persisted failure debt must survive handoff");
     let (finished, visits, _unused_guard) = finish_resumed_walk(loaded, &original).await;
-    assert_eq!(visits, OBJECTS - 1, "every healthy object must be re-read after the coverage gap");
+    assert_eq!(visits, OBJECTS - 2, "the healthy covered sibling must skip its metadata read");
     let totals = finished
         .checked_flatten_complete_scope("bucket")
         .expect("failed sweep still has connected accounting");
     assert_eq!(u64::try_from(totals.objects).expect("healthy count"), OBJECTS - 1);
     assert_eq!(u64::try_from(totals.size).expect("healthy bytes"), OBJECTS - 1);
+    assert_eq!(totals.failed_objects, 1, "the retried failed subtree must retain its debt");
     assert!(!finished.info.failed_objects.is_empty(), "unrepaired metadata must remain pending");
 }
 
@@ -258,7 +421,7 @@ async fn periodic_nested_snapshot_keeps_durable_frontier_across_early_repeated_h
         .await
         .expect("initial repeated-handoff revisions");
     cache
-        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0)
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
         .await
         .expect("save the inherited valid subtree frontier");
     let (mut scanner, unused_root) = build_test_scanner().await;
@@ -271,7 +434,10 @@ async fn periodic_nested_snapshot_keeps_durable_frontier_across_early_repeated_h
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("early resumed emitter cadence");
     let folder = CachedFolder {
@@ -300,7 +466,10 @@ async fn periodic_nested_snapshot_keeps_durable_frontier_across_early_repeated_h
     prepare_scanner(&mut scanner, inherited);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 2;
     scanner.last_checkpoint_objects = 0;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("later useful resumed emitter cadence");
     let parent = CancellationToken::new();
@@ -331,7 +500,7 @@ async fn periodic_nested_snapshot_keeps_durable_frontier_across_early_repeated_h
         "inherited completed object and both newly read objects must survive"
     );
     candidate
-        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0)
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
         .await
         .expect("persist later coverage without losing the inherited prefix");
     let mut latest = DataUsageCache::default();
@@ -379,7 +548,10 @@ async fn periodic_nested_snapshot_defers_unfinished_paths_at_or_before_completed
     for active in ["bucket/a", "bucket/z"] {
         scanner.record_raw_enumeration_entry(active, STORAGE_FORMAT_FILE);
         scanner.checkpoint_objects += SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-        scanner.last_checkpoint_at = Instant::now()
+        scanner.last_checkpoint_at = scanner
+            .sleeper
+            .runtime()
+            .now_instant()
             .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
             .expect("unordered active path cadence");
         scanner.maybe_send_checkpoint(
@@ -403,7 +575,10 @@ async fn periodic_nested_snapshot_defers_unfinished_paths_at_or_before_completed
     scanner.new_cache.replace("bucket/a", "bucket", partial);
     let root_entry = scanner.new_cache.root().expect("completed subtree owner");
     scanner.checkpoint_objects += SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("completed owner cadence");
     scanner.maybe_send_checkpoint(
@@ -473,7 +648,7 @@ async fn periodic_nested_snapshot_checks_suspended_ancestors_before_certifying_f
                 .new_cache
                 .copy_with_children(&scanner.old_cache, &hash_path(frontier), &Some(hash_path("bucket")));
         }
-        let root_entry = scanner.new_cache.root().expect("suspended root owner").clone();
+        let root_entry = scanner.new_cache.root().expect("suspended root owner");
         let mut ancestor_entry = scanner.new_cache.find(ancestor).expect("suspended subtree owner").clone();
         ancestor_entry.objects = 1;
         ancestor_entry.size = 2;
@@ -497,7 +672,10 @@ async fn periodic_nested_snapshot_checks_suspended_ancestors_before_certifying_f
         let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
         scanner.checkpoint_tx = Some(checkpoint_tx);
         scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-        scanner.last_checkpoint_at = Instant::now()
+        scanner.last_checkpoint_at = scanner
+            .sleeper
+            .runtime()
+            .now_instant()
             .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
             .expect("suspended ancestor emitter cadence");
         scanner.maybe_send_checkpoint(
@@ -709,6 +887,11 @@ async fn periodic_nested_snapshot_adoption_records_checkpoint_used_on_real_scan_
         .await
         .expect("create the real cached subtree directory");
     let (mut cache, _) = bound_checkpoint();
+    cache.info.scan_directory_source = Some(
+        directory_cursor::physical_source(&scanner.local_disk)
+            .await
+            .expect("fixture disk source"),
+    );
     cache.info.skip_healing = true;
     let parent = CancellationToken::new();
     let budget = ScannerCycleBudget::new_with_progress_tracking(
@@ -747,6 +930,83 @@ async fn periodic_nested_snapshot_adoption_records_checkpoint_used_on_real_scan_
 
 #[tokio::test]
 #[serial]
+async fn periodic_compacted_checkpoint_survives_a_crash_inside_the_first_quantum() {
+    use super::super::{enumeration_restart::seed_flat_bucket, fair_prefix_quantum::run_until_finished};
+    let (mut scanner, root) = build_test_scanner().await;
+    let _guard = TestGuard {
+        temp_dir: Some(root.clone()),
+    };
+    // seed_flat_bucket creates its directory; retain the allocated native
+    // disk and initialize this already-created bucket in the same shape.
+    let template = tempfile::tempdir().expect("fixture directory");
+    let cache = seed_flat_bucket(&template.path().join("initial"), 0).await;
+    for index in 0..40 {
+        write_checkpoint_object(&root, &format!("object-{index:04}"), &[(Some(Uuid::from_u128(index + 1)), 3)]).await;
+    }
+    prepare_scanner(&mut scanner, cache);
+    let (tx, mut rx) = mpsc::channel(1);
+    scanner.checkpoint_tx = Some(tx);
+    scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 1;
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
+        .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
+        .expect("checkpoint interval");
+    let ctx = CancellationToken::new();
+    scanner.budget = ScannerCycleBudget::new_with_progress_tracking(&ctx, Default::default());
+    let mut entry = DataUsageEntry::default();
+    super::super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, async {
+            let checkpoint = {
+                let scan = scanner.scan_folder(
+                    ctx.clone(),
+                    CachedFolder {
+                        name: "bucket".to_owned(),
+                        parent: None,
+                        object_heal_prob_div: 1,
+                    },
+                    &mut entry,
+                );
+                tokio::pin!(scan);
+                tokio::select! {
+                    checkpoint=rx.recv()=>checkpoint.expect("compacted owner emitted a periodic checkpoint"),
+                    result=&mut scan=>panic!("scan returned before it checkpointed a completed compacted child: {result:?}"),
+                }
+            };
+            assert!(!ctx.is_cancelled());
+            assert!(!checkpoint.info.snapshot_complete);
+            assert!(
+                checkpoint
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|receipt| receipt.progress(&checkpoint.info).is_some())
+            );
+            let total = checkpoint.checked_flatten("bucket").expect("connected partial root");
+            assert!((1..40).contains(&total.objects));
+            assert_eq!(total.size, total.objects * 3);
+            let bytes = checkpoint.marshal_msg().expect("persist running checkpoint");
+            drop(scanner);
+            let durable = DataUsageCache::unmarshal(&bytes).expect("reload checkpoint after crash");
+            let resumed = run_until_finished(
+                &root,
+                durable,
+                ScannerCycleBudgetConfig {
+                    max_objects: Some(6),
+                    ..Default::default()
+                },
+                12,
+            )
+            .await;
+            let complete = resumed.checked_flatten("bucket").expect("restarted compacted root");
+            assert_eq!((complete.objects, complete.size, complete.versions), (40, 120, 40));
+        })
+        .await;
+}
+
+#[tokio::test]
+#[serial]
 async fn periodic_nested_snapshot_does_not_publish_shared_compacted_accumulator_under_child_path() {
     let (mut scanner, root) = build_test_scanner().await;
     let _guard = TestGuard {
@@ -762,7 +1022,10 @@ async fn periodic_nested_snapshot_does_not_publish_shared_compacted_accumulator_
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 2;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("seed compacted checkpoint interval");
     let mut entry = DataUsageEntry {
@@ -790,5 +1053,493 @@ async fn periodic_nested_snapshot_does_not_publish_shared_compacted_accumulator_
     assert!(
         matches!(checkpoint_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
         "a shared compacted parent accumulator must not be snapshotted as the current child"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn periodic_failed_object_debt_survives_diagnostic_eviction_and_clears_after_repair() {
+    let (mut loaded, _, mut original, _guard) = nested_periodic_snapshot(true, (0, 0)).await;
+    loaded.info.failed_objects.clear();
+    original.failed_object_ttl_secs = 0;
+    let (failed, visits, _unused_guard) = finish_resumed_walk(loaded.clone(), &original).await;
+    let totals = failed
+        .checked_flatten_complete_scope("bucket")
+        .expect("failed resumed accounting");
+    assert_eq!(visits, OBJECTS - 2);
+    assert_eq!(totals.objects, usize::try_from(OBJECTS - 1).expect("healthy objects"));
+    assert_eq!(totals.failed_objects, 1, "uncapped entry debt must survive without diagnostic entries");
+    assert!(failed.info.failed_objects.is_empty(), "TTL zero must not be needed for correctness");
+
+    write_checkpoint_object(std::path::Path::new(&original.root), "prefix/a/0000", &[(None, 1)]).await;
+    let (repaired, visits, _repair_guard) = finish_resumed_walk(loaded, &original).await;
+    let totals = repaired
+        .checked_flatten_complete_scope("bucket")
+        .expect("repaired resumed accounting");
+    assert_eq!(
+        visits,
+        OBJECTS - 1,
+        "repair must reread the failed object and retain the covered healthy sibling"
+    );
+    assert_eq!(totals.objects, usize::try_from(OBJECTS).expect("all objects"));
+    assert_eq!(totals.size, usize::try_from(OBJECTS).expect("all bytes"));
+    assert_eq!(totals.failed_objects, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn periodic_failed_subtree_resumes_healthy_descendants_and_compacted_debt() {
+    let (loaded, identity, original, _guard) = nested_periodic_snapshot(true, (0, 0)).await;
+    let (mut complete_walk, _, _unused_guard) = finish_resumed_walk(loaded, &original).await;
+    complete_walk.info.failed_objects.clear();
+    complete_walk
+        .seal_scan_frontier(Some("bucket/prefix/a"))
+        .expect("seal completed unhealthy parent");
+    for compacted in [false, true] {
+        let mut cache = complete_walk.clone();
+        if compacted {
+            cache.reduce_children_of(&hash_path("bucket/prefix/a"), 1, true);
+            assert!(cache.find("bucket/prefix/a").expect("compacted parent").compacted);
+            cache
+                .seal_scan_frontier(Some("bucket/prefix/a"))
+                .expect("reseal compacted accounting");
+        }
+        let store = FixtureStore::new();
+        let revisions = DataUsageCache::default()
+            .load_with_revisions(store.clone(), CACHE_NAME)
+            .await
+            .expect("fresh revisions");
+        cache
+            .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
+            .await
+            .expect("persist failure-bearing coverage");
+        let mut adopted = DataUsageCache::default();
+        adopted
+            .load(store, CACHE_NAME)
+            .await
+            .expect("reload failure-bearing coverage");
+        assert_eq!(
+            adopted.prepare_bucket_checkpoint("bucket", 11, 9, SOURCE, PLAN, identity),
+            crate::DataUsageCachePrepareOutcome::Reused
+        );
+        let (finished, visits, _resumed_guard) = finish_resumed_walk(adopted, &original).await;
+        assert_eq!(
+            visits,
+            if compacted { OBJECTS - 1 } else { 4 },
+            "only healthy independently cached covered subtrees may skip reads"
+        );
+        let totals = finished
+            .checked_flatten_complete_scope("bucket")
+            .expect("resumed failed parent accounting");
+        assert_eq!(totals.objects, usize::try_from(OBJECTS - 1).expect("healthy objects"));
+        assert_eq!(totals.size, usize::try_from(OBJECTS - 1).expect("healthy bytes"));
+        assert_eq!(totals.failed_objects, 1);
+    }
+}
+
+const DEBT_FRONTIER: &str = "bucket/prefix/a中";
+const DEBT_COMPLETED_FRONTIER: &str = "bucket/prefix";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointDebtRequest {
+    workspace: PathBuf,
+    round: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointDebtState {
+    writer_pid: u32,
+    root_id: Uuid,
+    disk_root: PathBuf,
+    cache_root: PathBuf,
+    identity: crate::DataUsageScanIdentity,
+}
+
+fn checkpoint_debt_observation(
+    cache: &DataUsageCache,
+    identity: crate::DataUsageScanIdentity,
+    frontier: &str,
+    failed_objects: usize,
+) -> serde_json::Value {
+    assert_eq!(cache.validated_scan_frontier(), Some(frontier));
+    assert_eq!(cache.info.scan_identity, Some(identity));
+    assert_eq!(cache.info.source, Some(SOURCE));
+    assert!(cache.info.failed_objects.is_empty(), "entry debt must not depend on diagnostic records");
+    assert!(!cache.info.snapshot_complete, "this fixture does not certify a complete sweep");
+    let totals = cache
+        .checked_flatten_complete_scope("bucket")
+        .expect("connected checkpoint accounting");
+    let healthy = usize::try_from(OBJECTS).expect("healthy originals plus Unicode sibling") + usize::from(failed_objects == 0);
+    assert_eq!((totals.objects, totals.size, totals.failed_objects), (healthy, healthy, failed_objects));
+    serde_json::json!({
+        "frontier": cache.validated_scan_frontier(),
+        "receipt": cache.info.scan_coverage_receipt,
+        "leader_epoch": cache.info.leader_epoch,
+        "objects": totals.objects, "bytes": totals.size, "failed_objects": totals.failed_objects,
+        "diagnostics": cache.info.failed_objects.len(), "snapshot_complete": cache.info.snapshot_complete,
+    })
+}
+
+/// The existing restart driver runs this exact test in four sequential processes:
+/// writer, two leader handoffs, and a final handoff that repairs the original file.
+async fn checkpoint_debt_restart_round(request: &CheckpointDebtRequest) -> serde_json::Value {
+    assert!(request.round < 4);
+    let workspace = tokio::fs::canonicalize(&request.workspace)
+        .await
+        .expect("existing restart workspace");
+    assert_eq!(workspace, request.workspace);
+    assert_eq!(
+        tokio::fs::canonicalize(std::env::temp_dir())
+            .await
+            .expect("worker temporary root"),
+        workspace,
+        "the driver must own every fixture directory"
+    );
+    let state_path = workspace.join("checkpoint-state.json");
+    let (state, mut original, mut root_guard, prepared, mut visits) = if request.round == 0 {
+        assert!(!state_path.exists(), "the writer requires a fresh workspace");
+        let (mut loaded, identity, mut original, guard) = nested_periodic_snapshot(true, (0, 0)).await;
+        loaded.info.failed_objects.clear();
+        original.failed_object_ttl_secs = 0;
+        original.failed_objects_max = 0;
+        write_checkpoint_object(Path::new(&original.root), "prefix/a中", &[(None, 1)]).await;
+        let (mut cache, visits, _walk_guard) = finish_resumed_walk(loaded, &original).await;
+        assert_eq!(visits, 7, "the writer must finish the original partial walk and Unicode sibling");
+        cache
+            .seal_scan_frontier(Some(DEBT_FRONTIER))
+            .expect("seal completed Unicode sibling");
+        let state = CheckpointDebtState {
+            writer_pid: std::process::id(),
+            root_id: Uuid::new_v4(),
+            disk_root: tokio::fs::canonicalize(&original.root).await.expect("original disk root"),
+            cache_root: workspace.join("cache"),
+            identity,
+        };
+        assert!(state.disk_root.starts_with(&workspace) && state.disk_root != workspace);
+        tokio::fs::write(state.disk_root.join("checkpoint-root-id"), state.root_id.to_string())
+            .await
+            .expect("persist original fixture identity");
+        (state, original, guard, Some(cache), visits)
+    } else {
+        let state: CheckpointDebtState =
+            serde_json::from_slice(&read_bounded(&state_path).await).expect("original fixture state");
+        assert_ne!(state.writer_pid, std::process::id(), "handoff must run after the writer process exits");
+        let (mut original, unused_root) = build_test_scanner().await;
+        let guard = TestGuard {
+            temp_dir: Some(unused_root),
+        };
+        assert_eq!(
+            tokio::fs::canonicalize(&state.disk_root).await.expect("reopen original disk"),
+            state.disk_root
+        );
+        let endpoint = Endpoint::try_from(state.disk_root.to_string_lossy().as_ref()).expect("original fixture endpoint");
+        original.root = state.disk_root.to_string_lossy().to_string();
+        original.local_disk = new_disk(
+            &endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("reopen original disk in a fresh process");
+        (state, original, guard, None, 0)
+    };
+    original.failed_object_ttl_secs = 0;
+    original.failed_objects_max = 0;
+    assert!(!state.root_id.is_nil());
+    assert!(state.disk_root.starts_with(&workspace) && state.disk_root != workspace);
+    assert_eq!(state.cache_root, workspace.join("cache"));
+    assert_eq!(
+        tokio::fs::canonicalize(&state.cache_root).await.expect("original cache root"),
+        state.cache_root
+    );
+    assert_eq!(
+        read_bounded(&state.disk_root.join("checkpoint-root-id")).await,
+        state.root_id.to_string().as_bytes(),
+        "each process must reopen the original fixture"
+    );
+    let store = FixtureStore::reopen(state.cache_root.clone());
+    let main_path = store.path(CACHE_NAME);
+    if request.round == 0 {
+        assert!(!main_path.exists(), "writer must not overwrite a previous checkpoint");
+    }
+    let mut cache = DataUsageCache::default();
+    let revisions = cache
+        .load_with_revisions(store.clone(), CACHE_NAME)
+        .await
+        .expect("reload actual checkpoint revisions");
+    let mut before = serde_json::Value::Null;
+    if let Some(prepared) = prepared {
+        cache = prepared;
+    } else {
+        let frontier = if request.round == 1 {
+            DEBT_FRONTIER
+        } else {
+            DEBT_COMPLETED_FRONTIER
+        };
+        before = checkpoint_debt_observation(&cache, state.identity, frontier, 1);
+        before["cache_sha256"] = serde_json::json!(Sha256::digest(read_bounded(&main_path).await).to_vec());
+        let previous: serde_json::Value =
+            serde_json::from_slice(&read_bounded(&workspace.join(format!("round-{}.json", request.round - 1))).await)
+                .expect("previous successful process report");
+        assert_eq!(previous["round"], request.round - 1);
+        assert_eq!(previous["root_id"], serde_json::json!(state.root_id));
+        assert_eq!(
+            previous["after"], before,
+            "serialized frontier, receipt, and entry debt must survive process exit"
+        );
+        assert_eq!(cache.info.leader_epoch, 7 + u64::from(request.round));
+        let receipt = cache.info.scan_coverage_receipt.clone();
+        assert_eq!(
+            cache.prepare_bucket_checkpoint("bucket", 11, 8 + u64::from(request.round), SOURCE, PLAN, state.identity),
+            crate::DataUsageCachePrepareOutcome::Reused,
+        );
+        assert_eq!(
+            cache.info.scan_coverage_receipt, receipt,
+            "leader adoption must retain the original receipt"
+        );
+        assert_eq!(cache.validated_scan_frontier(), Some(frontier));
+    }
+    let bad_metadata_path = state.disk_root.join("bucket/prefix/a/0000/xl.meta");
+    let metadata_before = read_bounded(&bad_metadata_path).await;
+    assert_eq!(
+        metadata_before, b"not-valid-filemeta",
+        "failure debt must refer to the original unrepaired file"
+    );
+    if request.round == 3 {
+        write_checkpoint_object(&state.disk_root, "prefix/a/0000", &[(None, 1)]).await;
+    }
+    if request.round > 0 {
+        let receipt = cache.info.scan_coverage_receipt.clone();
+        let (scanner, root, _walk_guard) = finish_resumed_walk_scanner(cache, &original).await;
+        visits = scanner.budget.progress().0;
+        assert_eq!(
+            visits,
+            match request.round {
+                1 => 4,
+                2 => 0,
+                3 => 1,
+                _ => unreachable!("bounded resumed round"),
+            },
+            "covered healthy descendants must skip reads"
+        );
+        assert!(!scanner.coverage_gap, "only proven completed coverage may be checkpointed");
+        assert_eq!(scanner.checkpoint_depth, 0, "the completed root has no suspended ancestors");
+        assert_eq!(scanner.coverage_frontier.as_deref(), Some(DEBT_COMPLETED_FRONTIER));
+        let totals = scanner
+            .new_cache
+            .checked_flatten_complete_scope("bucket")
+            .expect("resumed accounting before checkpoint sealing");
+        let healthy = usize::try_from(OBJECTS).expect("healthy originals plus Unicode sibling") + usize::from(request.round == 3);
+        assert_eq!(
+            (totals.objects, totals.size, totals.failed_objects),
+            (healthy, healthy, usize::from(request.round != 3))
+        );
+        // A low-level walk advances resume hints without sealing its mutable
+        // cache. Persist the same snapshot primitive used by periodic emission.
+        cache = scanner
+            .checkpoint_snapshot(
+                &CachedFolder {
+                    name: "bucket".to_string(),
+                    parent: None,
+                    object_heal_prob_div: 1,
+                },
+                &hash_path("bucket"),
+                &root,
+            )
+            .expect("seal the real completed root checkpoint");
+        if request.round == 2 {
+            assert_eq!(
+                cache.info.scan_coverage_receipt, receipt,
+                "an unchanged completed range must retain the same receipt"
+            );
+        } else {
+            assert_ne!(
+                cache.info.scan_coverage_receipt, receipt,
+                "new completed coverage or repaired entry accounting must change the receipt"
+            );
+        }
+    }
+    let failed_objects = usize::from(request.round != 3);
+    let frontier = if request.round == 0 {
+        DEBT_FRONTIER
+    } else {
+        DEBT_COMPLETED_FRONTIER
+    };
+    let expected = checkpoint_debt_observation(&cache, state.identity, frontier, failed_objects);
+    assert_eq!(cache.info.leader_epoch, 8 + u64::from(request.round));
+    cache
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
+        .await
+        .expect("persist combined healthy coverage and failure debt with CAS");
+    let saved = store.strict_load().await;
+    let mut after = checkpoint_debt_observation(&saved, state.identity, frontier, failed_objects);
+    assert_eq!(after, expected, "the saved codec must retain the complete checkpoint observation");
+    after["cache_sha256"] = serde_json::json!(Sha256::digest(read_bounded(&main_path).await).to_vec());
+    let metadata_after = read_bounded(&bad_metadata_path).await;
+    if request.round == 3 {
+        assert_ne!(metadata_after, metadata_before, "repair must replace the actual bad metadata");
+    } else {
+        assert_eq!(metadata_after, metadata_before, "handoffs must leave the failed source unrepaired");
+    }
+    if request.round == 0 {
+        tokio::fs::write(&state_path, serde_json::to_vec(&state).expect("fixture state JSON"))
+            .await
+            .expect("persist original disk/cache identity");
+        root_guard.temp_dir = None; // The driver-owned workspace outlives this writer process.
+    }
+    serde_json::json!({
+        "schema": 1, "mode": "checkpoint_debt", "pid": std::process::id(), "round": request.round,
+        "writer_pid": state.writer_pid, "root_id": state.root_id,
+        "disk_root": state.disk_root, "cache_root": state.cache_root, "identity": state.identity,
+        "source": SOURCE, "before": before, "after": after, "objects_processed": visits,
+        "diagnostic_ttl_secs": original.failed_object_ttl_secs,
+        "metadata_repaired": request.round == 3,
+        "metadata_sha256_before": Sha256::digest(metadata_before).to_vec(),
+        "metadata_sha256_after": Sha256::digest(metadata_after).to_vec(),
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn periodic_resume_uses_traversal_order_for_punctuation_siblings() {
+    if let Some(path) = std::env::var_os(REQUEST_ENV) {
+        let request: CheckpointDebtRequest =
+            serde_json::from_slice(&read_bounded(Path::new(&path)).await).expect("bounded checkpoint-debt restart request");
+        let report = checkpoint_debt_restart_round(&request).await;
+        tokio::fs::write(
+            request.workspace.join(format!("round-{}.json", request.round)),
+            serde_json::to_vec(&report).expect("checkpoint-debt report JSON"),
+        )
+        .await
+        .expect("write checkpoint-debt restart report");
+        return;
+    }
+    for sibling in ["prefix/a-", "prefix/a中"] {
+        let (loaded, _, original, _guard) = nested_periodic_snapshot(true, (0, 0)).await;
+        write_checkpoint_object(std::path::Path::new(&original.root), sibling, &[(None, 1)]).await;
+        let (mut cache, _, _walk_guard) = finish_resumed_walk(loaded, &original).await;
+        cache.info.failed_objects.clear();
+        let frontier = format!("bucket/{sibling}");
+        cache
+            .seal_scan_frontier(Some(&frontier))
+            .expect("seal completed punctuation or Unicode sibling");
+        assert_eq!(cache.validated_scan_frontier(), Some(frontier.as_str()));
+        let (finished, visits, _resumed_guard) = finish_resumed_walk(cache, &original).await;
+        assert_eq!(visits, 4, "healthy children of the earlier failed sibling must remain covered");
+        let totals = finished
+            .checked_flatten_complete_scope("bucket")
+            .expect("punctuation or Unicode sibling accounting");
+        assert_eq!(totals.objects, usize::try_from(OBJECTS).expect("healthy originals plus sibling"));
+        assert_eq!(totals.size, totals.objects);
+        assert_eq!(totals.failed_objects, 1);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn periodic_failed_nested_entries_cannot_certify_a_bucket_with_diagnostics_disabled() {
+    let logs = CapturedLogs::default();
+    logs.capture(tracing::Level::DEBUG, periodic_failed_entries_with_captured_logs(&logs))
+        .await;
+}
+
+async fn periodic_failed_entries_with_captured_logs(logs: &CapturedLogs) {
+    let (loaded, _, original, _guard) = nested_periodic_snapshot(true, (0, 0)).await;
+    let result = temp_env::async_with_vars([(ENV_FAILED_OBJECT_TTL_SECS, Some("0"))], async {
+        let mut cache = loaded;
+        cache.info.failed_objects.clear();
+        cache.info.skip_healing = true;
+        let parent = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+        scan_data_folder(
+            parent,
+            budget,
+            vec![original.local_disk.clone()],
+            original.local_disk.clone(),
+            cache,
+            None,
+            HealScanMode::Normal,
+            DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest),
+        )
+        .await
+    })
+    .await;
+    let Err(ScannerError::PartialCache(cache)) = result else {
+        panic!("nested unresolved object must keep the bucket partial");
+    };
+    assert!(!cache.info.snapshot_complete);
+    assert!(cache.info.failed_objects.is_empty());
+    assert_eq!(
+        cache
+            .checked_flatten_complete_scope("bucket")
+            .expect("partial accounting")
+            .failed_objects,
+        1
+    );
+    let events = logs
+        .contents()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("scanner JSON event"))
+        .filter(|event| event["fields"]["state"] == "bucket_sweep_incomplete")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "the completed sweep must identify its uncapped failure debt");
+    let fields = &events[0]["fields"];
+    assert_eq!(fields["coverage_gap"], false);
+    assert_eq!(fields["root_failed_objects"], 0);
+    assert_eq!(fields["failed_objects"], 0);
+    assert_eq!(fields["size_reconciliation_entries"], 0);
+    assert_eq!(fields["mixed_coverage"], false);
+    assert_eq!(
+        fields["unresolved_objects"], true,
+        "child-entry failure debt remains a certification blocker"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn periodic_resume_debt_index_and_frontier_keep_subtree_boundaries() {
+    let (mut scanner, root) = build_test_scanner().await;
+    let _guard = TestGuard { temp_dir: Some(root) };
+    scanner.resume_failed_paths = vec!["bucket/a-".into(), "bucket/a/z".into(), "bucket/b".into()];
+    assert!(
+        scanner.resume_subtree_has_failures("bucket/a"),
+        "punctuation sibling must not hide a failing descendant"
+    );
+    assert!(scanner.resume_subtree_has_failures("bucket/b"));
+    assert!(!scanner.resume_subtree_has_failures("bucket/ab"));
+    assert!(!scanner.resume_subtree_has_failures("bucket/a/healthy"));
+    let (cache, _) = bound_checkpoint();
+    prepare_scanner(&mut scanner, cache);
+    scanner.coverage_frontier = Some("bucket/prefix/a".into());
+    scanner.record_completed_child("bucket/prefix/a/0000");
+    assert_eq!(
+        scanner.coverage_frontier.as_deref(),
+        Some("bucket/prefix/a"),
+        "debt retry must not narrow inherited coverage"
+    );
+    scanner.record_completed_child("bucket/prefix");
+    assert_eq!(
+        scanner.coverage_frontier.as_deref(),
+        Some("bucket/prefix"),
+        "completed ancestor widens coverage"
+    );
+    scanner.coverage_frontier = Some("bucket/a-".into());
+    assert!(scan_frontier_covers_path("bucket/a/healthy", "bucket/a-"));
+    scanner.record_completed_child("bucket/a/healthy");
+    assert_eq!(
+        scanner.coverage_frontier.as_deref(),
+        Some("bucket/a-"),
+        "component order must preserve a later sibling's frontier"
+    );
+    scanner.coverage_gap = true;
+    scanner.record_completed_child("bucket/z");
+    assert_eq!(
+        scanner.coverage_frontier.as_deref(),
+        Some("bucket/a-"),
+        "structural gaps must still freeze coverage"
     );
 }

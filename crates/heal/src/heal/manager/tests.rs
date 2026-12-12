@@ -27,9 +27,14 @@ use std::sync::Mutex as StdMutex;
 use tempfile::TempDir;
 
 pub(super) mod admin_overlap;
+mod admission_timing;
+mod owned_workers;
 mod root_recovery;
 use uuid::Uuid;
 mod auto_scan;
+mod completion;
+mod disposition;
+mod legacy_ambiguity_logging;
 mod running_mainline;
 
 use super::super::{DiskOption, DiskStore, Endpoint, new_disk, storage_api::status::BucketInfo};
@@ -89,30 +94,483 @@ impl WorkloadAdmissionSnapshotProvider for FixedWorkloadProvider {
 }
 
 async fn process_manager_queue_once(manager: &HealManager) {
-    HealManager::process_heal_queue(HealQueueContext {
-        heal_queue: &manager.heal_queue,
-        active_heals: &manager.active_heals,
-        completed_heals: &manager.completed_heals,
-        displaced_terminals: &manager.displaced_terminals,
-        task_aliases: &manager.task_aliases,
-        retrying_heals: &manager.retrying_heals,
-        mrf_repair_notice_targets: &manager.mrf_repair_notice_targets,
-        replacement_recovery_anchors: &manager.replacement_recovery_anchors,
-        root_recovery: &manager.root_recovery,
-        config: &manager.config,
-        statistics: &manager.statistics,
-        storage: &manager.storage,
-        notify: &manager.notify,
-        cancel_token: &manager.cancel_token,
-        workload_provider: &manager.workload_provider,
-    })
-    .await;
+    manager
+        .process_heal_queue(HealQueueContext {
+            heal_queue: &manager.heal_queue,
+            active_heals: &manager.active_heals,
+            completed_heals: &manager.completed_heals,
+            displaced_terminals: &manager.displaced_terminals,
+            task_aliases: &manager.task_aliases,
+            retrying_heals: &manager.retrying_heals,
+            queued_pool_metadata: &manager.queued_pool_metadata,
+            mrf_repair_notice_targets: &manager.mrf_repair_notice_targets,
+            replacement_recovery_anchors: &manager.replacement_recovery_anchors,
+            root_recovery: &manager.root_recovery,
+            config: &manager.config,
+            statistics: &manager.statistics,
+            storage: &manager.storage,
+            notify: &manager.notify,
+            cancel_token: &manager.cancel_token,
+            workload_provider: &manager.workload_provider,
+            disposition_cache: &manager.disposition_cache,
+            runtime: &manager.runtime,
+        })
+        .await;
 }
 
 struct MockStorage;
 
+fn incarnation_bound_mrf_fallback(incarnation: Uuid) -> HealRequest {
+    let mut request = HealRequest::object("mrf-recreated-bucket".to_owned(), "object".to_owned(), None);
+    request.source = HealRequestSource::Mrf;
+    request.expected_mrf_bucket_incarnation_id = Some(incarnation);
+    request.options.pool_index = Some(0);
+    request.options.set_index = Some(0);
+    request
+}
+
+async fn assert_recreated_bucket_fallback_has_its_own_owner(existing_state: &str) {
+    let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::clone(&storage), None);
+    let old_incarnation = Uuid::new_v4();
+    let new_incarnation = Uuid::new_v4();
+    let old_request = incarnation_bound_mrf_fallback(old_incarnation);
+    let old_id = old_request.id.clone();
+    match existing_state {
+        "queued" => {
+            let receipt = manager
+                .submit_heal_request_with_receipt(old_request)
+                .await
+                .expect("old fallback must be admitted");
+            assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+        }
+        "active" => {
+            manager
+                .active_heals
+                .lock()
+                .await
+                .insert(old_id.clone(), Arc::new(HealTask::from_request(old_request, Arc::clone(&storage))));
+        }
+        "retrying" => {
+            manager.retrying_heals.lock().await.insert(
+                old_id.clone(),
+                RetryingHeal {
+                    request: old_request,
+                    error: "retry pending".to_owned(),
+                    cancel_token: CancellationToken::new(),
+                },
+            );
+        }
+        other => panic!("unknown fixture state: {other}"),
+    }
+
+    let new_request = incarnation_bound_mrf_fallback(new_incarnation);
+    let new_id = new_request.id.clone();
+    assert_ne!(new_id, old_id, "the fallback must use a new request ID");
+    let receipt = manager
+        .submit_heal_request_with_receipt(new_request)
+        .await
+        .expect("new incarnation admission must be decided");
+    assert_eq!(
+        receipt.result,
+        HealAdmissionResult::Accepted,
+        "a {existing_state} fallback for an older bucket incarnation cannot own the new repair"
+    );
+    assert_eq!(receipt.task_id, new_id, "the new incarnation must retain its own task identity");
+    let queue = manager.heal_queue.lock().await;
+    assert!(
+        queue
+            .requests()
+            .any(|request| { request.id == new_id && request.expected_mrf_bucket_incarnation_id == Some(new_incarnation) })
+    );
+    if existing_state == "queued" {
+        assert!(
+            queue
+                .requests()
+                .any(|request| { request.id == old_id && request.expected_mrf_bucket_incarnation_id == Some(old_incarnation) })
+        );
+    }
+}
+
+#[tokio::test]
+async fn mrf_fallback_recreated_bucket_does_not_merge_into_queued_old_incarnation() {
+    assert_recreated_bucket_fallback_has_its_own_owner("queued").await;
+}
+
+#[tokio::test]
+async fn mrf_fallback_recreated_bucket_does_not_merge_into_active_old_incarnation() {
+    assert_recreated_bucket_fallback_has_its_own_owner("active").await;
+}
+
+#[tokio::test]
+async fn mrf_fallback_recreated_bucket_does_not_merge_into_retrying_old_incarnation() {
+    assert_recreated_bucket_fallback_has_its_own_owner("retrying").await;
+}
+
+fn incarnation_bound_mrf_fallback_for_version(incarnation: Uuid, version_id: Option<&str>) -> HealRequest {
+    let mut request = incarnation_bound_mrf_fallback(incarnation);
+    if let HealType::Object { version_id: id, .. } = &mut request.heal_type {
+        *id = version_id.map(str::to_owned);
+    } else {
+        unreachable!("fallback fixture must be an object request");
+    }
+    request
+}
+
+#[tokio::test]
+async fn versioned_mrf_fallbacks_merge_into_queued_owner() {
+    for version in [Uuid::nil(), Uuid::new_v4()] {
+        let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+        let incarnation = Uuid::new_v4();
+        let version_id = version.to_string();
+        let original = incarnation_bound_mrf_fallback_for_version(incarnation, Some(&version_id));
+        let original_id = original.id.clone();
+        let accepted = manager
+            .submit_heal_request_with_receipt(original)
+            .await
+            .expect("first queued fallback");
+        assert_eq!(accepted.result, HealAdmissionResult::Accepted);
+        let merged = manager
+            .submit_heal_request_with_receipt(incarnation_bound_mrf_fallback_for_version(incarnation, Some(&version_id)))
+            .await
+            .expect("duplicate queued fallback");
+        assert_eq!(merged.result, HealAdmissionResult::Merged);
+        assert_eq!(merged.task_id, original_id);
+        assert_eq!(manager.heal_queue.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn mrf_fallback_same_incarnation_merges_but_version_and_scope_remain_distinct() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let incarnation = Uuid::new_v4();
+    let original = incarnation_bound_mrf_fallback(incarnation);
+    let original_id = original.id.clone();
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(original)
+            .await
+            .expect("first fallback")
+            .result,
+        HealAdmissionResult::Accepted
+    );
+    let same = manager
+        .submit_heal_request_with_receipt(incarnation_bound_mrf_fallback(incarnation))
+        .await
+        .expect("same-incarnation fallback");
+    assert_eq!(same.result, HealAdmissionResult::Merged);
+    assert_eq!(same.task_id, original_id);
+
+    let mut versioned = incarnation_bound_mrf_fallback(incarnation);
+    versioned.heal_type = HealType::Object {
+        bucket: "mrf-recreated-bucket".to_owned(),
+        object: "object".to_owned(),
+        version_id: Some(Uuid::new_v4().to_string()),
+    };
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(versioned)
+            .await
+            .expect("different version")
+            .result,
+        HealAdmissionResult::Accepted
+    );
+    let mut other_scope = incarnation_bound_mrf_fallback(incarnation);
+    other_scope.options.pool_index = Some(1);
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(other_scope)
+            .await
+            .expect("different pool")
+            .result,
+        HealAdmissionResult::Accepted
+    );
+    let mut same_id_other_incarnation = incarnation_bound_mrf_fallback(Uuid::new_v4());
+    same_id_other_incarnation.id = original_id;
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(same_id_other_incarnation)
+            .await
+            .expect("same-ID conflict must be decided")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+}
+
+#[test]
+fn mrf_bound_dedup_keys_separate_incarnation_source_and_untrusted_components() {
+    let incarnation = Uuid::new_v4();
+    let bound = incarnation_bound_mrf_fallback(incarnation);
+    let mut unbound = bound.clone();
+    unbound.expected_mrf_bucket_incarnation_id = None;
+    let mut non_mrf = bound.clone();
+    non_mrf.source = HealRequestSource::ReadRepair;
+    assert_ne!(PriorityHealQueue::make_dedup_key(&bound), PriorityHealQueue::make_dedup_key(&unbound));
+    assert_eq!(
+        PriorityHealQueue::make_dedup_key(&non_mrf),
+        PriorityHealQueue::make_dedup_key_for_scope(&non_mrf.heal_type, &non_mrf.options),
+        "an unrelated source retains its previous scope key even if the MRF-only field is set"
+    );
+    assert_eq!(PriorityHealQueue::make_dedup_key(&non_mrf), PriorityHealQueue::make_dedup_key(&unbound));
+
+    let mut left = bound.clone();
+    left.heal_type = HealType::Object {
+        bucket: "mrf-recreated-bucket".to_owned(),
+        object: "part:a".to_owned(),
+        version_id: Some("b".to_owned()),
+    };
+    let mut right = bound.clone();
+    right.heal_type = HealType::Object {
+        bucket: "mrf-recreated-bucket".to_owned(),
+        object: "part".to_owned(),
+        version_id: Some("a:b".to_owned()),
+    };
+    assert_eq!(
+        PriorityHealQueue::make_dedup_key_for_scope(&left.heal_type, &left.options),
+        PriorityHealQueue::make_dedup_key_for_scope(&right.heal_type, &right.options),
+        "the legacy delimiter-only key demonstrates the collision"
+    );
+    assert_ne!(
+        PriorityHealQueue::make_dedup_key(&left),
+        PriorityHealQueue::make_dedup_key(&right),
+        "length-prefixed object and version components must not alias"
+    );
+    let mut forged = unbound;
+    forged.heal_type = HealType::Object {
+        bucket: "mrf-recreated-bucket".to_owned(),
+        object: PriorityHealQueue::make_dedup_key(&bound),
+        version_id: None,
+    };
+    assert_ne!(PriorityHealQueue::make_dedup_key(&bound), PriorityHealQueue::make_dedup_key(&forged));
+}
+
+#[test]
+fn mrf_bound_optional_versions_do_not_alias_empty_or_forged_components() {
+    let incarnation = Uuid::new_v4();
+    for decode in [false, true] {
+        let make_request = |object: &str, version_id: Option<&str>| {
+            let mut request = incarnation_bound_mrf_fallback(incarnation);
+            let bucket = "mrf-recreated-bucket".to_owned();
+            let object = object.to_owned();
+            let version_id = version_id.map(str::to_owned);
+            request.heal_type = if decode {
+                HealType::ECDecode {
+                    bucket,
+                    object,
+                    version_id,
+                }
+            } else {
+                HealType::Object {
+                    bucket,
+                    object,
+                    version_id,
+                }
+            };
+            request
+        };
+        let absent = make_request("object", None);
+        let empty = make_request("object", Some(""));
+        let forged_object = make_request("object4:some0:", None);
+        let forged_version = make_request("object", Some("4:none"));
+        let keys = [&absent, &empty, &forged_object, &forged_version].map(PriorityHealQueue::make_dedup_key);
+        for (index, key) in keys.iter().enumerate() {
+            assert!(keys.iter().skip(index + 1).all(|other| key != other));
+        }
+
+        let mut queue = PriorityHealQueue::new();
+        assert_eq!(queue.push(absent.clone()), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(empty.clone()), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(make_request("object", None)), QueuePushOutcome::Merged);
+        assert_eq!(queue.push(make_request("object", Some(""))), QueuePushOutcome::Merged);
+        assert_eq!(queue.len(), 2);
+
+        for source in [HealRequestSource::Mrf, HealRequestSource::ReadRepair] {
+            let mut legacy_absent = absent.clone();
+            let mut legacy_empty = empty.clone();
+            legacy_absent.source = source;
+            legacy_empty.source = source;
+            if source == HealRequestSource::Mrf {
+                legacy_absent.expected_mrf_bucket_incarnation_id = None;
+                legacy_empty.expected_mrf_bucket_incarnation_id = None;
+            }
+            assert_eq!(
+                PriorityHealQueue::make_dedup_key(&legacy_absent),
+                PriorityHealQueue::make_dedup_key(&legacy_empty),
+                "unbound and non-MRF work retain the legacy empty-version key"
+            );
+        }
+    }
+}
+
+#[test]
+fn mrf_bound_queue_releases_each_incarnation_representative_independently() {
+    let mut queue = PriorityHealQueue::new();
+    let old = incarnation_bound_mrf_fallback(Uuid::new_v4());
+    let old_id = old.id.clone();
+    let old_key = PriorityHealQueue::make_dedup_key(&old);
+    let new = incarnation_bound_mrf_fallback(Uuid::new_v4());
+    let new_id = new.id.clone();
+    let new_key = PriorityHealQueue::make_dedup_key(&new);
+    let mut forced_old = old.clone();
+    forced_old.id = Uuid::new_v4().to_string();
+    forced_old.force_start = true;
+    let forced_id = forced_old.id.clone();
+
+    assert_eq!(queue.push(old), QueuePushOutcome::Accepted);
+    assert_eq!(queue.push(new), QueuePushOutcome::Accepted);
+    assert_eq!(queue.push(forced_old), QueuePushOutcome::Accepted);
+    assert_eq!(queue.queued_request_id_for_dedup_key(&old_key), Some(old_id.as_str()));
+    assert_eq!(queue.queued_request_id_for_dedup_key(&new_key), Some(new_id.as_str()));
+    queue
+        .remove_request_id(&old_id)
+        .expect("remove the old incarnation representative");
+    assert_eq!(queue.queued_request_id_for_dedup_key(&old_key), Some(forced_id.as_str()));
+    assert_eq!(queue.queued_request_id_for_dedup_key(&new_key), Some(new_id.as_str()));
+    assert_eq!(queue.pop_next().expect("new incarnation stays queued").id, new_id);
+    assert!(queue.queued_request_id_for_dedup_key(&new_key).is_none());
+    assert_eq!(queue.pop_next().expect("forced old owner stays queued").id, forced_id);
+    assert!(queue.queued_request_id_for_dedup_key(&old_key).is_none());
+}
+
+#[tokio::test]
+async fn durable_mrf_recreated_bucket_is_not_merged_into_queued_old_fallback() {
+    use rustfs_common::mrf_channel::{MrfIngressResult, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent};
+
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let old = incarnation_bound_mrf_fallback(Uuid::new_v4());
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(old)
+            .await
+            .expect("old fallback")
+            .result,
+        HealAdmissionResult::Accepted
+    );
+    let incarnation = Uuid::new_v4();
+    let request = incarnation_bound_mrf_fallback(incarnation);
+    let request_id = request.id.clone();
+    let mut intent = MrfIntent {
+        bucket: Arc::from("mrf-recreated-bucket"),
+        object: Arc::from("object"),
+        version_id: None,
+        kind: MrfKind::PartialWrite,
+        delete_marker_purge: None,
+        scope: Some(MrfScope {
+            pool_index: 0,
+            set_index: 0,
+        }),
+        lease: None,
+        enqueued_at_ms: 1,
+        attempts: 0,
+    };
+    assert_eq!(try_rearm_mrf_replay_intent(&mut intent), MrfIngressResult::Enqueued);
+    let anchor = rustfs_common::mrf_channel::MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("durable identity");
+    let target = MrfRepairNoticeTarget {
+        bucket: Arc::clone(&intent.bucket),
+        object: Arc::clone(&intent.object),
+        version_id: intent.version_id,
+        kind: intent.kind,
+        scope: intent.scope,
+        delete_marker_purge: None,
+        lease: intent.lease,
+        durable_anchor: Some(anchor.clone()),
+    };
+    let receipt = manager
+        .submit_mrf_heal_request_with_receipt_and_identity(request, target)
+        .await
+        .expect("durable admission must be decided");
+    assert_eq!(
+        receipt.result,
+        HealAdmissionResult::Accepted,
+        "a durable new incarnation needs its own owner"
+    );
+    assert_eq!(receipt.task_id, request_id);
+    assert!(
+        manager
+            .heal_queue
+            .lock()
+            .await
+            .requests()
+            .any(|queued| { queued.id == request_id && queued.expected_mrf_bucket_incarnation_id == Some(incarnation) })
+    );
+    assert!(
+        manager
+            .try_in_flight_durable_mrf_anchors()
+            .expect("stable owner snapshot")
+            .contains(&anchor)
+    );
+}
+
+#[tokio::test]
+async fn durable_mrf_same_incarnation_merge_retains_the_durable_anchor() {
+    use rustfs_common::mrf_channel::{MrfIngressResult, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent};
+
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let incarnation = Uuid::new_v4();
+    let object = format!("same-generation-{}", Uuid::new_v4());
+    let make_request = || {
+        let mut request = incarnation_bound_mrf_fallback(incarnation);
+        request.heal_type = HealType::Object {
+            bucket: "mrf-recreated-bucket".to_owned(),
+            object: object.clone(),
+            version_id: None,
+        };
+        request
+    };
+    let old = make_request();
+    let old_id = old.id.clone();
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(old)
+            .await
+            .expect("old fallback")
+            .result,
+        HealAdmissionResult::Accepted
+    );
+    let mut intent = MrfIntent {
+        bucket: Arc::from("mrf-recreated-bucket"),
+        object: Arc::from(object.as_str()),
+        version_id: None,
+        kind: MrfKind::PartialWrite,
+        delete_marker_purge: None,
+        scope: Some(MrfScope {
+            pool_index: 0,
+            set_index: 0,
+        }),
+        lease: None,
+        enqueued_at_ms: 1,
+        attempts: 0,
+    };
+    assert_eq!(try_rearm_mrf_replay_intent(&mut intent), MrfIngressResult::Enqueued);
+    let anchor = rustfs_common::mrf_channel::MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("durable identity");
+    let target = MrfRepairNoticeTarget {
+        bucket: Arc::clone(&intent.bucket),
+        object: Arc::clone(&intent.object),
+        version_id: intent.version_id,
+        kind: intent.kind,
+        scope: intent.scope,
+        delete_marker_purge: None,
+        lease: intent.lease,
+        durable_anchor: Some(anchor.clone()),
+    };
+    let merged = manager
+        .submit_mrf_heal_request_with_receipt_and_identity(make_request(), target)
+        .await
+        .expect("durable same-incarnation admission");
+    assert_eq!(merged.result, HealAdmissionResult::Merged);
+    assert_eq!(merged.task_id, old_id);
+    assert!(
+        manager
+            .try_in_flight_durable_mrf_anchors()
+            .expect("stable owner snapshot")
+            .contains(&anchor)
+    );
+}
+
 fn completed_retention_fixture(completed_at: SystemTime) -> CompletedHealStatus {
     CompletedHealStatus {
+        task_id: "fixture-token".to_string(),
+        source: HealRequestSource::Internal,
         outcome: None,
         heal_type: HealType::Cluster,
         options: HealOptions::default(),
@@ -561,6 +1019,18 @@ async fn completed_retention_scheduler_preserves_progress_aliases_and_atomic_han
 
 #[async_trait::async_trait]
 impl HealStorageAPI for MockStorage {
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(crate::heal::StorageError::SlowDown))
+    }
+
+    async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
+        Ok(if bucket.starts_with("legacy-held-") || bucket.starts_with("heal-quorum-cooldown-") {
+            root_recovery::test_bucket_incarnation(bucket)
+        } else {
+            None
+        })
+    }
+
     async fn admit_bucket_incarnation(&self, bucket: &str) -> Result<Uuid> {
         if bucket.starts_with("incarnation-metadata-unavailable-") {
             return Err(Error::Storage(EcstoreError::SlowDown));
@@ -623,7 +1093,9 @@ impl HealStorageAPI for MockStorage {
             hook.execute.notified().await;
             return Ok(true);
         }
-        Ok(bucket == "retry-transition")
+        Ok(bucket == "retry-transition"
+            || bucket.starts_with("legacy-held-")
+            || bucket.starts_with("legacy-ambiguity-scheduler-"))
     }
 
     async fn heal_object(
@@ -638,6 +1110,45 @@ impl HealStorageAPI for MockStorage {
             hook.started.notify_one();
             std::future::pending::<()>().await;
         }
+        if bucket.starts_with("legacy-ambiguity-scheduler-") {
+            return Err(Error::Storage(EcstoreError::DeleteRecoveryLegacyAmbiguous));
+        }
+        if matches!(
+            bucket,
+            "legacy-held-pending-scheduler" | "legacy-held-repaired-scheduler" | "legacy-held-repaired-oversized-scheduler"
+        ) {
+            let drives = vec![rustfs_madmin::heal_commands::HealDriveInfo {
+                state: "ok".to_owned(),
+                ..Default::default()
+            }];
+            return Ok((
+                HealResultItem {
+                    legacy_identity_unverified: true,
+                    resolved_version_id: Some([0; 16]),
+                    disk_count: 1,
+                    object_size: 8192,
+                    detail: if bucket == "legacy-held-repaired-oversized-scheduler" {
+                        "x".repeat(MAX_COMPLETED_HEAL_RESULT_BYTES)
+                    } else {
+                        rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL.to_owned()
+                    },
+                    before: rustfs_madmin::heal_commands::Infos {
+                        drives: vec![rustfs_madmin::heal_commands::HealDriveInfo {
+                            state: if bucket.starts_with("legacy-held-repaired-") {
+                                "missing"
+                            } else {
+                                "ok"
+                            }
+                            .to_owned(),
+                            ..Default::default()
+                        }],
+                    },
+                    after: rustfs_madmin::heal_commands::Infos { drives },
+                    ..Default::default()
+                },
+                None,
+            ));
+        }
         if bucket == "completed-retention-failed" {
             return Err(Error::TaskExecutionFailed {
                 message: "retention fixture failure".to_string(),
@@ -649,6 +1160,9 @@ impl HealStorageAPI for MockStorage {
                 .lock()
                 .expect("manager recovery object call lock should not poison") += 1;
         }
+        if bucket == "heal-quorum-cooldown-regression" {
+            return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
+        }
         if matches!(bucket, "retry-transition" | "completed-retention-retry-cancel") {
             return Ok((
                 HealResultItem::default(),
@@ -658,7 +1172,17 @@ impl HealStorageAPI for MockStorage {
                 ))),
             ));
         }
-        Ok((HealResultItem::default(), None))
+        Ok((
+            HealResultItem {
+                detail: if bucket.starts_with("legacy-held-") {
+                    rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL.to_owned()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            },
+            None,
+        ))
     }
 
     async fn heal_bucket(&self, _bucket: &str, _opts: &HealOpts) -> Result<HealResultItem> {
@@ -704,6 +1228,25 @@ impl HealStorageAPI for MockStorage {
         continuation_token: Option<&str>,
         _include_lifecycle_object_info: bool,
     ) -> Result<(Vec<crate::heal::storage::HealListItem>, Option<String>, bool)> {
+        if bucket.starts_with("admin-bucket-rescan") {
+            if continuation_token.is_some() {
+                let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
+                hook.started.notify_one();
+                hook.execute.notified().await;
+                return Ok((Vec::new(), None, false));
+            }
+            return Ok((
+                vec![crate::heal::storage::HealListItem {
+                    name: "already-visited".to_string(),
+                    version_id: None,
+                    mod_time_unix_nanos: None,
+                    lifecycle_object_info: None,
+                    is_delete_marker: false,
+                }],
+                Some("next".to_string()),
+                true,
+            ));
+        }
         if bucket.starts_with("heal-start-retry-deadline-") {
             if continuation_token.is_some() {
                 let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
@@ -748,6 +1291,127 @@ impl HealStorageAPI for MockStorage {
             hook.replacement_resume_disk.clone(),
         ))
     }
+}
+
+#[tokio::test]
+async fn admin_bucket_heal_admitted_before_scan_reuses_the_first_pass() {
+    let bucket = "admin-bucket-rescan-pending";
+    let hook = Arc::new(CompletedRetentionHook::default());
+    COMPLETED_RETENTION_HOOKS
+        .lock()
+        .await
+        .insert(bucket.to_string(), hook.clone());
+    let mut request = HealRequest::bucket(bucket.to_string());
+    request.source = HealRequestSource::Admin;
+    request.bucket_incarnation_id = root_recovery::test_bucket_incarnation(bucket);
+    request.options.recursive = true;
+    let task = Arc::new(HealTask::from_request(request, Arc::new(MockStorage)));
+    assert!(task.request_bucket_rescan());
+    assert!(task.request_bucket_rescan());
+
+    let execute = tokio::spawn({
+        let task = task.clone();
+        async move { task.execute().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+        .await
+        .expect("the first pass should reach the second page");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), execute)
+        .await
+        .expect("a pre-scan merge should finish with the first pass")
+        .expect("executor should not panic")
+        .expect("heal should succeed");
+    assert_eq!(task.get_progress().await.objects_scanned, 1);
+    COMPLETED_RETENTION_HOOKS.lock().await.remove(bucket);
+}
+
+#[tokio::test]
+async fn overlapping_admin_bucket_heal_rescans_before_finishing() {
+    let bucket = "admin-bucket-rescan";
+    let manager = manager_with_policy(HealOverlapPolicy::Merge);
+    let hook = Arc::new(CompletedRetentionHook {
+        pause_before_publish: true,
+        ..Default::default()
+    });
+    let request = || {
+        let mut request = HealRequest::bucket(bucket.to_string());
+        request.source = HealRequestSource::Admin;
+        request.options.recursive = true;
+        request.options.scan_mode = rustfs_heal_contracts::heal_channel::HealScanMode::Deep;
+        request
+    };
+    let first_request = request();
+    let task_id = first_request.id.clone();
+    {
+        let mut hooks = COMPLETED_RETENTION_HOOKS.lock().await;
+        hooks.insert(bucket.to_string(), hook.clone());
+        hooks.insert(task_id.clone(), hook.clone());
+    }
+    let receipt = manager
+        .submit_heal_request_with_receipt(first_request)
+        .await
+        .expect("admit the original bucket heal");
+    assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+    process_manager_queue_once(&manager).await;
+
+    let await_last_page = || async {
+        tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+            .await
+            .expect("bucket scan must reach the second page");
+    };
+    await_last_page().await;
+    let mut recreated_bucket = request();
+    recreated_bucket.bucket_incarnation_id = Some(Uuid::new_v4());
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(recreated_bucket)
+            .await
+            .expect("decide admission for a recreated bucket")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    for _ in 0..2 {
+        let follow_up = manager
+            .submit_heal_request_with_receipt(request())
+            .await
+            .expect("admit an identical new heal after the object was scanned");
+        assert_eq!(follow_up.result, HealAdmissionResult::Merged);
+        assert_eq!(follow_up.task_id, task_id);
+    }
+    hook.execute.notify_one();
+
+    await_last_page().await;
+    let report = manager.get_task_report(&task_id).await.expect("active token");
+    assert_eq!(report.status, HealTaskStatus::Running);
+    let progress = report.progress.expect("progress during the rescan");
+    assert_eq!(progress.objects_scanned, 2, "the receipt counts work across both passes");
+    assert_eq!(progress.progress_state, crate::heal::progress::HealProgressState::Indeterminate);
+    assert!(!progress.ledger_complete, "cumulative counters cannot complete an active rescan");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.before_publish.notified())
+        .await
+        .expect("the second scan must finish without scheduling a third pass");
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(request())
+            .await
+            .expect("decide admission while the original token becomes terminal")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    hook.publish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.handoff.notified())
+        .await
+        .expect("both duplicate requests must coalesce into one additional pass");
+    let report = manager.get_task_report(&task_id).await.expect("completed bucket receipt");
+    assert_eq!(report.status, HealTaskStatus::Completed);
+    assert_eq!(report.progress.expect("bucket progress").objects_scanned, 2);
+    hook.finish.notify_one();
+
+    let mut hooks = COMPLETED_RETENTION_HOOKS.lock().await;
+    hooks.remove(bucket);
+    hooks.remove(&task_id);
 }
 
 async fn assert_heal_start_retry_control_preserves_real_executor_progress(cancel: bool) {
@@ -1085,6 +1749,99 @@ fn scoped_object_request(bucket: &str, object: &str, pool_index: usize, set_inde
 }
 
 #[tokio::test]
+async fn unclean_pool_metadata_payload_follows_retry_and_queue_cancellation() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    manager.config.write().await.mainline_throttle_enable = false;
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_1".to_string(),
+        },
+        HealOptions {
+            pool_index: Some(0),
+            set_index: Some(1),
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task_id = request.id.clone();
+    let disks = vec![("http://node-a:9000/disk".to_string(), Uuid::new_v4())];
+    manager.queued_pool_metadata.lock().insert(task_id.clone(), disks.clone());
+    assert_eq!(manager.heal_queue.lock().await.push(request.clone()), QueuePushOutcome::Accepted);
+    assert_eq!(
+        manager.submit_heal_request(request.clone()).await.expect("duplicate checked"),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if manager
+                .heal_queue
+                .lock()
+                .await
+                .requests()
+                .any(|queued| queued.id == task_id && queued.retry_attempts == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transient metadata error retained the original task through retry admission");
+    assert_eq!(manager.queued_pool_metadata.lock().disks.get(&task_id), Some(&disks));
+
+    manager.config.write().await.queue_size = 1;
+    let mut priority = HealRequest::object("priority-bucket".to_string(), "object".to_string(), None);
+    priority.source = HealRequestSource::Admin;
+    priority.priority = HealPriority::High;
+    let priority_id = priority.id.clone();
+    assert_eq!(
+        manager.submit_heal_request(priority).await.expect("higher priority admitted"),
+        HealAdmissionResult::Accepted
+    );
+    assert!(manager.queued_pool_metadata.lock().deferred.contains(&task_id));
+    assert_eq!(
+        manager
+            .retrying_heals
+            .lock()
+            .await
+            .get(&task_id)
+            .expect("displaced metadata owner")
+            .request
+            .retry_attempts,
+        1
+    );
+    manager.cancel_task(&priority_id).await.expect("release queue capacity");
+    {
+        let config = manager.config.read().await;
+        let active = manager.active_heals.lock().await;
+        let mut queue = manager.heal_queue.lock().await;
+        let mut retrying = manager.retrying_heals.lock().await;
+        restore_displaced_pool_metadata(&config, &active, &mut queue, &mut retrying, &manager.queued_pool_metadata);
+        assert!(
+            queue
+                .requests()
+                .any(|request| request.id == task_id && request.retry_attempts == 1)
+        );
+        assert!(!manager.queued_pool_metadata.lock().deferred.contains(&task_id));
+    }
+
+    manager.cancel_task(&task_id).await.expect("cancel the queued retry");
+    assert!(!manager.queued_pool_metadata.lock().contains_key(&task_id));
+    assert_eq!(
+        manager
+            .submit_heal_request(request)
+            .await
+            .expect("ordinary reuse of retired ID"),
+        HealAdmissionResult::Accepted
+    );
+    assert!(!manager.queued_pool_metadata.lock().contains_key(&task_id));
+}
+
+#[tokio::test]
 async fn scheduler_bulkhead_starts_other_sets_and_retains_same_set_tail() {
     let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
     {
@@ -1144,6 +1901,71 @@ async fn scheduler_bulkhead_starts_other_sets_and_retains_same_set_tail() {
         .lock()
         .await
         .retain(|bucket, _| !bucket.starts_with("scheduler-bulkhead-"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn heal_quorum_cooldown_dispatches_healthy_work_and_resumes_failed_set() {
+    let manager = HealManager::new_without_root_recovery_for_test(
+        Arc::new(MockStorage),
+        Some(HealConfig {
+            max_concurrent_heals: 8,
+            set_bulkhead_enable: false,
+            mainline_throttle_enable: false,
+            ..Default::default()
+        }),
+    );
+    let background_request = |bucket, object, set| {
+        let mut request = scoped_object_request(bucket, object, 0, set);
+        request.source = HealRequestSource::Mrf;
+        request.expected_mrf_bucket_incarnation_id = root_recovery::test_bucket_incarnation(bucket);
+        request
+    };
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        for object in ["first", "second"] {
+            assert_eq!(
+                queue.push(background_request("heal-quorum-cooldown-regression", object, 0)),
+                QueuePushOutcome::Accepted
+            );
+        }
+    }
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !manager
+            .read_quorum_cooling_sets(manager.runtime().now_instant())
+            .contains(&(0, 0))
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("two failed objects cool their set");
+
+    let cooled = background_request("heal-quorum-cooldown-regression", "third", 0);
+    let cooled_id = cooled.id.clone();
+    let healthy = background_request("heal-quorum-cooldown-healthy", "other", 1);
+    let healthy_id = healthy.id.clone();
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        assert_eq!(queue.push(cooled), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(healthy), QueuePushOutcome::Accepted);
+    }
+    process_manager_queue_once(&manager).await;
+    {
+        let queue = manager.heal_queue.lock().await;
+        assert!(queue.requests().any(|request| request.id == cooled_id));
+        assert!(!queue.requests().any(|request| request.id == healthy_id));
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    process_manager_queue_once(&manager).await;
+    assert!(
+        !manager
+            .heal_queue
+            .lock()
+            .await
+            .requests()
+            .any(|request| request.id == cooled_id)
+    );
 }
 
 #[test]
@@ -1356,6 +2178,8 @@ fn mrf_verified_repair_event_requires_positive_exact_identity() {
         durable_anchor: None,
     };
     let matching = HealObjectOutcome {
+        deep_check_observed: false,
+        quorum_selected_data_dir: None,
         identity: HealObjectIdentity {
             kind: HealObjectKind::Object,
             bucket: "bucket".to_string(),
@@ -1461,14 +2285,13 @@ fn mrf_verified_repair_event_requires_positive_exact_identity() {
     }
 }
 
-#[test]
-fn unverified_legacy_notice_requires_the_exact_partial_write_target() {
+fn unverified_legacy_fixture(bucket: &str) -> (MrfRepairNoticeTarget, crate::heal::outcome::HealObjectOutcome) {
     use crate::heal::outcome::{HealObjectIdentity, HealObjectKind, HealObjectOutcome};
     use rustfs_common::mrf_channel::{
         MrfDurableRepairAnchor, MrfIngressResult, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent,
     };
 
-    let bucket = Arc::<str>::from("legacy-held-bucket");
+    let bucket = Arc::<str>::from(bucket);
     let object = Arc::<str>::from("legacy-held-object");
     let scope = MrfScope {
         pool_index: 1,
@@ -1495,7 +2318,7 @@ fn unverified_legacy_notice_requires_the_exact_partial_write_target() {
         scope: Some(scope),
         delete_marker_purge: None,
         lease,
-        bucket_incarnation_id: uuid::Uuid::new_v4(),
+        bucket_incarnation_id: root_recovery::test_bucket_incarnation(&bucket).expect("legacy fixture incarnation"),
     };
     let target = MrfRepairNoticeTarget {
         bucket: bucket.clone(),
@@ -1507,14 +2330,15 @@ fn unverified_legacy_notice_requires_the_exact_partial_write_target() {
         lease: Some(lease),
         durable_anchor: Some(anchor.clone()),
     };
-    let incarnation = anchor.bucket_incarnation_id;
     let outcome = HealObjectOutcome {
+        deep_check_observed: false,
+        quorum_selected_data_dir: None,
         identity: HealObjectIdentity {
             kind: HealObjectKind::Object,
             bucket: bucket.to_string(),
             object: object.to_string(),
             version_id: None,
-            bucket_incarnation_id: Some(incarnation),
+            bucket_incarnation_id: Some(anchor.bucket_incarnation_id),
             pool_index: Some(1),
             set_index: Some(2),
         },
@@ -1522,9 +2346,17 @@ fn unverified_legacy_notice_requires_the_exact_partial_write_target() {
         detail: Some(rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL.to_string()),
     };
 
+    (target, outcome)
+}
+
+#[test]
+fn unverified_legacy_notice_requires_the_exact_partial_write_target() {
+    use crate::heal::outcome::{HealObjectIdentity, HealObjectOutcome};
+    let (target, outcome) = unverified_legacy_fixture("legacy-held-identity");
+    let anchor = target.durable_anchor.as_ref().expect("durable fixture anchor");
     let event = super::scheduler::unverified_legacy_mrf_event_for_target(&target, &outcome)
         .expect("exact legacy partial-write outcome should park only its runtime retry");
-    assert_eq!(event.anchor, anchor);
+    assert_eq!(&event.anchor, anchor);
 
     let wrong_identity = HealObjectOutcome {
         identity: HealObjectIdentity {
@@ -1554,7 +2386,194 @@ fn unverified_legacy_notice_requires_the_exact_partial_write_target() {
         detail: Some("object was readable".to_string()),
         ..outcome
     };
-    assert!(super::scheduler::unverified_legacy_mrf_event_for_target(&target, &wrong_reason).is_none());
+    assert!(
+        super::scheduler::unverified_legacy_mrf_event_for_target(&target, &wrong_reason).is_some(),
+        "display wording does not qualify or disqualify an already typed result"
+    );
+}
+
+#[tokio::test]
+async fn queued_non_mrf_diagnostic_cannot_pause_durable_legacy_repair() {
+    let (target, outcome) = unverified_legacy_fixture("legacy-held-merged");
+    let bucket = target.bucket.clone();
+    let object = target.object.clone();
+    let incarnation = target
+        .durable_anchor
+        .as_ref()
+        .expect("durable fixture anchor")
+        .bucket_incarnation_id;
+    for source in [
+        HealRequestSource::Admin,
+        HealRequestSource::Scanner,
+        HealRequestSource::Internal,
+        HealRequestSource::ReadRepair,
+        HealRequestSource::AutoHeal,
+    ] {
+        let _ = rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(&bucket);
+        let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+        let mut owner = HealRequest::object(bucket.to_string(), object.to_string(), None);
+        owner.source = source;
+        owner.options.pool_index = Some(1);
+        owner.options.set_index = Some(2);
+        owner.options.scan_mode = rustfs_heal_contracts::heal_channel::HealScanMode::Normal;
+        let mut mrf = owner.clone();
+        mrf.id = Uuid::new_v4().to_string();
+        mrf.source = HealRequestSource::Mrf;
+        mrf.bucket_incarnation_id = Some(incarnation);
+        let owner_id = owner.id.clone();
+        manager.submit_heal_request(owner).await.expect("queue normal owner");
+        let receipt = manager
+            .submit_mrf_heal_request_with_receipt_and_identity(mrf, target.clone())
+            .await
+            .expect("admit durable MRF duplicate");
+        assert_eq!(receipt.result, HealAdmissionResult::Merged);
+        assert_eq!(receipt.task_id, owner_id);
+        process_manager_queue_once(&manager).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stats = manager.get_statistics().await;
+                if stats.successful_tasks + stats.failed_tasks > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("normal owner completes");
+        let report = manager.get_task_report(&owner_id).await.expect("completed normal report");
+        let completed = report.outcome.expect("canonical diagnostic");
+        assert_eq!(completed.counters.unknown, 1);
+        assert_eq!(completed.objects[0].detail, outcome.detail);
+        assert!(
+            super::scheduler::unverified_legacy_mrf_event_for_target(&target, &completed.objects[0]).is_some(),
+            "the fixture must match every existing identity and diagnostic condition"
+        );
+        assert!(
+            rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(&bucket).is_empty(),
+            "{source:?} diagnostics must not pause the merged durable MRF responsibility"
+        );
+        assert!(rustfs_common::mrf_channel::take_mrf_verified_repair_events_for(&bucket).is_empty());
+        assert!(!lock_mrf_repair_notice_targets(&manager.mrf_repair_notice_targets).contains_key(&owner_id));
+    }
+}
+
+#[test]
+fn only_typed_mrf_result_can_pause_unverified_legacy() {
+    let (target, outcome) = unverified_legacy_fixture("legacy-held-source");
+    let bucket = target.bucket.clone();
+    let anchor = target.durable_anchor.as_ref().expect("durable fixture anchor");
+    let mut canonical = crate::heal::outcome::HealTaskOutcome::default();
+    canonical.record(outcome);
+    canonical.finish(None);
+    for status in [
+        HealTaskStatus::Completed,
+        HealTaskStatus::Failed {
+            error: "missing exact proof".to_owned(),
+        },
+    ] {
+        let completed = CompletedHealStatus {
+            status,
+            outcome: Some(Arc::new(canonical.clone())),
+            ..completed_retention_fixture(SystemTime::now())
+        };
+        for result in [
+            Ok(()),
+            Err(Error::LegacyMrfUnverified {
+                target: "display only".to_owned(),
+            }),
+            Err(Error::TaskExecutionFailed {
+                message: "Missing exact storage proof for durable MRF repair display only".to_owned(),
+            }),
+            Err(Error::MrfStorageProofUnavailable {
+                target: "file not found".to_owned(),
+                reason: "storage receipt did not verify the requested identity and disposition",
+            }),
+            Err(Error::TaskCancelled),
+            Err(Error::TaskTimeout),
+        ] {
+            super::scheduler::publish_unverified_legacy_mrf_events(std::slice::from_ref(&target), &completed, &result);
+            let events = rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(&bucket);
+            assert_eq!(events.len(), usize::from(matches!(result, Err(Error::LegacyMrfUnverified { .. }))));
+            if let Some(event) = events.first() {
+                assert_eq!(&event.anchor, anchor);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mrf_legacy_completed_attempt_retains_responsibility_without_failed_statistics() {
+    mrf_legacy_completed_attempt_scenario(false, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mrf_legacy_repaired_attempt_retains_responsibility_and_physical_statistics() {
+    mrf_legacy_completed_attempt_scenario(true, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mrf_legacy_repair_statistics_survive_completed_result_truncation() {
+    mrf_legacy_completed_attempt_scenario(true, true).await;
+}
+
+async fn mrf_legacy_completed_attempt_scenario(repaired: bool, oversized_result: bool) {
+    use crate::heal::failure_logging::test_support::FailureLogCapture;
+
+    let capture = FailureLogCapture::default();
+    let _subscriber = tracing::subscriber::set_default(capture.clone());
+    let bucket = if oversized_result {
+        "legacy-held-repaired-oversized-scheduler"
+    } else if repaired {
+        "legacy-held-repaired-scheduler"
+    } else {
+        "legacy-held-pending-scheduler"
+    };
+    let (target, _) = unverified_legacy_fixture(bucket);
+    let bucket = target.bucket.clone();
+    let anchor = target.durable_anchor.clone().expect("durable MRF anchor");
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let mut request = HealRequest::object(bucket.to_string(), target.object.to_string(), None);
+    request.source = HealRequestSource::Mrf;
+    request.expected_mrf_bucket_incarnation_id = Some(anchor.bucket_incarnation_id);
+    request.options.pool_index = Some(1);
+    request.options.set_index = Some(2);
+    let receipt = manager
+        .submit_mrf_heal_request_with_receipt_and_identity(request, target)
+        .await
+        .expect("admit durable MRF check");
+    assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while manager.get_statistics().await.unverified_tasks == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("publish completed unverified attempt");
+    let stats = manager.get_statistics().await;
+    assert_eq!(stats.unverified_tasks, 1);
+    assert_eq!(stats.failed_tasks, 0);
+    assert_eq!(stats.successful_tasks, 0);
+    assert_eq!(stats.total_objects_healed, 0);
+    assert_eq!(stats.total_bytes_healed, 0);
+    assert_eq!(stats.total_unverified_objects_repaired, u64::from(repaired));
+    assert_eq!(stats.total_unverified_bytes_repaired, if repaired { 8192 } else { 0 });
+    let report = manager.get_task_report(&receipt.task_id).await.expect("retained task report");
+    assert_eq!(report.status, HealTaskStatus::Completed);
+    if oversized_result {
+        assert!(report.result_items_truncated);
+        assert!(report.result_items.is_empty());
+    }
+    let outcome = report.outcome.expect("retained unknown outcome");
+    assert_eq!(outcome.counters.unknown, 1);
+    assert_eq!(outcome.counters.failed, 0);
+    assert!(rustfs_common::mrf_channel::take_mrf_verified_repair_events_for(&bucket).is_empty());
+    let held = rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(&bucket);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].anchor, anchor);
+    assert!(manager.retrying_heals.lock().await.is_empty());
+    assert_eq!(capture.count(tracing::Level::ERROR, Some("rustfs::heal::manager")), 0);
+    assert_eq!(capture.count(tracing::Level::WARN, Some("rustfs::heal::manager")), 1);
 }
 
 #[test]
@@ -1587,6 +2606,8 @@ fn completed_mrf_notice_publishes_only_verified_positive_events() {
     outcome.execution = HealExecutionOutcome::Completed;
     outcome.coverage = crate::heal::outcome::HealTraversalCoverage::Complete;
     outcome.record(HealObjectOutcome {
+        deep_check_observed: false,
+        quorum_selected_data_dir: None,
         identity: HealObjectIdentity {
             kind: HealObjectKind::Object,
             bucket: bucket.to_string(),
@@ -1600,6 +2621,8 @@ fn completed_mrf_notice_publishes_only_verified_positive_events() {
         detail: None,
     });
     outcome.record(HealObjectOutcome {
+        deep_check_observed: false,
+        quorum_selected_data_dir: None,
         identity: HealObjectIdentity {
             kind: HealObjectKind::Object,
             bucket: bucket.to_string(),
@@ -1865,6 +2888,48 @@ fn test_priority_queue_fairness_skips_blocked_best_effort_source() {
     let (request, _) = queue.pop_runnable_with_fairness(|request| request.source != HealRequestSource::Scanner, |_| None);
     assert_eq!(
         request.expect("runnable ReadRepair should bypass blocked Scanner").source,
+        HealRequestSource::ReadRepair
+    );
+}
+
+#[test]
+fn test_priority_queue_fairness_prevents_high_priority_mrf_from_starving_scanner() {
+    let mut queue = PriorityHealQueue::new();
+    for index in 0..8 {
+        assert_eq!(
+            queue.push(bucket_request(&format!("mrf-high-{index}"), HealPriority::High, HealRequestSource::Mrf)),
+            QueuePushOutcome::Accepted
+        );
+    }
+    assert_eq!(
+        queue.push(bucket_request("scanner", HealPriority::Low, HealRequestSource::Scanner)),
+        QueuePushOutcome::Accepted
+    );
+    assert_eq!(
+        queue.push(bucket_request("read-repair", HealPriority::Low, HealRequestSource::ReadRepair)),
+        QueuePushOutcome::Accepted
+    );
+
+    for _ in 0..4 {
+        let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+        assert_eq!(request.expect("High MRF quantum should run").source, HealRequestSource::Mrf);
+    }
+    let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+    assert_eq!(
+        request
+            .expect("Scanner must not be starved by High-priority MRF burst")
+            .source,
+        HealRequestSource::Scanner
+    );
+    for _ in 0..4 {
+        let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+        assert_eq!(request.expect("Next High MRF quantum should run").source, HealRequestSource::Mrf);
+    }
+    let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+    assert_eq!(
+        request
+            .expect("ReadRepair must not be starved by High-priority MRF burst")
+            .source,
         HealRequestSource::ReadRepair
     );
 }
@@ -2364,6 +3429,301 @@ fn test_heal_request_and_task_metric_labels_match() {
 }
 
 #[tokio::test]
+async fn automatic_replacement_queued_targets_merge_without_changing_fifo_or_token() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let owner = automatic_replacement_request(&["replacement-a"]);
+    let owner_id = owner.id.clone();
+    let created_at = owner.created_at;
+    let first = manager
+        .submit_heal_request_with_receipt(owner)
+        .await
+        .expect("queue first target");
+    assert_eq!(first.result, HealAdmissionResult::Accepted);
+
+    let other = HealRequest::object("bucket".to_string(), "unrelated".to_string(), None);
+    let other_id = other.id.clone();
+    manager.submit_heal_request(other).await.expect("queue unrelated work");
+    let merged = manager
+        .submit_heal_request_with_receipt(automatic_replacement_request(&["replacement-b", "replacement-a"]))
+        .await
+        .expect("merge all fresh targets");
+    assert_eq!(merged.result, HealAdmissionResult::Merged);
+    assert_eq!(merged.task_id, owner_id);
+
+    let mut queue = manager.heal_queue.lock().await;
+    assert_eq!(queue.len(), 2);
+    let owner = queue.pop_next().expect("original task remains first");
+    assert_eq!(owner.id, owner_id);
+    assert_eq!(owner.created_at, created_at);
+    assert_eq!(owner.heal_endpoints, ["replacement-a", "replacement-b"]);
+    assert_eq!(queue.pop_next().expect("unrelated task remains queued").id, other_id);
+}
+
+fn automatic_replacement_request(targets: &[&str]) -> HealRequest {
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_1".to_string(),
+        },
+        HealOptions {
+            pool_index: Some(0),
+            set_index: Some(1),
+            ..Default::default()
+        },
+        HealPriority::Normal,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    request.heal_endpoints = targets.iter().map(|target| (*target).to_string()).collect();
+    request
+}
+
+#[tokio::test]
+async fn automatic_replacement_frozen_targets_reject_late_disks_but_cover_duplicates() {
+    for state in ["active", "retrying", "grace", "recovered", "recovery_anchor"] {
+        let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
+        let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
+        let mut owner = automatic_replacement_request(&["replacement-a"]);
+        let owner_id = owner.id.clone();
+        if state == "grace" {
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("test clock")
+                .as_secs();
+            let task = HealTask::from_request(owner, storage.clone());
+            owner = retry_request_for_result_with_budget(
+                &task,
+                &Err(Error::DanglingDeleteDeferred {
+                    retry_not_before: now + 60,
+                }),
+            )
+            .await
+            .expect("grace wait keeps the generation replayable")
+            .0;
+            assert_eq!(owner.retry_attempts, 0, "grace must not consume a failure retry");
+        }
+        match state {
+            "active" => {
+                manager
+                    .active_heals
+                    .lock()
+                    .await
+                    .insert(owner_id.clone(), Arc::new(HealTask::from_request(owner, storage.clone())));
+            }
+            "retrying" => {
+                manager.retrying_heals.lock().await.insert(
+                    owner_id.clone(),
+                    RetryingHeal {
+                        request: owner,
+                        error: "target unavailable".to_string(),
+                        cancel_token: CancellationToken::new(),
+                    },
+                );
+            }
+            "grace" | "recovered" => {
+                let config = manager.config.read().await.clone();
+                let mut queue = manager.heal_queue.lock().await;
+                let context = if state == "grace" { "retry" } else { "auto_scan" };
+                assert_eq!(
+                    HealManager::admit_request_to_queue(&mut queue, owner, &config, context, true).result,
+                    HealAdmissionResult::Accepted
+                );
+                assert!(
+                    queue
+                        .heap
+                        .iter()
+                        .any(|item| item.request.id == owner_id && item.replacement_targets_frozen),
+                    "zero retries cannot mean the scope is fresh"
+                );
+            }
+            _ => {
+                manager.submit_heal_request(owner).await.expect("queue frozen generation");
+                if state == "recovery_anchor" {
+                    manager
+                        .replacement_recovery_anchors
+                        .lock()
+                        .expect("recovery anchors")
+                        .insert(owner_id.clone(), "survivor".to_string());
+                }
+            }
+        }
+
+        let late = manager
+            .submit_heal_request(automatic_replacement_request(&["replacement-b"]))
+            .await
+            .expect("classify late target");
+        assert_eq!(late, HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning), "{state}");
+        let covered = manager
+            .submit_heal_request_with_receipt(automatic_replacement_request(&["replacement-a"]))
+            .await
+            .expect("covered target remains owned");
+        assert_eq!(covered.result, HealAdmissionResult::Merged, "{state}");
+        assert_eq!(covered.task_id, owner_id, "{state}");
+        let targets = match state {
+            "active" => manager.active_heals.lock().await[&owner_id].heal_endpoints.clone(),
+            "retrying" => manager.retrying_heals.lock().await[&owner_id].request.heal_endpoints.clone(),
+            _ => {
+                manager
+                    .heal_queue
+                    .lock()
+                    .await
+                    .pop_next()
+                    .expect("retained generation")
+                    .heal_endpoints
+            }
+        };
+        assert_eq!(targets, ["replacement-a"], "{state}: frozen scope must not grow");
+    }
+}
+
+#[tokio::test]
+async fn automatic_replacement_merge_preserves_options_policy_and_recovery_identity() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    manager
+        .submit_heal_request(automatic_replacement_request(&["replacement-a"]))
+        .await
+        .expect("queue fresh generation");
+    for variant in [
+        "dry_run",
+        "bucket_scope",
+        "pool_scope",
+        "retried_incoming",
+        "recovery_anchor",
+        "merge_disabled",
+    ] {
+        let mut incoming = automatic_replacement_request(&["replacement-b"]);
+        match variant {
+            "dry_run" => incoming.options.dry_run = true,
+            "bucket_scope" => {
+                if let HealType::ErasureSet { buckets, .. } = &mut incoming.heal_type {
+                    buckets.push("other-bucket".to_string());
+                }
+            }
+            "pool_scope" => incoming.options.pool_index = Some(2),
+            "retried_incoming" => {
+                incoming.heal_endpoints = vec!["replacement-a".to_string()];
+                incoming.retry_attempts = 1;
+            }
+            "recovery_anchor" => {
+                incoming.heal_endpoints = vec!["replacement-a".to_string()];
+                manager
+                    .replacement_recovery_anchors
+                    .lock()
+                    .expect("recovery anchors")
+                    .insert(incoming.id.clone(), "survivor".to_string());
+            }
+            "merge_disabled" => {
+                manager.config.write().await.low_priority_merge_enable = false;
+                incoming.priority = HealPriority::Low;
+            }
+            _ => unreachable!("test variant"),
+        }
+        let result = manager
+            .submit_heal_request(incoming)
+            .await
+            .expect("classify incompatible generation");
+        let reason = if variant == "merge_disabled" {
+            HealAdmissionDropReason::PolicyDropped
+        } else {
+            HealAdmissionDropReason::AlreadyRunning
+        };
+        assert_eq!(result, HealAdmissionResult::Dropped(reason), "{variant}");
+        let queue = manager.heal_queue.lock().await;
+        assert_eq!(queue.len(), 1, "{variant}");
+        assert_eq!(
+            queue.requests().next().expect("original generation").heal_endpoints,
+            ["replacement-a"],
+            "{variant}"
+        );
+    }
+}
+
+#[test]
+fn automatic_replacement_direct_admission_checks_frozen_targets_before_capacity() {
+    let config = HealConfig {
+        queue_size: 1,
+        ..HealConfig::default()
+    };
+    let mut queue = PriorityHealQueue::new();
+    let owner = automatic_replacement_request(&["replacement-a"]);
+    let owner_id = owner.id.clone();
+    assert_eq!(queue.push(owner), QueuePushOutcome::Accepted);
+    let admit = |queue: &mut PriorityHealQueue, request, frozen| {
+        HealManager::admit_request_to_queue(queue, request, &config, "auto_scan", frozen).result
+    };
+    assert_eq!(
+        admit(&mut queue, automatic_replacement_request(&["replacement-b"]), false),
+        HealAdmissionResult::Merged
+    );
+    let mut replay = automatic_replacement_request(&["replacement-a"]);
+    replay.id = owner_id.clone();
+    assert_eq!(admit(&mut queue, replay, true), HealAdmissionResult::Merged);
+    assert!(
+        queue
+            .heap
+            .iter()
+            .any(|item| item.request.id == owner_id && item.replacement_targets_frozen)
+    );
+    assert_eq!(
+        admit(&mut queue, automatic_replacement_request(&["replacement-c"]), false),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    assert_eq!(
+        admit(&mut queue, automatic_replacement_request(&["replacement-a"]), false),
+        HealAdmissionResult::Merged
+    );
+    assert_eq!(
+        admit(&mut queue, automatic_replacement_request(&["replacement-a"]), true),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    assert_eq!(queue.len(), 1);
+    let owner = queue.pop_next().expect("frozen owner retained");
+    assert_eq!(owner.id, owner_id);
+    assert_eq!(owner.heal_endpoints, ["replacement-a", "replacement-b"]);
+
+    let owner = automatic_replacement_request(&["replacement-a"]);
+    let owner_id = owner.id.clone();
+    assert_eq!(queue.push(owner), QueuePushOutcome::Accepted);
+    let mut conflicting_replay = automatic_replacement_request(&["replacement-b"]);
+    conflicting_replay.id = owner_id.clone();
+    assert_eq!(
+        admit(&mut queue, conflicting_replay, true),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    assert!(
+        queue
+            .heap
+            .iter()
+            .any(|item| item.request.id == owner_id && item.replacement_targets_frozen)
+    );
+    assert_eq!(
+        admit(&mut queue, automatic_replacement_request(&["replacement-c"]), false),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+
+    let mut queue = PriorityHealQueue::new();
+    let owner = automatic_replacement_request(&["replacement-a"]);
+    let owner_id = owner.id.clone();
+    assert_eq!(queue.push(owner), QueuePushOutcome::Accepted);
+    let mut incompatible_replay = automatic_replacement_request(&["replacement-a"]);
+    incompatible_replay.id = owner_id.clone();
+    incompatible_replay.options.dry_run = true;
+    assert_eq!(
+        admit(&mut queue, incompatible_replay, true),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    assert!(
+        queue
+            .heap
+            .iter()
+            .any(|item| item.request.id == owner_id && item.replacement_targets_frozen)
+    );
+    assert_eq!(
+        admit(&mut queue, automatic_replacement_request(&["replacement-b"]), false),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+}
+
+#[tokio::test]
 async fn test_submit_heal_request_returns_merged_for_duplicate() {
     let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
     let manager = HealManager::new_without_root_recovery_for_test(storage, None);
@@ -2632,6 +3992,183 @@ async fn test_active_duplicate_token_can_query_and_cancel_original_task() {
             .expect("cancelled task remains queryable"),
         HealTaskStatus::Cancelled
     );
+}
+
+#[tokio::test]
+async fn local_automatic_query_preserves_source_path_token_and_state() {
+    use crate::heal::channel::HealChannelProcessor;
+    use crate::heal::outcome::{
+        HealExecutionOutcome, HealObjectDisposition, HealObjectIdentity, HealObjectKind, HealObjectOutcome, HealTaskOutcome,
+        HealTraversalCoverage,
+    };
+
+    for source in [
+        HealRequestSource::Scanner,
+        HealRequestSource::Mrf,
+        HealRequestSource::AutoHeal,
+        HealRequestSource::ReadRepair,
+        HealRequestSource::Admin,
+        HealRequestSource::Internal,
+    ] {
+        for state in ["queued", "active", "retrying", "completed", "displaced"] {
+            let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
+            let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage.clone(), None));
+            let mut request = HealRequest::object("bucket".to_string(), "object".to_string(), None);
+            request.source = source;
+            let token = request.id.clone();
+            let task = Arc::new(HealTask::from_request(request.clone(), storage));
+            let mut snapshot = CompletedHealStatus::snapshot(&task, HealTaskStatus::Completed).await;
+            assert_eq!(snapshot.source, source, "completion must retain actual task source");
+            let mut outcome = HealTaskOutcome::default();
+            outcome.execution = HealExecutionOutcome::Completed;
+            outcome.coverage = HealTraversalCoverage::Complete;
+            outcome.record(HealObjectOutcome {
+                identity: HealObjectIdentity {
+                    kind: HealObjectKind::Object,
+                    bucket: "bucket".to_string(),
+                    object: "object".to_string(),
+                    version_id: None,
+                    bucket_incarnation_id: Some(uuid::Uuid::nil()),
+                    pool_index: Some(0),
+                    set_index: Some(0),
+                },
+                disposition: HealObjectDisposition::VerifiedHealthy,
+                detail: None,
+                deep_check_observed: false,
+                quorum_selected_data_dir: None,
+            });
+            snapshot.outcome = Some(Arc::new(outcome));
+            snapshot.seqed_items = vec![(
+                3,
+                HealResultItem {
+                    bucket: "bucket".to_string(),
+                    object: "object".to_string(),
+                    ..Default::default()
+                },
+            )];
+            snapshot.min_seq = 3;
+            snapshot.next_seq = 4;
+            let expected_status = match state {
+                "queued" => {
+                    manager.heal_queue.lock().await.push(request.clone());
+                    HealTaskStatus::Pending
+                }
+                "active" => {
+                    manager.active_heals.lock().await.insert(token.clone(), task);
+                    HealTaskStatus::Pending
+                }
+                "retrying" => {
+                    manager.retrying_heals.lock().await.insert(
+                        token.clone(),
+                        RetryingHeal {
+                            request: request.clone(),
+                            error: "transient".to_string(),
+                            cancel_token: CancellationToken::new(),
+                        },
+                    );
+                    HealTaskStatus::Retrying {
+                        error: "transient".to_string(),
+                        retry_attempt: request.retry_attempts,
+                    }
+                }
+                "completed" => {
+                    manager.completed_heals.lock().await.insert(token.clone(), Arc::new(snapshot));
+                    HealTaskStatus::Completed
+                }
+                "displaced" => {
+                    let terminal = record_displaced_terminal(&manager.displaced_terminals, &request);
+                    terminal.status.clone()
+                }
+                _ => unreachable!("fixed test states"),
+            };
+            let automatic = !matches!(source, HealRequestSource::Admin | HealRequestSource::Internal);
+            let report = manager
+                .get_local_automatic_task_report("bucket/object", &token, Some(2))
+                .await
+                .expect("local source lookup");
+            assert_eq!(report.is_some(), automatic, "source={source:?} state={state}");
+            if let Some(report) = report {
+                assert_eq!(report.status, expected_status);
+                if state == "completed" {
+                    let outcome = report.outcome.as_ref().expect("retained structured outcome");
+                    assert_eq!(outcome.objects.len(), 1);
+                    assert_eq!(outcome.objects[0].identity.object, "object");
+                    assert_eq!(outcome.objects[0].identity.pool_index, Some(0));
+                    assert_eq!(outcome.objects[0].identity.set_index, Some(0));
+                    assert_eq!(outcome.objects[0].disposition, HealObjectDisposition::VerifiedHealthy);
+                    assert_eq!(report.min_seq, 3);
+                    assert_eq!(report.next_seq, 4);
+                    assert_eq!(report.result_items.len(), 1);
+                    assert_eq!(report.result_items[0].object, "object");
+                }
+                let processor = HealChannelProcessor::new(manager.clone());
+                let local = processor
+                    .execute_local_automatic_query("bucket/object", &token, Some(2))
+                    .await
+                    .expect("local response")
+                    .expect("automatic task response");
+                let direct = processor
+                    .execute_query_request_since("bucket/object".to_string(), token.clone(), Some(2))
+                    .await
+                    .expect("original query response");
+                assert!(local.success);
+                assert_eq!(local.request_id, direct.request_id);
+                assert_eq!(local.data, direct.data, "same report encoding and cursor contract");
+                assert_eq!(local.error, direct.error);
+                let coordinator = Arc::new(HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None));
+                let missing = HealChannelProcessor::new(coordinator)
+                    .execute_query_request("bucket/object".to_string(), token.clone())
+                    .await
+                    .expect("coordinator query");
+                let body: serde_json::Value =
+                    serde_json::from_slice(missing.data.as_deref().expect("coordinator response")).expect("coordinator JSON");
+                assert_eq!(body["summary"], "notFound", "a remote manager does not own the automatic task");
+                if state == "completed" {
+                    let completed = manager
+                        .completed_heals
+                        .lock()
+                        .await
+                        .get(&token)
+                        .cloned()
+                        .expect("original completion");
+                    manager
+                        .completed_heals
+                        .lock()
+                        .await
+                        .insert("retired-alias".to_string(), completed);
+                    assert!(
+                        manager
+                            .get_local_automatic_task_report("bucket/object", "retired-alias", None)
+                            .await
+                            .expect("retired alias lookup")
+                            .is_none()
+                    );
+                }
+            }
+            assert!(
+                manager
+                    .get_local_automatic_task_report("bucket/other", &token, None)
+                    .await
+                    .expect("wrong path lookup")
+                    .is_none()
+            );
+            assert!(
+                manager
+                    .get_local_automatic_task_report("bucket/object", "unknown", None)
+                    .await
+                    .expect("unknown token lookup")
+                    .is_none()
+            );
+            manager.insert_task_alias("admin-alias", &token).await;
+            assert!(
+                manager
+                    .get_local_automatic_task_report("bucket/object", "admin-alias", None)
+                    .await
+                    .expect("alias lookup")
+                    .is_none()
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -3149,13 +4686,48 @@ fn replacement_target_reservation_ends_only_after_an_explicit_transfer() {
 }
 
 #[test]
-fn replacement_recovery_blocker_is_set_scoped() {
+fn replacement_recovery_blocker_is_generation_scoped() {
     let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let conflicted = Uuid::new_v4().to_string();
+    let sibling = Uuid::new_v4().to_string();
 
-    manager.block_replacement_recovery_set("pool_0_set_0");
+    manager.block_replacement_recovery_generation_for_test(&conflicted, "pool_0_set_0", "durable copies diverge", true);
 
-    assert!(manager.replacement_recovery_set_is_blocked("pool_0_set_0"));
-    assert!(!manager.replacement_recovery_set_is_blocked("pool_0_set_1"));
+    assert!(manager.replacement_recovery_generation_is_blocked(&conflicted));
+    assert!(
+        !manager.replacement_recovery_generation_is_blocked(&sibling),
+        "a sibling generation of the same set is not blocked"
+    );
+    assert!(manager.replacement_recovery_set_has_reserving_block("pool_0_set_0"));
+    assert!(!manager.replacement_recovery_set_has_reserving_block("pool_0_set_1"));
+    let blocks = manager.replacement_recovery_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].task_id, conflicted);
+    assert_eq!(blocks[0].set_disk_id, "pool_0_set_0");
+    assert_eq!(blocks[0].reason, "durable copies diverge");
+    assert!(blocks[0].reserves_targets);
+    assert!(blocks[0].blocked_since > 0);
+    assert_eq!(blocks[0].blocked_since, blocks[0].last_observed);
+
+    // A refreshed block keeps its first observation and follows the latest reason.
+    manager.block_replacement_recovery_generation_for_test(&conflicted, "pool_0_set_0", "retired", false);
+    let refreshed = manager.replacement_recovery_blocks();
+    assert_eq!(refreshed[0].reason, "retired");
+    assert!(!refreshed[0].reserves_targets);
+    assert_eq!(refreshed[0].blocked_since, blocks[0].blocked_since);
+    assert!(
+        !manager.replacement_recovery_set_has_reserving_block("pool_0_set_0"),
+        "a released block no longer defers fresh admission for the set"
+    );
+}
+
+#[test]
+fn legacy_ambiguous_delete_residue_is_not_a_retryable_heal_error() {
+    // rustfs/rustfs#8608: the residue is deterministic; it must not be retried
+    // as request-rate pressure.
+    let error = Error::Storage(EcstoreError::DeleteRecoveryLegacyAmbiguous);
+    assert!(!error.is_recoverable_heal());
+    assert!(Error::Storage(EcstoreError::SlowDown).is_recoverable_heal());
 }
 
 #[test]
@@ -3206,24 +4778,6 @@ fn replacement_recovery_discovery_unformatted_is_quiet_only_for_deferred_endpoin
         "endpoint-a",
         &deferred
     ));
-}
-
-#[test]
-fn replacement_recovery_retry_barrier_requires_all_set_records_to_validate() {
-    let mut blocked = HashSet::from(["pool_0_set_0".to_string(), "pool_0_set_1".to_string()]);
-    let retry_succeeded = HashSet::from(["pool_0_set_0".to_string(), "pool_0_set_1".to_string()]);
-    let retry_failed = HashSet::from(["pool_0_set_0".to_string()]);
-
-    unblock_replacement_recovery_sets_after_validation(&mut blocked, retry_succeeded, &retry_failed);
-
-    assert!(
-        blocked.contains("pool_0_set_0"),
-        "one failed disk record must keep the whole replacement set blocked"
-    );
-    assert!(
-        !blocked.contains("pool_0_set_1"),
-        "a blocked set may resume only after every retried record validates"
-    );
 }
 
 #[tokio::test]
@@ -3433,6 +4987,38 @@ async fn test_retry_request_rescans_batch_when_all_exhausted_objects_are_retryab
 }
 
 #[tokio::test]
+async fn admin_exhausted_batches_do_not_restart_the_traversal() {
+    for heal_type in [
+        HealType::Bucket {
+            bucket: "bucket".to_owned(),
+        },
+        HealType::Prefix {
+            bucket: "bucket".to_owned(),
+            prefix: "prefix/".to_owned(),
+        },
+        HealType::Cluster,
+    ] {
+        let mut request = HealRequest::new(heal_type, HealOptions::default(), HealPriority::Normal);
+        request.source = HealRequestSource::Admin;
+        let task = HealTask::from_request(request, Arc::new(MockStorage));
+        let result = Err(task
+            .record_batch_failure(BatchHealFailure {
+                scope: "completed-admin-traversal".to_owned(),
+                failed: 1,
+                retryable: 1,
+                permanent: 0,
+                first_object: "exhausted-object".to_owned(),
+                first_error: Error::Storage(EcstoreError::SlowDown).to_string(),
+            })
+            .await);
+        assert!(
+            retry_request_for_result_with_budget(&task, &result).await.is_none(),
+            "the exhausted admin batch must retain its original object receipts"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_retry_request_does_not_rescan_cancelled_or_timed_out_retryable_batch() {
     for terminal_error in [Error::TaskCancelled, Error::TaskTimeout] {
         let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
@@ -3514,6 +5100,8 @@ async fn insert_retrying_request(manager: &HealManager, request: HealRequest) ->
         Arc::new(CompletedHealStatus {
             progress: None,
             outcome: None,
+            source: request.source,
+            task_id: request.id.clone(),
             retained_bytes: std::sync::OnceLock::new(),
             heal_type: request.heal_type,
             options: request.options.clone(),
@@ -4019,7 +5607,7 @@ async fn admission_snapshot_tracks_start_duplicate_force_start_and_displacement(
     assert_eq!(admission.force_start, 1);
     assert!(
         admission.max_lock_phase_micros > 0,
-        "snapshot should expose a measurable queue/admission lock phase for p95-style external aggregation"
+        "snapshot should expose a measurable maximum queue/admission lock phase"
     );
 }
 
@@ -4362,6 +5950,8 @@ async fn test_retrying_completion_outranks_the_queue_for_the_same_id() {
         Arc::new(CompletedHealStatus {
             progress: None,
             outcome: None,
+            source: request.source,
+            task_id: request.id.clone(),
             retained_bytes: std::sync::OnceLock::new(),
             heal_type: request.heal_type.clone(),
             options: request.options.clone(),
@@ -4401,6 +5991,8 @@ async fn test_get_task_status_reads_recent_completed_status() {
         Arc::new(CompletedHealStatus {
             progress: None,
             outcome: None,
+            source: HealRequestSource::Internal,
+            task_id: "completed-token".to_string(),
             retained_bytes: std::sync::OnceLock::new(),
             heal_type: HealType::Bucket {
                 bucket: "bucket".to_string(),
@@ -4434,6 +6026,8 @@ async fn test_get_task_report_for_path_reads_completed_items() {
         Arc::new(CompletedHealStatus {
             progress: None,
             outcome: None,
+            source: HealRequestSource::Internal,
+            task_id: "completed-token".to_string(),
             retained_bytes: std::sync::OnceLock::new(),
             heal_type: HealType::Object {
                 bucket: "bucket".to_string(),
@@ -5932,4 +7526,128 @@ fn admin_bucket_discovery_retries_keep_the_existing_budget() {
         retry_request_for_result(&task, &error).is_none(),
         "persistent incompleteness must terminate"
     );
+}
+
+async fn check_node_admission_task_retry(source: HealRequestSource) {
+    use crate::heal::outcome::HealFailureClass;
+    use crate::heal::storage::ECStoreHealStorage;
+    use crate::heal::storage_api::owner::{PhysicalDiskSample, PhysicalDiskSampler};
+    use rustfs_concurrency::adaptive::{FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure};
+    use rustfs_heal_contracts::heal_channel::HealScanMode;
+    use std::num::NonZeroU16;
+
+    let root = TempDir::new().expect("isolated real storage");
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .base_dir(root.path())
+        .build()
+        .await;
+    env.make_bucket("admission-retry", false).await;
+    env.put_object_bytes("admission-retry", "existing", b"repair me".to_vec())
+        .await;
+    let mut physical = PhysicalDiskSampler::default();
+    physical.publish(
+        PhysicalDiskSample::collect(&env.ecstore).with_test_single_device(),
+        ResourcePressure::Unknown,
+    );
+    assert!(
+        env.ecstore
+            .physical_heal_plan("existing", &Default::default())
+            .expect("fixture placement")
+            .is_some(),
+        "physical discovery must be ready before testing node capacity"
+    );
+    let gate = NodeAdmission::new(NonZeroU16::new(1).expect("one node unit"));
+    let storage: Arc<dyn HealStorageAPI> =
+        Arc::new(ECStoreHealStorage::new(env.ecstore.clone()).with_admission(Some(gate.clone())));
+    let mut request = HealRequest::object("admission-retry".to_string(), "existing".to_string(), None);
+    request.source = source;
+    request.options.scan_mode = HealScanMode::Deep;
+    let task = HealTask::from_request(request, storage.clone());
+    let result = task.execute().await;
+    let error = result
+        .as_ref()
+        .expect_err("closed node admission must defer an existing object");
+    assert!(
+        matches!(error, Error::TransientSkip { .. }),
+        "typed resource deferral must survive HealTask: {error:?}"
+    );
+    assert!(error.is_recoverable_heal());
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.objects.len(), 1);
+    assert_eq!(
+        outcome.objects[0].disposition,
+        HealObjectDisposition::Failed(HealFailureClass::Recoverable)
+    );
+    assert_eq!(gate.completed(), Some(0));
+    let (retry, delay, _) = retry_request_for_result_with_budget(&task, &result)
+        .await
+        .expect("scheduler must retain retry responsibility");
+    assert_eq!(retry.id, task.id);
+    assert_eq!(retry.source, source);
+    assert_eq!(retry.priority, task.priority);
+    assert_eq!(retry.retry_attempts, 1);
+    assert!(delay > Duration::ZERO);
+    gate.update(
+        &mut FeedbackController::new(),
+        Some(FeedbackObservation {
+            generation: 1,
+            max_concurrency: 1,
+            pressure: ResourcePressure::Unknown,
+            completed_units: None,
+        }),
+    );
+    physical.publish(
+        PhysicalDiskSample::collect(&env.ecstore).with_test_single_device(),
+        ResourcePressure::Unknown,
+    );
+    let retried = HealTask::from_request(retry, storage);
+    retried
+        .execute()
+        .await
+        .expect("restored node capacity lets the same real repair finish");
+    assert_eq!(gate.completed(), Some(1));
+    assert_eq!(gate.snapshot().active, 0);
+    let outcome = retried.get_outcome().await;
+    assert_eq!(outcome.objects.len(), 1);
+    // The default fixture writes legacy metadata without an independent
+    // integrity identity. Admission recovery must not turn that into proof.
+    assert_eq!(outcome.objects[0].disposition, HealObjectDisposition::Unknown);
+    assert_eq!(
+        outcome.objects[0].detail.as_deref(),
+        Some(rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL)
+    );
+    assert_eq!(outcome.counters.failed, 0);
+    assert_eq!(outcome.counters.unknown, 1);
+}
+
+fn run_node_admission_task_retry(source: HealRequestSource) {
+    // Match the existing real-storage heal fixture's bounded stack budget.
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("node-admission-real-storage".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("node-admission storage runtime");
+            runtime.block_on(check_node_admission_task_retry(source));
+        })
+        .expect("node-admission test thread")
+        .join()
+        .expect("node-admission test must finish");
+}
+
+#[test]
+#[serial_test::serial]
+fn node_admission_scanner_task_stays_retryable_and_finishes_after_recovery() {
+    run_node_admission_task_retry(HealRequestSource::Scanner);
+}
+
+#[test]
+#[serial_test::serial]
+fn node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery() {
+    run_node_admission_task_retry(HealRequestSource::ReadRepair);
 }

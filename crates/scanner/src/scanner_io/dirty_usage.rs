@@ -17,6 +17,11 @@ use std::collections::BTreeSet;
 use std::sync::RwLock as StdRwLock;
 
 pub(super) static DIRTY_USAGE_BUCKET_GENERATION: AtomicU64 = AtomicU64::new(0);
+// Advances, under the `DIRTY_USAGE_BUCKETS` lock, whenever an entry leaves the
+// dirty map or is overwritten by durable replay. Records only insert or raise
+// generations; this counter is what lets a scanner cycle tell the two apart
+// across its bucket-listing window (`covers_listed_pending`).
+static DIRTY_USAGE_REMOVAL_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(super) static DIRTY_USAGE_BUCKETS: LazyLock<StdMutex<DirtyUsageBuckets>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 // Lock order when dirty usage state is updated is `DIRTY_USAGE_BUCKETS`,
 // `DIRTY_USAGE_BUCKET_SCOPES`, then `DIRTY_USAGE_PRODUCER_IDENTITIES`. All
@@ -35,6 +40,8 @@ static DIRTY_USAGE_MUTATION_OBSERVER: LazyLock<StdRwLock<Option<ScannerDirtyUsag
 pub(super) static DIRTY_USAGE_PRODUCER_COVERAGE: AtomicU64 = AtomicU64::new(0);
 pub(super) static DIRTY_USAGE_BUCKET_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 pub(super) static SCANNER_ACTIVITY_EPOCH: LazyLock<String> = LazyLock::new(|| format!("{:032x}", rand::random::<u128>()));
+static SCANNER_CHECKPOINT_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static SCANNER_PROCESS_MUTATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static SCANNER_MAINTENANCE_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(super) static SCANNER_MAINTENANCE_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 const SCANNER_DURABLE_DIRTY_USAGE_REPLAY_SCHEMA: u16 = 1;
@@ -147,6 +154,23 @@ fn notify_dirty_usage_mutation(
     if bucket.is_empty() {
         return;
     }
+    SCANNER_PROCESS_MUTATED.store(true, Ordering::Release);
+    if crate::resolve_scanner_object_store_handle().is_some()
+        && producers.iter().any(|producer| {
+            matches!(
+                producer,
+                crate::segment_invalidation::SegmentInvalidationProducerIdentity::PutObject
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DeleteObject
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DeleteMarker
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::CompleteMultipartUpload
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::AbortMultipartUpload
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::ObjectMetadata
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DirectoryObject
+            )
+        })
+    {
+        crate::workload_admission::record_foreground_activity_observed();
+    }
     let observer = DIRTY_USAGE_MUTATION_OBSERVER
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -233,6 +257,71 @@ pub enum ScannerDurableDirtyUsageReplayScope {
     TopLevelEntries { entries: BTreeSet<String> },
 }
 
+impl ScannerDurableDirtyUsageReplayRecord {
+    /// Replays decoded producer hints with the canonical byte limit and semantic checks.
+    ///
+    /// Callers must retain their framing and owner checks. This performs the same
+    /// state update as [`replay_durable_dirty_usage_producer_record`]; it does not
+    /// establish storage-verified source authority.
+    pub fn replay(self) -> std::result::Result<ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayError> {
+        check_durable_dirty_usage_replay_bytes(&self)?;
+        replay_decoded_dirty_usage_record(&self)
+    }
+}
+
+struct ReplayByteLimit {
+    remaining: usize,
+}
+
+impl std::io::Write for ReplayByteLimit {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("dirty replay byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_durable_dirty_usage_replay_bytes(
+    record: &ScannerDurableDirtyUsageReplayRecord,
+) -> std::result::Result<(), ScannerDurableDirtyUsageReplayError> {
+    // Bound structure traversal and string scanning before counting escaped JSON.
+    // Each entry or prefix contributes at least one additional serialized byte.
+    let mut remaining = SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES;
+    let mut charge = |size: usize| -> std::result::Result<(), ScannerDurableDirtyUsageReplayError> {
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or(ScannerDurableDirtyUsageReplayError::ByteLimit)?;
+        Ok(())
+    };
+    charge(record.writer_epoch.len())?;
+    charge(record.entries.len())?;
+    for entry in &record.entries {
+        charge(entry.bucket.len())?;
+        if let ScannerDurableDirtyUsageReplayScope::TopLevelEntries { entries } = &entry.scope {
+            charge(entries.len())?;
+            for entry in entries {
+                charge(entry.len())?;
+            }
+        }
+    }
+    let mut limit = ReplayByteLimit {
+        remaining: SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES,
+    };
+    serde_json::to_writer(&mut limit, record).map_err(|error| {
+        if error.is_io() {
+            ScannerDurableDirtyUsageReplayError::ByteLimit
+        } else {
+            ScannerDurableDirtyUsageReplayError::InvalidJson
+        }
+    })
+}
+
 pub fn encode_durable_dirty_usage_producer_replay_record(
     entries: Vec<ScannerDurableDirtyUsageReplayEntry>,
 ) -> std::result::Result<Vec<u8>, ScannerDurableDirtyUsageReplayError> {
@@ -258,7 +347,13 @@ pub fn replay_durable_dirty_usage_producer_record(
     }
     let record: ScannerDurableDirtyUsageReplayRecord =
         serde_json::from_slice(bytes).map_err(|_| ScannerDurableDirtyUsageReplayError::InvalidJson)?;
-    let replay = validate_durable_dirty_usage_replay_record(&record)?;
+    replay_decoded_dirty_usage_record(&record)
+}
+
+fn replay_decoded_dirty_usage_record(
+    record: &ScannerDurableDirtyUsageReplayRecord,
+) -> std::result::Result<ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayError> {
+    let replay = validate_durable_dirty_usage_replay_record(record)?;
     let max_generation = replay.iter().map(|entry| entry.generation).max().unwrap_or(0);
     set_dirty_usage_generation_floor(max_generation)?;
     let pending = {
@@ -281,6 +376,7 @@ pub fn replay_durable_dirty_usage_producer_record(
             );
         }
         DIRTY_USAGE_PRODUCER_COVERAGE.fetch_or(coverage, Ordering::AcqRel);
+        advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);
         dirty_buckets.len()
     };
     global_metrics().record_scanner_dirty_usage_pending(usize_to_u64_saturated(pending));
@@ -369,6 +465,38 @@ fn validate_durable_dirty_usage_replay_scope(
     }
 }
 
+/// Validate scoped ACK capability without clearing dirty work or taking a
+/// metadata mutation fence. Storage owns the read-only incarnation guards.
+/// A successful probe returns zero cleared records and retains no guards.
+///
+/// # Errors
+/// Rejects lost incarnation fences, a changed process epoch, or zero,
+/// saturated, or future generations.
+pub fn probe_scoped_dirty_usage(
+    instance_id: &str,
+    entries: &[(&crate::storage_api::EcstoreScannerBucketIncarnationReadGuard, u64)],
+) -> std::result::Result<u64, ScannerDirtyUsageAckError> {
+    // Keep the generation observation ordered with dirty mutations. The probe
+    // neither changes this map nor acquires its scope/producer companion maps.
+    let _dirty = dirty_usage_buckets();
+    let checked = entries
+        .iter()
+        .map(|(guard, generation)| {
+            guard
+                .checked_bucket_incarnation()
+                .map(|(bucket, _)| (bucket, *generation))
+                .map_err(|_| ScannerDirtyUsageAckError::IncarnationUnavailable)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    validate_scoped_dirty_usage_generation(
+        instance_id,
+        scanner_activity_epoch(),
+        DIRTY_USAGE_BUCKET_GENERATION.load(Ordering::Acquire),
+        &checked,
+    )?;
+    Ok(0)
+}
+
 /// A scoped ACK requires storage-owned lifecycle and incarnation fences.
 /// Callers must only send ACKs backed by durable per-bucket publication.
 pub fn acknowledge_scoped_dirty_usage(
@@ -415,6 +543,7 @@ pub fn acknowledge_scoped_dirty_usage(
         if cleared > 0 {
             producer_identities.retain(|bucket, _| dirty.contains_key(bucket));
             advance_generation(&DIRTY_USAGE_BUCKET_GENERATION);
+            advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);
         }
         (cleared, dirty.len(), cleared_buckets)
     };
@@ -434,16 +563,7 @@ fn apply_scoped_dirty_usage_ack(
     entries: &[(&str, u64)],
     probe_only: bool,
 ) -> std::result::Result<usize, ScannerDirtyUsageAckError> {
-    if instance_id != current_instance {
-        return Err(ScannerDirtyUsageAckError::ProcessChanged);
-    }
-    if current_generation == u64::MAX
-        || entries
-            .iter()
-            .any(|(_, generation)| *generation == 0 || *generation == u64::MAX || *generation > current_generation)
-    {
-        return Err(ScannerDirtyUsageAckError::InvalidGeneration);
-    }
+    validate_scoped_dirty_usage_generation(instance_id, current_instance, current_generation, entries)?;
     let mut cleared = 0;
     if !probe_only {
         for (bucket, generation) in entries {
@@ -455,6 +575,25 @@ fn apply_scoped_dirty_usage_ack(
         }
     }
     Ok(cleared)
+}
+
+fn validate_scoped_dirty_usage_generation(
+    instance_id: &str,
+    current_instance: &str,
+    current_generation: u64,
+    entries: &[(&str, u64)],
+) -> std::result::Result<(), ScannerDirtyUsageAckError> {
+    if instance_id != current_instance {
+        return Err(ScannerDirtyUsageAckError::ProcessChanged);
+    }
+    if current_generation == u64::MAX
+        || entries
+            .iter()
+            .any(|(_, generation)| *generation == 0 || *generation == u64::MAX || *generation > current_generation)
+    {
+        return Err(ScannerDirtyUsageAckError::InvalidGeneration);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -544,6 +683,25 @@ mod scoped_dirty_usage_tests {
     use super::*;
     use crate::segment_invalidation::SegmentInvalidationProducerIdentity;
     use serial_test::serial;
+
+    #[test]
+    fn scoped_dirty_usage_probe_rejects_invalid_epoch_and_generation() {
+        assert_eq!(validate_scoped_dirty_usage_generation("p", "p", 8, &[("cold", 8)]), Ok(()));
+        assert_eq!(
+            validate_scoped_dirty_usage_generation("old", "new", 8, &[("cold", 8)]),
+            Err(ScannerDirtyUsageAckError::ProcessChanged)
+        );
+        for generation in [0, 9, u64::MAX] {
+            assert_eq!(
+                validate_scoped_dirty_usage_generation("p", "p", 8, &[("cold", 8), ("hot", generation)]),
+                Err(ScannerDirtyUsageAckError::InvalidGeneration)
+            );
+        }
+        assert_eq!(
+            validate_scoped_dirty_usage_generation("p", "p", u64::MAX, &[("cold", 8)]),
+            Err(ScannerDirtyUsageAckError::InvalidGeneration)
+        );
+    }
 
     #[test]
     fn scoped_dirty_usage_preserves_uncovered_newer_and_replayed_generations() {
@@ -765,6 +923,109 @@ mod scoped_dirty_usage_tests {
         );
     }
 
+    fn decoded_replay_fixture() -> ScannerDurableDirtyUsageReplayRecord {
+        ScannerDurableDirtyUsageReplayRecord {
+            schema: SCANNER_DURABLE_DIRTY_USAGE_REPLAY_SCHEMA,
+            cache_key_format: crate::DATA_USAGE_CACHE_KEY_FORMAT,
+            writer_epoch: "writer".to_string(),
+            entries: vec![ScannerDurableDirtyUsageReplayEntry {
+                bucket: "photos".to_string(),
+                generation: 7,
+                scope: ScannerDurableDirtyUsageReplayScope::TopLevelEntries {
+                    entries: BTreeSet::from(["2026".to_string(), "archive".to_string()]),
+                },
+                producers: SegmentInvalidationProducerIdentity::REQUIRED_PRODUCTION.into_iter().collect(),
+            }],
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn durable_dirty_usage_decoded_replay_matches_byte_replay_at_size_boundary() {
+        let record = decoded_replay_fixture();
+        let fixed_bytes = serde_json::to_vec(&record).expect("fixture encoding").len() - record.writer_epoch.len();
+        for size in [
+            SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES - 1,
+            SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES,
+            SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES + 1,
+        ] {
+            clear_dirty_usage_buckets_for_tests();
+            let mut record = record.clone();
+            record.writer_epoch = "x".repeat(size - fixed_bytes);
+            let bytes = serde_json::to_vec(&record).expect("bounded fixture encoding");
+            assert_eq!(bytes.len(), size);
+            let expected = replay_durable_dirty_usage_producer_record(&bytes);
+            let buckets = dirty_usage_buckets_for_tests();
+            let scopes = dirty_usage_bucket_scopes_for_tests();
+            let identities = dirty_usage_producer_identities().clone();
+            let coverage = DIRTY_USAGE_PRODUCER_COVERAGE.load(Ordering::Acquire);
+
+            clear_dirty_usage_buckets_for_tests();
+            assert_eq!(record.replay(), expected, "canonical size {size}");
+            assert_eq!(dirty_usage_buckets_for_tests(), buckets);
+            assert_eq!(dirty_usage_bucket_scopes_for_tests(), scopes);
+            assert_eq!(*dirty_usage_producer_identities(), identities);
+            assert_eq!(DIRTY_USAGE_PRODUCER_COVERAGE.load(Ordering::Acquire), coverage);
+        }
+        clear_dirty_usage_buckets_for_tests();
+    }
+
+    #[test]
+    fn durable_dirty_usage_decoded_size_counts_escaped_utf8() {
+        for repeats in [6000, 8000] {
+            let mut record = decoded_replay_fixture();
+            record.writer_epoch = "\"\n雪\\".repeat(repeats);
+            let bytes = serde_json::to_vec(&record).expect("escaped fixture encoding");
+            let expected = if bytes.len() > SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES {
+                Err(ScannerDurableDirtyUsageReplayError::ByteLimit)
+            } else {
+                Ok(())
+            };
+            assert_eq!(check_durable_dirty_usage_replay_bytes(&record), expected);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn durable_dirty_usage_decoded_replay_rejects_large_values_before_state_changes() {
+        for field in ["epoch", "prefix", "entries"] {
+            clear_dirty_usage_buckets_for_tests();
+            let before = scanner_dirty_usage_state();
+            let mut record = decoded_replay_fixture();
+            match field {
+                "epoch" => record.writer_epoch = "x".repeat(1024 * 1024),
+                "prefix" => {
+                    record.entries[0].scope = ScannerDurableDirtyUsageReplayScope::TopLevelEntries {
+                        entries: BTreeSet::from(["x".repeat(1024 * 1024)]),
+                    };
+                }
+                _ => record.entries = vec![record.entries[0].clone(); SCANNER_DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES + 1],
+            }
+            assert_eq!(record.replay(), Err(ScannerDurableDirtyUsageReplayError::ByteLimit), "{field}");
+            assert_eq!(scanner_dirty_usage_state(), before);
+            assert!(dirty_usage_buckets_for_tests().is_empty());
+            assert!(dirty_usage_bucket_scopes_for_tests().is_empty());
+            assert!(dirty_usage_producer_identities().is_empty());
+            assert_eq!(DIRTY_USAGE_PRODUCER_COVERAGE.load(Ordering::Acquire), 0);
+        }
+        clear_dirty_usage_buckets_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn durable_dirty_usage_decoded_replay_preserves_generation_exhaustion() {
+        clear_dirty_usage_buckets_for_tests();
+        let generation = DIRTY_USAGE_BUCKET_GENERATION.swap(u64::MAX, Ordering::AcqRel);
+        let result = decoded_replay_fixture().replay();
+        DIRTY_USAGE_BUCKET_GENERATION.store(generation, Ordering::Release);
+        assert_eq!(result, Err(ScannerDurableDirtyUsageReplayError::InvalidGeneration));
+        assert!(dirty_usage_buckets_for_tests().is_empty());
+        assert!(dirty_usage_bucket_scopes_for_tests().is_empty());
+        assert!(dirty_usage_producer_identities().is_empty());
+        assert_eq!(DIRTY_USAGE_PRODUCER_COVERAGE.load(Ordering::Acquire), 0);
+        clear_dirty_usage_buckets_for_tests();
+    }
+
     #[test]
     #[serial]
     fn durable_dirty_usage_replay_rejects_invalid_records_without_partial_state() {
@@ -836,9 +1097,17 @@ mod scoped_dirty_usage_tests {
 
         for (bytes, expected_error) in invalid_cases {
             clear_dirty_usage_buckets_for_tests();
-            assert_eq!(replay_durable_dirty_usage_producer_record(&bytes), Err(expected_error));
+            let before = scanner_dirty_usage_state();
+            assert_eq!(replay_durable_dirty_usage_producer_record(&bytes), Err(expected_error.clone()));
             assert!(dirty_usage_buckets_for_tests().is_empty());
             assert!(dirty_usage_bucket_scopes_for_tests().is_empty());
+            let record: ScannerDurableDirtyUsageReplayRecord = serde_json::from_slice(&bytes).expect("typed invalid record");
+            assert_eq!(record.replay(), Err(expected_error));
+            assert_eq!(scanner_dirty_usage_state(), before);
+            assert!(dirty_usage_buckets_for_tests().is_empty());
+            assert!(dirty_usage_bucket_scopes_for_tests().is_empty());
+            assert!(dirty_usage_producer_identities().is_empty());
+            assert_eq!(DIRTY_USAGE_PRODUCER_COVERAGE.load(Ordering::Acquire), 0);
         }
 
         clear_dirty_usage_buckets_for_tests();
@@ -1107,7 +1376,10 @@ pub fn record_scanner_maintenance_change(bucket: &str) {
 
     advance_generation(&SCANNER_MAINTENANCE_GENERATION);
     SCANNER_MAINTENANCE_NOTIFY.notify_one();
-    record_dirty_usage_bucket(bucket);
+    record_dirty_usage_bucket_from_producer(
+        bucket,
+        crate::segment_invalidation::SegmentInvalidationProducerIdentity::BucketMetadata,
+    );
 }
 
 pub fn scanner_maintenance_generation() -> u64 {
@@ -1120,6 +1392,30 @@ pub(crate) async fn scanner_maintenance_changed() {
 
 pub fn scanner_activity_epoch() -> &'static str {
     SCANNER_ACTIVITY_EPOCH.as_str()
+}
+
+/// Identity used only for checkpoint continuity, never for RPC or dirty ACKs.
+/// Without a consumed clean-shutdown receipt it is the fresh process identity.
+pub fn scanner_checkpoint_instance_id() -> &'static str {
+    SCANNER_CHECKPOINT_INSTANCE.get_or_init(|| scanner_activity_epoch().to_owned())
+}
+
+/// Dirty replay is not a new mutation. Live invalidations prevent handing
+/// checkpoint authority to another process even after their dirty ACKs drain.
+pub fn scanner_process_was_read_only() -> bool {
+    !SCANNER_PROCESS_MUTATED.load(Ordering::Acquire) && scanner_maintenance_generation() == 0
+}
+
+/// Restore continuity before starting any scanner or mutation producer.
+/// The caller must first consume matching, durable, read-only shutdown receipts
+/// on every local disk. Returns false for invalid or already initialized state.
+pub fn restore_scanner_checkpoint_instance_id(instance: &str) -> bool {
+    instance.len() == 32
+        && instance
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && instance.bytes().any(|byte| byte != b'0')
+        && SCANNER_CHECKPOINT_INSTANCE.set(instance.to_owned()).is_ok()
 }
 
 pub fn scanner_dirty_usage_state() -> ScannerDirtyUsageState {
@@ -1196,6 +1492,7 @@ pub fn acknowledge_dirty_usage_generation(
         let cleared_buckets = before.saturating_sub(dirty_buckets.len());
         if cleared_buckets > 0 {
             advance_generation(&DIRTY_USAGE_BUCKET_GENERATION);
+            advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);
         }
         (cleared_buckets, dirty_buckets.len(), cleared)
     };
@@ -1226,6 +1523,9 @@ pub fn clear_dirty_usage_bucket(bucket: &str) {
         producer_identities.remove(bucket);
         DIRTY_USAGE_PRODUCER_COVERAGE.store(0, Ordering::Release);
         advance_generation(&DIRTY_USAGE_BUCKET_GENERATION);
+        if cleared.is_some() {
+            advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);
+        }
         (dirty_buckets.len(), cleared)
     };
     if let Some(cleared) = cleared {
@@ -1234,8 +1534,59 @@ pub fn clear_dirty_usage_bucket(bucket: &str) {
     global_metrics().record_scanner_dirty_usage_clear(usize_to_u64_saturated(pending_buckets));
 }
 
+/// Dirty-usage state captured immediately before a cycle lists its buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirtyUsageListingCutoff {
+    pub(super) generation: u64,
+    /// `None` when the caller did not capture removals; the snapshot then
+    /// admits scoping only under the strict `covers_all_pending` rule.
+    removal_generation: Option<u64>,
+}
+
+pub(super) fn dirty_usage_listing_cutoff() -> DirtyUsageListingCutoff {
+    // Removals advance both counters under this lock, so reading them under
+    // it pairs the generation with every removal that precedes it.
+    let _dirty_buckets = dirty_usage_buckets();
+    DirtyUsageListingCutoff {
+        generation: DIRTY_USAGE_BUCKET_GENERATION.load(Ordering::Acquire),
+        removal_generation: Some(DIRTY_USAGE_REMOVAL_GENERATION.load(Ordering::Acquire)),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn snapshot_dirty_usage_buckets(buckets: &[BucketInfo], absent_generation_cutoff: u64) -> DirtyUsageSnapshot {
-    let (snapshot, scopes, generation, covers_all_pending) = {
+    snapshot_dirty_usage_buckets_after_listing(
+        buckets,
+        DirtyUsageListingCutoff {
+            generation: absent_generation_cutoff,
+            removal_generation: None,
+        },
+    )
+}
+
+/// Snapshot the dirty map after the bucket listing taken at `cutoff`.
+///
+/// The snapshot holds every entry recorded at or before the cutoff and every
+/// later entry for a listed bucket. The only entries it leaves out are
+/// buckets this cycle did not list that became dirty after the cutoff: the
+/// walk cannot visit them, certification never clears them, and
+/// `pending_dirty_usage_buckets` reports them, so the next cycle selects them.
+///
+/// `covers_all_pending` keeps its strict meaning (nothing moved during the
+/// listing) because segment-reuse evidence and `DirtyUsageSnapshotStatus`
+/// bind to an unchanged generation window. `covers_listed_pending` is the
+/// weaker property a bucket-scoped walk needs: no entry was removed or
+/// replaced during the listing, so every bucket changed since the baseline
+/// that this cycle can walk is still in the snapshot. A removal in the window
+/// may be a certification against a publication newer than the baseline the
+/// cycle loaded, and scoping would then reuse a stale baseline value for that
+/// bucket, so any removal keeps the strict rule.
+pub(super) fn snapshot_dirty_usage_buckets_after_listing(
+    buckets: &[BucketInfo],
+    cutoff: DirtyUsageListingCutoff,
+) -> DirtyUsageSnapshot {
+    let absent_generation_cutoff = cutoff.generation;
+    let (snapshot, scopes, generation, covers_all_pending, covers_listed_pending) = {
         let dirty_buckets = dirty_usage_buckets();
         let dirty_scopes = dirty_usage_bucket_scopes();
         let listed_buckets = dirty_buckets
@@ -1266,7 +1617,24 @@ pub(super) fn snapshot_dirty_usage_buckets(buckets: &[BucketInfo], absent_genera
             .collect::<DirtyUsageBucketScopes>();
         let generation = DIRTY_USAGE_BUCKET_GENERATION.load(Ordering::Acquire);
         let covers_all_pending = generation == absent_generation_cutoff && snapshot.len() == dirty_buckets.len();
-        (snapshot, scopes, generation, covers_all_pending)
+        let removal_generation = DIRTY_USAGE_REMOVAL_GENERATION.load(Ordering::Acquire);
+        let no_removal_since_cutoff = cutoff
+            .removal_generation
+            .is_some_and(|before| before == removal_generation && removal_generation != u64::MAX);
+        // The filter above already guarantees the second clause; it is
+        // restated so a change to the filter cannot silently drop a listed
+        // bucket from a scoped walk.
+        let covers_listed_pending = covers_all_pending
+            || (generation != u64::MAX
+                && no_removal_since_cutoff
+                && dirty_buckets.iter().all(|(bucket, dirty_generation)| {
+                    snapshot.contains_key(bucket)
+                        || (*dirty_generation > absent_generation_cutoff
+                            && listed_buckets
+                                .as_ref()
+                                .is_some_and(|listed_buckets| !listed_buckets.contains(bucket.as_str())))
+                }));
+        (snapshot, scopes, generation, covers_all_pending, covers_listed_pending)
     };
     global_metrics().record_scanner_dirty_usage_cycle_snapshot(usize_to_u64_saturated(snapshot.len()));
     DirtyUsageSnapshot {
@@ -1274,6 +1642,7 @@ pub(super) fn snapshot_dirty_usage_buckets(buckets: &[BucketInfo], absent_genera
         scopes: Arc::new(scopes),
         generation,
         covers_all_pending,
+        covers_listed_pending,
     }
 }
 
@@ -1306,6 +1675,7 @@ pub(super) fn clear_dirty_usage_buckets(snapshot: &DirtyUsageBuckets) {
         if cleared_buckets > 0 {
             producer_identities.retain(|bucket, _| dirty_buckets.contains_key(bucket));
             advance_generation(&DIRTY_USAGE_BUCKET_GENERATION);
+            advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);
         }
         (cleared_buckets, dirty_buckets.len(), cleared)
     };
@@ -1325,19 +1695,40 @@ pub(super) fn dirty_usage_buckets_excluding_failed(
         .collect()
 }
 
+/// Plan the per-bucket certification of a walk. The returned snapshot is
+/// applied by `clear_dirty_usage_buckets`, which removes only the buckets
+/// whose generation still equals the start snapshot: a bucket written during
+/// the walk keeps its newer generation and stays pending. The dirty-usage
+/// generation therefore does not need to be unchanged; only the guardrail
+/// must have passed.
 pub(super) fn should_clear_dirty_usage_snapshot(
     result_ok: bool,
     completed_all_sets: bool,
-    budget_elapsed: bool,
-    activity_and_generation_current: bool,
+    guardrail_passed: bool,
     dirty_buckets: &DirtyUsageBuckets,
     failed_buckets: &HashSet<String>,
 ) -> Option<DirtyUsageBuckets> {
-    if result_ok && completed_all_sets && !budget_elapsed && activity_and_generation_current {
+    if result_ok && completed_all_sets && guardrail_passed {
         return Some(dirty_usage_buckets_excluding_failed(dirty_buckets, failed_buckets));
     }
 
     None
+}
+
+/// Buckets the walk cannot certify against its start snapshot: every dirty
+/// bucket whose generation differs from the snapshot's, including buckets
+/// dirtied after the snapshot was taken. Only a `Complete` cycle reads this,
+/// and a failed bucket never reaches `Complete`, so the failed set that
+/// `dirty_usage_buckets_excluding_failed` removes is empty here. The caller
+/// adds the buckets whose walk stopped early behind a certified value; they
+/// are pending whether or not the dirty map names them.
+pub(super) fn pending_dirty_usage_buckets(snapshot: &DirtyUsageBuckets) -> BTreeSet<String> {
+    let dirty_buckets = dirty_usage_buckets();
+    dirty_buckets
+        .iter()
+        .filter(|(bucket, generation)| snapshot.get(bucket.as_str()) != Some(*generation))
+        .map(|(bucket, _)| bucket.clone())
+        .collect()
 }
 
 pub(super) async fn record_failed_dirty_bucket(failed_buckets: &Arc<Mutex<HashSet<String>>>, bucket: &str) {
@@ -1353,6 +1744,7 @@ pub(super) async fn requeue_bucket_work(
     bucket: &BucketInfo,
     work_guard: &mut BucketWorkGuard,
 ) -> bool {
+    work_guard.settle_service_for_requeue();
     if bucket_tx.send(bucket.clone()).await.is_err() {
         return false;
     }
@@ -1443,6 +1835,7 @@ pub(super) fn dirty_usage_bucket_count() -> usize {
 #[cfg(test)]
 pub(crate) fn clear_dirty_usage_buckets_for_tests() {
     dirty_usage_buckets().clear();
+    advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);
     dirty_usage_bucket_scopes().clear();
     dirty_usage_producer_identities().clear();
     DIRTY_USAGE_PRODUCER_COVERAGE.store(0, Ordering::Release);

@@ -142,9 +142,24 @@ pub struct Disk {
     pub capacity_observation_source: Option<String>,
     #[serde(rename = "capacityObservationAgeSeconds", default, skip_serializing_if = "Option::is_none")]
     pub capacity_observation_age_seconds: Option<u64>,
+    /// Observer-local provisioned bytes for this slot when its usage cannot be measured.
+    #[serde(skip)]
+    pub last_known_total_space: Option<u64>,
     /// Leaf physical block devices backing this disk path when the platform can resolve them.
     #[serde(rename = "physicalDeviceIds", default, skip_serializing_if = "Option::is_none")]
     pub physical_device_ids: Option<Vec<String>>,
+}
+
+impl Disk {
+    /// Whether the inventory contains a capacity sample, including older peers that reported only their state.
+    pub fn has_capacity_observation(&self) -> bool {
+        self.total_space > 0
+            && match self.capacity_observation_source.as_deref() {
+                Some("live_probe" | "snapshot") => true,
+                None => self.state.eq_ignore_ascii_case("ok") || self.state.eq_ignore_ascii_case(ITEM_ONLINE),
+                Some(_) => false,
+            }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -320,6 +335,17 @@ pub struct Services {
     pub logger: Option<Vec<Logger>>,
     pub audit: Option<Vec<Audit>>,
     pub notifications: Option<Vec<HashMap<String, Vec<TargetIDStatus>>>>,
+}
+
+/// Namespace coverage and scanner measurements for the optional RustFS admin inventory.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterInventory {
+    pub current_buckets: Option<u64>,
+    pub measured_buckets: Option<u64>,
+    pub measured_objects: Option<u64>,
+    pub measured_bytes: Option<u64>,
+    pub snapshot_at: Option<jiff::Timestamp>,
+    pub converged: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -663,6 +689,7 @@ mod tests {
             offline_duration_seconds: Some(0),
             capacity_observation_source: None,
             capacity_observation_age_seconds: None,
+            last_known_total_space: None,
             heal_info: None,
             used_inodes: 1000000,
             free_inodes: 9000000,
@@ -766,6 +793,7 @@ mod tests {
             offline_duration_seconds: Some(0),
             capacity_observation_source: None,
             capacity_observation_age_seconds: None,
+            last_known_total_space: None,
         };
 
         let mut encoded = Vec::new();

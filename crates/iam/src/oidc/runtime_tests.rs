@@ -231,6 +231,8 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
             };
             let mut config = build_mocked_oidc_provider_config("console", &format!("{base}/.well-known/openid-configuration"));
             config.hide_from_ui = hidden;
+            config.redirect_uri = None;
+            config.redirect_uri_dynamic = true;
             config.claim_name = "groups".into();
             config.claim_prefix = "team/".into();
             config.issuer = explicit.then(|| issuer.clone());
@@ -288,6 +290,7 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
                             serde_json::json!({
                                 "issuer": issuer, "authorization_endpoint": format!("{server_base}/authorize"),
                                 "token_endpoint": format!("{server_base}/token"), "jwks_uri": format!("{server_base}/jwks"),
+                                "end_session_endpoint": format!("{server_base}/logout"),
                                 "response_types_supported": ["code"], "subject_types_supported": ["public"],
                                 "id_token_signing_alg_values_supported": ["ES256"]
                             })
@@ -364,13 +367,47 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
             assert_eq!(auth["redirect_uri"], redirect);
             assert_eq!(auth["code_challenge_method"], "S256");
             assert!(auth["scope"].split_whitespace().any(|scope| scope == "openid"));
+            let second_url = sys
+                .authorize_url("console", redirect, None)
+                .await
+                .expect("second authorization session");
+            let second: HashMap<String, String> = Url::parse(&second_url)
+                .expect("second authorization URL")
+                .query_pairs()
+                .into_owned()
+                .collect();
+            for name in ["state", "nonce", "code_challenge"] {
+                assert_ne!(auth[name], second[name], "independent sessions need distinct {name}");
+            }
+            let session = sys
+                .state_store
+                .take(&second["state"])
+                .await
+                .expect("independent second session");
+            assert_eq!(session.nonce, second["nonce"]);
+            assert_eq!(session.provider_id, "console");
+            let verifier = openidconnect::PkceCodeVerifier::new(session.pkce_verifier);
+            assert_eq!(
+                openidconnect::PkceCodeChallenge::from_code_verifier_sha256(&verifier).as_str(),
+                second["code_challenge"]
+            );
+            assert!(sys.state_store.take(&second["state"]).await.is_none(), "state is single use");
             let state = auth["state"].clone();
             auth_tx.send(auth).unwrap();
             let exchange = adapter
-                .exchange_identity(&state, "test-authorization-code", redirect)
+                .exchange_identity("console", &state, "test-authorization-code", redirect)
                 .await
                 .unwrap_or_else(|err| panic!("hidden={hidden}, explicit={explicit}: {err}"));
-            let (identity, redirect_after, _) = exchange.into_parts();
+            let (identity, redirect_after, continuation) = exchange.into_parts();
+            let logout_token = adapter.create_logout_token(continuation).await.expect("logout token");
+            let logout = adapter
+                .build_logout_url(&logout_token, "/console/login")
+                .await
+                .unwrap()
+                .expect("end-session URL");
+            let logout = Url::parse(&logout).unwrap();
+            let logout_params: HashMap<_, _> = logout.query_pairs().into_owned().collect();
+            assert_eq!(logout_params["post_logout_redirect_uri"], "https://console.example.com/console/login");
             assert_eq!(identity.source_groups(), ["readwrite"]);
             let authorization = mapper.map(identity);
             assert_eq!(authorization.provider_id(), "console");
@@ -378,7 +415,7 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
             assert_eq!(authorization.email(), "user@example.com");
             assert_eq!(authorization.policies(), ["team/readwrite"]);
             assert_eq!(redirect_after.as_deref(), Some("/buckets"));
-            assert!(matches!(sys.exchange_code(&state, "test-authorization-code", redirect).await,
+            assert!(matches!(sys.exchange_code("console", &state, "test-authorization-code", redirect).await,
                 Err(error) if error == "invalid or expired OIDC state"));
             server.await.unwrap();
         }
@@ -412,6 +449,7 @@ fn test_map_claims_to_policies_no_provider() {
     let sys = OidcSys::empty().expect("failed to initialize empty OIDC system");
 
     let claims = OidcClaims {
+        profile: Default::default(),
         sub: "user123".to_string(),
         email: "user@example.com".to_string(),
         username: "user".to_string(),
@@ -435,6 +473,7 @@ fn test_oidc_claims_default() {
 #[test]
 fn test_oidc_claims_serde_roundtrip() {
     let claims = OidcClaims {
+        profile: Default::default(),
         sub: "user123".to_string(),
         email: "user@example.com".to_string(),
         username: "testuser".to_string(),
@@ -515,7 +554,7 @@ async fn oidc_token_exchange_reports_forbidden_token_endpoint() {
     };
 
     let error = match sys
-        .exchange_code("test-state", "test-code", "https://console.example.com/oauth_callback")
+        .exchange_code(provider_id, "test-state", "test-code", "https://console.example.com/oauth_callback")
         .await
     {
         Ok(_) => panic!("private token endpoint should require an explicit allowlist origin"),
@@ -524,6 +563,114 @@ async fn oidc_token_exchange_reports_forbidden_token_endpoint() {
 
     assert!(error.contains("request_error_kind=forbidden_outbound"));
     assert!(error.contains(&format!("add http://192.168.65.254:8080 to {ENV_OUTBOUND_ALLOW_ORIGINS}")));
+}
+#[tokio::test]
+async fn oidc_token_exchange_rejects_state_issued_for_another_provider_before_contacting_token_endpoint() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let partner_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind partner token listener");
+    let partner_addr = partner_listener.local_addr().expect("partner listener local addr");
+    let partner_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_task = Arc::clone(&partner_hits);
+    let accept_task = tokio::spawn(async move {
+        if partner_listener.accept().await.is_ok() {
+            hits_for_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let partner_base = format!("http://{partner_addr}");
+    let partner_metadata = serde_json::from_value::<ProviderMetadataWithLogout>(serde_json::json!({
+        "issuer": partner_base,
+        "authorization_endpoint": format!("{partner_base}/authorize"),
+        "token_endpoint": format!("{partner_base}/token"),
+        "jwks_uri": format!("{partner_base}/jwks"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"]
+    }))
+    .expect("partner metadata should parse");
+    let corp_metadata = serde_json::from_value::<ProviderMetadataWithLogout>(serde_json::json!({
+        "issuer": "https://corp.example.com",
+        "authorization_endpoint": "https://corp.example.com/authorize",
+        "token_endpoint": "https://corp.example.com/token",
+        "jwks_uri": "https://corp.example.com/jwks",
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"]
+    }))
+    .expect("corp metadata should parse");
+
+    let state_store = OidcStateStore::new();
+    state_store
+        .insert(
+            "partner-state".to_string(),
+            OidcAuthSession {
+                provider_id: "partner".to_string(),
+                pkce_verifier: "test-pkce-verifier".to_string(),
+                nonce: "test-nonce".to_string(),
+                redirect_after: None,
+            },
+        )
+        .await;
+
+    let sys = OidcSys {
+        configs: HashMap::from([
+            ("corp".to_string(), test_sourced_config(test_config("corp"))),
+            (
+                "partner".to_string(),
+                test_sourced_config(build_mocked_oidc_provider_config(
+                    "partner",
+                    &format!("{partner_base}/.well-known/openid-configuration"),
+                )),
+            ),
+        ]),
+        provider_runtime: ProviderRuntime::new(
+            ReqwestHttpClient::with_policy(
+                OutboundPolicy::from_allowed_origins(&partner_base).expect("partner test origin should be allowlisted"),
+            ),
+            HashMap::from([
+                (
+                    "corp".to_string(),
+                    ProviderState {
+                        metadata: DiscoveredProviderMetadata::Console(Box::new(corp_metadata)),
+                        discovered_at: Instant::now(),
+                    },
+                ),
+                (
+                    "partner".to_string(),
+                    ProviderState {
+                        metadata: DiscoveredProviderMetadata::Console(Box::new(partner_metadata)),
+                        discovered_at: Instant::now(),
+                    },
+                ),
+            ]),
+        ),
+        state_store,
+        pending_discovery: Default::default(),
+    };
+
+    let error = match sys
+        .exchange_code("corp", "partner-state", "corp-code", "https://console.example.com/callback/corp")
+        .await
+    {
+        Ok(_) => panic!("a code received on corp's callback must not be exchanged with partner"),
+        Err(error) => error,
+    };
+
+    accept_task.abort();
+    assert_eq!(error, "OIDC state was issued for a different provider");
+    assert_eq!(
+        partner_hits.load(Ordering::SeqCst),
+        0,
+        "partner's token endpoint must never be contacted for a mismatched callback provider"
+    );
+    assert!(
+        !sys.state_store.contains("partner-state").await,
+        "a rejected state must still be consumed as single-use"
+    );
 }
 #[test]
 fn test_list_visible_providers_hides_hidden_provider() {
@@ -654,6 +801,7 @@ fn test_map_claims_to_policies_with_prefix() {
     let sys = make_test_sys(vec![config]);
 
     let claims = OidcClaims {
+        profile: Default::default(),
         sub: "user456".to_string(),
         email: "user@corp.com".to_string(),
         username: "user".to_string(),
@@ -733,6 +881,7 @@ fn verified_identity_preserves_provider_and_claim_values() {
     let identity = verified_identity(
         FederatedProviderRef::new("corp".to_string()),
         OidcClaims {
+            profile: Default::default(),
             sub: " subject-123 ".to_string(),
             email: " user@example.test ".to_string(),
             username: " user ".to_string(),
@@ -793,4 +942,150 @@ fn adapter_preserves_provider_views_and_redirect_policy() {
         })
     );
     assert_eq!(adapter.redirect_policy("missing"), None);
+}
+
+/// Serve one UserInfo response and return the base URL plus the captured request head.
+async fn serve_userinfo_once(
+    status: &'static str,
+    content_type: &'static str,
+    body: String,
+) -> (String, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(StdDuration::from_secs(10), listener.accept())
+            .await
+            .expect("userinfo request should arrive")
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+            assert!(head.len() < 8192);
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        String::from_utf8(head).unwrap().to_ascii_lowercase()
+    });
+    (base, handle)
+}
+
+async fn fetch_mock_userinfo(
+    status: &'static str,
+    content_type: &'static str,
+    body: serde_json::Value,
+) -> (Result<FederatedProfile, String>, String) {
+    let (base, handle) = serve_userinfo_once(status, content_type, body.to_string()).await;
+    let http_client = ReqwestHttpClient::with_policy(OutboundPolicy::from_allowed_origins(&base).unwrap());
+    let result = fetch_userinfo_profile(
+        &http_client,
+        &format!("{base}/userinfo"),
+        "test-access-token",
+        "existing-user",
+        &test_config("console"),
+    )
+    .await;
+    (result, handle.await.unwrap())
+}
+
+#[tokio::test]
+async fn userinfo_profile_reads_display_claims_with_bearer_token() {
+    let (result, request) = fetch_mock_userinfo(
+        "200 OK",
+        "application/json; charset=utf-8",
+        serde_json::json!({
+            "sub": "existing-user",
+            "preferred_username": "jane",
+            "email": "jane@example.test",
+            "name": "Jane Doe",
+            "picture": "https://idp.example.test/avatar.png",
+            "groups": ["admins"],
+        }),
+    )
+    .await;
+
+    assert!(request.starts_with("get /userinfo "), "{request}");
+    assert!(request.contains("authorization: bearer test-access-token\r\n"), "{request}");
+    let profile = result.expect("userinfo profile");
+    assert_eq!(profile.username(), Some("jane"));
+    assert_eq!(profile.email(), Some("jane@example.test"));
+    assert_eq!(profile.name(), Some("Jane Doe"));
+    assert_eq!(profile.picture(), Some("https://idp.example.test/avatar.png"));
+}
+
+#[tokio::test]
+async fn userinfo_profile_rejects_mismatched_subject() {
+    let (result, _) = fetch_mock_userinfo(
+        "200 OK",
+        "application/json",
+        serde_json::json!({ "sub": "someone-else", "preferred_username": "attacker" }),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "userinfo subject does not match the ID token subject");
+
+    let (result, _) =
+        fetch_mock_userinfo("200 OK", "application/json", serde_json::json!({ "preferred_username": "no-subject" })).await;
+    assert_eq!(result.unwrap_err(), "userinfo subject does not match the ID token subject");
+}
+
+#[tokio::test]
+async fn userinfo_profile_rejects_error_status_and_signed_responses() {
+    let (result, _) =
+        fetch_mock_userinfo("401 Unauthorized", "application/json", serde_json::json!({ "error": "invalid_token" })).await;
+    assert_eq!(result.unwrap_err(), "userinfo endpoint returned status 401");
+
+    let (result, _) = fetch_mock_userinfo("200 OK", "application/jwt", serde_json::json!("header.payload.signature")).await;
+    assert_eq!(result.unwrap_err(), "signed or encrypted userinfo responses are not supported");
+}
+
+#[tokio::test]
+async fn userinfo_request_is_bound_by_outbound_policy() {
+    let http_client = ReqwestHttpClient::with_policy(OutboundPolicy::from_allowed_origins("http://127.0.0.1:1").unwrap());
+    let error = fetch_userinfo_profile(
+        &http_client,
+        "http://169.254.169.254/latest/meta-data",
+        "test-access-token",
+        "existing-user",
+        &test_config("console"),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.starts_with("userinfo request failed:"), "{error}");
+}
+
+#[test]
+fn resolve_post_logout_redirect_uri_uses_login_origin_and_rejects_protocol_relative_paths() {
+    let origin = Url::parse("https://console.example.test/callback").unwrap().origin();
+    assert_eq!(
+        resolve_post_logout_redirect_uri(&origin, "/console/login").as_deref(),
+        Some("https://console.example.test/console/login")
+    );
+    assert_eq!(resolve_post_logout_redirect_uri(&origin, "//other.example.test/login"), None);
+    assert_eq!(resolve_post_logout_redirect_uri(&origin, "  "), None);
+    assert_eq!(
+        resolve_post_logout_redirect_uri(&origin, "https://browser.example.test/login").as_deref(),
+        Some("https://browser.example.test/login")
+    );
+}
+
+#[tokio::test]
+async fn userinfo_request_rejects_plaintext_http_for_non_loopback_host() {
+    let http_client = ReqwestHttpClient::with_policy(OutboundPolicy::default());
+    let error = fetch_userinfo_profile(
+        &http_client,
+        "http://idp.example.com/userinfo",
+        "test-access-token",
+        "existing-user",
+        &test_config("console"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("plaintext http:// OIDC URLs are forbidden"),
+        "expected plaintext HTTP rejection, got: {error}"
+    );
 }

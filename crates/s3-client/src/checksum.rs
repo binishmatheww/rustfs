@@ -18,9 +18,7 @@ use std::collections::HashMap;
 use crate::utils::base64_encode;
 use crate::{api_put_object::PutObjectOptions, api_s3_datatypes::ObjectPart};
 
-use enumset::EnumSetType;
-
-/// The MinIO-port client's checksum vocabulary: the standard S3 algorithm set
+/// The S3 client's checksum vocabulary: the standard S3 algorithm set
 /// plus the `None`/`FullObject` markers this client's option plumbing needs
 /// (the RustFS extension algorithms do not exist on this client path). All
 /// per-algorithm dispatch — header names, wire names, digest lengths,
@@ -32,8 +30,8 @@ use enumset::EnumSetType;
 /// append-only). When adding an algorithm: extend `ChecksumAlgorithm` (its
 /// exhaustive matches force the metadata), add the variant + one `algorithm()`
 /// arm here, and allocate an xl.meta bit in rio (or record why not).
-#[derive(Debug, EnumSetType, Default)]
-#[enumset(repr = "u8")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
 pub enum ChecksumMode {
     #[default]
     ChecksumNone,
@@ -74,7 +72,7 @@ impl ChecksumMode {
     }
 
     pub fn is(&self, t: ChecksumMode) -> bool {
-        *self & t == t
+        *self == t
     }
 
     pub fn key(&self) -> String {
@@ -138,13 +136,11 @@ impl ChecksumMode {
         }
         p.sort_by_key(|part| part.part_num);
         let c = self.base();
-        let mut crc_bytes = Vec::<u8>::with_capacity(p.len() * self.raw_byte_len());
         let mut h = self.hasher()?;
         for part in p.iter() {
             let part_checksum = part.checksum_raw(&c)?;
-            crc_bytes.extend(part_checksum);
+            h.update(&part_checksum);
         }
-        h.update(crc_bytes.as_ref());
         let hash = h.finalize();
         Ok(Checksum {
             checksum_type: *self,

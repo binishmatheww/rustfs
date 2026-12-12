@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::storage_api::context::EndpointServerPools;
 use super::super::storage_api::context::bucket::metadata_sys::BucketMetadataSys;
 use super::super::storage_api::context::runtime::{
     BucketBandwidthMonitor, DailyAllTierStats, DynReplicationPool, ExpiryState, NotificationSys, ReplicationStats,
     ScannerMetricsReport, StorageClassConfig, TierConfigMgr, TransitionState,
 };
+use super::super::storage_api::context::{ECStore, EndpointServerPools};
 use super::interfaces::{
     ActionCredentialInterface, BootTimeInterface, BucketMetadataInterface, BucketMonitorInterface, BufferConfigInterface,
     DeploymentIdInterface, EndpointsInterface, ExpiryStateInterface, FederatedIdentityInterface,
@@ -37,10 +37,10 @@ use rustfs_io_metrics::{PerformanceMetrics, internode_metrics::InternodeMetrics}
 use rustfs_kms::KmsServiceManager;
 use rustfs_lock::LockClient;
 use rustfs_notify::{EventArgs, NotificationError};
+use rustfs_s3select_api::request::SelectObjectContentInput;
 use rustfs_s3select_api::{QueryResult, server::dbms::DatabaseManagerSystem};
 use rustfs_targets::{EventName, arn::TargetID};
 use rustfs_tls_runtime::{GlobalPublishedOutboundTlsState, TlsGeneration};
-use s3s::dto::SelectObjectContentInput;
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock, RwLock as StdRwLock},
@@ -191,19 +191,6 @@ impl NotifyInterface for NotifyHandle {
     ) -> Result<(), NotificationError> {
         runtime_sources::validate_event_specific_rules(bucket_name, region, event_rules).await
     }
-
-    async fn add_event_specific_rules(
-        &self,
-        bucket_name: &str,
-        region: &str,
-        event_rules: &[(Vec<EventName>, String, String, Vec<TargetID>)],
-    ) -> Result<(), NotificationError> {
-        runtime_sources::add_event_specific_rules(bucket_name, region, event_rules).await
-    }
-
-    async fn clear_bucket_notification_rules(&self, bucket_name: &str) -> Result<(), NotificationError> {
-        runtime_sources::clear_bucket_notification_rules(bucket_name).await
-    }
 }
 
 /// Default notification system handle adapter.
@@ -323,6 +310,10 @@ pub struct LockClientsHandle;
 
 impl LockClientsInterface for LockClientsHandle {
     fn handle(&self) -> Option<HashMap<String, Arc<dyn LockClient>>> {
+        self.snapshot().map(Arc::unwrap_or_clone)
+    }
+
+    fn snapshot(&self) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
         runtime_sources::lock_clients()
     }
 }
@@ -382,38 +373,50 @@ impl LocalNodeNameInterface for LocalNodeNameHandle {
 /// published stay isolated even though the global remembers only the first.
 #[derive(Default)]
 pub struct ActionCredentialHandle {
-    credentials: StdRwLock<Option<Credentials>>,
+    shared: arc_swap::ArcSwapOption<Credentials>,
 }
 
 impl ActionCredentialInterface for ActionCredentialHandle {
     fn get(&self) -> Option<Credentials> {
-        if let Ok(guard) = self.credentials.read()
-            && let Some(credentials) = guard.as_ref()
-        {
-            return Some(credentials.clone());
+        if let Some(snapshot) = self.shared.load().as_ref() {
+            return Some(snapshot.as_ref().clone());
         }
         runtime_sources::action_credentials()
     }
 
+    fn get_shared(&self) -> Option<Arc<Credentials>> {
+        if let Some(snapshot) = self.shared.load_full() {
+            return Some(snapshot);
+        }
+        runtime_sources::action_credentials_shared()
+    }
+
     fn publish(&self, credentials: Credentials) -> bool {
-        let Ok(mut guard) = self.credentials.write() else {
-            return false;
-        };
-        let already_held = guard.is_some();
-        *guard = Some(credentials.clone());
-        let global_published =
-            rustfs_credentials::init_global_action_credentials(Some(credentials.access_key), Some(credentials.secret_key))
-                .is_ok();
+        let access_key = credentials.access_key.clone();
+        let secret_key = credentials.secret_key.clone();
+        // Allocate a fresh Arc on every publish so `Arc::ptr_eq` observers detect rotation.
+        let already_held = self.shared.swap(Some(Arc::new(credentials))).is_some();
+        let global_published = rustfs_credentials::init_global_action_credentials(Some(access_key), Some(secret_key)).is_ok();
         !already_held || global_published
     }
 }
 
-/// Default region interface adapter.
+impl RegionInterface for ECStore {
+    fn get(&self) -> Option<rustfs_s3_types::Region> {
+        self.region()
+    }
+
+    fn additional(&self) -> Vec<rustfs_s3_types::Region> {
+        self.additional_regions()
+    }
+}
+
+/// Ambient region adapter for callers without an explicit application context.
 #[derive(Default)]
 pub struct RegionHandle;
 
 impl RegionInterface for RegionHandle {
-    fn get(&self) -> Option<s3s::region::Region> {
+    fn get(&self) -> Option<rustfs_s3_types::Region> {
         runtime_sources::region()
     }
 }
@@ -613,6 +616,7 @@ pub fn federated_identity_runtime_interface(
     Arc::new(FederatedIdentityHandle::with_runtime(runtime))
 }
 
+/// Resolve the process-default region for ambient callers.
 pub fn default_region_interface() -> Arc<dyn RegionInterface> {
     Arc::new(RegionHandle)
 }
@@ -644,10 +648,10 @@ pub fn default_buffer_config_interface() -> Arc<dyn BufferConfigInterface> {
 #[cfg(test)]
 mod tests {
     use super::{
-        KmsRuntimeHandle, KmsServiceManager, ServerConfigHandle, default_federated_identity_interface,
+        ActionCredentialHandle, KmsRuntimeHandle, KmsServiceManager, ServerConfigHandle, default_federated_identity_interface,
         federated_identity_runtime_interface, publish_default_federated_identity_runtime, runtime_sources,
     };
-    use crate::app::context::interfaces::{KmsRuntimeInterface, ServerConfigInterface};
+    use crate::app::context::interfaces::{ActionCredentialInterface, KmsRuntimeInterface, ServerConfigInterface};
     use rustfs_config::server_config::Config;
     use rustfs_iam::{
         federation::{CoreFederatedAuthorizationMapper, FederatedIdentityService},
@@ -663,6 +667,37 @@ mod tests {
         let mapper = CoreFederatedAuthorizationMapper::new(adapter.authorization_rules());
         let service = Arc::new(adapter.into_service(mapper));
         (service, oidc_config_query)
+    }
+
+    #[test]
+    fn action_credential_handle_reuses_global_fallback_arc_and_rotates_on_publish() {
+        let _ = rustfs_credentials::init_global_action_credentials(Some("global-ak".into()), Some("global-sk".into()));
+        let handle = ActionCredentialHandle::default();
+        let first_global = handle.get_shared().expect("global fallback credentials");
+        let second_global = handle.get_shared().expect("cached global fallback credentials");
+        assert!(
+            Arc::ptr_eq(&first_global, &second_global),
+            "ordinary server contexts without explicit publish must reuse one shared global Arc"
+        );
+
+        handle.publish(rustfs_credentials::Credentials {
+            access_key: "ctx-ak-1".into(),
+            secret_key: "ctx-sk-1".into(),
+            ..Default::default()
+        });
+        let published_a = handle.get_shared().expect("published credentials");
+        let published_b = handle.get_shared().expect("published credentials repeated");
+        assert!(Arc::ptr_eq(&published_a, &published_b));
+        assert!(!Arc::ptr_eq(&first_global, &published_a));
+
+        handle.publish(rustfs_credentials::Credentials {
+            access_key: "ctx-ak-2".into(),
+            secret_key: "ctx-sk-2".into(),
+            ..Default::default()
+        });
+        let rotated = handle.get_shared().expect("rotated credentials");
+        assert!(!Arc::ptr_eq(&published_a, &rotated), "publish must allocate a fresh Arc");
+        assert_eq!(rotated.access_key, "ctx-ak-2");
     }
 
     #[test]

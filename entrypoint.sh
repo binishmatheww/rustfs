@@ -184,89 +184,117 @@ if [ "$1" = "/usr/bin/rustfs" ]; then
   validate_credential_source "RUSTFS_SECRET_KEY" "RUSTFS_SECRET_KEY_FILE" "RUSTFS_ROOT_PASSWORD or MINIO_ROOT_PASSWORD" "$SECRET_SOURCE"
 fi
 
-# 2) Process data volumes (separate from log directory)
-DATA_VOLUMES=""
-process_data_volumes() {
-  VOLUME_RAW="${RUSTFS_VOLUMES:-/data}"
-  # Convert comma/tab to space
-  VOLUME_LIST_RAW=$(echo "$VOLUME_RAW" | tr ',\t' ' ')
-  
-  # Manually expand {N...M} ranges since sh doesn't support brace expansion on
-  # variables. A single token can carry MORE than one range — the distributed
-  # form "http://rustfs{1...4}:9000/data/rustfs{0...3}" has two — so expand the
-  # FIRST range in each token and re-scan until no ranges remain. Operating on
-  # only the first brace (via #*{ / %%}* rather than ##*} / %}) is what keeps
-  # multi-range tokens intact; the previous single-pass expander collapsed them
-  # to "http://rustfs1" and silently dropped the disk path.
-  VOLUME_LIST="$VOLUME_LIST_RAW"
-  while echo "$VOLUME_LIST" | grep -E -q "\{[0-9]+\.\.\.?[0-9]+\}"; do
-      NEXT_LIST=""
-      for vol in $VOLUME_LIST; do
-          if echo "$vol" | grep -E -q "\{[0-9]+\.\.\.?[0-9]+\}"; then
-               PREFIX=${vol%%\{*}
-               REST=${vol#*\}}
-               RANGE=${vol#*\{}
-               RANGE=${RANGE%%\}*}
-               RANGE=$(echo "$RANGE" | sed 's/\.\.\./../')
-               START=${RANGE%%..*}
-               END=${RANGE##*..}
+# Existing directories need no ownership scan; newly created directories get
+# only a best-effort, non-recursive owner change, including on large mounts.
+ensure_local_directory() {
+  [ -d "$1" ] && return 0
 
-               # Check if START and END are numbers
-               if [ "$START" -eq "$START" ] 2>/dev/null && [ "$END" -eq "$END" 2>/dev/null ]; then
-                   i=$START
-                   while [ "$i" -le "$END" ]; do
-                     NEXT_LIST="$NEXT_LIST ${PREFIX}${i}${REST}"
-                     i=$((i+1))
-                   done
-               else
-                   # Fallback if not numbers
-                   NEXT_LIST="$NEXT_LIST $vol"
-               fi
-          else
-               NEXT_LIST="$NEXT_LIST $vol"
-          fi
-      done
-      VOLUME_LIST="$NEXT_LIST"
-  done
+  echo "  mkdir -p $1"
+  if ! mkdir -p "$1"; then
+    echo "ERROR: Cannot create $2. Check the configured path and write permissions for the container user (10001:10001 in official images)." >&2
+    if [ "$2" = "RUSTFS_OBS_LOG_DIRECTORY" ]; then
+      case "$1" in
+        \"*\"|\'*\')
+          echo 'HINT: RUSTFS_OBS_LOG_DIRECTORY contains literal surrounding quotes. In Docker Compose, use map syntax: RUSTFS_OBS_LOG_DIRECTORY: "/var/log/rustfs/", or list syntax without inner quotes: - RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs/' >&2
+          ;;
+      esac
+    fi
+    return 1
+  fi
 
-  # CREATE_DIRS holds every local filesystem path that must exist before
-  # startup. DATA_VOLUMES holds only the paths that are also appended as CLI
-  # args (bare absolute paths). Distributed URL-form endpoints are read from
-  # RUSTFS_VOLUMES by rustfs directly, so they must NOT be appended as args,
-  # but their local path component still has to exist on disk — otherwise
-  # LocalDisk init aborts with VolumeNotFound (rustfs no longer auto-creates
-  # the disk root).
-  CREATE_DIRS=""
-  for vol in $VOLUME_LIST; do
-    case "$vol" in
-      /*)
-        DATA_VOLUMES="$DATA_VOLUMES $vol"
-        CREATE_DIRS="$CREATE_DIRS $vol"
-        ;;
-      *://*)
-        # e.g. http://node0:9000/data/rustfs0 -> /data/rustfs0
-        vol_rest=${vol#*://}
-        case "$vol_rest" in
-          */*) CREATE_DIRS="$CREATE_DIRS /${vol_rest#*/}" ;;
-          *)   : ;; # URL without a path component; nothing local to create
-        esac
-        ;;
-      *)  : ;; # skip anything else we don't recognize
+  if [ -n "$RUSTFS_UID" ] && [ -n "$RUSTFS_GID" ]; then
+    chown "$RUSTFS_UID:$RUSTFS_GID" "$1" 2>/dev/null || true
+  elif [ -n "$RUSTFS_USERNAME" ] && [ -n "$RUSTFS_GROUPNAME" ]; then
+    chown "$RUSTFS_USERNAME:$RUSTFS_GROUPNAME" "$1" 2>/dev/null || true
+  fi
+}
+
+has_local_pool_list() {
+  pool_count=0
+  for pool in $1; do
+    case "$pool" in
+      /*'{'*'...'*'}'*) pool_count=$((pool_count + 1)) ;;
+      *) return 1 ;;
     esac
   done
+  [ "$pool_count" -gt 1 ]
+}
 
-  echo "Initializing data directories:$CREATE_DIRS"
-  for vol in $CREATE_DIRS; do
-    if [ ! -d "$vol" ]; then
-      echo "  mkdir -p $vol"
-      mkdir -p "$vol"
-      # If target user is specified, try to set directory owner to that user (non-recursive to avoid large disk overhead)
-      if [ -n "$RUSTFS_UID" ] && [ -n "$RUSTFS_GID" ]; then
-        chown "$RUSTFS_UID:$RUSTFS_GID" "$vol" 2>/dev/null || true
-      elif [ -n "$RUSTFS_USERNAME" ] && [ -n "$RUSTFS_GROUPNAME" ]; then
-        chown "$RUSTFS_USERNAME:$RUSTFS_GROUPNAME" "$vol" 2>/dev/null || true
-      fi
-    fi
+# RustFS pads every drive number in a padded pool expression. Legacy path
+# lists retain the shell's original numbering for existing drive directories.
+volume_range_numbers() {
+  if [ "$3" = true ]; then
+    case "$1" in
+      0?*) seq -f "%0${#2}.0f" "$1" "$2"; return ;;
+    esac
+  fi
+  number=$1
+  while [ "$number" -le "$2" ]; do
+    printf '%s\n' "$number"
+    number=$((number + 1))
+  done
+}
+
+# Expand the ranges in source order to preserve drive ordering in legacy lists.
+expand_volume_paths() {
+  expanded_paths=$1
+  case "$1" in
+    *'{'*'}'*) ;;
+    *) return 0 ;;
+  esac
+  # grep returns 1 for literal braces that contain no numeric range.
+  ranges=$(printf '%s\n' "$1" | grep -Eo '\{[0-9]+\.\.\.?[0-9]+\}') || [ "$?" -eq 1 ] || return 1
+  for range in $ranges; do
+    bounds=${range#\{}
+    bounds=${bounds%\}}
+    numbers=$(volume_range_numbers "${bounds%%.*}" "${bounds##*.}" "$2") || return 1
+    next_paths=""
+    for path in $expanded_paths; do
+      prefix=${path%%"$range"*}
+      suffix=${path#*"$range"}
+      for number in $numbers; do
+        next_paths="$next_paths $prefix$number$suffix"
+      done
+    done
+    expanded_paths=${next_paths# }
+  done
+}
+
+DATA_VOLUMES=""
+process_data_volumes() {
+  volumes="${RUSTFS_VOLUMES:-/data}"
+  case "$volumes" in
+    *','*|*'	'*) volumes=$(printf '%s\n' "$volumes" | tr ',\t' ' ') ;;
+  esac
+  preserve_pools=false
+  if has_local_pool_list "$volumes"; then
+    preserve_pools=true
+  fi
+
+  create_dirs=""
+  for volume in $volumes; do
+    case "$volume" in
+      /*)
+        expand_volume_paths "$volume" "$preserve_pools"
+        if [ "$preserve_pools" = true ]; then
+          DATA_VOLUMES="$DATA_VOLUMES $volume"
+        else
+          DATA_VOLUMES="$DATA_VOLUMES $expanded_paths"
+        fi
+        ;;
+      *://*/*)
+        # RustFS reads URL endpoints from the environment. Prepare their local directories.
+        host_and_path=${volume#*://}
+        expand_volume_paths "/${host_and_path#*/}" false
+        ;;
+      *) continue ;;
+    esac
+    create_dirs="$create_dirs $expanded_paths"
+  done
+
+  echo "Initializing data directories:$create_dirs"
+  for path in $create_dirs; do
+    ensure_local_directory "$path" RUSTFS_VOLUMES
   done
 }
 
@@ -288,16 +316,7 @@ process_log_directory() {
   LOG_DIR="${RUSTFS_OBS_LOG_DIRECTORY}"
   
   echo "Initializing log directory: $LOG_DIR"
-  if [ ! -d "$LOG_DIR" ]; then
-    echo "  mkdir -p $LOG_DIR"
-    mkdir -p "$LOG_DIR"
-    # If target user is specified, try to set directory owner to that user (non-recursive to avoid large disk overhead)
-    if [ -n "$RUSTFS_UID" ] && [ -n "$RUSTFS_GID" ]; then
-      chown "$RUSTFS_UID:$RUSTFS_GID" "$LOG_DIR" 2>/dev/null || true
-    elif [ -n "$RUSTFS_USERNAME" ] && [ -n "$RUSTFS_GROUPNAME" ]; then
-      chown "$RUSTFS_USERNAME:$RUSTFS_GROUPNAME" "$LOG_DIR" 2>/dev/null || true
-    fi
-  fi
+  ensure_local_directory "$LOG_DIR" RUSTFS_OBS_LOG_DIRECTORY
 }
 
 # Execute the separate processes
@@ -320,6 +339,209 @@ if [ "$HAS_DATA_PATH" = "false" ] && [ -n "$DATA_VOLUMES" ]; then
   set -- "$@" $DATA_VOLUMES
 else
   echo "Starting: $*"
+fi
+
+BOOTSTRAP_DIR="${RUSTFS_BOOTSTRAP_DIR:-/etc/rustfs/bootstrap}"
+BUCKETS_FILE="$BOOTSTRAP_DIR/buckets.json"
+
+bootstrap_credential() {
+  SOURCE="$1"
+  LABEL="$2"
+  case "$SOURCE" in
+    value:*) printf '%s' "${SOURCE#value:}" ;;
+    file:*)
+      FILE="${SOURCE#file:}"
+      IFS= read -r VALUE < "$FILE" || :
+      trim_credential "$VALUE"
+      ;;
+    *)
+      echo "ERROR: Bootstrap requires an explicit $LABEL or its _FILE variant." >&2
+      return 1
+      ;;
+  esac
+}
+
+bootstrap_bucket_config() {
+  BUCKET="$1"
+  CONFIG_DIR="$2"
+  CONFIG_FILE="$CONFIG_DIR/$BUCKET.json"
+  [ -f "$CONFIG_FILE" ] || return 0
+  if ! jq -e --arg bucket "$BUCKET" 'type == "array" and index($bucket) != null' "$BUCKETS_FILE" >/dev/null; then
+    echo "ERROR: Bootstrap configuration '$CONFIG_FILE' refers to a bucket absent from buckets.json." >&2
+    return 1
+  fi
+  return 0
+}
+
+cleanup_bootstrap() {
+  if [ -n "${RUSTFS_PID:-}" ]; then
+    kill "$RUSTFS_PID" 2>/dev/null || true
+    wait "$RUSTFS_PID" 2>/dev/null || true
+  fi
+  if [ -n "${RC_CONFIG_DIR:-}" ]; then
+    rm -rf "$RC_CONFIG_DIR" 2>/dev/null || true
+  fi
+}
+
+apply_bucket_bootstrap() {
+  BOOTSTRAP_ENDPOINT="${RUSTFS_BOOTSTRAP_ENDPOINT:-}"
+  case "$BOOTSTRAP_ENDPOINT" in
+    http://*|https://*) ;;
+    *) echo "ERROR: RUSTFS_BOOTSTRAP_ENDPOINT must be an http(s) S3 endpoint when buckets are configured." >&2; return 1 ;;
+  esac
+
+  BOOTSTRAP_ACCESS_KEY=$(bootstrap_credential "$ACCESS_SOURCE" RUSTFS_ACCESS_KEY) || return 1
+  BOOTSTRAP_SECRET_KEY=$(bootstrap_credential "$SECRET_SOURCE" RUSTFS_SECRET_KEY) || return 1
+  ENCODED_ACCESS_KEY=$(jq -rn --arg value "$BOOTSTRAP_ACCESS_KEY" '$value | @uri') || return 1
+  ENCODED_SECRET_KEY=$(jq -rn --arg value "$BOOTSTRAP_SECRET_KEY" '$value | @uri') || return 1
+  ENDPOINT_AUTHORITY="${BOOTSTRAP_ENDPOINT#*://}"
+  case "$ENDPOINT_AUTHORITY" in
+    */*) ENDPOINT_AUTHORITY="${ENDPOINT_AUTHORITY%%/*}" ;;
+  esac
+  case "$BOOTSTRAP_ENDPOINT" in
+    https://*) RC_HOST_bootstrap="https://${ENCODED_ACCESS_KEY}:${ENCODED_SECRET_KEY}@${ENDPOINT_AUTHORITY}" ;;
+    http://*) RC_HOST_bootstrap="http://${ENCODED_ACCESS_KEY}:${ENCODED_SECRET_KEY}@${ENDPOINT_AUTHORITY}" ;;
+  esac
+  export RC_HOST_bootstrap
+
+  RC_CONFIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-bootstrap.XXXXXX") || return 1
+  export RC_CONFIG_DIR
+
+  BUCKETS=$(jq -r '.[]' "$BUCKETS_FILE")
+  for bucket in $BUCKETS; do
+    echo "Ensuring bootstrap bucket: $bucket"
+    /usr/bin/rc bucket create "bootstrap/$bucket" --ignore-existing || return 1
+    /usr/bin/rc bucket public-access-block set "bootstrap/$bucket" "$BOOTSTRAP_DIR/public-access-block.json" || return 1
+  done
+
+  for bucket in $BUCKETS; do
+    for config_kind in policies versioning lifecycle cors notifications; do
+      CONFIG_FILE="$BOOTSTRAP_DIR/$config_kind/$bucket.json"
+      [ -f "$CONFIG_FILE" ] || continue
+      bootstrap_bucket_config "$bucket" "$BOOTSTRAP_DIR/$config_kind" || return 1
+      case "$config_kind" in
+        policies)
+          /usr/bin/rc bucket anonymous set-json "$CONFIG_FILE" "bootstrap/$bucket" || return 1
+          ;;
+        versioning)
+          VERSIONING=$(jq -r 'if type == "boolean" then . else error("expected a JSON boolean") end' "$CONFIG_FILE") || return 1
+          if [ "$VERSIONING" = "true" ]; then
+            /usr/bin/rc bucket version enable "bootstrap/$bucket" || return 1
+          else
+            /usr/bin/rc bucket version suspend "bootstrap/$bucket" || return 1
+          fi
+          ;;
+        lifecycle)
+          /usr/bin/rc bucket lifecycle rule import "bootstrap/$bucket" "$CONFIG_FILE" || return 1
+          ;;
+        cors)
+          /usr/bin/rc bucket cors set "bootstrap/$bucket" "$CONFIG_FILE" || return 1
+          ;;
+        notifications)
+          while IFS="$(printf '\t')" read -r arn events; do
+            /usr/bin/rc bucket event add "bootstrap/$bucket" "$arn" --event "$events" || return 1
+          done <<EOF
+$(jq -r '.[] | [.arn, (.events | join(","))] | @tsv' "$CONFIG_FILE")
+EOF
+          ;;
+      esac
+    done
+  done
+  return 0
+}
+
+validate_bootstrap_assets() {
+  for config_kind in policies versioning lifecycle cors notifications; do
+    CONFIG_DIR="$BOOTSTRAP_DIR/$config_kind"
+    for CONFIG_FILE in "$CONFIG_DIR"/*.json; do
+      [ -f "$CONFIG_FILE" ] || continue
+      CONFIG_BUCKET=${CONFIG_FILE##*/}
+      CONFIG_BUCKET=${CONFIG_BUCKET%.json}
+      bootstrap_bucket_config "$CONFIG_BUCKET" "$CONFIG_DIR" || return 1
+      case "$config_kind" in
+        versioning)
+          jq -e 'type == "boolean"' "$CONFIG_FILE" >/dev/null || {
+            echo "ERROR: Versioning configuration '$CONFIG_FILE' must contain a JSON boolean." >&2
+            return 1
+          }
+          ;;
+        notifications)
+          jq -e 'type == "array" and all(.[]; keys == ["arn", "events"] and (.arn | type == "string" and length > 0) and (.events | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))) and ((map(.arn) | unique | length) == length)' "$CONFIG_FILE" >/dev/null || {
+            echo "ERROR: Notification configuration '$CONFIG_FILE' must be an array of unique arn/events objects." >&2
+            return 1
+          }
+          ;;
+      esac
+    done
+  done
+}
+
+if [ "$1" = "/usr/bin/rustfs" ]; then
+  if [ ! -r "$BUCKETS_FILE" ] || ! jq -e '. as $buckets | (type == "array" and all(.[]; type == "string" and test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$") and (contains("..") | not))) and ((unique | length) == ($buckets | length))' "$BUCKETS_FILE" >/dev/null; then
+    echo "ERROR: $BUCKETS_FILE must be a JSON array of unique, valid S3 bucket names." >&2
+    exit 1
+  fi
+
+  validate_bootstrap_assets || exit 1
+  BOOTSTRAP_BUCKET_COUNT=$(jq 'length' "$BUCKETS_FILE")
+  if [ "$BOOTSTRAP_BUCKET_COUNT" -gt 0 ]; then
+    [ -r "$BOOTSTRAP_DIR/public-access-block.json" ] || {
+      echo "ERROR: Missing $BOOTSTRAP_DIR/public-access-block.json." >&2
+      exit 1
+    }
+    if ! jq -e 'type == "object" and keys == ["block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets"] and all(.[]; type == "boolean")' "$BOOTSTRAP_DIR/public-access-block.json" >/dev/null; then
+      echo "ERROR: Public Access Block configuration must define all four boolean flags and no other fields." >&2
+      exit 1
+    fi
+    BOOTSTRAP_ENDPOINT="${RUSTFS_BOOTSTRAP_ENDPOINT:-}"
+    case "$BOOTSTRAP_ENDPOINT" in
+      http://*|https://*) ;;
+      *) echo "ERROR: RUSTFS_BOOTSTRAP_ENDPOINT is required when buckets are configured." >&2; exit 1 ;;
+    esac
+    ENDPOINT_AUTHORITY="${BOOTSTRAP_ENDPOINT#*://}"
+    case "$ENDPOINT_AUTHORITY" in
+      */*|*\?*|*\#*|*@*) echo "ERROR: RUSTFS_BOOTSTRAP_ENDPOINT must contain only the scheme, host, and optional port." >&2; exit 1 ;;
+    esac
+    bootstrap_credential "$ACCESS_SOURCE" RUSTFS_ACCESS_KEY >/dev/null || exit 1
+    bootstrap_credential "$SECRET_SOURCE" RUSTFS_SECRET_KEY >/dev/null || exit 1
+    /usr/bin/rc bucket public-access-block --help >/dev/null 2>&1 || {
+      echo "ERROR: The bundled RustFS CLI does not support bucket Public Access Block; rebuild with an rc release that includes bootstrap support." >&2
+      exit 1
+    }
+    BOOTSTRAP_TIMEOUT="${RUSTFS_BOOTSTRAP_TIMEOUT:-120}"
+    case "$BOOTSTRAP_TIMEOUT" in
+      ''|*[!0-9]*|0) echo "ERROR: RUSTFS_BOOTSTRAP_TIMEOUT must be a positive integer number of seconds." >&2; exit 1 ;;
+    esac
+    [ "$BOOTSTRAP_TIMEOUT" -le 3600 ] || { echo "ERROR: RUSTFS_BOOTSTRAP_TIMEOUT must not exceed 3600 seconds." >&2; exit 1; }
+    MAX_BOOTSTRAP_ATTEMPTS=$(((BOOTSTRAP_TIMEOUT + 1) / 2))
+
+    "$@" &
+    RUSTFS_PID=$!
+    trap cleanup_bootstrap EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    BOOTSTRAP_HEALTH_URL="${BOOTSTRAP_ENDPOINT%/}/health/ready"
+    attempt=0
+    while ! curl -fsS "$BOOTSTRAP_HEALTH_URL" >/dev/null 2>&1; do
+      kill -0 "$RUSTFS_PID" 2>/dev/null || { echo "ERROR: RustFS exited before becoming ready for bootstrap." >&2; exit 1; }
+      attempt=$((attempt + 1))
+      [ "$attempt" -lt "$MAX_BOOTSTRAP_ATTEMPTS" ] || { echo "ERROR: RustFS did not become ready for bootstrap at RUSTFS_BOOTSTRAP_ENDPOINT within RUSTFS_BOOTSTRAP_TIMEOUT." >&2; exit 1; }
+      sleep 2
+    done
+
+    set +e
+    apply_bucket_bootstrap
+    BOOTSTRAP_STATUS=$?
+    set -e
+    if [ "$BOOTSTRAP_STATUS" -ne 0 ]; then
+      echo "ERROR: RustFS bootstrap failed." >&2
+      exit "$BOOTSTRAP_STATUS"
+    fi
+    wait "$RUSTFS_PID"
+    exit $?
+  fi
 fi
 
 exec "$@"

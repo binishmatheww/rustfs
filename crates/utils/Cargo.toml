@@ -25,7 +25,7 @@ keywords = ["utilities", "hashing", "compression", "network", "rustfs"]
 categories = ["web-programming", "development-tools", "cryptography"]
 
 [dependencies]
-hotpath.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 base64-simd = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
@@ -38,12 +38,12 @@ highway = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["http2", "http1", "server"] }
+hyper-util = { workspace = true, optional = true, features = ["client-proxy", "client-proxy-system"] }
 local-ip-address = { workspace = true, optional = true }
 lz4 = { workspace = true, optional = true }
-md-5 = { workspace = true, optional = true }
 netif = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"], optional = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
 sha1 = { workspace = true, optional = true }
@@ -51,7 +51,6 @@ sha2 = { workspace = true, optional = true }
 convert_case = { workspace = true, optional = true }
 siphasher = { workspace = true, optional = true }
 snap = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["io-util", "net", "time"] }
 tracing = { workspace = true }
 transform-stream = { workspace = true, optional = true }
@@ -59,6 +58,7 @@ url = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
+md-5 = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
@@ -68,6 +68,7 @@ proptest = "1"
 [[bench]]
 name = "hash_hotpath_benchmark"
 harness = false
+required-features = ["hash", "http", "path"]
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true, features = ["Win32_Storage_FileSystem"] }
@@ -77,20 +78,25 @@ workspace = true
 
 [features]
 default = ["ip"]  # features that are enabled by default
-hotpath = ["hotpath/hotpath", "hotpath/tokio", "hotpath/futures", "hotpath/reqwest-0-13"]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
-hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
+hotpath = []
+hotpath-alloc = ["hotpath"]
+hotpath-cpu = ["hotpath"]
 ip = ["dep:local-ip-address"]  # ip characteristics and their dependencies
 net = ["ip", "dep:url", "dep:netif", "dep:futures", "dep:transform-stream", "dep:bytes", "dep:hyper", "dep:tokio"]  # network features with DNS resolver
-egress = ["ip", "dep:reqwest", "dep:tokio", "dep:url"]
+egress = ["ip", "dep:http", "dep:hyper-util", "dep:reqwest", "dep:tokio", "dep:url"]
 io = ["dep:tokio"]
 path = []  # path manipulation features
 compress = ["dep:flate2", "dep:brotli", "dep:snap", "dep:lz4", "dep:zstd"]
 string = ["dep:regex"]
-crypto = ["dep:base64-simd", "dep:hex-simd", "dep:hmac", "dep:hyper", "dep:sha1", "dep:sha2"]
-hash = ["dep:highway", "dep:md-5", "dep:sha2", "dep:blake2", "dep:serde", "dep:siphasher", "dep:hex-simd", "dep:crc-fast"]
-os = ["dep:rustix", "dep:tempfile", "dep:windows"]  # operating system utilities
+crypto = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys", "dep:base64-simd", "dep:hex-simd", "dep:hmac", "dep:hyper", "dep:sha2"]
+fips = ["crypto", "dep:aws-lc-rs", "aws-lc-rs/fips"]
+hash = ["dep:highway", "dep:sha2", "dep:blake2", "dep:serde", "dep:siphasher", "dep:hex-simd", "dep:crc-fast"]
+os = ["dep:rustix", "dep:windows"]  # operating system utilities
 integration = []  # integration test features
 http = ["dep:convert_case", "dep:http", "dep:regex", "string"]
 obj = ["http"] # object storage features
+# MinIO on-disk interoperability: spell the internal metadata keys a MinIO
+# reader looks up case-sensitively exactly as MinIO writes them. Mirrors the
+# `m-compatible` feature of the server binary; never part of a default build.
+m-compatible = ["http"]
 full = ["ip", "net", "egress", "io", "hash", "os", "integration", "path", "crypto", "string", "compress", "http", "obj"]  # all features

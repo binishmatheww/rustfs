@@ -23,27 +23,27 @@
 //! backing infrastructure (in-process log ring buffer, cross-node object
 //! speedtest harness).
 
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
-use crate::admin::utils::json_response;
+use crate::admin::storage_api::s3::{self, S3ErrorCode};
+use crate::admin::utils::owned_json_response;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::get_global_lock_clients;
 use bytes::Bytes;
-use futures::{Stream, StreamExt, future::join_all};
+use futures::future::{BoxFuture, join_all};
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Uri, header::CONTENT_LENGTH};
+use http_body_util::BodyExt;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_lock::{LockLeaseInfo, LockMode, LockType, ObjectKey, get_global_lock_manager};
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::header::CONTENT_TYPE;
-use s3s::stream::{ByteStream, DynByteStream};
-use s3s::{Body, S3Error, S3Request, S3Response, S3Result, StdError, s3_error};
+use rustfs_s3_types::{Body, S3Error, S3Result, StdError, s3_error};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -146,22 +146,26 @@ pub fn register_diagnostics_route(r: &mut S3Router<AdminOperation>) -> std::io::
 
 /// The pre-check keeps these endpoints' historical `AccessDenied` missing-credentials
 /// response; the shared gate reports `InvalidRequest` "get cred failed".
-async fn authorize(req: &S3Request<Body>, action: AdminAction) -> S3Result<()> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    }
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
 
-    authorize_admin_request(req, vec![Action::AdminAction(action)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
-async fn read_body(input: Body) -> S3Result<Vec<u8>> {
-    let mut input = input;
-    let body = input
-        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
-    Ok(body.to_vec())
+fn read_body(input: Body) -> BoxFuture<'static, S3Result<Vec<u8>>> {
+    Box::pin(async move {
+        let mut input = input;
+        let body = input
+            .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
+        Ok(body.to_vec())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -182,18 +186,23 @@ pub struct LockEntry {
     #[serde(rename = "type")]
     pub lock_type: &'static str,
     pub owner: String,
+    /// Physical guards sampled for this node-local resource, version, mode and owner cohort.
+    /// Each node samples its cohorts independently.
+    /// Consumers must treat a missing count from older responses as unknown.
+    pub holder_count: u32,
     pub priority: &'static str,
     /// Wall-clock RFC3339 timestamp when the lock was acquired, if representable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     /// How long the lock has been held, in seconds.
     pub elapsed_secs: u64,
-    /// Seconds until the lock's timeout expires (0 if already past).
+    /// Truncated whole seconds remaining until the lock's timeout expires (`0` when under 1s remains or already past).
     pub ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TopLocksResponse {
+    /// Resource, mode and owner rows before truncation.
     pub total: usize,
     pub truncated: bool,
     pub locks: Vec<LockEntry>,
@@ -243,6 +252,7 @@ struct LockHolderKey {
 struct TopLockState {
     acquired_at: SystemTime,
     ttl_secs: u64,
+    holder_count: u32,
     priority: &'static str,
 }
 
@@ -263,6 +273,9 @@ fn build_top_locks_response(
     let mut lease_holders = HashMap::with_capacity(lease_infos.len());
 
     for info in lease_infos {
+        if info.resource.object.is_empty() {
+            continue;
+        }
         let mode = match info.lock_type {
             LockType::Shared => TopLockMode::Read,
             LockType::Exclusive => TopLockMode::Write,
@@ -301,6 +314,7 @@ fn build_top_locks_response(
 
     let mut infos: Vec<_> = fast_infos
         .into_iter()
+        .filter(|(info, _, _)| !info.key.object.is_empty())
         .map(|(info, holder_count, guard_ids)| {
             let mode = match info.mode {
                 LockMode::Shared => TopLockMode::Read,
@@ -320,12 +334,14 @@ fn build_top_locks_response(
                     TopLockState {
                         acquired_at: lease.acquired_at,
                         ttl_secs: lease.ttl_secs,
+                        holder_count,
                         priority,
                     }
                 }
                 _ => TopLockState {
                     acquired_at: info.acquired_at,
                     ttl_secs: info.expires_at.duration_since(now).unwrap_or(Duration::ZERO).as_secs(),
+                    holder_count,
                     priority,
                 },
             };
@@ -347,6 +363,7 @@ fn build_top_locks_response(
             version: holder.resource.version.as_ref().map(|version| version.to_string()),
             lock_type: holder.mode.label(),
             owner: holder.owner,
+            holder_count: state.holder_count,
             priority: state.priority,
             since: system_time_to_rfc3339(state.acquired_at),
             elapsed_secs: now.duration_since(state.acquired_at).unwrap_or(Duration::ZERO).as_secs(),
@@ -362,43 +379,49 @@ fn build_top_locks_response(
     }
 }
 
-async fn collect_top_locks_with_clients(
+fn collect_top_locks_with_clients(
     limit: usize,
     manager: Arc<rustfs_lock::GlobalLockManager>,
     clients: Vec<Arc<dyn rustfs_lock::client::LockClient>>,
-) -> TopLocksResponse {
-    let Some(fast) = manager.as_fast_lock_manager() else {
-        return TopLocksResponse {
-            total: 0,
-            truncated: false,
-            locks: Vec::new(),
-            capability_note: Some(
-                "namespace lock subsystem is disabled (RUSTFS_LOCK_ENABLED=false); no locks are tracked".to_string(),
-            ),
+) -> BoxFuture<'static, TopLocksResponse> {
+    Box::pin(async move {
+        let Some(fast) = manager.as_fast_lock_manager() else {
+            return TopLocksResponse {
+                total: 0,
+                truncated: false,
+                locks: Vec::new(),
+                capability_note: Some(
+                    "namespace lock subsystem is disabled (RUSTFS_LOCK_ENABLED=false); no locks are tracked".to_string(),
+                ),
+            };
         };
-    };
 
-    let lease_infos = if clients.is_empty() {
-        Vec::new()
-    } else {
-        join_all(clients.iter().map(|client| client.list_lock_leases()))
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    // Capture holders last so released or replaced lease guards fail the merge checks.
-    let fast_infos = fast.list_locks_with_holder_generations();
+        let lease_infos = if clients.is_empty() {
+            Vec::new()
+        } else {
+            join_all(clients.iter().map(|client| client.list_lock_leases()))
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        // Capture holders last so released or replaced lease guards fail the merge checks.
+        let fast_infos = fast.list_locks_with_holder_generations();
 
-    build_top_locks_response(limit, SystemTime::now(), lease_infos, fast_infos)
+        build_top_locks_response(limit, SystemTime::now(), lease_infos, fast_infos)
+    })
 }
 
-async fn collect_top_locks(limit: usize) -> TopLocksResponse {
-    let manager = get_global_lock_manager();
-    let clients = get_global_lock_clients()
-        .map(|clients| clients.values().cloned().collect())
-        .unwrap_or_default();
-    collect_top_locks_with_clients(limit, manager, clients).await
+fn collect_top_locks(limit: usize) -> BoxFuture<'static, TopLocksResponse> {
+    Box::pin(async move {
+        let _ = rustfs_lock::wait_for_pending_lock_releases(Duration::from_millis(250)).await;
+        let _ = rustfs_lock::client::local::reclaim_expired_local_guards().await;
+        let manager = get_global_lock_manager();
+        let clients = get_global_lock_clients()
+            .map(|clients| clients.values().cloned().collect())
+            .unwrap_or_default();
+        collect_top_locks_with_clients(limit, manager, clients).await
+    })
 }
 
 fn parse_top_locks_limit(uri: &Uri) -> usize {
@@ -413,11 +436,11 @@ pub struct TopLocksHandler {}
 
 #[async_trait::async_trait]
 impl Operation for TopLocksHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::TopLocksAdminAction).await?;
-        let limit = parse_top_locks_limit(&req.uri);
+        let limit = parse_top_locks_limit(req.uri());
         let response = collect_top_locks(limit).await;
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -466,12 +489,12 @@ pub struct ForceUnlockHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ForceUnlockHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::ForceUnlockAdminAction).await?;
 
         // Resources may arrive as a JSON body or as repeated `resource` query params.
-        let mut resources: Vec<String> = query_values(&req.uri, "resource");
-        let body = read_body(req.input).await?;
+        let mut resources: Vec<String> = query_values(req.uri(), "resource");
+        let body = read_body(req.take_body()).await?;
         if !body.is_empty() {
             let parsed: ForceUnlockRequest = serde_json::from_slice(&body)
                 .map_err(|e| s3_error!(InvalidRequest, "invalid force-unlock request body: {}", e))?;
@@ -492,7 +515,7 @@ impl Operation for ForceUnlockHandler {
                     "namespace lock subsystem is disabled (RUSTFS_LOCK_ENABLED=false); nothing to unlock".to_string(),
                 ),
             };
-            return json_response(StatusCode::OK, &response);
+            return owned_json_response(StatusCode::OK, &response);
         };
 
         let mut results = Vec::with_capacity(resources.len());
@@ -514,7 +537,7 @@ impl Operation for ForceUnlockHandler {
             total_released,
             capability_note: None,
         };
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -587,129 +610,121 @@ struct HealthInfoResponse {
     unsupported_probes: Vec<&'static str>,
 }
 
-async fn collect_health_info() -> HealthInfoResponse {
-    use sysinfo::{Pid, System};
+fn collect_health_info() -> BoxFuture<'static, S3Result<HealthInfoResponse>> {
+    Box::pin(async move {
+        use sysinfo::{Pid, System};
 
-    let mut sys = System::new_all();
-    sys.refresh_cpu_all();
-    // A second sample after a short interval yields meaningful CPU usage.
-    tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
-    sys.refresh_cpu_all();
-    sys.refresh_memory();
+        let mut sys = System::new_all()
+            .map_err(|error| s3::error(S3ErrorCode::InternalError, format!("System information unavailable: {error}")))?;
+        sys.refresh_cpu_all();
+        // A second sample after a short interval yields meaningful CPU usage.
+        tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
 
-    let logical_cores = sys.cpus().len();
-    let cpu = HealthCpuInfo {
-        logical_cores,
-        brand: sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default(),
-        frequency_mhz: sys.cpus().first().map(|c| c.frequency()).unwrap_or(0),
-        usage_percent: if logical_cores > 0 {
-            sys.cpus().iter().map(|c| c.cpu_usage() as f64).sum::<f64>() / logical_cores as f64
-        } else {
-            0.0
-        },
-    };
+        let logical_cores = sys.cpus().len();
+        let cpu = HealthCpuInfo {
+            logical_cores,
+            brand: sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default(),
+            frequency_mhz: sys.cpus().first().map(|c| c.frequency()).unwrap_or(0),
+            usage_percent: if logical_cores > 0 {
+                sys.cpus().iter().map(|c| c.usage() as f64).sum::<f64>() / logical_cores as f64
+            } else {
+                0.0
+            },
+        };
 
-    let memory = HealthMemInfo {
-        total_bytes: sys.total_memory(),
-        used_bytes: sys.used_memory(),
-        available_bytes: sys.available_memory(),
-        total_swap_bytes: sys.total_swap(),
-        used_swap_bytes: sys.used_swap(),
-    };
+        let memory = HealthMemInfo {
+            total_bytes: sys.total_memory(),
+            used_bytes: sys.used_memory(),
+            available_bytes: sys.available_memory(),
+            total_swap_bytes: sys.total_swap(),
+            used_swap_bytes: sys.used_swap(),
+        };
 
-    let os = HealthOsInfo {
-        os: std::env::consts::OS.to_string(),
-        kernel_version: System::kernel_version(),
-        os_version: System::long_os_version(),
-        hostname: System::host_name(),
-        arch: std::env::consts::ARCH.to_string(),
-        uptime_secs: System::uptime(),
-    };
+        let os = HealthOsInfo {
+            os: std::env::consts::OS.to_string(),
+            kernel_version: System::kernel_version().ok(),
+            os_version: System::long_os_version().ok(),
+            hostname: System::host_name().ok(),
+            arch: std::env::consts::ARCH.to_string(),
+            uptime_secs: System::uptime().unwrap_or_default(),
+        };
 
-    let pid = std::process::id();
-    let process = sys
-        .process(Pid::from_u32(pid))
-        .map(|p| HealthProcInfo {
-            pid,
-            cpu_usage_percent: p.cpu_usage(),
-            memory_bytes: p.memory(),
+        let pid = std::process::id();
+        let process = sys
+            .process(Pid::from_u32(pid))
+            .map(|p| HealthProcInfo {
+                pid,
+                cpu_usage_percent: p.cpu_usage(),
+                memory_bytes: p.memory(),
+            })
+            .unwrap_or(HealthProcInfo {
+                pid,
+                cpu_usage_percent: 0.0,
+                memory_bytes: 0,
+            });
+
+        let drives = collect_drive_info().await;
+
+        Ok(HealthInfoResponse {
+            version: crate::version::get_version(),
+            deployment_id: crate::admin::runtime_sources::current_deployment_id(),
+            region: crate::admin::runtime_sources::current_region().map(|r| r.as_str().to_string()),
+            timestamp: system_time_to_rfc3339(SystemTime::now()),
+            cpu,
+            memory,
+            os,
+            process,
+            drives,
+            unsupported_probes: vec!["perf-net", "perf-drive-obd", "config-obd", "sys-services"],
         })
-        .unwrap_or(HealthProcInfo {
-            pid,
-            cpu_usage_percent: 0.0,
-            memory_bytes: 0,
-        });
-
-    let drives = collect_drive_info().await;
-
-    HealthInfoResponse {
-        version: crate::version::get_version(),
-        deployment_id: crate::admin::runtime_sources::current_deployment_id(),
-        region: crate::admin::runtime_sources::current_region().map(|r| r.as_str().to_string()),
-        timestamp: system_time_to_rfc3339(SystemTime::now()),
-        cpu,
-        memory,
-        os,
-        process,
-        drives,
-        unsupported_probes: vec!["perf-net", "perf-drive-obd", "config-obd", "sys-services"],
-    }
+    })
 }
 
-async fn collect_drive_info() -> Vec<HealthDriveInfo> {
-    use crate::admin::runtime_sources::{DefaultAdminUsecase, default_admin_usecase};
-    let usecase: DefaultAdminUsecase = default_admin_usecase();
-    match usecase.execute_query_storage_info().await {
-        Ok(info) => info
-            .disks
-            .into_iter()
-            .map(|d| HealthDriveInfo {
-                endpoint: d.endpoint,
-                drive_path: d.drive_path,
-                state: d.state,
-                total_space: d.total_space,
-                used_space: d.used_space,
-                available_space: d.available_space,
-                read_throughput: d.read_throughput,
-                write_throughput: d.write_throughput,
-                read_latency: d.read_latency,
-                write_latency: d.write_latency,
-            })
-            .collect(),
-        Err(err) => {
-            warn!(error = %err, "healthinfo: storage info unavailable");
-            Vec::new()
+fn collect_drive_info() -> BoxFuture<'static, Vec<HealthDriveInfo>> {
+    Box::pin(async move {
+        use crate::admin::runtime_sources::{DefaultAdminUsecase, default_admin_usecase};
+        let usecase: DefaultAdminUsecase = default_admin_usecase();
+        match usecase.execute_query_storage_info().await {
+            Ok(info) => info
+                .disks
+                .into_iter()
+                .map(|d| HealthDriveInfo {
+                    endpoint: d.endpoint,
+                    drive_path: d.drive_path,
+                    state: d.state,
+                    total_space: d.total_space,
+                    used_space: d.used_space,
+                    available_space: d.available_space,
+                    read_throughput: d.read_throughput,
+                    write_throughput: d.write_throughput,
+                    read_latency: d.read_latency,
+                    write_latency: d.write_latency,
+                })
+                .collect(),
+            Err(err) => {
+                warn!(error = %err, "healthinfo: storage info unavailable");
+                Vec::new()
+            }
         }
-    }
+    })
 }
 
 pub struct HealthInfoHandler {}
 
 #[async_trait::async_trait]
 impl Operation for HealthInfoHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::HealthInfoAdminAction).await?;
-        let response = collect_health_info().await;
-        json_response(StatusCode::OK, &response)
+        let response = collect_health_info().await?;
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
 // ---------------------------------------------------------------------------
 // #607 GET /v3/log — MinIO-compatible streaming log endpoint
 // ---------------------------------------------------------------------------
-
-struct ByteChannelStream {
-    inner: ReceiverStream<Result<Bytes, StdError>>,
-}
-
-impl Stream for ByteChannelStream {
-    type Item = Result<Bytes, StdError>;
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::into_inner(self).inner.poll_next_unpin(cx)
-    }
-}
-
-impl ByteStream for ByteChannelStream {}
 
 /// A single console-log record, shaped after MinIO's `LogInfo`.
 #[derive(Debug, Clone, Serialize)]
@@ -727,7 +742,7 @@ pub struct ConsoleLogHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ConsoleLogHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::ConsoleLogAdminAction).await?;
 
         // RustFS routes logs to the tracing pipeline (stdout / OTLP sinks) and
@@ -737,7 +752,7 @@ impl Operation for ConsoleLogHandler {
         // single capability record, then a keep-alive heartbeat, so `mc admin
         // logs` connects and stays open without being misled into believing it
         // received real buffered logs.
-        let node_name = sysinfo::System::host_name().unwrap_or_else(|| "rustfs".to_string());
+        let node_name = sysinfo::System::host_name().unwrap_or_else(|_| "rustfs".to_string());
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(8);
 
         spawn_traced(async move {
@@ -772,12 +787,13 @@ impl Operation for ConsoleLogHandler {
             }
         });
 
-        let stream: DynByteStream = Box::pin(ByteChannelStream {
-            inner: ReceiverStream::new(rx),
-        });
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_NDJSON));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(stream)), headers))
+        Ok(AdminResponse::with_headers(
+            StatusCode::OK,
+            Body::from_stream(ReceiverStream::new(rx)),
+            headers,
+        ))
     }
 }
 
@@ -853,42 +869,44 @@ struct SpeedtestResponse {
     duration_secs: Option<f64>,
 }
 
-async fn run_drive_speedtest() -> S3Result<SpeedtestResponse> {
-    use crate::admin::runtime_sources::default_admin_usecase;
-    let usecase = default_admin_usecase();
-    let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
+fn run_drive_speedtest() -> BoxFuture<'static, S3Result<SpeedtestResponse>> {
+    Box::pin(async move {
+        use crate::admin::runtime_sources::default_admin_usecase;
+        let usecase = default_admin_usecase();
+        let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
 
-    let mut drives = Vec::with_capacity(info.disks.len());
-    let mut agg_read = 0.0f64;
-    let mut agg_write = 0.0f64;
-    for d in info.disks {
-        agg_read += d.read_throughput;
-        agg_write += d.write_throughput;
-        drives.push(DriveSpeedtestEntry {
-            endpoint: d.endpoint,
-            drive_path: d.drive_path,
-            state: d.state,
-            read_throughput_bytes_per_sec: d.read_throughput,
-            write_throughput_bytes_per_sec: d.write_throughput,
-            read_latency_secs: d.read_latency,
-            write_latency_secs: d.write_latency,
-        });
-    }
+        let mut drives = Vec::with_capacity(info.disks.len());
+        let mut agg_read = 0.0f64;
+        let mut agg_write = 0.0f64;
+        for d in info.disks {
+            agg_read += d.read_throughput;
+            agg_write += d.write_throughput;
+            drives.push(DriveSpeedtestEntry {
+                endpoint: d.endpoint,
+                drive_path: d.drive_path,
+                state: d.state,
+                read_throughput_bytes_per_sec: d.read_throughput,
+                write_throughput_bytes_per_sec: d.write_throughput,
+                read_latency_secs: d.read_latency,
+                write_latency_secs: d.write_latency,
+            });
+        }
 
-    Ok(SpeedtestResponse {
-        kind: "drive",
-        measured: true,
-        capability_note: Some(
-            "drive throughput/latency is reported from live per-drive StorageInfo observations rather than a \
-             synthetic write/read benchmark"
-                .to_string(),
-        ),
-        aggregate_read_throughput_bytes_per_sec: Some(agg_read),
-        aggregate_write_throughput_bytes_per_sec: Some(agg_write),
-        drives,
-        peers: Vec::new(),
-        rx_bytes: None,
-        duration_secs: None,
+        Ok(SpeedtestResponse {
+            kind: "drive",
+            measured: true,
+            capability_note: Some(
+                "drive throughput/latency is reported from live per-drive StorageInfo observations rather than a \
+                 synthetic write/read benchmark"
+                    .to_string(),
+            ),
+            aggregate_read_throughput_bytes_per_sec: Some(agg_read),
+            aggregate_write_throughput_bytes_per_sec: Some(agg_write),
+            drives,
+            peers: Vec::new(),
+            rx_bytes: None,
+            duration_secs: None,
+        })
     })
 }
 
@@ -911,66 +929,68 @@ fn object_speedtest_unsupported() -> SpeedtestResponse {
     }
 }
 
-async fn run_network_speedtest() -> SpeedtestResponse {
-    use crate::storage::storage_api::ecstore_rpc::{NetworkPeerProbeClient, NetworkPeerProbeError};
+fn run_network_speedtest() -> BoxFuture<'static, SpeedtestResponse> {
+    Box::pin(async move {
+        use crate::storage::storage_api::ecstore_rpc::{NetworkPeerProbeClient, NetworkPeerProbeError};
 
-    let Some(endpoint_pools) = crate::runtime_sources::current_endpoints_handle() else {
-        return unavailable_network_speedtest("cluster topology is not initialized");
-    };
-    let client = NetworkPeerProbeClient::from_endpoint_pools(&endpoint_pools);
-    let targets = client.targets();
-    if targets.is_empty() {
-        return unavailable_network_speedtest("the current topology has no remote peers");
-    }
-    let peer_count = u64::try_from(targets.len()).unwrap_or(u64::MAX);
-    let traffic_bytes = NETWORK_PROBE_MAX_BYTES.checked_div(peer_count).unwrap_or(0);
-    if traffic_bytes == 0 {
-        return unavailable_network_speedtest("the current topology exceeds the probe traffic budget");
-    }
-    let Ok(_permit) = NETWORK_PROBE_ADMISSION.try_acquire() else {
-        return unavailable_network_speedtest("another inter-node network probe is already running");
-    };
-
-    let started = std::time::Instant::now();
-    let cancel = CancellationToken::new();
-    let mut peers = Vec::with_capacity(targets.len());
-    let mut transferred_bytes = 0_u64;
-    for target in targets {
-        let remaining = NETWORK_PROBE_MAX_DURATION.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            peers.push(network_speedtest_failure(target.alias, NetworkPeerProbeError::TimedOut, Duration::ZERO));
-            continue;
+        let Some(endpoint_pools) = crate::runtime_sources::current_endpoints_handle() else {
+            return unavailable_network_speedtest("cluster topology is not initialized");
+        };
+        let client = NetworkPeerProbeClient::from_endpoint_pools(&endpoint_pools);
+        let targets = client.targets();
+        if targets.is_empty() {
+            return unavailable_network_speedtest("the current topology has no remote peers");
         }
-        let peer_started = std::time::Instant::now();
-        match client.probe(&target.alias, traffic_bytes, remaining, &cancel).await {
-            Ok(measurement) => {
-                transferred_bytes = transferred_bytes.saturating_add(measurement.transferred_bytes);
-                peers.push(NetworkSpeedtestEntry {
-                    peer_alias: target.alias,
-                    outcome: "SUCCEEDED",
-                    reason: "COMPLETE",
-                    transferred_bytes: measurement.transferred_bytes,
-                    duration_secs: measurement.duration.as_secs_f64(),
-                    latency_micros: u64::try_from(measurement.latency.as_micros()).ok(),
-                });
+        let peer_count = u64::try_from(targets.len()).unwrap_or(u64::MAX);
+        let traffic_bytes = NETWORK_PROBE_MAX_BYTES.checked_div(peer_count).unwrap_or(0);
+        if traffic_bytes == 0 {
+            return unavailable_network_speedtest("the current topology exceeds the probe traffic budget");
+        }
+        let Ok(_permit) = NETWORK_PROBE_ADMISSION.try_acquire() else {
+            return unavailable_network_speedtest("another inter-node network probe is already running");
+        };
+
+        let started = std::time::Instant::now();
+        let cancel = CancellationToken::new();
+        let mut peers = Vec::with_capacity(targets.len());
+        let mut transferred_bytes = 0_u64;
+        for target in targets {
+            let remaining = NETWORK_PROBE_MAX_DURATION.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                peers.push(network_speedtest_failure(target.alias, NetworkPeerProbeError::TimedOut, Duration::ZERO));
+                continue;
             }
-            Err(error) => peers.push(network_speedtest_failure(target.alias, error, peer_started.elapsed())),
+            let peer_started = std::time::Instant::now();
+            match client.probe(&target.alias, traffic_bytes, remaining, &cancel).await {
+                Ok(measurement) => {
+                    transferred_bytes = transferred_bytes.saturating_add(measurement.transferred_bytes);
+                    peers.push(NetworkSpeedtestEntry {
+                        peer_alias: target.alias,
+                        outcome: "SUCCEEDED",
+                        reason: "COMPLETE",
+                        transferred_bytes: measurement.transferred_bytes,
+                        duration_secs: measurement.duration.as_secs_f64(),
+                        latency_micros: u64::try_from(measurement.latency.as_micros()).ok(),
+                    });
+                }
+                Err(error) => peers.push(network_speedtest_failure(target.alias, error, peer_started.elapsed())),
+            }
         }
-    }
-    let elapsed = started.elapsed().min(NETWORK_PROBE_MAX_DURATION);
-    let successful = peers.iter().filter(|peer| peer.outcome == "SUCCEEDED").count();
-    let throughput = (successful > 0 && !elapsed.is_zero()).then(|| transferred_bytes as f64 / elapsed.as_secs_f64());
-    SpeedtestResponse {
-        kind: "net",
-        measured: successful > 0,
-        capability_note: (successful != peers.len()).then(|| "one or more inter-node probes failed".to_string()),
-        aggregate_read_throughput_bytes_per_sec: None,
-        aggregate_write_throughput_bytes_per_sec: throughput,
-        drives: Vec::new(),
-        peers,
-        rx_bytes: None,
-        duration_secs: Some(elapsed.as_secs_f64()),
-    }
+        let elapsed = started.elapsed().min(NETWORK_PROBE_MAX_DURATION);
+        let successful = peers.iter().filter(|peer| peer.outcome == "SUCCEEDED").count();
+        let throughput = (successful > 0 && !elapsed.is_zero()).then(|| transferred_bytes as f64 / elapsed.as_secs_f64());
+        SpeedtestResponse {
+            kind: "net",
+            measured: successful > 0,
+            capability_note: (successful != peers.len()).then(|| "one or more inter-node probes failed".to_string()),
+            aggregate_read_throughput_bytes_per_sec: None,
+            aggregate_write_throughput_bytes_per_sec: throughput,
+            drives: Vec::new(),
+            peers,
+            rx_bytes: None,
+            duration_secs: Some(elapsed.as_secs_f64()),
+        }
+    })
 }
 
 fn unavailable_network_speedtest(reason: &str) -> SpeedtestResponse {
@@ -1015,12 +1035,12 @@ pub struct SpeedtestHandler {}
 
 #[async_trait::async_trait]
 impl Operation for SpeedtestHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         // MinIO gates speedtest behind the health-info (OBD) admin action.
         authorize(&req, AdminAction::HealthInfoAdminAction).await?;
-        let kind = speedtest_kind_from_path(req.uri.path());
+        let kind = speedtest_kind_from_path(req.uri().path());
         // Drain any request body so the connection is not left half-read.
-        let _ = read_body(req.input).await?;
+        let _ = read_body(req.take_body()).await?;
 
         let response = match kind {
             SpeedtestKind::Drive => run_drive_speedtest().await?,
@@ -1040,7 +1060,7 @@ impl Operation for SpeedtestHandler {
                 duration_secs: None,
             },
         };
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -1097,46 +1117,51 @@ fn acquire_client_devnull_permit() -> S3Result<SemaphorePermit<'static>> {
     })
 }
 
-async fn drain_client_devnull(input: Body, max_bytes: u64, max_duration: Duration) -> S3Result<u64> {
-    tokio::time::timeout(max_duration, async move {
-        let mut input = input;
-        let mut total = 0u64;
-        while let Some(chunk) = input.next().await {
-            let chunk = chunk.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
-            let chunk_len = u64::try_from(chunk.len())
-                .map_err(|_| s3_error!(InternalError, "devnull stream chunk length exceeds supported range"))?;
-            total = total
-                .checked_add(chunk_len)
-                .ok_or_else(|| s3_error!(EntityTooLarge, "client devnull stream exceeds the configured byte limit"))?;
-            if total > max_bytes {
-                return Err(s3_error!(EntityTooLarge, "client devnull stream exceeds the {}-byte limit", max_bytes));
+fn drain_client_devnull(input: Body, max_bytes: u64, max_duration: Duration) -> BoxFuture<'static, S3Result<u64>> {
+    Box::pin(async move {
+        tokio::time::timeout(max_duration, async move {
+            let mut input = input;
+            let mut total = 0u64;
+            while let Some(frame) = input.frame().await {
+                let frame = frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
+                let Ok(chunk) = frame.into_data() else {
+                    continue;
+                };
+                let chunk_len = u64::try_from(chunk.len())
+                    .map_err(|_| s3_error!(InternalError, "devnull stream chunk length exceeds supported range"))?;
+                total = total
+                    .checked_add(chunk_len)
+                    .ok_or_else(|| s3_error!(EntityTooLarge, "client devnull stream exceeds the configured byte limit"))?;
+                if total > max_bytes {
+                    return Err(s3_error!(EntityTooLarge, "client devnull stream exceeds the {}-byte limit", max_bytes));
+                }
             }
-        }
-        Ok(total)
+            Ok(total)
+        })
+        .await
+        .map_err(|_| {
+            s3_error!(
+                RequestTimeout,
+                "client devnull stream exceeded the {}-second limit",
+                max_duration.as_secs()
+            )
+        })?
     })
-    .await
-    .map_err(|_| {
-        s3_error!(
-            RequestTimeout,
-            "client devnull stream exceeded the {}-second limit",
-            max_duration.as_secs()
-        )
-    })?
 }
 
-async fn drain_client_devnull_with_production_limits(input: Body) -> S3Result<u64> {
-    drain_client_devnull(input, CLIENT_DEVNULL_MAX_BYTES, CLIENT_DEVNULL_MAX_DURATION).await
+fn drain_client_devnull_with_production_limits(input: Body) -> BoxFuture<'static, S3Result<u64>> {
+    drain_client_devnull(input, CLIENT_DEVNULL_MAX_BYTES, CLIENT_DEVNULL_MAX_DURATION)
 }
 
 #[async_trait::async_trait]
 impl Operation for SpeedtestClientDevnullHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::HealthInfoAdminAction).await?;
-        validate_client_devnull_content_length(&req.headers)?;
+        validate_client_devnull_content_length(req.headers())?;
         let _permit = acquire_client_devnull_permit()?;
 
         let started = std::time::Instant::now();
-        let total = drain_client_devnull_with_production_limits(req.input).await?;
+        let total = drain_client_devnull_with_production_limits(req.take_body()).await?;
         let elapsed = started.elapsed();
 
         let response = SpeedtestResponse {
@@ -1154,18 +1179,18 @@ impl Operation for SpeedtestClientDevnullHandler {
             rx_bytes: Some(total),
             duration_secs: Some(elapsed.as_secs_f64()),
         };
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for SpeedtestClientSourceHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::HealthInfoAdminAction).await?;
-        let bytes = client_source_bytes(&req.uri)?;
+        let bytes = client_source_bytes(req.uri())?;
         let _permit = acquire_client_devnull_permit()?;
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(vec![0_u8; bytes]))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(vec![0_u8; bytes])))
     }
 }
 
@@ -1193,20 +1218,14 @@ fn query_values(uri: &Uri, key: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use http::{Extensions, Uri};
-    use s3s::S3ErrorCode;
+    use rustfs_s3_types::S3ErrorCode;
 
-    fn build_request(method: Method, uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn build_request(method: Method, uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     /// These endpoints authorize through the shared admin gate, which rejects a
@@ -1273,10 +1292,7 @@ mod tests {
     #[tokio::test]
     async fn client_devnull_enforces_duration_limit() {
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
-        let stream: DynByteStream = Box::pin(ByteChannelStream {
-            inner: ReceiverStream::new(rx),
-        });
-        let body = Body::from(stream);
+        let body = Body::from_stream(ReceiverStream::new(rx));
 
         let err = drain_client_devnull(body, 4, Duration::ZERO)
             .await
@@ -1291,10 +1307,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn client_devnull_production_limits_enforce_advertised_timeout() {
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
-        let stream: DynByteStream = Box::pin(ByteChannelStream {
-            inner: ReceiverStream::new(rx),
-        });
-        let task = tokio::spawn(drain_client_devnull_with_production_limits(Body::from(stream)));
+        let task = tokio::spawn(drain_client_devnull_with_production_limits(Body::from_stream(ReceiverStream::new(rx))));
 
         tokio::task::yield_now().await;
         tokio::time::advance(CLIENT_DEVNULL_MAX_DURATION + Duration::from_millis(1)).await;
@@ -1604,6 +1617,7 @@ mod tests {
             .find(|entry| entry.object == "shared-object")
             .expect("lease-backed shared owner should be listed once");
         assert_eq!(leased.lock_type, "READ");
+        assert_eq!(leased.holder_count, 2);
         assert_eq!(leased.elapsed_secs, 50);
         assert_eq!(leased.ttl_secs, 20);
 
@@ -1613,6 +1627,7 @@ mod tests {
             .find(|entry| entry.object == "write-object")
             .expect("lease-backed exclusive holder should be listed");
         assert_eq!(exclusive.lock_type, "WRITE");
+        assert_eq!(exclusive.holder_count, 1);
         assert_eq!(exclusive.ttl_secs, 18);
 
         let direct = response
@@ -1621,6 +1636,7 @@ mod tests {
             .find(|entry| entry.object == "direct-object")
             .expect("direct fast lock should remain visible");
         assert_eq!(direct.ttl_secs, 7);
+        assert_eq!(direct.holder_count, 1);
 
         let mixed = response
             .locks
@@ -1628,6 +1644,7 @@ mod tests {
             .find(|entry| entry.object == "mixed-object")
             .expect("mixed direct and leased shared holders should remain visible");
         assert_eq!(mixed.ttl_secs, 9);
+        assert_eq!(mixed.holder_count, 2, "incomplete lease coverage must retain the physical holder count");
 
         let replaced = response
             .locks
@@ -1635,6 +1652,7 @@ mod tests {
             .find(|entry| entry.object == "replaced-object")
             .expect("a replaced lease holder should remain visible");
         assert_eq!(replaced.ttl_secs, 4);
+        assert_eq!(replaced.holder_count, 1);
 
         let remaining_shared = response
             .locks
@@ -1642,6 +1660,7 @@ mod tests {
             .find(|entry| entry.object == "remaining-shared-object")
             .expect("an older surviving shared lease should remain lease-backed");
         assert_eq!(remaining_shared.ttl_secs, 22);
+        assert_eq!(remaining_shared.holder_count, 1);
 
         let opaque = response
             .locks
@@ -1649,6 +1668,7 @@ mod tests {
             .find(|entry| entry.object == "opaque-object")
             .expect("generation-less holder should remain visible");
         assert_eq!(opaque.ttl_secs, 6);
+        assert_eq!(opaque.holder_count, 1);
     }
 
     #[test]
@@ -1683,6 +1703,76 @@ mod tests {
         let entry = response.locks.first().expect("replacement remains visible");
         assert_eq!(entry.ttl_secs, 4);
         assert_eq!(entry.elapsed_secs, 2);
+        assert_eq!(entry.holder_count, 1, "a stale lease identity must not change the physical holder count");
+    }
+
+    #[tokio::test]
+    async fn collect_top_locks_serializes_physical_holder_counts_by_owner() {
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager};
+
+        let manager = Arc::new(GlobalLockManager::Enabled(Arc::new(FastObjectLockManager::new())));
+        let fast = manager.as_fast_lock_manager().expect("enabled fixture lock manager");
+        let resource = ObjectKey::new("count-bucket", "shared-object");
+        let _first = fast
+            .acquire_read_lock(resource.clone(), "owner-a")
+            .await
+            .expect("first shared grant");
+        let _second = fast
+            .acquire_read_lock(resource.clone(), "owner-a")
+            .await
+            .expect("second shared grant for the same owner");
+        let _other_owner = fast
+            .acquire_read_lock(resource, "owner-b")
+            .await
+            .expect("shared grant for another owner");
+        let _exclusive = fast
+            .acquire_write_lock(ObjectKey::new("count-bucket", "write-object"), "owner-c")
+            .await
+            .expect("exclusive grant");
+
+        let response = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager, Vec::new()).await;
+        assert_eq!(response.total, 3, "total counts owner rows");
+        assert_eq!(response.locks.len(), 3);
+        assert!(!response.truncated);
+        let shared: Vec<_> = response
+            .locks
+            .iter()
+            .filter(|entry| entry.object == "shared-object")
+            .collect();
+        assert_eq!(shared.len(), 2);
+        assert_eq!(shared.iter().map(|entry| entry.holder_count).sum::<u32>(), 3);
+        assert_eq!(
+            shared
+                .iter()
+                .find(|entry| entry.owner == "owner-a")
+                .expect("owner-a row")
+                .holder_count,
+            2,
+        );
+        assert_eq!(
+            shared
+                .iter()
+                .find(|entry| entry.owner == "owner-b")
+                .expect("owner-b row")
+                .holder_count,
+            1,
+        );
+        let exclusive = response
+            .locks
+            .iter()
+            .find(|entry| entry.object == "write-object")
+            .expect("exclusive row");
+        assert_eq!(exclusive.lock_type, "WRITE");
+        assert_eq!(exclusive.holder_count, 1);
+
+        let value = serde_json::to_value(&response).expect("serialize top locks");
+        assert_eq!(value["total"], 3);
+        let rows = value["locks"].as_array().expect("serialized lock rows");
+        let shared_owner = rows
+            .iter()
+            .find(|row| row["owner"] == "owner-a")
+            .expect("serialized owner-a row");
+        assert_eq!(shared_owner["holder_count"], 2);
     }
 
     #[tokio::test]
@@ -1753,5 +1843,154 @@ mod tests {
         assert!(entry.ttl_secs >= 29, "collector must use the refreshed lease deadline");
 
         assert!(client.release(&lock_id).await.expect("local lock release should succeed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_top_locks_is_read_only_and_reports_truncated_remaining_ttl() {
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager, LocalClient, LockClient, LockRequest, LockStatus};
+
+        let manager = Arc::new(GlobalLockManager::Enabled(Arc::new(FastObjectLockManager::new())));
+        let client = Arc::new(LocalClient::with_manager(manager.clone()));
+        let resource = ObjectKey::new("diag-bucket", "subsecond-read-lock");
+        // Half-second offset puts expiry (t=30.5s) between the t=30.4s and t=30.6s 200ms reaper ticks.
+        let request = LockRequest::new(resource.clone(), LockType::Shared, "peer-n6").with_ttl(Duration::from_millis(30_500));
+        assert!(
+            client
+                .acquire_lock(&request)
+                .await
+                .expect("shared lock acquisition should succeed")
+                .success
+        );
+        // Let the lazily spawned 200ms reaper initialize its interval at t=0 before advancing virtual time.
+        tokio::task::yield_now().await;
+
+        let clients: Vec<Arc<dyn rustfs_lock::client::LockClient>> = vec![client.clone()];
+
+        // At t=29.6s, 900ms remains: truncated ttl_secs is 0 while the guard is still live.
+        tokio::time::advance(Duration::from_millis(29_600)).await;
+        tokio::task::yield_now().await;
+        let subsecond = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager.clone(), clients.clone()).await;
+        let entry = subsecond
+            .locks
+            .iter()
+            .find(|entry| entry.bucket == "diag-bucket" && entry.object == "subsecond-read-lock")
+            .expect("sub-second live read lock must remain visible");
+        assert_eq!(entry.lock_type, "READ");
+        assert_eq!(entry.ttl_secs, 0, "remaining TTL under 1s truncates to 0");
+        assert_eq!(
+            client
+                .check_status(&request.lock_id)
+                .await
+                .expect("read live lock status")
+                .expect("live guard remains registered")
+                .status,
+            LockStatus::Acquired
+        );
+
+        // Step through the t=30.4s tick while the lease is still live (deadline is t=30.5s),
+        // then move to t=30.55s: the lease is expired, while the next 200ms reaper tick is at t=30.6s.
+        // Calling top/locks must remain read-only and keep reporting the still-held physical guard.
+        tokio::time::advance(Duration::from_millis(800)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(150)).await;
+        tokio::task::yield_now().await;
+        let before_reap = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager.clone(), clients.clone()).await;
+        let expired_entry = before_reap
+            .locks
+            .iter()
+            .find(|entry| entry.bucket == "diag-bucket" && entry.object == "subsecond-read-lock")
+            .expect("unreaped physical guard must remain visible to read-only top/locks");
+        assert_eq!(expired_entry.ttl_secs, 0);
+        assert_eq!(
+            client
+                .check_status(&request.lock_id)
+                .await
+                .expect("read expired lock status")
+                .expect("top/locks must not mutate or release an unreaped guard")
+                .status,
+            LockStatus::Expired
+        );
+
+        // After the t=30.6s reaper tick runs, the background reaper frees the guard on its own.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        let after_reap = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager, clients).await;
+        assert!(after_reap.locks.is_empty(), "expired read lock must disappear after background reaping");
+    }
+
+    #[test]
+    fn top_locks_filters_bucket_entries_before_counting_and_truncating() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(20_000);
+        let mut fast_infos = Vec::with_capacity(TOP_LOCKS_MAX_LIMIT + 3);
+        // Older bucket-level entries must not displace eligible object locks or distort total/truncated.
+        for idx in 0..2 {
+            fast_infos.push((
+                rustfs_lock::ObjectLockInfo {
+                    key: ObjectKey::new(format!("bucket-lock-{idx}"), ""),
+                    mode: LockMode::Exclusive,
+                    owner: format!("bucket-owner-{idx}").into(),
+                    acquired_at: now - Duration::from_secs(15_000 - idx as u64),
+                    expires_at: now + Duration::from_secs(30),
+                    priority: rustfs_lock::fast_lock::LockPriority::Normal,
+                },
+                1,
+                None,
+            ));
+        }
+        let eligible_count = TOP_LOCKS_MAX_LIMIT + 1;
+        for idx in 0..eligible_count {
+            fast_infos.push((
+                rustfs_lock::ObjectLockInfo {
+                    key: ObjectKey::new("diag-bucket", format!("obj-{idx:05}")),
+                    mode: LockMode::Shared,
+                    owner: format!("owner-{idx:05}").into(),
+                    acquired_at: now - Duration::from_secs((eligible_count - idx) as u64),
+                    expires_at: now + Duration::from_secs(30),
+                    priority: rustfs_lock::fast_lock::LockPriority::Normal,
+                },
+                1,
+                None,
+            ));
+        }
+
+        let response = build_top_locks_response(TOP_LOCKS_MAX_LIMIT, now, Vec::new(), fast_infos);
+        assert_eq!(response.total, eligible_count, "total must reflect all eligible object locks");
+        assert!(response.truncated, "exceeding TOP_LOCKS_MAX_LIMIT must set truncated=true");
+        assert_eq!(response.locks.len(), TOP_LOCKS_MAX_LIMIT);
+        assert!(
+            response.locks.iter().all(|entry| !entry.object.is_empty()),
+            "bucket-level locks must be excluded"
+        );
+        assert_eq!(response.locks[0].object, "obj-00000");
+        assert_eq!(
+            response.locks[TOP_LOCKS_MAX_LIMIT - 1].object,
+            format!("obj-{:05}", TOP_LOCKS_MAX_LIMIT - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_top_locks_with_clients_excludes_bucket_locks_before_limit() {
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager};
+
+        let manager = Arc::new(GlobalLockManager::Enabled(Arc::new(FastObjectLockManager::new())));
+        let fast = manager.as_fast_lock_manager().expect("enabled fixture lock manager");
+        let _bucket_lock = fast
+            .acquire_write_lock(ObjectKey::new("diag-bucket", ""), "bucket-owner")
+            .await
+            .expect("bucket-level lock");
+        let _obj_one = fast
+            .acquire_write_lock(ObjectKey::new("diag-bucket", "obj-1"), "owner-1")
+            .await
+            .expect("first object lock");
+        let _obj_two = fast
+            .acquire_write_lock(ObjectKey::new("diag-bucket", "obj-2"), "owner-2")
+            .await
+            .expect("second object lock");
+
+        let response = collect_top_locks_with_clients(1, manager, Vec::new()).await;
+        assert_eq!(response.total, 2, "total must count only non-empty object locks");
+        assert!(response.truncated, "limit=1 with 2 eligible locks must report truncated=true");
+        assert_eq!(response.locks.len(), 1);
+        assert!(!response.locks[0].object.is_empty());
     }
 }

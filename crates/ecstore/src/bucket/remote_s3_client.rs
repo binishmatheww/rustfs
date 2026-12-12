@@ -36,11 +36,14 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::{Client as S3Client, Config as S3Config};
 use aws_smithy_http_client::{Builder as SmithyHttpClientBuilder, tls as smithy_tls};
 use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_runtime_api::client::http::{
     HttpConnector as SmithyHttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
 };
 use aws_smithy_runtime_api::client::interceptors::Intercept;
-use aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextMut;
+use aws_smithy_runtime_api::client::interceptors::context::{
+    BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut,
+};
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
@@ -49,13 +52,19 @@ use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::timeout::TimeoutConfig;
 use http::Uri;
 use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name as HyperDnsName;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustfs_config::{DEFAULT_TRUST_LEAF_CERT_AS_CA, ENV_TRUST_LEAF_CERT_AS_CA, RUSTFS_CA_CERT, RUSTFS_TLS_CERT};
-use rustfs_utils::egress::{OutboundUrlError, validate_outbound_url};
+use rustfs_utils::egress::{OutboundDnsResolver, OutboundPolicy, OutboundPolicyError, OutboundUrlError, validate_outbound_url};
 use rustls_pki_types::pem::PemObject;
 use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use tower::Service;
 use tracing::warn;
@@ -155,6 +164,8 @@ pub struct RemoteS3EndpointSpec {
     pub ca_cert_pem: Option<String>,
     pub connect_timeout: Option<Duration>,
     pub read_timeout: Option<Duration>,
+    /// Entire SDK call, including non-streaming response bodies and retries.
+    pub operation_timeout: Option<Duration>,
     /// How many wire requests one logical call may cost. Every consumer
     /// declares it; see [`RemoteS3RetryPolicy`].
     pub retry: RemoteS3RetryPolicy,
@@ -166,10 +177,16 @@ pub struct RemoteS3EndpointSpec {
 impl RemoteS3EndpointSpec {
     /// Full endpoint URL (`scheme://host[:port]`) as handed to the SDK.
     pub fn endpoint_url(&self) -> String {
+        let trimmed = self.endpoint.trim();
+        if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return trimmed.to_string();
+        }
         if self.secure {
-            format!("https://{}", self.endpoint)
+            format!("https://{trimmed}")
         } else {
-            format!("http://{}", self.endpoint)
+            format!("http://{trimmed}")
         }
     }
 
@@ -252,6 +269,136 @@ pub(crate) fn remote_sdk_credentials(credentials: &RemoteCredentials, now: Syste
     Ok(builder.build())
 }
 
+/// Bound the bytes Smithy can aggregate for a control document or service error.
+/// Successful GetObject responses are streamed directly to the caller.
+#[derive(Debug)]
+struct ControlResponseLimit(usize);
+
+#[derive(Debug)]
+struct OversizedResponseRetryClassifier;
+
+impl aws_smithy_runtime_api::client::retries::classifiers::ClassifyRetry for OversizedResponseRetryClassifier {
+    fn classify_retry(
+        &self,
+        ctx: &aws_smithy_runtime_api::client::interceptors::context::InterceptorContext,
+    ) -> aws_smithy_runtime_api::client::retries::classifiers::RetryAction {
+        use aws_smithy_runtime_api::client::retries::classifiers::RetryAction;
+        if let Some(Err(error)) = ctx.output_or_error() {
+            let mut cause = std::error::Error::source(error);
+            while let Some(error) = cause {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    return RetryAction::RetryForbidden;
+                }
+                cause = error.source();
+            }
+        }
+        RetryAction::NoActionIndicated
+    }
+
+    fn name(&self) -> &'static str {
+        "RustfsOversizedResponseRetryClassifier"
+    }
+}
+
+impl Intercept for ControlResponseLimit {
+    fn name(&self) -> &'static str {
+        "RustfsControlResponseLimit"
+    }
+
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _runtime_components: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let operation = cfg
+            .load::<aws_smithy_runtime_api::client::orchestrator::Metadata>()
+            .map(|m| m.name());
+        bound_control_response(context.response_mut(), operation, self.0);
+        Ok(())
+    }
+}
+
+fn bound_control_response(response: &mut HttpResponse, operation: Option<&str>, limit: usize) {
+    if operation == Some("GetObject") && response.status().is_success() {
+        return;
+    }
+    let body = std::mem::replace(response.body_mut(), SdkBody::taken());
+    *response.body_mut() = SdkBody::from_body_1_x(http_body_util::Limited::new(body, limit));
+}
+
+/// Only installed on non-streaming upload operations. The budget begins at
+/// response headers, independently of the potentially long request upload.
+#[derive(Debug)]
+pub(crate) struct UploadResponseDeadline(pub Duration);
+
+impl Intercept for UploadResponseDeadline {
+    fn name(&self) -> &'static str {
+        "RustfsUploadResponseDeadline"
+    }
+
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let response = context.response_mut();
+        let inner = std::mem::replace(response.body_mut(), SdkBody::taken());
+        *response.body_mut() = SdkBody::from_body_1_x(UploadResponseBody {
+            inner: Some(inner),
+            deadline: Box::pin(tokio::time::sleep(self.0)),
+        });
+        Ok(())
+    }
+}
+
+struct UploadResponseBody {
+    inner: Option<SdkBody>,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl http_body::Body for UploadResponseBody {
+    type Data = bytes::Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future as _;
+        use std::task::Poll;
+        if self.inner.is_none() {
+            return Poll::Ready(None);
+        }
+        // The absolute response budget never renews on data, empty frames,
+        // or trailers. A retry gets its own bounded response window.
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            self.inner.take();
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "replication response body deadline exceeded",
+            )
+            .into())));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let result = std::pin::Pin::new(inner).poll_frame(cx);
+        if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            self.inner.take();
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().is_none_or(http_body::Body::is_end_stream)
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.as_ref().map(http_body::Body::size_hint).unwrap_or_default()
+    }
+}
+
 /// Appends a caller-identifying token to the SDK `User-Agent`. Runs after
 /// signing: SigV4 excludes `user-agent` from the canonical request, so the
 /// signature stays valid.
@@ -292,6 +439,29 @@ pub async fn build_remote_s3_config(spec: &RemoteS3EndpointSpec) -> Result<aws_s
     let endpoint = spec.endpoint_url();
     let parsed_endpoint = Url::parse(&endpoint).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))?;
     validate_remote_endpoint(&parsed_endpoint).map_err(RemoteS3ClientError::EndpointNotAllowed)?;
+    let dns_resolver = build_remote_endpoint_dns_resolver(&parsed_endpoint)?;
+    build_remote_s3_config_with_creds_and_resolver(spec, creds, dns_resolver).await
+}
+
+#[cfg(test)]
+async fn build_remote_s3_config_with_resolver(
+    spec: &RemoteS3EndpointSpec,
+    dns_resolver: OutboundDnsResolver,
+) -> Result<aws_sdk_s3::config::Builder, RemoteS3ClientError> {
+    let Some(credentials) = &spec.credentials else {
+        return Err(RemoteS3ClientError::MissingCredentials);
+    };
+    let creds = remote_sdk_credentials(credentials, SystemTime::now()).map_err(RemoteS3ClientError::Credentials)?;
+    build_remote_s3_config_with_creds_and_resolver(spec, creds, dns_resolver).await
+}
+
+async fn build_remote_s3_config_with_creds_and_resolver(
+    spec: &RemoteS3EndpointSpec,
+    creds: SdkCredentials,
+    dns_resolver: OutboundDnsResolver,
+) -> Result<aws_sdk_s3::config::Builder, RemoteS3ClientError> {
+    let endpoint = spec.endpoint_url();
+    let http_client = build_aws_s3_http_client_for_spec_with_resolver(spec, dns_resolver).await?;
 
     let mut config_builder = S3Config::builder()
         .endpoint_url(endpoint)
@@ -299,23 +469,25 @@ pub async fn build_remote_s3_config(spec: &RemoteS3EndpointSpec) -> Result<aws_s
         .region(SdkRegion::new(spec.region.clone()))
         .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
         .request_checksum_calculation(replication_request_checksum_calculation())
-        .retry_config(spec.retry.retry_config());
+        .interceptor(ControlResponseLimit(16 * 1024 * 1024))
+        .retry_classifier(OversizedResponseRetryClassifier)
+        .retry_config(spec.retry.retry_config())
+        .http_client(http_client);
 
     if spec.path_style.force_path_style() {
         config_builder = config_builder.force_path_style(true);
     }
 
-    if let Some(http_client) = build_aws_s3_http_client_for_spec(spec).await? {
-        config_builder = config_builder.http_client(http_client);
-    }
-
-    if spec.connect_timeout.is_some() || spec.read_timeout.is_some() {
+    if spec.connect_timeout.is_some() || spec.read_timeout.is_some() || spec.operation_timeout.is_some() {
         let mut timeouts = TimeoutConfig::builder();
         if let Some(connect_timeout) = spec.connect_timeout {
             timeouts = timeouts.connect_timeout(connect_timeout);
         }
         if let Some(read_timeout) = spec.read_timeout {
             timeouts = timeouts.read_timeout(read_timeout);
+        }
+        if let Some(operation_timeout) = spec.operation_timeout {
+            timeouts = timeouts.operation_timeout(operation_timeout);
         }
         config_builder = config_builder.timeout_config(timeouts.build());
     }
@@ -452,11 +624,44 @@ pub(crate) fn replication_request_checksum_calculation() -> RequestChecksumCalcu
     }
 }
 
+fn url_matches_cluster_peer_pools(url: &Url, pools: &crate::layout::endpoints::EndpointServerPools) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+    if is_loopback {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let scheme = url.scheme();
+    pools.0.iter().any(|pool| {
+        pool.endpoints.as_ref().iter().any(|ep| {
+            ep.url.scheme().eq_ignore_ascii_case(scheme)
+                && ep
+                    .url
+                    .host_str()
+                    .is_some_and(|peer_host| peer_host.eq_ignore_ascii_case(host))
+                && ep.url.port_or_known_default() == Some(port)
+        })
+    })
+}
+
+pub(crate) fn url_matches_configured_cluster_peer(url: &Url) -> bool {
+    let Some(pools) = crate::runtime::global::get_global_endpoints_opt() else {
+        return false;
+    };
+    url_matches_cluster_peer_pools(url, &pools)
+}
+
 /// Outbound gate for operator-configured remote endpoints (replication
 /// targets, on-demand migration sources). See
 /// `docs/operations/outbound-connection-policy.md`.
 pub fn validate_remote_endpoint(url: &Url) -> Result<(), OutboundUrlError> {
-    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed())
+    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url))
 }
 
 pub(crate) fn validate_remote_endpoint_inner(url: &Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
@@ -478,6 +683,65 @@ pub(crate) fn validate_remote_endpoint_inner(url: &Url, allow_loopback: bool) ->
     }
 }
 
+#[derive(Clone, Debug)]
+struct OutboundSmithyDnsResolver(OutboundDnsResolver);
+
+impl ResolveDns for OutboundSmithyDnsResolver {
+    fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
+        let resolver = self.0.clone();
+        let host = name.to_owned();
+        DnsFuture::new(async move {
+            let addrs = resolver.resolve_host(&host).await.map_err(ResolveDnsError::new)?;
+            Ok(addrs.into_iter().map(|addr| addr.ip()).collect())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct OutboundHyperDnsResolver(OutboundDnsResolver);
+
+impl Service<HyperDnsName> for OutboundHyperDnsResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: HyperDnsName) -> Self::Future {
+        let resolver = self.0.clone();
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = resolver.resolve_host(&host).await?;
+            Ok(addrs.into_iter())
+        })
+    }
+}
+
+fn outbound_policy_error_to_remote_client_error(err: OutboundPolicyError) -> RemoteS3ClientError {
+    match err {
+        OutboundPolicyError::MissingHost => RemoteS3ClientError::EndpointNotAllowed(OutboundUrlError::MissingHost),
+        OutboundPolicyError::ForbiddenHost { host, reason } => {
+            RemoteS3ClientError::EndpointNotAllowed(OutboundUrlError::ForbiddenHost { host, reason })
+        }
+        other => RemoteS3ClientError::InvalidEndpoint(other.to_string()),
+    }
+}
+
+/// Build a connection-time DNS egress resolver for an operator-configured remote
+/// storage endpoint (replication target or on-demand migration source).
+pub fn build_remote_endpoint_dns_resolver(url: &Url) -> Result<OutboundDnsResolver, RemoteS3ClientError> {
+    OutboundPolicy::default()
+        .resolver_for_storage_endpoint(
+            url,
+            true,
+            loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url),
+        )
+        .map_err(outbound_policy_error_to_remote_client_error)
+}
+
+#[cfg(test)]
 pub(crate) fn build_insecure_aws_s3_http_client() -> SharedHttpClient {
     ensure_rustls_crypto_provider();
 
@@ -492,6 +756,30 @@ pub(crate) fn build_insecure_aws_s3_http_client() -> SharedHttpClient {
         .enable_http1()
         .enable_http2()
         .build();
+    let mut client_builder = HyperClient::builder(TokioExecutor::new());
+    client_builder.pool_timer(TokioTimer::new());
+    let client = client_builder.build(https);
+    let connector = SharedHttpConnector::new(TargetHyperHttpConnector { client });
+
+    http_client_fn(move |_settings, _components| connector.clone())
+}
+
+fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsResolver) -> SharedHttpClient {
+    ensure_rustls_crypto_provider();
+
+    let tls_config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
+        .with_no_client_auth();
+
+    let mut http = HttpConnector::new_with_resolver(OutboundHyperDnsResolver(dns_resolver));
+    http.enforce_http(false);
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls_config)
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http);
     let mut client_builder = HyperClient::builder(TokioExecutor::new());
     client_builder.pool_timer(TokioTimer::new());
     let client = client_builder.build(https);
@@ -543,6 +831,7 @@ pub(crate) fn compose_replication_trust_store(
     (trust_store, custom_bundle_count)
 }
 
+#[cfg(test)]
 pub(crate) fn build_aws_s3_http_client_with_trust_store(
     trust_store: smithy_tls::TrustStore,
 ) -> Result<SharedHttpClient, RemoteS3ClientError> {
@@ -555,6 +844,21 @@ pub(crate) fn build_aws_s3_http_client_with_trust_store(
         .tls_provider(smithy_tls::Provider::rustls(smithy_tls::rustls_provider::CryptoMode::AwsLc))
         .tls_context(tls_context)
         .build_https())
+}
+
+fn build_aws_s3_http_client_with_trust_store_and_resolver(
+    trust_store: smithy_tls::TrustStore,
+    dns_resolver: OutboundDnsResolver,
+) -> Result<SharedHttpClient, RemoteS3ClientError> {
+    let tls_context = smithy_tls::TlsContext::builder()
+        .with_trust_store(trust_store)
+        .build()
+        .map_err(|err| RemoteS3ClientError::InvalidCaPem(err.to_string()))?;
+
+    Ok(SmithyHttpClientBuilder::new()
+        .tls_provider(smithy_tls::Provider::rustls(smithy_tls::rustls_provider::CryptoMode::AwsLc))
+        .tls_context(tls_context)
+        .build_with_resolver(OutboundSmithyDnsResolver(dns_resolver)))
 }
 
 pub(crate) async fn load_tls_path_ca_bundles(tls_dir: &Path, trust_leaf_cert_as_ca: bool) -> Vec<Vec<u8>> {
@@ -601,6 +905,7 @@ async fn load_configured_tls_ca_bundles() -> Vec<Vec<u8>> {
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn build_aws_s3_http_client_from_target_ca_pem(
     ca_cert_pem: &str,
 ) -> Result<SharedHttpClient, RemoteS3ClientError> {
@@ -613,40 +918,68 @@ pub(crate) async fn build_aws_s3_http_client_from_target_ca_pem(
     build_aws_s3_http_client_with_trust_store(trust_store)
 }
 
-/// Selects the HTTP client for `spec`: `None` keeps the SDK default (plain
-/// HTTP, or HTTPS with platform roots when no custom trust is configured).
+async fn build_aws_s3_http_client_from_target_ca_pem_with_resolver(
+    ca_cert_pem: &str,
+    dns_resolver: OutboundDnsResolver,
+) -> Result<SharedHttpClient, RemoteS3ClientError> {
+    validate_target_ca_pem(ca_cert_pem)?;
+
+    let mut certificate_bundles = load_configured_tls_ca_bundles().await;
+    certificate_bundles.push(ca_cert_pem.as_bytes().to_vec());
+    let (trust_store, _) = compose_replication_trust_store(certificate_bundles);
+
+    build_aws_s3_http_client_with_trust_store_and_resolver(trust_store, dns_resolver)
+}
+
+#[cfg(test)]
 pub(crate) async fn build_aws_s3_http_client_for_spec(
     spec: &RemoteS3EndpointSpec,
 ) -> Result<Option<SharedHttpClient>, RemoteS3ClientError> {
+    let fallback_url = Url::parse("https://remote-target.invalid").expect("static URL should parse");
+    let dns_resolver = match Url::parse(&spec.endpoint_url())
+        .ok()
+        .and_then(|url| build_remote_endpoint_dns_resolver(&url).ok())
+    {
+        Some(resolver) => resolver,
+        None => OutboundPolicy::default()
+            .resolver_for_storage_endpoint(&fallback_url, true, loopback_replication_targets_allowed())
+            .map_err(outbound_policy_error_to_remote_client_error)?,
+    };
+    build_aws_s3_http_client_for_spec_with_resolver(spec, dns_resolver)
+        .await
+        .map(Some)
+}
+
+/// Builds the DNS-pinned HTTP client for `spec`, covering plain HTTP, default
+/// HTTPS, `RUSTFS_TLS_PATH` / custom CA PEM, and `skip_tls_verify` uniformly.
+async fn build_aws_s3_http_client_for_spec_with_resolver(
+    spec: &RemoteS3EndpointSpec,
+    dns_resolver: OutboundDnsResolver,
+) -> Result<SharedHttpClient, RemoteS3ClientError> {
     if !spec.secure {
-        return Ok(None);
+        return build_aws_s3_http_client_with_trust_store_and_resolver(smithy_tls::TrustStore::default(), dns_resolver);
     }
 
     if spec.skip_tls_verify {
-        return Ok(Some(build_insecure_aws_s3_http_client()));
+        return Ok(build_insecure_aws_s3_http_client_with_resolver(dns_resolver));
     }
 
     if let Some(ca_cert_pem) = spec.custom_ca_pem() {
-        return build_aws_s3_http_client_from_target_ca_pem(ca_cert_pem).await.map(Some);
+        return build_aws_s3_http_client_from_target_ca_pem_with_resolver(ca_cert_pem, dns_resolver).await;
     }
 
-    Ok(build_aws_s3_http_client_from_tls_path().await)
-}
-
-async fn build_aws_s3_http_client_from_tls_path() -> Option<SharedHttpClient> {
     let certificate_bundles = load_configured_tls_ca_bundles().await;
-    if certificate_bundles.is_empty() {
-        return None;
-    }
-
-    let (trust_store, _) = compose_replication_trust_store(certificate_bundles);
-    match build_aws_s3_http_client_with_trust_store(trust_store) {
-        Ok(client) => Some(client),
-        Err(e) => {
-            warn!("failed to build AWS SDK TLS context for replication client: {}", e);
-            None
+    if !certificate_bundles.is_empty() {
+        let (trust_store, _) = compose_replication_trust_store(certificate_bundles);
+        match build_aws_s3_http_client_with_trust_store_and_resolver(trust_store, dns_resolver.clone()) {
+            Ok(client) => return Ok(client),
+            Err(e) => {
+                warn!("failed to build AWS SDK TLS context for replication client: {}", e);
+            }
         }
     }
+
+    build_aws_s3_http_client_with_trust_store_and_resolver(smithy_tls::TrustStore::default(), dns_resolver)
 }
 
 #[cfg(test)]
@@ -674,6 +1007,7 @@ mod tests {
             ca_cert_pem: None,
             connect_timeout: None,
             read_timeout: None,
+            operation_timeout: None,
             retry: RemoteS3RetryPolicy::Disabled,
             user_agent_suffix: "",
         }
@@ -702,6 +1036,33 @@ mod tests {
                 SmithyStatusCode::try_from(200_u16).expect("200 should be a valid response status"),
                 SdkBody::empty(),
             )))
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_control_response_limit_preserves_object_streams() {
+        use http_body_util::BodyExt;
+        for (operation, status, bytes, allowed) in [
+            (Some("ListObjectsV2"), 200, 4, true),
+            (Some("ListObjectsV2"), 200, 5, false),
+            (Some("GetObject"), 206, 5, true),
+            (Some("GetObject"), 404, 5, false),
+            (None, 200, 5, false),
+        ] {
+            let mut response = HttpResponse::try_from(
+                http::Response::builder()
+                    .status(status)
+                    .body(SdkBody::from(vec![1; bytes]))
+                    .expect("fixture response"),
+            )
+            .expect("Smithy response");
+            bound_control_response(&mut response, operation, 4);
+            let result = response.into_body().collect().await;
+            if allowed {
+                assert_eq!(result.expect("body is permitted").to_bytes().len(), bytes);
+            } else {
+                assert!(result.is_err(), "oversized control response must fail");
+            }
         }
     }
 
@@ -807,6 +1168,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn sdk_remote_control_limit_stops_chunked_errors_and_preserves_downloads() {
+        #[derive(Debug)]
+        struct ChunkConnector(u16, Arc<AtomicUsize>);
+        impl SmithyHttpConnector for ChunkConnector {
+            fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let frames =
+                    [b"abc", b"def"].map(|s| Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::from_static(s))));
+                let body = http_body_util::StreamBody::new(futures::stream::iter(frames));
+                HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                    SmithyStatusCode::try_from(self.0).expect("fixture status"),
+                    SdkBody::from_body_1_x(body),
+                )))
+            }
+        }
+        for status in [200, 503] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let connector = SharedHttpConnector::new(ChunkConnector(status, calls.clone()));
+            let mut target = spec("s3.example.com", true);
+            target.retry = REPLICATION_TARGET_RETRY_POLICY;
+            let config = build_remote_s3_config(&target)
+                .await
+                .expect("build remote config")
+                .http_client(http_client_fn(move |_, _| connector.clone()))
+                .interceptor(ControlResponseLimit(4))
+                .build();
+            let result = S3Client::from_conf(config)
+                .get_object()
+                .bucket("bucket")
+                .key("key")
+                .send()
+                .await;
+            if status == 200 {
+                let bytes = result
+                    .expect("successful object stream")
+                    .body
+                    .collect()
+                    .await
+                    .expect("collect fixture object")
+                    .into_bytes();
+                assert_eq!(&bytes[..], b"abcdef");
+            } else {
+                assert!(result.is_err(), "oversized error response must fail");
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "oversized control responses must not trigger SDK retries"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retry_policy_decides_how_many_wire_requests_one_call_costs() {
         assert_eq!(
             wire_requests_for_one_failed_call(RemoteS3RetryPolicy::Disabled).await,
@@ -850,8 +1264,9 @@ mod tests {
             .unwrap_or_else(|| panic!("signed request must contain {name}"))
     }
 
-    fn signing_time(headers: &[(String, String)]) -> chrono::NaiveDateTime {
-        chrono::NaiveDateTime::parse_from_str(recorded_header(headers, "x-amz-date"), "%Y%m%dT%H%M%SZ")
+    fn signing_time(headers: &[(String, String)]) -> jiff::Timestamp {
+        let value = recorded_header(headers, "x-amz-date").trim_end_matches('Z');
+        jiff::Timestamp::strptime("%Y%m%dT%H%M%S%z", format!("{value}+0000"))
             .expect("SDK signing timestamp must use the SigV4 format")
     }
 
@@ -866,8 +1281,8 @@ mod tests {
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect(),
             );
-            let server_time = chrono::DateTime::<chrono::Utc>::from(self.clock.now()).naive_utc()
-                + chrono::Duration::seconds(self.skew_seconds);
+            let server_time = jiff::Timestamp::try_from(self.clock.now()).expect("clock timestamp")
+                + jiff::SignedDuration::from_secs(self.skew_seconds);
             let (status, body) = if headers.len() == 1 {
                 (
                     403,
@@ -878,7 +1293,7 @@ mod tests {
             };
             let response = http::Response::builder()
                 .status(status)
-                .header("date", server_time.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+                .header("date", server_time.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string())
                 .header("content-type", "application/xml")
                 .header("content-length", body.len())
                 .body(SdkBody::from(body))
@@ -916,7 +1331,7 @@ mod tests {
         for error_code in ["RequestTimeTooSkewed", "SignatureDoesNotMatch"] {
             for skew_seconds in [-600, 600] {
                 let (client, headers, clock) = clock_skew_client(error_code, skew_seconds, REPLICATION_TARGET_RETRY_POLICY).await;
-                let initial = chrono::DateTime::<chrono::Utc>::from(clock.now()).naive_utc();
+                let initial = jiff::Timestamp::try_from(clock.now()).expect("clock timestamp");
                 client
                     .get_object()
                     .bucket("bucket")
@@ -943,12 +1358,12 @@ mod tests {
                 assert_eq!(signing_time(&headers[0]), initial, "the first attempt must use the injected clock");
                 assert_eq!(
                     signing_time(&headers[1]),
-                    initial + chrono::Duration::seconds(skew_seconds),
+                    initial + jiff::SignedDuration::from_secs(skew_seconds),
                     "{error_code}: retry must apply the measured offset exactly"
                 );
                 assert_eq!(
                     signing_time(&headers[2]),
-                    initial + chrono::Duration::seconds(skew_seconds + 17),
+                    initial + jiff::SignedDuration::from_secs(skew_seconds + 17),
                     "{error_code}: the next operation must apply cached skew to the advanced signing clock"
                 );
                 let signature = |index: usize| {
@@ -1027,11 +1442,16 @@ mod tests {
         spec.user_agent_suffix = "RustFS-Test/0.0";
         spec.connect_timeout = Some(Duration::from_secs(5));
         spec.read_timeout = Some(Duration::from_secs(5));
+        spec.operation_timeout = Some(Duration::from_secs(12));
         let config = build_remote_s3_config(&spec)
             .await
             .expect("spec should build")
             .http_client(http_client)
             .build();
+        assert_eq!(
+            config.timeout_config().and_then(TimeoutConfig::operation_timeout),
+            Some(Duration::from_secs(12))
+        );
         S3Client::from_conf(config)
             .head_bucket()
             .bucket("bucket")
@@ -1052,5 +1472,240 @@ mod tests {
             headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
             "request must still be signed"
         );
+    }
+
+    #[test]
+    fn storage_dns_keeps_the_replication_loopback_setting_independent() {
+        let host = "storage.example.test";
+        let origin = "https://storage.example.test";
+        temp_env::with_vars(
+            [
+                ("RUSTFS_OUTBOUND_ALLOW_ORIGINS", Some(origin)),
+                (ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("false")),
+            ],
+            || {
+                let url = Url::parse(origin).expect("storage origin");
+                let resolver = build_remote_endpoint_dns_resolver(&url).expect("valid storage hostname");
+                let loopback = "127.0.0.1:443".parse().expect("loopback socket address");
+                assert_eq!(
+                    resolver
+                        .filter_resolved_addresses(host, vec![loopback])
+                        .expect_err("replication loopback is disabled")
+                        .kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_s3_client_blocks_dns_rebinding_across_http_and_skip_tls_verify() {
+        use rustfs_utils::egress::find_outbound_dns_policy_rejection;
+        use std::collections::VecDeque;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let address = listener.local_addr().expect("listener address");
+        let endpoint = format!("rebind-remote.test:{}", address.port());
+        let endpoint_url = Url::parse(&format!("http://{endpoint}")).expect("endpoint URL");
+
+        // 1. Without loopback opt-in, a hostname resolving to 127.0.0.1 fails closed at connect time
+        // (and private RFC1918 answers remain allowed by the resolver).
+        let no_loopback_resolver = OutboundPolicy::default()
+            .resolver_for_storage_endpoint(&endpoint_url, true, false)
+            .expect("hostname should pass URL check")
+            .with_resolve_override(move |host| {
+                if host == "rebind-remote.test" {
+                    Some(vec![SocketAddr::new(address.ip(), 0)])
+                } else {
+                    None
+                }
+            });
+        assert!(
+            no_loopback_resolver
+                .filter_resolved_addresses(
+                    "rebind-remote.test",
+                    vec![
+                        SocketAddr::new("10.0.0.5".parse().expect("private ip"), 0),
+                        SocketAddr::new("169.254.169.254".parse().expect("metadata ip"), 0),
+                        SocketAddr::new("fe80::1".parse().expect("link-local"), 0),
+                        SocketAddr::new("127.0.0.1".parse().expect("loopback"), 0),
+                    ],
+                )
+                .expect("private IP must survive filtering")
+                == vec![SocketAddr::new("10.0.0.5".parse().expect("private ip"), 0)]
+        );
+        let no_loopback_client = S3Client::from_conf(
+            build_remote_s3_config_with_resolver(&spec(&endpoint, false), no_loopback_resolver)
+                .await
+                .expect("config should build")
+                .build(),
+        );
+        let err = no_loopback_client
+            .head_bucket()
+            .bucket("bucket")
+            .send()
+            .await
+            .expect_err("loopback DNS answer must be rejected when loopback opt-in is disabled");
+        assert!(
+            find_outbound_dns_policy_rejection(&err).is_some(),
+            "DNS policy rejection must remain in error chain: {err:?}"
+        );
+
+        // 2. With loopback opt-in enabled, first connect reaches local listener, then DNS rebinding
+        // to metadata (169.254.169.254) fails closed on the second connect.
+        let answers = Arc::new(Mutex::new(VecDeque::from([
+            vec![SocketAddr::new(address.ip(), 0)],
+            vec![SocketAddr::new("169.254.169.254".parse().expect("metadata ip"), 0)],
+        ])));
+        let rebinding_resolver = OutboundPolicy::default()
+            .resolver_for_storage_endpoint(&endpoint_url, true, true)
+            .expect("loopback opt-in should allow hostname")
+            .with_resolve_override(move |host| {
+                if host != "rebind-remote.test" {
+                    return None;
+                }
+                let mut guard = answers.lock().expect("override lock");
+                if guard.len() > 1 {
+                    guard.pop_front()
+                } else {
+                    guard.front().cloned()
+                }
+            });
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("first connection should succeed");
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf).await.expect("read request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write response");
+        });
+
+        let rebinding_client = S3Client::from_conf(
+            build_remote_s3_config_with_resolver(&spec(&endpoint, false), rebinding_resolver)
+                .await
+                .expect("rebinding config should build")
+                .build(),
+        );
+        rebinding_client
+            .head_bucket()
+            .bucket("bucket")
+            .send()
+            .await
+            .expect("first request to local listener should succeed");
+        server.await.expect("server should finish");
+
+        let rebind_err = rebinding_client
+            .head_bucket()
+            .bucket("bucket")
+            .send()
+            .await
+            .expect_err("rebound metadata DNS answer must fail closed");
+        assert!(
+            find_outbound_dns_policy_rejection(&rebind_err).is_some(),
+            "rebound metadata rejection must remain in error chain: {rebind_err:?}"
+        );
+
+        // 3. `skip_tls_verify` HTTPS client also enforces connection-time DNS egress policy.
+        let mut insecure_spec = spec(&endpoint, true);
+        insecure_spec.skip_tls_verify = true;
+        let insecure_url = Url::parse(&insecure_spec.endpoint_url()).expect("https endpoint URL");
+        let metadata_resolver = OutboundPolicy::default()
+            .resolver_for_storage_endpoint(&insecure_url, true, true)
+            .expect("https hostname should pass URL check")
+            .with_resolve_override(|host| {
+                (host == "rebind-remote.test").then(|| vec![SocketAddr::new("169.254.169.254".parse().expect("metadata ip"), 0)])
+            });
+        let insecure_client = S3Client::from_conf(
+            build_remote_s3_config_with_resolver(&insecure_spec, metadata_resolver)
+                .await
+                .expect("skip_tls_verify config should build")
+                .build(),
+        );
+        let insecure_err = insecure_client
+            .head_bucket()
+            .bucket("bucket")
+            .send()
+            .await
+            .expect_err("skip_tls_verify client must still reject metadata DNS answers");
+        assert!(
+            find_outbound_dns_policy_rejection(&insecure_err).is_some(),
+            "skip_tls_verify DNS rejection must remain in error chain: {insecure_err:?}"
+        );
+    }
+
+    #[test]
+    fn configured_cluster_peer_matches_full_origin_not_just_hostname() {
+        use crate::layout::{
+            endpoint::Endpoint,
+            endpoints::{EndpointServerPools, Endpoints, PoolEndpoints},
+        };
+
+        let peer = Endpoint::try_from("http://node-a:9000/data1").expect("valid peer endpoint");
+        let pools = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: Endpoints::from(vec![peer]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("http://node-a:9000").expect("valid url"), &pools),
+            "configured peer origin http://node-a:9000 must be allowed"
+        );
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("HTTP://NODE-A:9000/bucket").expect("valid url"), &pools),
+            "case-insensitive scheme and host with matching port must be allowed"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("http://node-a:8080").expect("valid url"), &pools),
+            "different port http://node-a:8080 on configured peer host must be rejected"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("https://node-a:9000").expect("valid url"), &pools),
+            "different scheme https://node-a:9000 on configured peer host/port must be rejected"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("http://node-b:9000").expect("valid url"), &pools),
+            "unconfigured host must be rejected"
+        );
+
+        let default_port_peer = Endpoint::try_from("http://node-c/data1").expect("valid default-port peer");
+        let loopback_peers = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 4,
+            endpoints: Endpoints::from(vec![
+                default_port_peer,
+                Endpoint::try_from("http://localhost:9000/data1").expect("localhost peer"),
+                Endpoint::try_from("http://127.0.0.1:9000/data2").expect("ipv4 loopback peer"),
+                Endpoint::try_from("http://[::1]:9000/data3").expect("ipv6 loopback peer"),
+            ]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("http://node-c:80").expect("valid url"), &loopback_peers),
+            "explicit default port must match implicit default port for the same scheme"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("https://node-c:443").expect("valid url"), &loopback_peers),
+            "https default port must not match http peer"
+        );
+        for loopback in ["http://localhost:9000", "http://127.0.0.1:9000", "http://[::1]:9000"] {
+            assert!(
+                !url_matches_cluster_peer_pools(&Url::parse(loopback).expect("valid loopback url"), &loopback_peers),
+                "loopback target {loopback} must never be implicitly allowed by peer list"
+            );
+        }
     }
 }

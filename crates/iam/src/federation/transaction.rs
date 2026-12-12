@@ -18,6 +18,7 @@ use super::{
     FederationError, OpaqueLogoutContinuation, Result, StandardOidcAuthentication,
 };
 use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
+use futures::future::BoxFuture;
 use std::sync::Arc;
 
 const DEFAULT_OIDC_PROVIDER_ID: &str = "default";
@@ -44,8 +45,11 @@ struct RuntimeCodeExchange {
 }
 
 impl FederatedIdentityService {
-    async fn exchange_code(&self, state: &str, code: &str, redirect_uri: &str) -> Result<RuntimeCodeExchange> {
-        let exchange = self.authentication.exchange_identity(state, code, redirect_uri).await?;
+    async fn exchange_code(&self, provider_id: &str, state: &str, code: &str, redirect_uri: &str) -> Result<RuntimeCodeExchange> {
+        let exchange = self
+            .authentication
+            .exchange_identity(provider_id, state, code, redirect_uri)
+            .await?;
         let (identity, redirect_after, logout_continuation) = exchange.into_parts();
         Ok(RuntimeCodeExchange {
             authorization: self.mapper.map(identity),
@@ -92,90 +96,100 @@ impl FederatedIdentityService {
         self.provider_query.redirect_policy(provider_id)
     }
 
-    pub async fn authorize_url(&self, provider_id: &str, redirect_uri: &str, redirect_after: Option<String>) -> Result<String> {
-        self.authentication
-            .authorize_url(provider_id, redirect_uri, redirect_after)
-            .await
+    pub fn authorize_url<'a>(
+        &'a self,
+        provider_id: &'a str,
+        redirect_uri: &'a str,
+        redirect_after: Option<String>,
+    ) -> BoxFuture<'a, Result<String>> {
+        self.authentication.authorize_url(provider_id, redirect_uri, redirect_after)
     }
 
-    pub async fn complete_authorization_code(
-        &self,
-        state: &str,
-        code: &str,
-        redirect_uri: &str,
+    pub fn complete_authorization_code<'a>(
+        &'a self,
+        provider_id: &'a str,
+        state: &'a str,
+        code: &'a str,
+        redirect_uri: &'a str,
         duration_seconds: usize,
-        binding: &dyn FederatedSessionBinding,
-    ) -> Result<FederatedLoginSession> {
-        let exchange = self.exchange_code(state, code, redirect_uri).await?;
-        let transaction = FederatedSessionTransaction {
-            authorization: exchange.authorization,
-            duration_seconds,
-            session_policy: None,
-        };
-        let credentials = binding.bind(&transaction).await?;
-        let logout_token = self.create_logout_token(exchange.logout_continuation).await?;
-        Ok(FederatedLoginSession {
-            session: FederatedSession {
-                credentials,
-                authorization: transaction.authorization,
-            },
-            redirect_after: exchange.redirect_after,
-            logout_token,
+        binding: &'a dyn FederatedSessionBinding,
+    ) -> BoxFuture<'a, Result<FederatedLoginSession>> {
+        Box::pin(async move {
+            let exchange = self.exchange_code(provider_id, state, code, redirect_uri).await?;
+            let transaction = FederatedSessionTransaction {
+                authorization: exchange.authorization,
+                duration_seconds,
+                session_policy: None,
+            };
+            let credentials = binding.bind(&transaction).await?;
+            let logout_token = self.create_logout_token(exchange.logout_continuation).await?;
+            Ok::<_, FederationError>(FederatedLoginSession {
+                session: FederatedSession {
+                    credentials,
+                    authorization: transaction.authorization,
+                },
+                redirect_after: exchange.redirect_after,
+                logout_token,
+            })
         })
     }
 
-    pub async fn assume_role_with_web_identity(
-        &self,
-        jwt: &str,
+    pub fn assume_role_with_web_identity<'a>(
+        &'a self,
+        jwt: &'a str,
         duration_seconds: usize,
         session_policy: Option<String>,
-        binding: &dyn FederatedSessionBinding,
-    ) -> Result<FederatedSession> {
-        let authorization = self.verify_identity(jwt).await?;
-        if !authorization.has_authorization_context() {
-            tracing::warn!(
+        binding: &'a dyn FederatedSessionBinding,
+    ) -> BoxFuture<'a, Result<FederatedSession>> {
+        Box::pin(async move {
+            let authorization = self.verify_identity(jwt).await?;
+            if !authorization.has_authorization_context() {
+                tracing::warn!(
+                    event = EVENT_OIDC_DIAGNOSTICS,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_OIDC,
+                    provider_id = %authorization.provider_id(),
+                    username = %authorization.username(),
+                    sub = %authorization.subject(),
+                    policy_count = authorization.policies().len(),
+                    group_count = authorization.mapped_iam_groups().len(),
+                    "AssumeRoleWithWebIdentity has no mapped policies or groups"
+                );
+                return Err(FederationError::NoAuthorizationContext);
+            }
+            tracing::debug!(
                 event = EVENT_OIDC_DIAGNOSTICS,
                 component = LOG_COMPONENT_IAM,
                 subsystem = LOG_SUBSYSTEM_OIDC,
                 provider_id = %authorization.provider_id(),
                 username = %authorization.username(),
-                sub = %authorization.subject(),
                 policy_count = authorization.policies().len(),
                 group_count = authorization.mapped_iam_groups().len(),
-                "AssumeRoleWithWebIdentity has no mapped policies or groups"
+                policies = ?authorization.policies(),
+                groups = ?authorization.mapped_iam_groups(),
+                "AssumeRoleWithWebIdentity mapped OIDC policies and groups"
             );
-            return Err(FederationError::NoAuthorizationContext);
-        }
-        tracing::debug!(
-            event = EVENT_OIDC_DIAGNOSTICS,
-            component = LOG_COMPONENT_IAM,
-            subsystem = LOG_SUBSYSTEM_OIDC,
-            provider_id = %authorization.provider_id(),
-            username = %authorization.username(),
-            policy_count = authorization.policies().len(),
-            group_count = authorization.mapped_iam_groups().len(),
-            policies = ?authorization.policies(),
-            groups = ?authorization.mapped_iam_groups(),
-            "AssumeRoleWithWebIdentity mapped OIDC policies and groups"
-        );
 
-        let transaction = FederatedSessionTransaction {
-            authorization,
-            duration_seconds,
-            session_policy,
-        };
-        let credentials = binding.bind(&transaction).await?;
+            let transaction = FederatedSessionTransaction {
+                authorization,
+                duration_seconds,
+                session_policy,
+            };
+            let credentials = binding.bind(&transaction).await?;
 
-        Ok(FederatedSession {
-            credentials,
-            authorization: transaction.authorization,
+            Ok(FederatedSession {
+                credentials,
+                authorization: transaction.authorization,
+            })
         })
     }
 
-    pub async fn build_logout_url(&self, logout_token: &str, post_logout_redirect_uri: &str) -> Result<Option<String>> {
-        self.authentication
-            .build_logout_url(logout_token, post_logout_redirect_uri)
-            .await
+    pub fn build_logout_url<'a>(
+        &'a self,
+        logout_token: &'a str,
+        post_logout_redirect_uri: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        self.authentication.build_logout_url(logout_token, post_logout_redirect_uri)
     }
 }
 
@@ -205,6 +219,7 @@ mod tests {
         failure: ProviderFailure,
         events: Arc<Mutex<Vec<&'static str>>>,
         authorize_calls: Mutex<Vec<(String, String, Option<String>)>>,
+        exchange_calls: Mutex<Vec<(String, String, String, String)>>,
         logout_url_calls: Mutex<Vec<(String, String)>>,
         expected_logout: (&'static str, &'static str),
         listed_provider_ids: Vec<&'static str>,
@@ -221,6 +236,7 @@ mod tests {
                 failure: ProviderFailure::None,
                 events,
                 authorize_calls: Mutex::new(Vec::new()),
+                exchange_calls: Mutex::new(Vec::new()),
                 logout_url_calls: Mutex::new(Vec::new()),
                 expected_logout: (DEFAULT_OIDC_PROVIDER_ID, "id-token"),
                 listed_provider_ids: Vec::new(),
@@ -245,6 +261,7 @@ mod tests {
                         Vec::new()
                     },
                     raw: Default::default(),
+                    profile: Default::default(),
                 },
             )
         }
@@ -293,11 +310,16 @@ mod tests {
 
         async fn exchange_identity(
             &self,
-            _state: &str,
-            _code: &str,
-            _redirect_uri: &str,
+            provider_id: &str,
+            state: &str,
+            code: &str,
+            redirect_uri: &str,
         ) -> Result<VerifiedFederatedCodeExchange> {
             self.record("exchange");
+            self.exchange_calls
+                .lock()
+                .expect("exchange call log should not be poisoned")
+                .push((provider_id.to_string(), state.to_string(), code.to_string(), redirect_uri.to_string()));
             if self.failure == ProviderFailure::Exchange {
                 return Err(FederationError::CodeExchange("exchange failed".to_string()));
             }
@@ -305,7 +327,7 @@ mod tests {
             Ok(VerifiedFederatedCodeExchange::new(
                 self.identity(self.browser_provider_id),
                 Some("/browser".to_string()),
-                OpaqueLogoutContinuation::new(provider, "id-token".to_string()),
+                OpaqueLogoutContinuation::new(provider, "id-token".to_string(), url::Url::parse(redirect_uri).unwrap().origin()),
             ))
         }
 
@@ -319,7 +341,7 @@ mod tests {
 
         async fn create_logout_token(&self, continuation: OpaqueLogoutContinuation) -> Result<String> {
             self.record("logout");
-            let (provider, id_token) = continuation.into_parts();
+            let (provider, id_token, _) = continuation.into_parts();
             assert_eq!((provider.as_str(), id_token.as_str()), self.expected_logout);
             if self.failure == ProviderFailure::Logout {
                 return Err(FederationError::Logout("logout failed".to_string()));
@@ -487,12 +509,26 @@ mod tests {
         provider.web_provider_id = "partner";
         provider.expected_logout = ("corp", "id-token");
         let binding = Arc::new(RecordingBinding::new(events.clone()));
-        let service = standard_service(Arc::new(provider));
+        let provider = Arc::new(provider);
+        let service = standard_service(provider.clone());
 
         let login = service
-            .complete_authorization_code("state", "code", "https://console.example/callback", 3600, binding.as_ref())
+            .complete_authorization_code("corp", "state", "code", "https://console.example/callback", 3600, binding.as_ref())
             .await
             .expect("callback flow should complete");
+        assert_eq!(
+            provider
+                .exchange_calls
+                .lock()
+                .expect("exchange call log should not be poisoned")
+                .as_slice(),
+            [(
+                "corp".to_string(),
+                "state".to_string(),
+                "code".to_string(),
+                "https://console.example/callback".to_string(),
+            )]
+        );
         assert_eq!(login.session.credentials.access_key, "user");
         assert_eq!(login.session.authorization.provider_id(), "corp");
         assert_eq!(login.redirect_after.as_deref(), Some("/browser"));
@@ -534,7 +570,7 @@ mod tests {
         let service = standard_service(Arc::new(provider));
 
         let login = service
-            .complete_authorization_code("state", "code", "https://console.example/callback", 3600, binding.as_ref())
+            .complete_authorization_code("corp", "state", "code", "https://console.example/callback", 3600, binding.as_ref())
             .await
             .expect("standard callback flow should complete");
         assert_eq!(login.session.authorization.provider_id(), "corp");
@@ -614,7 +650,14 @@ mod tests {
             let service = standard_service(Arc::new(provider));
 
             let error = service
-                .complete_authorization_code("state", "code", "https://console.example/callback", 3600, binding.as_ref())
+                .complete_authorization_code(
+                    DEFAULT_OIDC_PROVIDER_ID,
+                    "state",
+                    "code",
+                    "https://console.example/callback",
+                    3600,
+                    binding.as_ref(),
+                )
                 .await
                 .expect_err("the configured failure should be returned");
 

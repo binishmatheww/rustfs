@@ -13,15 +13,19 @@
 // limitations under the License.
 
 use super::{cluster_snapshot, realtime};
-use crate::admin::auth::authorize_admin_request;
+use crate::admin::auth::{
+    AdminResourceScope, DATA_USAGE_INFO_ACTIONS, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope,
+    resolve_admin_object_read_sse_kms_principal, usage_snapshot_access,
+};
 use crate::admin::handlers::account::{ACCOUNT_INFO_ROUTE, ACCOUNT_PASSWORD_ROUTE};
 use crate::admin::handlers::mfa::{ACCOUNT_MFA_ROUTE, MFA_CHALLENGE_ROUTE, USER_MFA_ROUTE};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::route_policy::{
     ADMIN_ROUTE_POLICY_SPECS, DEFERRED_ADMIN_ROUTE_POLICIES, DeferredAdminRoutePolicy, DeferredRoutePolicyReason,
 };
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    DefaultAdminUsecase, QueryServerInfoRequest, current_endpoints_handle, default_admin_usecase, object_store_from_req,
+    DefaultAdminUsecase, QueryServerInfoRequest, current_endpoints_handle, default_admin_usecase, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::replication::{
     REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION, REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS, REMOTE_TARGET_UNSUPPORTED_FIELDS,
@@ -30,20 +34,25 @@ use crate::admin::storage_api::bucket::replication::{
 };
 use crate::admin::storage_api::cluster::{
     CapabilityState, CapabilityStatus, ObservabilitySnapshotProvider, TopologySnapshot, TopologySnapshotProvider,
+    get_online_offline_disks_stats,
 };
+use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
+use crate::admin::storage_api::data_usage::load_admin_usage_snapshot;
 use crate::admin::storage_api::storageclass as storage_class_contract;
+use crate::admin::utils::is_compat_admin_request;
 use crate::runtime_capabilities::{EndpointTopologySnapshotProvider, RustFsObservabilitySnapshotProvider};
 use crate::server::ADMIN_PREFIX;
 use crate::workload_admission::workload_admission_registry_snapshot;
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_concurrency::WorkloadAdmissionRegistrySnapshot;
 use rustfs_madmin::{InfoMessage, StorageInfo};
-use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
+use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_security_governance::{AdminRouteSpec, HttpMethod};
-use s3s::header::CONTENT_TYPE;
-use s3s::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{error, info, warn};
@@ -248,13 +257,13 @@ fn request_graceful_shutdown() {}
 
 #[async_trait::async_trait]
 impl Operation for ServiceHandle {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             log_system_request_rejected!("service_handle", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        let Some(action) = service_action_from_uri(&req.uri) else {
+        let Some(action) = service_action_from_uri(req.uri()) else {
             log_system_request_rejected!("service_handle", "invalid_action");
             return Err(s3_error!(InvalidRequest, "action must be one of: restart, stop, freeze, unfreeze"));
         };
@@ -266,7 +275,7 @@ impl Operation for ServiceHandle {
             ServiceAction::Freeze | ServiceAction::Unfreeze => AdminAction::ServiceFreezeAdminAction,
         };
 
-        authorize_admin_request(&req, vec![Action::AdminAction(admin_action)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(admin_action)]).await?;
 
         let response = match action {
             ServiceAction::Restart => {
@@ -342,7 +351,7 @@ impl Operation for ServiceHandle {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         log_system_response_emitted!("service_handle");
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -359,12 +368,12 @@ struct ServerUpdateStatus {
 
 #[async_trait::async_trait]
 impl Operation for UpdateHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             log_system_request_rejected!("server_update", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ServerUpdateAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerUpdateAdminAction)]).await?;
 
         // MinIO's server-update downloads and swaps the binary in place. RustFS
         // intentionally does not implement in-process self-update: binaries are
@@ -392,7 +401,7 @@ impl Operation for UpdateHandler {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         log_system_response_emitted!("server_update");
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -411,6 +420,8 @@ struct SystemAdminDiscovery {
 #[derive(Serialize)]
 struct ServerInfoResponse {
     info: InfoMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory: Option<rustfs_madmin::ClusterInventory>,
     admin_discovery: SystemAdminDiscovery,
     /// Startup bitrot algorithm self-test outcome (rustfs/backlog#1873):
     /// `passed` (algorithms verified at boot), `failed` (a drifted hash
@@ -425,6 +436,63 @@ struct ServerInfoResponse {
 struct StorageInfoResponse {
     info: StorageInfo,
     admin_discovery: SystemAdminDiscovery,
+    backend: rustfs_madmin::ErasureBackend,
+}
+
+impl StorageInfoResponse {
+    fn new(mut info: StorageInfo, admin_discovery: SystemAdminDiscovery) -> Self {
+        let (online, offline, unknown) = get_online_offline_disks_stats(&info.disks);
+        let backend_type = match info.backend.backend_type {
+            rustfs_madmin::BackendByte::FS => rustfs_madmin::BackendType::FsType,
+            rustfs_madmin::BackendByte::Erasure | rustfs_madmin::BackendByte::Unknown => rustfs_madmin::BackendType::ErasureType,
+        };
+        let backend = rustfs_madmin::ErasureBackend {
+            backend_type,
+            online_disks: online.sum(),
+            offline_disks: offline.sum(),
+            unknown_disks: unknown.sum(),
+            standard_sc_parity: info.backend.standard_sc_parity,
+            rr_sc_parity: info.backend.rr_sc_parity,
+            total_sets: info.backend.total_sets.clone(),
+            drives_per_set: info.backend.drives_per_set.clone(),
+        };
+        info.backend.online_disks = online;
+        info.backend.offline_disks = offline;
+        Self {
+            info,
+            admin_discovery,
+            backend,
+        }
+    }
+}
+
+/// madmin clients (`mc admin info`, `mc admin replicate resync`) reach these
+/// routes through the `/minio/admin` prefix and decode the body directly as
+/// `InfoMessage`, so the RustFS envelope is only served on `/rustfs/admin`.
+fn encode_server_info_response(path: &str, response: &ServerInfoResponse) -> serde_json::Result<Vec<u8>> {
+    if is_compat_admin_request(path) {
+        serde_json::to_vec(&response.info)
+    } else {
+        serde_json::to_vec(response)
+    }
+}
+
+fn server_info_inventory_requested(uri: &http::Uri) -> bool {
+    !is_compat_admin_request(uri.path())
+        && uri.query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "include" && value == "inventory")
+        })
+}
+
+/// Same split as [`encode_server_info_response`]: madmin decodes `StorageInfo`
+/// from the bare body, while `/rustfs/admin/v3/storageinfo` exposes the envelope
+/// alongside a top-level `backend` summary for direct health probes.
+fn encode_storage_info_response(path: &str, response: &StorageInfoResponse) -> serde_json::Result<Vec<u8>> {
+    if is_compat_admin_request(path) {
+        serde_json::to_vec(&response.info)
+    } else {
+        serde_json::to_vec(response)
+    }
 }
 
 fn system_admin_discovery(usecase: &DefaultAdminUsecase) -> SystemAdminDiscovery {
@@ -445,27 +513,30 @@ fn bitrot_selftest_status_str() -> &'static str {
 
 #[async_trait::async_trait]
 impl Operation for ServerInfoHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             log_system_request_rejected!("query_server_info", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
 
         let usecase = default_admin_usecase();
-        let info = usecase
-            .execute_query_server_info(QueryServerInfoRequest { include_pools: true })
+        let result = usecase
+            .execute_query_server_info(QueryServerInfoRequest {
+                include_pools: true,
+                include_inventory: server_info_inventory_requested(req.uri()),
+            })
             .await
-            .map_err(S3Error::from)?
-            .info;
+            .map_err(S3Error::from)?;
         let response = ServerInfoResponse {
-            info,
+            info: result.info,
+            inventory: result.inventory,
             admin_discovery: system_admin_discovery(&usecase),
             bitrot_selftest: bitrot_selftest_status_str(),
         };
 
-        let data = serde_json::to_vec(&response).map_err(|e| {
+        let data = encode_server_info_response(req.uri().path(), &response).map_err(|e| {
             log_system_request_failed!("query_server_info", "serialize_server_info_failed", e);
             S3Error::with_message(S3ErrorCode::InternalError, "parse serverInfo failed")
         })?;
@@ -474,7 +545,7 @@ impl Operation for ServerInfoHandler {
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         log_system_response_emitted!("query_server_info");
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -504,18 +575,27 @@ fn inspect_data_target(uri: &http::Uri) -> Option<(String, String)> {
     }
 }
 
+/// The object layer exempts reserved system buckets (`.rustfs.sys`, `.minio.sys`)
+/// from its own bucket-name check so internal subsystems can read IAM and config
+/// objects. Any admin handler accepting a caller-chosen bucket must refuse them
+/// before calling into the object store, matching v4 `inspect/archive`.
+fn check_inspect_data_volume(bucket: &str) -> S3Result<()> {
+    crate::admin::storage_api::bucket::utils::check_valid_bucket_name_strict(bucket)
+        .map_err(|_| s3_error!(InvalidArgument, "invalid inspect-data volume"))
+}
+
 #[async_trait::async_trait]
 impl Operation for InspectDataHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        use crate::admin::storage_api::contract::object::ObjectIO as _;
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use crate::admin::storage_api::contract::object::{ObjectIO as _, ObjectOperations as _};
         use crate::admin::storage_api::object::StorageObjectOptions;
+        use crate::admin::storage_api::sse::authorize_sse_kms_object_read;
         use tokio::io::AsyncReadExt;
 
-        if req.credentials.is_none() {
+        if req.credentials().is_none() {
             log_system_request_rejected!("inspect_data", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::InspectDataAction)]).await?;
 
         // MinIO's inspect-data exports a signed archive of raw drive files for a
         // `volume`/`file` glob. RustFS erasure-codes and (optionally) encrypts
@@ -523,17 +603,44 @@ impl Operation for InspectDataHandler {
         // back; instead we return the reconstructed raw object bytes for the
         // requested `volume` (bucket) + `file` (object), which is the honest,
         // usable form of "inspect this object's data" against an EC store.
-        let Some((bucket, object)) = inspect_data_target(&req.uri) else {
+        let target = inspect_data_target(req.uri());
+        let scope = match target.as_ref() {
+            Some((bucket, object)) => AdminResourceScope::bucket_object(bucket, object),
+            None => AdminResourceScope::bucket_object("", ""),
+        };
+        authorize_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::InspectDataAction)],
+            scope,
+        )
+        .await?;
+
+        let Some((bucket, object)) = target else {
             return Err(s3_error!(
                 InvalidRequest,
                 "inspect-data requires `volume` (bucket) and `file` (object) query parameters"
             ));
         };
+        check_inspect_data_volume(&bucket)?;
+        // The object layer unwraps SSE-KMS data keys without a request identity,
+        // so enforce per-key `kms:Decrypt` as the authenticated caller before
+        // opening the reader (to avoid leaking key state) and again on the
+        // reader actually opened before returning any bytes.
+        let read_principal = resolve_admin_object_read_sse_kms_principal(req.envelope_mut()).await?;
 
-        let Some(store) = object_store_from_req(&req) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             log_system_request_failed!("inspect_data", "object_store_unavailable", "not initialized");
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "object store is not initialized"));
         };
+
+        let info = store
+            .get_object_info(&bucket, &object, &StorageObjectOptions::default())
+            .await
+            .map_err(|err| {
+                log_system_request_failed!("inspect_data", "open_object_reader_failed", err);
+                S3Error::with_message(S3ErrorCode::NoSuchKey, format!("failed to open object `{bucket}/{object}`: {err}"))
+            })?;
+        authorize_sse_kms_object_read(Some(&read_principal), &info.user_defined).await?;
 
         let mut reader = store
             .get_object_reader(&bucket, &object, None, HeaderMap::new(), &StorageObjectOptions::default())
@@ -542,6 +649,7 @@ impl Operation for InspectDataHandler {
                 log_system_request_failed!("inspect_data", "open_object_reader_failed", err);
                 S3Error::with_message(S3ErrorCode::NoSuchKey, format!("failed to open object `{bucket}/{object}`: {err}"))
             })?;
+        authorize_sse_kms_object_read(Some(&read_principal), &reader.object_info.user_defined).await?;
 
         // Read up to the cap + 1 so we can detect and reject over-large targets.
         let mut buf = Vec::new();
@@ -563,7 +671,7 @@ impl Operation for InspectDataHandler {
             header.insert(http::header::CONTENT_DISPOSITION, disposition);
         }
         log_system_response_emitted!("inspect_data");
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(buf)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(buf), header))
     }
 }
 
@@ -571,22 +679,19 @@ pub struct StorageInfoHandler {}
 
 #[async_trait::async_trait]
 impl Operation for StorageInfoHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             log_system_request_rejected!("query_storage_info", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::StorageInfoAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::StorageInfoAdminAction)]).await?;
 
         let usecase = default_admin_usecase();
         let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
-        let response = StorageInfoResponse {
-            info,
-            admin_discovery: system_admin_discovery(&usecase),
-        };
+        let response = StorageInfoResponse::new(info, system_admin_discovery(&usecase));
 
-        let data = serde_json::to_vec(&response).map_err(|e| {
+        let data = encode_storage_info_response(req.uri().path(), &response).map_err(|e| {
             log_system_request_failed!("query_storage_info", "serialize_storage_info_failed", e);
             S3Error::with_message(S3ErrorCode::InternalError, "failed to serialize storage info")
         })?;
@@ -595,7 +700,7 @@ impl Operation for StorageInfoHandler {
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         log_system_response_emitted!("query_storage_info");
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -950,44 +1055,46 @@ impl StorageClassCapabilities {
 
 pub struct RuntimeCapabilitiesHandler {}
 
-pub(crate) async fn build_runtime_capabilities_response()
--> Result<RuntimeCapabilitiesResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError> {
-    let usecase = default_admin_usecase();
-    let observability_provider = RustFsObservabilitySnapshotProvider;
-    let observability = observability_provider.observability_snapshot().await?;
-    let workload_admission = workload_admission_registry_snapshot();
-    let cluster_snapshot_discovery = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
-    let local_drive_count = crate::storage::all_local_disk().await.len();
+pub(crate) fn build_runtime_capabilities_response()
+-> BoxFuture<'static, Result<RuntimeCapabilitiesResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError>> {
+    Box::pin(async move {
+        let usecase = default_admin_usecase();
+        let observability_provider = RustFsObservabilitySnapshotProvider;
+        let observability = observability_provider.observability_snapshot().await?;
+        let workload_admission = workload_admission_registry_snapshot();
+        let cluster_snapshot_discovery = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
+        let local_drive_count = crate::storage::all_local_disk().await.len();
 
-    let (topology, topology_status) = if let Some(endpoint_pools) = current_endpoints_handle() {
-        let topology_provider = EndpointTopologySnapshotProvider::new(endpoint_pools);
-        let topology = topology_provider.topology_snapshot().await?;
-        (Some(topology), CapabilityStatus::supported())
-    } else {
-        (None, CapabilityStatus::unknown().with_reason(TOPOLOGY_SNAPSHOT_NOT_AVAILABLE))
-    };
-    let summary = build_runtime_capabilities_summary(
-        &observability,
-        topology.as_ref(),
-        &topology_status,
-        cluster_snapshot_discovery.summary.as_ref(),
-    );
+        let (topology, topology_status) = if let Some(endpoint_pools) = current_endpoints_handle() {
+            let topology_provider = EndpointTopologySnapshotProvider::new(endpoint_pools);
+            let topology = topology_provider.topology_snapshot().await?;
+            (Some(topology), CapabilityStatus::supported())
+        } else {
+            (None, CapabilityStatus::unknown().with_reason(TOPOLOGY_SNAPSHOT_NOT_AVAILABLE))
+        };
+        let summary = build_runtime_capabilities_summary(
+            &observability,
+            topology.as_ref(),
+            &topology_status,
+            cluster_snapshot_discovery.summary.as_ref(),
+        );
 
-    Ok(RuntimeCapabilitiesResponse {
-        summary,
-        advertised: advertised_admin_capabilities(),
-        replication: ReplicationCapabilities::current(),
-        manual_transition_jobs: ManualTransitionJobCapabilities::current(),
-        diagnostic_probes: DiagnosticProbeCapabilities::current(),
-        inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
-        storage_classes: StorageClassCapabilities::current(),
-        site_replication_repair: SiteReplicationRepairCapabilities::current(),
-        cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
-        cluster_snapshot_summary: cluster_snapshot_discovery.summary,
-        observability,
-        workload_admission,
-        topology,
-        topology_status,
+        Ok(RuntimeCapabilitiesResponse {
+            summary,
+            advertised: advertised_admin_capabilities(),
+            replication: ReplicationCapabilities::current(),
+            manual_transition_jobs: ManualTransitionJobCapabilities::current(),
+            diagnostic_probes: DiagnosticProbeCapabilities::current(),
+            inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
+            storage_classes: StorageClassCapabilities::current(),
+            site_replication_repair: SiteReplicationRepairCapabilities::current(),
+            cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
+            cluster_snapshot_summary: cluster_snapshot_discovery.summary,
+            observability,
+            workload_admission,
+            topology,
+            topology_status,
+        })
     })
 }
 
@@ -1156,13 +1263,13 @@ fn summarize_named_capability_statuses<const N: usize>(
 
 #[async_trait::async_trait]
 impl Operation for RuntimeCapabilitiesHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             log_system_request_rejected!("runtime_capabilities", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, runtime_capabilities_gate_actions()).await?;
+        authorize_admin_envelope(req.envelope(), runtime_capabilities_gate_actions()).await?;
 
         let response = build_runtime_capabilities_response().await.map_err(|err| {
             log_system_request_failed!("runtime_capabilities", "build_runtime_capabilities_failed", err);
@@ -1178,7 +1285,7 @@ impl Operation for RuntimeCapabilitiesHandler {
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         log_system_response_emitted!("runtime_capabilities");
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -1186,26 +1293,48 @@ impl Operation for RuntimeCapabilitiesHandler {
 /// dedicated admin action OR the bucket listing action. Pinned by a unit test
 /// so the gate cannot silently narrow or widen (rustfs/backlog#1306).
 pub(crate) fn data_usage_info_gate_actions() -> Vec<Action> {
-    vec![
-        Action::AdminAction(AdminAction::DataUsageInfoAdminAction),
-        Action::S3Action(S3Action::ListBucketAction),
-    ]
+    DATA_USAGE_INFO_ACTIONS.to_vec()
 }
 
 #[async_trait::async_trait]
 impl Operation for DataUsageInfoHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             log_system_request_rejected!("query_data_usage_info", "missing_credentials");
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, data_usage_info_gate_actions()).await?;
-
-        let usecase = default_admin_usecase();
-        let info = usecase.execute_query_data_usage_info().await.map_err(S3Error::from)?;
-
-        let data = serde_json::to_vec(&info).map_err(|e| {
+        let data = if super::account_info::requests_usage_snapshot(req.uri()) {
+            let visible = usage_snapshot_access(&req).await?;
+            let store = object_store_from_envelope(req.envelope())
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Object store unavailable"))?;
+            let buckets = store
+                .list_bucket(&BucketOptions {
+                    cached: true,
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+            let mut names = Vec::with_capacity(buckets.len());
+            for bucket in buckets {
+                if visible.allows(&req, &bucket.name).await {
+                    names.push(bucket.name);
+                }
+            }
+            let view = load_admin_usage_snapshot(store, &names)
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+            serde_json::to_vec(&view)
+        } else {
+            authorize_admin_envelope(req.envelope(), data_usage_info_gate_actions()).await?;
+            let info = default_admin_usecase()
+                .execute_query_data_usage_info()
+                .await
+                .map_err(S3Error::from)?;
+            serde_json::to_vec(&info)
+        }
+        .map_err(|e| {
             log_system_request_failed!("query_data_usage_info", "serialize_data_usage_info_failed", e);
             S3Error::with_message(S3ErrorCode::InternalError, "parse DataUsageInfo failed")
         })?;
@@ -1214,7 +1343,7 @@ impl Operation for DataUsageInfoHandler {
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         log_system_response_emitted!("query_data_usage_info");
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -1226,10 +1355,11 @@ mod tests {
         SITE_REPLICATION_REPAIR_ROUTE, SITE_REPLICATION_REPAIR_STATUS_ROUTE, SITE_REPLICATION_RESYNC_ROUTE, ServerInfoHandler,
         ServerInfoResponse, ServiceHandle, StorageInfoHandler, TOPOLOGY_SNAPSHOT_NOT_AVAILABLE, TOPOLOGY_SUMMARY_RESOLVED,
         UpdateHandler, admin_route_capability_from_inventory, build_runtime_capabilities_response,
-        build_runtime_capabilities_summary, data_usage_info_gate_actions, runtime_capabilities_gate_actions,
-        system_admin_discovery,
+        build_runtime_capabilities_summary, check_inspect_data_volume, data_usage_info_gate_actions, inspect_data_target,
+        runtime_capabilities_gate_actions, system_admin_discovery,
     };
-    use crate::admin::router::Operation;
+    use crate::admin::operation::AdminRequest;
+    use crate::admin::operation::Operation;
     use crate::admin::runtime_sources::DefaultAdminUsecase;
     use crate::admin::storage_api::cluster::{
         CapabilityState, CapabilityStatus, MemorySamplingState, ObservabilitySnapshot, PlatformSupport, TopologyCapabilities,
@@ -1241,8 +1371,9 @@ mod tests {
     use rustfs_concurrency::WorkloadClass;
     use rustfs_madmin::{InfoMessage, StorageInfo};
     use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
+    use rustfs_s3_types::Body;
+    use rustfs_s3_types::S3ErrorCode;
     use rustfs_security_governance::HttpMethod;
-    use s3s::{Body, S3ErrorCode, S3Request};
     use serde_json::json;
 
     /// Authz regression pin (rustfs/backlog#1306): datausageinfo stays an
@@ -1638,17 +1769,12 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_capabilities_authentication_failure_is_not_reported_as_unsupported() {
-        let request = S3Request {
-            input: Body::empty(),
-            method: Method::GET,
-            uri: Uri::from_static("/rustfs/admin/v4/runtime/capabilities"),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let request =
+            crate::admin::operation::test_support::TestRequest::new(Method::GET, "/rustfs/admin/v4/runtime/capabilities")
+                .headers(HeaderMap::new())
+                .extensions(Extensions::new())
+                .body(Body::empty())
+                .build();
 
         let error = RuntimeCapabilitiesHandler {}
             .call(request, Params::new())
@@ -1702,37 +1828,38 @@ mod tests {
             Arc::new(rustfs_kms::KmsServiceManager::new()),
         )));
 
-        let request = S3Request {
-            input: Body::empty(),
-            method: Method::GET,
-            uri: Uri::from_static("/rustfs/admin/v3/info"),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: Some(s3s::auth::Credentials {
-                access_key: ROOT_ACCESS_KEY.to_string(),
-                secret_key: s3s::auth::SecretKey::from(ROOT_SECRET_KEY.to_string()),
-            }),
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        for (path, expect_inventory) in [
+            ("/rustfs/admin/v3/info", false),
+            ("/rustfs/admin/v3/info?include=inventory", true),
+        ] {
+            let request = crate::admin::operation::test_support::TestRequest::new(Method::GET, path)
+                .headers(HeaderMap::new())
+                .extensions(Extensions::new())
+                .body(Body::empty())
+                .credentials(ROOT_ACCESS_KEY, ROOT_SECRET_KEY, None)
+                .build();
 
-        let (status, body) = super::ServerInfoHandler {}
-            .call(request, Params::new())
-            .await
-            .expect("root admin credentials must be served server info")
-            .output;
-        assert_eq!(status, hyper::StatusCode::OK);
+            let (status, _headers, body) = super::ServerInfoHandler {}
+                .call(request, Params::new())
+                .await
+                .expect("root admin credentials must be served server info")
+                .into_parts();
+            assert_eq!(status, hyper::StatusCode::OK);
 
-        let bytes = body.collect().await.expect("server info body should read").to_bytes();
-        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("server info must be json");
-        let pools = payload["info"]["pools"]
-            .as_object()
-            .expect("server info must carry a pools object");
-        assert!(
-            pools.contains_key("0"),
-            "server info must report the erasure-set topology of pool 0, got {pools:?}"
-        );
+            let bytes = body.collect().await.expect("server info body should read").to_bytes();
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("server info must be json");
+            let pools = payload["info"]["pools"]
+                .as_object()
+                .expect("server info must carry a pools object");
+            assert!(
+                pools.contains_key("0"),
+                "server info must report the erasure-set topology of pool 0, got {pools:?}"
+            );
+            assert_eq!(payload.get("inventory").is_some(), expect_inventory);
+            if expect_inventory {
+                assert!(payload["inventory"].as_object().unwrap().contains_key("current_buckets"));
+            }
+        }
     }
 
     /// Authorization denial for this exact action is pinned to AccessDenied by
@@ -1761,6 +1888,7 @@ mod tests {
     fn server_info_response_exposes_admin_discovery_paths() {
         let usecase = DefaultAdminUsecase::without_context();
         let response = ServerInfoResponse {
+            inventory: None,
             info: InfoMessage {
                 mode: None,
                 domain: None,
@@ -1790,15 +1918,162 @@ mod tests {
     #[test]
     fn storage_info_response_exposes_admin_discovery_paths() {
         let usecase = DefaultAdminUsecase::without_context();
-        let response = super::StorageInfoResponse {
-            info: StorageInfo::default(),
-            admin_discovery: system_admin_discovery(&usecase),
-        };
+        let response = super::StorageInfoResponse::new(StorageInfo::default(), system_admin_discovery(&usecase));
 
         let value = serde_json::to_value(response).expect("storage info response should serialize");
         assert_eq!(value["admin_discovery"]["runtimeCapabilities"], "/rustfs/admin/v4/runtime/capabilities");
         assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
         assert_eq!(value["admin_discovery"]["extensionsCatalog"], "/rustfs/admin/v4/extensions/catalog");
+    }
+
+    fn server_info_response_with_deployment_id(deployment_id: &str) -> ServerInfoResponse {
+        ServerInfoResponse {
+            inventory: None,
+            info: InfoMessage {
+                mode: Some("online".to_string()),
+                domain: None,
+                region: None,
+                sqs_arn: None,
+                deployment_id: Some(deployment_id.to_string()),
+                buckets: None,
+                objects: None,
+                versions: None,
+                delete_markers: None,
+                usage: None,
+                services: None,
+                backend: None,
+                servers: None,
+                pools: None,
+            },
+            admin_discovery: system_admin_discovery(&DefaultAdminUsecase::without_context()),
+            bitrot_selftest: "passed",
+        }
+    }
+
+    /// madmin's `ServerInfo` decodes the body directly as `InfoMessage`; an
+    /// envelope leaves `deploymentID` empty, which blanks `mc admin info` and
+    /// makes `mc admin replicate resync` reject every alias as "not part of
+    /// cluster replication".
+    #[test]
+    fn server_info_on_minio_prefix_is_a_bare_madmin_info_message() {
+        let response = server_info_response_with_deployment_id("deployment-123");
+
+        let body = super::encode_server_info_response("/minio/admin/v3/info", &response).expect("server info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("server info must be json");
+        assert_eq!(value["deploymentID"], "deployment-123");
+        assert_eq!(value["mode"], "online");
+        for envelope_key in ["info", "admin_discovery", "bitrotSelftest"] {
+            assert!(value.get(envelope_key).is_none(), "madmin body must not carry `{envelope_key}`: {value}");
+        }
+
+        let decoded: InfoMessage = serde_json::from_slice(&body).expect("body must decode as InfoMessage");
+        assert_eq!(decoded.deployment_id.as_deref(), Some("deployment-123"));
+    }
+
+    /// rc and the console read `/rustfs/admin/v3/info` through the `info`
+    /// envelope; rc's decoder requires the key.
+    #[test]
+    fn server_info_on_rustfs_prefix_keeps_the_envelope() {
+        let response = server_info_response_with_deployment_id("deployment-123");
+
+        let body = super::encode_server_info_response("/rustfs/admin/v3/info", &response).expect("server info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("server info must be json");
+        assert_eq!(value["info"]["deploymentID"], "deployment-123");
+        assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
+        assert_eq!(value["bitrotSelftest"], "passed");
+        assert!(value.get("deploymentID").is_none(), "envelope must not duplicate the message: {value}");
+    }
+
+    #[test]
+    fn server_info_inventory_requires_native_opt_in_and_preserves_legacy_envelopes() {
+        let native = "/rustfs/admin/v3/info";
+        let compat = "/minio/admin/v3/info";
+        for (path, expected) in [
+            (native.to_owned(), false),
+            (format!("{native}?include=other"), false),
+            (format!("{native}?include=inventory"), true),
+            (format!("{compat}?include=inventory"), false),
+        ] {
+            assert_eq!(super::server_info_inventory_requested(&path.parse().unwrap()), expected);
+        }
+        let mut response = server_info_response_with_deployment_id("inventory-test");
+        let encode = |path, response: &ServerInfoResponse| -> serde_json::Value {
+            serde_json::from_slice(&super::encode_server_info_response(path, response).unwrap()).unwrap()
+        };
+        assert!(encode(native, &response).get("inventory").is_none());
+        response.inventory = Some(rustfs_madmin::ClusterInventory {
+            current_buckets: Some(2),
+            ..Default::default()
+        });
+        let value = encode(native, &response);
+        assert_eq!(value["inventory"]["current_buckets"], 2);
+        assert!(value["inventory"]["measured_objects"].is_null());
+        assert!(encode(compat, &response).get("inventory").is_none());
+    }
+
+    #[test]
+    fn storage_info_wire_shape_depends_on_admin_prefix() {
+        let mut info = StorageInfo {
+            disks: [
+                ("online", "ok"),
+                ("offline", rustfs_madmin::ITEM_OFFLINE),
+                ("unreachable", rustfs_madmin::ITEM_UNKNOWN),
+            ]
+            .into_iter()
+            .map(|(endpoint, state)| rustfs_madmin::Disk {
+                endpoint: endpoint.to_string(),
+                state: state.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+            backend: rustfs_madmin::BackendInfo {
+                backend_type: rustfs_madmin::BackendByte::Erasure,
+                standard_sc_parity: Some(2),
+                rr_sc_parity: Some(2),
+                total_sets: vec![1],
+                drives_per_set: vec![4],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let discovery = || system_admin_discovery(&DefaultAdminUsecase::without_context());
+        let response = super::StorageInfoResponse::new(info.clone(), discovery());
+
+        let body =
+            super::encode_storage_info_response("/minio/admin/v3/storageinfo", &response).expect("storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert!(value["disks"].is_array(), "madmin body must be a bare StorageInfo: {value}");
+        assert!(value.get("info").is_none() && value.get("admin_discovery").is_none());
+        assert_eq!(value["backend"]["OfflineDisks"]["offline"], 1);
+        assert_eq!(value["backend"]["OfflineDisks"]["unreachable"], 0);
+
+        let body =
+            super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &response).expect("storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert!(value["info"]["disks"].is_array(), "RustFS body must keep the envelope: {value}");
+        assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
+        assert_eq!(value["backend"]["backendType"], "Erasure");
+        assert_eq!(value["backend"]["onlineDisks"], 1);
+        assert_eq!(value["backend"]["offlineDisks"], 1);
+        assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[1].state = info.disks[0].state.clone();
+        let healed = super::StorageInfoResponse::new(info.clone(), discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &healed)
+            .expect("recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 2);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[2].state = info.disks[0].state.clone();
+        let fully_recovered = super::StorageInfoResponse::new(info, discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &fully_recovered)
+            .expect("fully recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 3);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 0);
     }
 
     #[test]
@@ -1917,18 +2192,12 @@ mod tests {
         );
     }
 
-    fn credential_less_request(method: Method, uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn credential_less_request(method: Method, uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     async fn assert_missing_credentials(operation: &dyn Operation, method: Method, uri: &'static str) {
@@ -1951,10 +2220,333 @@ mod tests {
         assert_missing_credentials(&ServiceHandle {}, Method::POST, "/rustfs/admin/v3/service").await;
         assert_missing_credentials(&UpdateHandler {}, Method::POST, "/rustfs/admin/v3/update").await;
         assert_missing_credentials(&ServerInfoHandler {}, Method::GET, "/rustfs/admin/v3/info").await;
+        assert_missing_credentials(&ServerInfoHandler {}, Method::GET, "/rustfs/admin/v3/info?include=inventory").await;
         assert_missing_credentials(&InspectDataHandler {}, Method::GET, "/rustfs/admin/v3/inspect-data").await;
         assert_missing_credentials(&StorageInfoHandler {}, Method::GET, "/rustfs/admin/v3/storageinfo").await;
         assert_missing_credentials(&RuntimeCapabilitiesHandler {}, Method::GET, "/rustfs/admin/v4/runtime/capabilities").await;
         assert_missing_credentials(&DataUsageInfoHandler {}, Method::GET, "/rustfs/admin/v3/datausageinfo").await;
+    }
+
+    #[test]
+    fn inspect_data_refuses_reserved_and_invalid_volumes() {
+        for volume in [
+            ".rustfs.sys",
+            ".minio.sys",
+            ".rustfs.sys/buckets",
+            ".rustfs.sys/config/iam/users/admin/identity.json",
+            "../secret",
+            "bucket/sub",
+            "rustfs",
+        ] {
+            for query in [
+                format!("/rustfs/admin/v3/inspect-data?volume={volume}&file=config/iam/users/admin/identity.json"),
+                format!("/minio/admin/v3/inspect-data?bucket={volume}&object=config/iam/users/admin/identity.json"),
+            ] {
+                let uri: Uri = query.parse().expect("uri should parse");
+                let (bucket, _object) = inspect_data_target(&uri).expect("target should parse");
+                let err = check_inspect_data_volume(&bucket).expect_err("reserved or invalid volume must be refused");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{volume}");
+                assert_eq!(err.message(), Some("invalid inspect-data volume"), "{volume}");
+            }
+        }
+
+        for volume in ["data", "my-bucket", "logs.2026"] {
+            check_inspect_data_volume(volume).unwrap_or_else(|err| panic!("{volume} must stay readable: {err}"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn inspect_data_handler_rejects_reserved_buckets_and_reads_ordinary_bucket() {
+        crate::app::gating_test_env::run_large_stack_test("inspect-data-bucket-validation", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::admin::storage_api::contract::object::ObjectIO as _;
+            use crate::admin::storage_api::object::{StorageObjectOptions, StoragePutObjReader};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            store
+                .make_bucket("app-data", &MakeBucketOptions::default())
+                .await
+                .expect("create normal bucket");
+            store
+                .put_object(
+                    "app-data",
+                    "hello.txt",
+                    &mut StoragePutObjReader::from_vec(b"hello inspect".to_vec()),
+                    &StorageObjectOptions::default(),
+                )
+                .await
+                .expect("write normal object");
+
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let support_key = "inspect-support";
+            let support_secret = "inspect-support-secret";
+            iam.create_user(
+                support_key,
+                &AddOrUpdateUserReq {
+                    secret_key: support_secret.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create support user");
+            iam.set_policy(
+                "inspect-only",
+                Policy::parse_config(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"]}]}"#,
+                )
+                .expect("parse policy"),
+            )
+            .await
+            .expect("store policy");
+            iam.policy_db_set(support_key, UserType::Reg, false, "inspect-only")
+                .await
+                .expect("attach policy");
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "inspect-test-root".to_owned(),
+                secret_key: "inspect-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            for (method, uri) in [
+                (
+                    Method::GET,
+                    "/rustfs/admin/v3/inspect-data?volume=.rustfs.sys&file=config/iam/format.json",
+                ),
+                (
+                    Method::POST,
+                    "/minio/admin/v3/inspect-data?bucket=.minio.sys&object=config/iam/format.json",
+                ),
+                (
+                    Method::GET,
+                    "/rustfs/admin/v3/inspect-data?volume=.rustfs.sys/config&file=iam/format.json",
+                ),
+            ] {
+                let req = TestRequest::new(method, uri)
+                    .credentials(support_key, support_secret, None)
+                    .build();
+                let err = InspectDataHandler {}
+                    .call(req, Params::new())
+                    .await
+                    .expect_err("reserved system bucket must be rejected");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{uri}");
+                assert_eq!(err.message(), Some("invalid inspect-data volume"), "{uri}");
+            }
+
+            let ok_req = TestRequest::new(Method::GET, "/rustfs/admin/v3/inspect-data?volume=app-data&file=hello.txt")
+                .credentials(support_key, support_secret, None)
+                .build();
+            let resp = InspectDataHandler {}
+                .call(ok_req, Params::new())
+                .await
+                .expect("ordinary bucket object should remain readable");
+            let (status, _headers, mut body) = resp.into_parts();
+            assert_eq!(status, http::StatusCode::OK);
+            let bytes = body.store_all_limited(4096).await.expect("read body");
+            assert_eq!(bytes.as_ref(), b"hello inspect");
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn inspect_data_handler_enforces_sse_kms_key_authorization() {
+        crate::app::gating_test_env::run_large_stack_test("inspect-data-kms-authz", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::admin::storage_api::contract::object::ObjectIO as _;
+            use crate::admin::storage_api::object::{StorageObjectOptions, StoragePutObjReader};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use rustfs_policy::policy::action::KmsAction;
+            use rustfs_sse::TestAuthorizationHooks;
+            use rustfs_sse::testing::{RecordingKmsKeyAuthorizer, sse_kms_object_metadata};
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            store
+                .make_bucket("tenant", &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            store
+                .put_object(
+                    "tenant",
+                    "plain.txt",
+                    &mut StoragePutObjReader::from_vec(b"plain bytes".to_vec()),
+                    &StorageObjectOptions::default(),
+                )
+                .await
+                .expect("write plain object");
+            store
+                .put_object(
+                    "tenant",
+                    "salaries.csv",
+                    &mut StoragePutObjReader::from_vec(b"encrypted payload".to_vec()),
+                    &StorageObjectOptions {
+                        user_defined: sse_kms_object_metadata(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("write SSE-KMS object");
+
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let inspector_key = "kms-inspector";
+            let inspector_secret = "kms-inspector-secret";
+            iam.create_user(
+                inspector_key,
+                &AddOrUpdateUserReq {
+                    secret_key: inspector_secret.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create inspector user");
+            iam.set_policy(
+                "inspect-only",
+                Policy::parse_config(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"]}]}"#,
+                )
+                .expect("parse policy"),
+            )
+            .await
+            .expect("store policy");
+            iam.policy_db_set(inspector_key, UserType::Reg, false, "inspect-only")
+                .await
+                .expect("attach policy");
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "inspect-kms-root".to_owned(),
+                secret_key: "inspect-kms-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            // Denied KMS key policy must refuse SSE-KMS reads with AccessDenied
+            // before opening the reader.
+            let deny_authorizer = RecordingKmsKeyAuthorizer::new(false);
+            let denied_req = TestRequest::new(Method::GET, "/rustfs/admin/v3/inspect-data?volume=tenant&file=salaries.csv")
+                .credentials(inspector_key, inspector_secret, None)
+                .extension(TestAuthorizationHooks {
+                    enforced: true,
+                    authorizer: deny_authorizer.clone(),
+                })
+                .build();
+            let err = InspectDataHandler {}
+                .call(denied_req, Params::new())
+                .await
+                .expect_err("denied KMS key must block inspect-data");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(deny_authorizer.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_string())]);
+
+            // Unencrypted objects remain readable under KMS key-policy enforcement.
+            let plain_authorizer = RecordingKmsKeyAuthorizer::new(false);
+            let plain_req = TestRequest::new(Method::GET, "/rustfs/admin/v3/inspect-data?volume=tenant&file=plain.txt")
+                .credentials(inspector_key, inspector_secret, None)
+                .extension(TestAuthorizationHooks {
+                    enforced: true,
+                    authorizer: plain_authorizer.clone(),
+                })
+                .build();
+            let resp = InspectDataHandler {}
+                .call(plain_req, Params::new())
+                .await
+                .expect("unencrypted object should remain readable");
+            let (status, _headers, mut body) = resp.into_parts();
+            assert_eq!(status, http::StatusCode::OK);
+            assert_eq!(body.store_all_limited(4096).await.expect("read body").as_ref(), b"plain bytes");
+            assert!(plain_authorizer.calls().is_empty());
+
+            // Allowed KMS key policy passes the authorization gate (and checks the key).
+            let allow_authorizer = RecordingKmsKeyAuthorizer::new(true);
+            let allowed_req = TestRequest::new(Method::GET, "/rustfs/admin/v3/inspect-data?volume=tenant&file=salaries.csv")
+                .credentials(inspector_key, inspector_secret, None)
+                .extension(TestAuthorizationHooks {
+                    enforced: true,
+                    authorizer: allow_authorizer.clone(),
+                })
+                .build();
+            let allowed_res = InspectDataHandler {}.call(allowed_req, Params::new()).await;
+            if let Err(err) = allowed_res {
+                assert_ne!(
+                    err.code(),
+                    &S3ErrorCode::AccessDenied,
+                    "allowed KMS key policy must not fail with AccessDenied"
+                );
+            }
+            assert_eq!(allow_authorizer.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_string())]);
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 
     fn source_block<'a>(production: &'a str, marker: &str) -> &'a str {
@@ -1980,7 +2572,7 @@ mod tests {
     }
 
     /// Pins the gate wiring: each system handler authorizes through exactly one
-    /// `authorize_admin_request` call carrying the same action vector it used
+    /// `authorize_admin_envelope` call carrying the same action vector it used
     /// before the deduplication. The two gate-action helpers must be passed
     /// through by name so the vectors pinned by the tests above keep governing
     /// the live gate (rustfs/backlog#1829).
@@ -2003,20 +2595,30 @@ mod tests {
         let runtime_capabilities_tokens = ["runtime_capabilities_gate_actions()"];
         let data_usage_info_tokens = ["data_usage_info_gate_actions()"];
 
-        for (handler, inline_admin_actions, tokens) in [
-            ("ServiceHandle", 1usize, service_tokens.as_slice()),
-            ("UpdateHandler", 1, update_tokens.as_slice()),
-            ("ServerInfoHandler", 1, server_info_tokens.as_slice()),
-            ("InspectDataHandler", 1, inspect_data_tokens.as_slice()),
-            ("StorageInfoHandler", 1, storage_info_tokens.as_slice()),
-            ("RuntimeCapabilitiesHandler", 0, runtime_capabilities_tokens.as_slice()),
-            ("DataUsageInfoHandler", 0, data_usage_info_tokens.as_slice()),
+        for (handler, gate_fn, inline_admin_actions, tokens) in [
+            ("ServiceHandle", "authorize_admin_envelope(", 1usize, service_tokens.as_slice()),
+            ("UpdateHandler", "authorize_admin_envelope(", 1, update_tokens.as_slice()),
+            ("ServerInfoHandler", "authorize_admin_envelope(", 1, server_info_tokens.as_slice()),
+            (
+                "InspectDataHandler",
+                "authorize_admin_envelope_with_context_and_scope(",
+                1,
+                inspect_data_tokens.as_slice(),
+            ),
+            ("StorageInfoHandler", "authorize_admin_envelope(", 1, storage_info_tokens.as_slice()),
+            (
+                "RuntimeCapabilitiesHandler",
+                "authorize_admin_envelope(",
+                0,
+                runtime_capabilities_tokens.as_slice(),
+            ),
+            ("DataUsageInfoHandler", "authorize_admin_envelope(", 0, data_usage_info_tokens.as_slice()),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert_eq!(
-                block.matches("authorize_admin_request(").count(),
+                block.matches(gate_fn).count(),
                 1,
-                "{handler} must use exactly one shared gate"
+                "{handler} must use exactly one shared gate ({gate_fn})"
             );
             assert_eq!(
                 block.matches("Action::AdminAction(").count(),
@@ -2027,12 +2629,161 @@ mod tests {
                 assert!(block.contains(token), "{handler} must authorize with {token}");
             }
             assert!(
-                !block.contains("let cred = authorize_admin_request("),
+                !block.contains("let cred = authorize_admin_envelope"),
                 "{handler} does not consume the authenticated credentials"
             );
         }
 
+        let inspect_data = source_block(production, "impl Operation for InspectDataHandler");
+        assert!(
+            inspect_data.contains("AdminResourceScope::bucket_object(bucket, object)"),
+            "InspectDataHandler must scope InspectDataAction to the requested bucket and object"
+        );
+
         assert!(!production.contains("check_key_valid(get_session_token"));
         assert!(!production.contains("validate_admin_request("));
+
+        let inspect_data = source_block(production, "impl Operation for InspectDataHandler");
+        assert!(
+            inspect_data.contains("authorize_sse_kms_object_read(Some(&read_principal), &info.user_defined).await?;"),
+            "InspectDataHandler must authorize kms:Decrypt before opening the object reader"
+        );
+        assert!(
+            inspect_data
+                .contains("authorize_sse_kms_object_read(Some(&read_principal), &reader.object_info.user_defined).await?;"),
+            "InspectDataHandler must authorize kms:Decrypt on the opened reader before returning bytes"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn inspect_data_handler_enforces_bucket_and_object_resource_scope() {
+        crate::app::gating_test_env::run_large_stack_test("inspect-data-resource-scope", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::admin::storage_api::contract::object::ObjectIO as _;
+            use crate::admin::storage_api::object::{StorageObjectOptions, StoragePutObjReader};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            for (bucket, key, payload) in [
+                ("app-data", "public/ok.txt", b"public bytes".as_slice()),
+                ("app-data", "private/secret.txt", b"private bytes".as_slice()),
+                ("other-bucket", "public/ok.txt", b"other bytes".as_slice()),
+            ] {
+                let _ = store.make_bucket(bucket, &MakeBucketOptions::default()).await;
+                store
+                    .put_object(
+                        bucket,
+                        key,
+                        &mut StoragePutObjReader::from_vec(payload.to_vec()),
+                        &StorageObjectOptions::default(),
+                    )
+                    .await
+                    .expect("seed test object");
+            }
+
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let user = "scoped-inspector";
+            let secret = "inspector-secret-1234";
+            iam.create_user(
+                user,
+                &AddOrUpdateUserReq {
+                    secret_key: secret.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create inspector user");
+            iam.set_policy(
+                "inspect-public-only",
+                Policy::parse_config(
+                    br#"{
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Action": ["admin:InspectData"],
+                            "Resource": ["arn:aws:s3:::app-data/public/*"]
+                        }]
+                    }"#,
+                )
+                .expect("parse policy"),
+            )
+            .await
+            .expect("store policy");
+            iam.policy_db_set(user, UserType::Reg, false, "inspect-public-only")
+                .await
+                .expect("attach policy");
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "inspect-scope-root".to_owned(),
+                secret_key: "inspect-scope-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            // In-scope bucket + prefix succeeds.
+            let ok_resp = InspectDataHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/inspect-data?volume=app-data&file=public/ok.txt")
+                        .credentials(user, secret, None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect("in-scope object must be readable");
+            let (status, _headers, mut body) = ok_resp.into_parts();
+            assert_eq!(status, http::StatusCode::OK);
+            assert_eq!(body.store_all_limited(4096).await.expect("read body").as_ref(), b"public bytes");
+
+            // Out-of-scope prefix, out-of-scope bucket, reserved bucket, and missing query params are denied.
+            for uri in [
+                "/rustfs/admin/v3/inspect-data?volume=app-data&file=private/secret.txt",
+                "/rustfs/admin/v3/inspect-data?volume=other-bucket&file=public/ok.txt",
+                "/rustfs/admin/v3/inspect-data?volume=.rustfs.sys&file=config/iam/format.json",
+                "/rustfs/admin/v3/inspect-data",
+            ] {
+                let err = InspectDataHandler {}
+                    .call(TestRequest::new(Method::GET, uri).credentials(user, secret, None).build(), Params::new())
+                    .await
+                    .expect_err("out-of-scope inspect-data must be denied");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{uri}");
+            }
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 }

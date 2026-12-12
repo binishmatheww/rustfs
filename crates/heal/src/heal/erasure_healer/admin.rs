@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::heal::outcome::HealObjectReceiptExt;
 use crate::heal::outcome::{
     HealDeferredReason, HealFailureClass, HealObjectDisposition, HealObjectIdentity, HealObjectKind,
     HealObjectOutcome as CanonicalObjectOutcome, HealTaskOutcome,
@@ -68,7 +69,7 @@ impl ErasureSetHealer {
                 let incarnation = if self.heal_opts.dry_run {
                     None
                 } else {
-                    Some(self.storage.admit_bucket_incarnation(bucket).await?)
+                    Some(self.storage.admit_bucket_heal(bucket, !self.heal_opts.no_lock).await?)
                 };
                 identities.insert(bucket.clone(), incarnation);
             }
@@ -144,21 +145,35 @@ pub(super) fn skipped(identity: Option<HealObjectIdentity>, reason: &str) -> Opt
     identity.map(|identity| {
         (
             CanonicalObjectOutcome {
+                deep_check_observed: false,
                 identity,
                 disposition: HealObjectDisposition::Unknown,
                 detail: Some(reason.to_owned()),
+                quorum_selected_data_dir: None,
             },
             0,
         )
     })
 }
 
+#[cfg(test)]
 pub(super) async fn heal_object(
     storage: &dyn HealStorageAPI,
     options: &HealOpts,
     identity: HealObjectIdentity,
     task_id: &str,
     cancel: &tokio_util::sync::CancellationToken,
+) -> ((u64, Result<bool>), Option<ObjectRecord>) {
+    heal_object_with_runtime(storage, options, identity, task_id, cancel, &crate::sys::HealRuntime::default()).await
+}
+
+pub(super) async fn heal_object_with_runtime(
+    storage: &dyn HealStorageAPI,
+    options: &HealOpts,
+    identity: HealObjectIdentity,
+    task_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    runtime: &crate::sys::HealRuntime,
 ) -> ((u64, Result<bool>), Option<ObjectRecord>) {
     let mut failures = 0;
     loop {
@@ -189,9 +204,9 @@ pub(super) async fn heal_object(
                 );
             }
         };
-        let (size, receipt, error) = match result {
-            Ok(result) => (result_object_size_u64(&result.item), result.receipt, result.error),
-            Err(error) => (0, None, Some(error)),
+        let (size, receipt, error, storage_detail) = match result {
+            Ok(result) => (result_object_size_u64(&result.item), result.receipt, result.error, result.item.detail),
+            Err(error) => (0, None, Some(error), String::new()),
         };
         if matches!(error, Some(Error::TaskCancelled | Error::TaskTimeout)) {
             return ((size, Err(error.unwrap_or(Error::TaskCancelled))), None);
@@ -203,7 +218,7 @@ pub(super) async fn heal_object(
             failures += 1;
             tokio::select! {
                 _ = cancel.cancelled() => return ((size, Err(Error::TaskCancelled)), None),
-                _ = tokio::time::sleep(HealTask::bucket_object_retry_delay(task_id, failures)) => {}
+                _ = crate::sys::HealClock::sleep(runtime, HealTask::bucket_object_retry_delay(task_id, failures)) => {}
             }
             continue;
         }
@@ -220,7 +235,10 @@ pub(super) async fn heal_object(
         {
             disposition = receipt.disposition;
         }
-        let detail = error.as_ref().map(ToString::to_string);
+        let detail = error
+            .as_ref()
+            .map(ToString::to_string)
+            .or_else(|| (disposition == HealObjectDisposition::Unknown && !storage_detail.is_empty()).then_some(storage_detail));
         let legacy = match error {
             None => Ok(!matches!(disposition, HealObjectDisposition::AuthoritativelyAbsent)),
             Some(error) => {
@@ -245,9 +263,11 @@ pub(super) async fn heal_object(
             (size, legacy),
             Some((
                 CanonicalObjectOutcome {
+                    deep_check_observed: false,
                     identity,
                     disposition,
                     detail,
+                    quorum_selected_data_dir: None,
                 },
                 failures,
             )),

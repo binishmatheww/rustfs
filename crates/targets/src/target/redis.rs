@@ -587,6 +587,10 @@ impl<E> Target<E> for RedisTarget<E>
 where
     E: PluginEvent,
 {
+    fn replays_queued_payload(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> TargetID {
         self.id.clone()
     }
@@ -766,7 +770,7 @@ pub(crate) fn build_redis_client(args: &RedisArgs) -> Result<Client, TargetError
 
     let secure_scheme = matches!(args.url.scheme(), "rediss" | "valkeys");
     if secure_scheme {
-        super::ensure_rustls_provider_installed();
+        super::ensure_rustls_provider_installed()?;
         let tls_certs = TlsCertificates {
             client_tls: read_client_tls(&args.tls)?,
             root_cert: read_root_cert(&args.tls)?,

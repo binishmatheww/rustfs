@@ -25,6 +25,7 @@ use crate::heal::storage_api::owner::{EcstoreConditionalFileUpdate, EcstoreDiskA
 use crate::heal::{DiskStore, RUSTFS_META_BUCKET};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
@@ -398,6 +399,23 @@ impl RootHealQuarantine {
 pub(super) struct RootHealInventory {
     pub(super) requests: Vec<HealRequest>,
     pub(super) quarantined_task_ids: HashSet<String>,
+    quarantined_reasons: BTreeMap<String, String>,
+    /// Records that can neither be admitted nor quarantined, with the reason.
+    /// They are reported, refused for admission, and retained for operator
+    /// repair; every other record keeps replaying.
+    pub(super) conflicted: BTreeMap<String, String>,
+}
+
+impl RootHealInventory {
+    /// Why a durable record cannot run, for admission refusals and status.
+    pub(super) fn record_issue(&self, task_id: &str) -> Option<String> {
+        if let Some(reason) = self.conflicted.get(task_id) {
+            return Some(reason.clone());
+        }
+        self.quarantined_task_ids
+            .contains(task_id)
+            .then(|| "durable record is quarantined".to_string())
+    }
 }
 
 impl RootHealTerminal {
@@ -409,7 +427,7 @@ impl RootHealTerminal {
         self.heal_type.validate()?;
         if !matches!(
             self.status,
-            HealTaskStatus::Completed | HealTaskStatus::Cancelled | HealTaskStatus::Failed { .. }
+            HealTaskStatus::Completed | HealTaskStatus::Cancelled | HealTaskStatus::Timeout | HealTaskStatus::Failed { .. }
         ) {
             return Err(Error::Other(format!("Non-terminal root heal receipt {task_id}")));
         }
@@ -442,6 +460,8 @@ impl RootHealTerminal {
 
     fn into_completed(self) -> CompletedHealStatus {
         CompletedHealStatus {
+            task_id: self.task_id,
+            source: HealRequestSource::Admin,
             outcome: None,
             progress: self.progress,
             retained_bytes: std::sync::OnceLock::new(),
@@ -543,7 +563,7 @@ fn encode_root_record(value: &impl Serialize, limit: usize) -> Result<EcstoreDis
 #[derive(Default)]
 pub(crate) struct RootHealRecovery {
     mutation: Mutex<()>,
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     disabled_for_tests: bool,
     #[cfg(test)]
     disks: Option<Vec<DiskStore>>,
@@ -669,6 +689,46 @@ async fn read_source(disk: &DiskStore, path: &str) -> Result<Option<RootHealSour
     }))
 }
 
+const ROOT_RECOVERY_CAS_LOCK_RETRY_BACKOFFS_MS: [u64; 10] = [10, 15, 20, 30, 40, 50, 50, 50, 50, 50];
+
+fn is_transient_cas_lock_contention(err: &DiskError) -> bool {
+    matches!(err, DiskError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock)
+        && err.is_conditional_file_not_committed()
+}
+
+async fn retry_transient_cas_lock_contention<F, Fut>(mut op: F) -> std::result::Result<EcstoreConditionalFileUpdate, DiskError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<EcstoreConditionalFileUpdate, DiskError>>,
+{
+    let mut backoffs = ROOT_RECOVERY_CAS_LOCK_RETRY_BACKOFFS_MS.iter().copied();
+    loop {
+        match op().await {
+            Ok(update) => return Ok(update),
+            Err(err) if is_transient_cas_lock_contention(&err) => {
+                let Some(delay_ms) = backoffs.next() else {
+                    return Err(err);
+                };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(super) async fn compare_and_update_with_lock_retry(
+    disk: &DiskStore,
+    volume: &str,
+    path: &str,
+    expected: Option<EcstoreDiskBytes>,
+    replacement: Option<EcstoreDiskBytes>,
+) -> std::result::Result<EcstoreConditionalFileUpdate, DiskError> {
+    retry_transient_cas_lock_contention(|| {
+        EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), volume, path, expected.clone(), replacement.clone())
+    })
+    .await
+}
+
 fn decode_quarantine(task_id: &str, record_kind: RootHealRecordKind, bytes: &[u8]) -> Result<RootHealQuarantine> {
     let marker: RootHealQuarantine = serde_json::from_slice(bytes)
         .map_err(|error| Error::Other(format!("Invalid root heal quarantine marker {task_id}: {error}")))?;
@@ -779,7 +839,7 @@ impl RootHealRecovery {
         }
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     pub(super) fn disabled_for_tests() -> Self {
         Self {
             mutation: Mutex::new(()),
@@ -792,7 +852,7 @@ impl RootHealRecovery {
     }
 
     async fn disks(&self) -> Result<Vec<DiskStore>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(Vec::new());
         }
@@ -810,7 +870,7 @@ impl RootHealRecovery {
     }
 
     pub(crate) async fn resume_disk(&self, task_id: &str) -> Result<Option<DiskStore>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(None);
         }
@@ -888,9 +948,7 @@ impl RootHealRecovery {
     ) -> Result<RootHealQuarantine> {
         let marker = encode_quarantine(task_id, record_kind, source, reason)?;
         let path = quarantine_path(record_kind, task_id)?;
-        let result =
-            EcstoreDiskAPI::compare_and_update_file(owner.as_ref(), RUSTFS_META_BUCKET, &path, None, Some(marker.clone()))
-                .await?;
+        let result = compare_and_update_with_lock_retry(owner, RUSTFS_META_BUCKET, &path, None, Some(marker.clone())).await?;
         let marker_bytes = match result {
             EcstoreConditionalFileUpdate::Updated => marker,
             EcstoreConditionalFileUpdate::Mismatch => read_bounded(owner, &path)
@@ -907,8 +965,12 @@ impl RootHealRecovery {
         Ok(marker)
     }
 
+    /// Index quarantine markers by record. A marker that cannot be read or
+    /// decoded, or that has several owners, marks its task as conflicted
+    /// instead of failing the whole inventory; such a task is never replayed.
     async fn quarantine_marker_map(
         disks: &[DiskStore],
+        conflicted: &mut BTreeMap<String, String>,
     ) -> Result<HashMap<(RootHealRecordKind, String), (DiskStore, RootHealQuarantine)>> {
         let mut markers = HashMap::new();
         for disk in disks {
@@ -922,19 +984,29 @@ impl RootHealRecovery {
                     continue;
                 };
                 let Some(bytes) = read_bounded(disk, &entry).await? else {
-                    return Err(Error::other(format!("Root heal quarantine marker disappeared {task_id}")));
+                    conflicted.insert(task_id.to_owned(), format!("Root heal quarantine marker disappeared {task_id}"));
+                    continue;
                 };
-                let marker = decode_quarantine(task_id, record_kind, &bytes)?;
+                let marker = match decode_quarantine(task_id, record_kind, &bytes) {
+                    Ok(marker) => marker,
+                    Err(error) => {
+                        conflicted.insert(task_id.to_owned(), error.to_string());
+                        continue;
+                    }
+                };
                 let key = (record_kind, task_id.to_owned());
                 if markers.insert(key, (disk.clone(), marker)).is_some() {
-                    return Err(Error::other(format!("Multiple root heal quarantine owners for {task_id}")));
+                    conflicted.insert(task_id.to_owned(), format!("Multiple root heal quarantine owners for {task_id}"));
                 }
             }
+        }
+        for task_id in conflicted.keys() {
+            markers.retain(|(_, marked), _| marked != task_id);
         }
         Ok(markers)
     }
 
-    async fn inventory_locked(&self, disks: &[DiskStore]) -> Result<RootHealInventory> {
+    async fn inventory_locked(&self, disks: &[DiskStore], persist_quarantine: bool) -> Result<RootHealInventory> {
         let mut intent_ids = HashSet::new();
         let mut terminal_ids = HashSet::new();
         for disk in disks {
@@ -960,7 +1032,8 @@ impl RootHealRecovery {
             }
         }
 
-        let markers = Self::quarantine_marker_map(disks).await?;
+        let mut conflicted = BTreeMap::new();
+        let markers = Self::quarantine_marker_map(disks, &mut conflicted).await?;
         for (record_kind, task_id) in markers.keys() {
             match record_kind {
                 RootHealRecordKind::Intent => {
@@ -974,49 +1047,79 @@ impl RootHealRecovery {
         let mut inventory = RootHealInventory {
             requests: Vec::new(),
             quarantined_task_ids: markers.keys().map(|(_, task_id)| task_id.clone()).collect(),
+            quarantined_reasons: markers
+                .iter()
+                .map(|((_, task_id), (_, marker))| (task_id.clone(), marker.reason.clone()))
+                .collect(),
+            conflicted,
         };
+        // One record's conflict never postpones the others: it is recorded
+        // with its reason, refused for admission, and retained for repair.
         for task_id in intent_ids.union(&terminal_ids) {
+            if inventory.conflicted.contains_key(task_id) {
+                continue;
+            }
             let terminal_raw = Self::read_raw(disks, &terminal_path(task_id)?).await?;
             if terminal_raw.len() > 1 {
-                return Err(Error::other(format!("Multiple root heal terminal owners for {task_id}")));
+                inventory
+                    .conflicted
+                    .insert(task_id.clone(), format!("Multiple root heal terminal owners for {task_id}"));
+                continue;
             }
             if let Some((owner, source)) = terminal_raw.into_iter().next() {
                 if let Some(marker) = markers.get(&(RootHealRecordKind::Terminal, task_id.clone())) {
                     if EcstoreDiskAPI::endpoint(marker.0.as_ref()) != EcstoreDiskAPI::endpoint(owner.as_ref())
                         || !marker.1.matches_source(&source)
                     {
-                        return Err(Error::other(format!("Root heal quarantine source changed {task_id}")));
+                        inventory
+                            .conflicted
+                            .insert(task_id.clone(), format!("Root heal quarantine source changed {task_id}"));
+                        continue;
                     }
+                    inventory.quarantined_reasons.insert(task_id.clone(), marker.1.reason.clone());
                     inventory.quarantined_task_ids.insert(task_id.clone());
                     continue;
                 }
                 match decode_terminal(task_id, &source.bytes) {
                     Ok(_) => continue,
                     Err(error) => {
-                        Self::write_quarantine(&owner, task_id, RootHealRecordKind::Terminal, &source, &error.to_string())
-                            .await?;
+                        if persist_quarantine {
+                            Self::write_quarantine(&owner, task_id, RootHealRecordKind::Terminal, &source, &error.to_string())
+                                .await?;
+                        }
+                        inventory.quarantined_reasons.insert(task_id.clone(), error.to_string());
                         inventory.quarantined_task_ids.insert(task_id.clone());
                         continue;
                     }
                 }
             }
             if let Some(marker) = markers.get(&(RootHealRecordKind::Terminal, task_id.clone())) {
-                return Err(Error::other(format!(
-                    "Root heal quarantine marker has no retained terminal source {} ({} bytes)",
-                    task_id, marker.1.source_prefix_len
-                )));
+                inventory.conflicted.insert(
+                    task_id.clone(),
+                    format!(
+                        "Root heal quarantine marker has no retained terminal source {} ({} bytes)",
+                        task_id, marker.1.source_prefix_len
+                    ),
+                );
+                continue;
             }
 
             let intent_raw = Self::read_raw(disks, &intent_path(task_id)?).await?;
             if intent_raw.len() > 1 {
-                return Err(Error::other(format!("Multiple root heal recovery owners for {task_id}")));
+                inventory
+                    .conflicted
+                    .insert(task_id.clone(), format!("Multiple root heal recovery owners for {task_id}"));
+                continue;
             }
             let Some((owner, source)) = intent_raw.into_iter().next() else {
                 if let Some(marker) = markers.get(&(RootHealRecordKind::Intent, task_id.clone())) {
-                    return Err(Error::other(format!(
-                        "Root heal quarantine marker has no retained intent source {} ({} bytes)",
-                        task_id, marker.1.source_prefix_len
-                    )));
+                    inventory.conflicted.insert(
+                        task_id.clone(),
+                        format!(
+                            "Root heal quarantine marker has no retained intent source {} ({} bytes)",
+                            task_id, marker.1.source_prefix_len
+                        ),
+                    );
                 }
                 continue;
             };
@@ -1024,19 +1127,29 @@ impl RootHealRecovery {
                 if EcstoreDiskAPI::endpoint(marker.0.as_ref()) != EcstoreDiskAPI::endpoint(owner.as_ref())
                     || !marker.1.matches_source(&source)
                 {
-                    return Err(Error::other(format!("Root heal quarantine source changed {task_id}")));
+                    inventory
+                        .conflicted
+                        .insert(task_id.clone(), format!("Root heal quarantine source changed {task_id}"));
+                    continue;
                 }
+                inventory.quarantined_reasons.insert(task_id.clone(), marker.1.reason.clone());
                 inventory.quarantined_task_ids.insert(task_id.clone());
                 continue;
             }
             match decode_intent(task_id, &source.bytes) {
                 Ok(intent) => inventory.requests.push(intent.into_request()),
                 Err(error) => {
-                    Self::write_quarantine(&owner, task_id, RootHealRecordKind::Intent, &source, &error.to_string()).await?;
+                    if persist_quarantine {
+                        Self::write_quarantine(&owner, task_id, RootHealRecordKind::Intent, &source, &error.to_string()).await?;
+                    }
+                    inventory.quarantined_reasons.insert(task_id.clone(), error.to_string());
                     inventory.quarantined_task_ids.insert(task_id.clone());
                 }
             }
         }
+        inventory
+            .quarantined_task_ids
+            .retain(|task_id| !inventory.conflicted.contains_key(task_id));
         inventory
             .requests
             .sort_by(|left, right| left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id)));
@@ -1075,7 +1188,7 @@ impl RootHealRecovery {
         // RUSTFS_COMPAT_TODO(backlog-2519): preserve rollback fences. Remove after supported readers accept standalone reports.
         // A crash before the marker leaves the pending responsibility intact.
         write_report(&disk, task_id, &RootHealReport::from_completed(terminal, completed)).await?;
-        match EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, &path, None, Some(bytes.into())).await? {
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &path, None, Some(bytes.into())).await? {
             EcstoreConditionalFileUpdate::Updated => Ok(pending),
             _ => Err(Error::Other(format!("Root heal terminal record changed for {task_id}"))),
         }
@@ -1085,7 +1198,7 @@ impl RootHealRecovery {
         if !is_admin_heal_recovery(&request.heal_type, request.source) {
             return Ok(());
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(());
         }
@@ -1112,14 +1225,7 @@ impl RootHealRecovery {
             }
             intent.cluster_scope = previous.cluster_scope;
             let bytes = intent.encode()?;
-            return match EcstoreDiskAPI::compare_and_update_file(
-                disk.as_ref(),
-                RUSTFS_META_BUCKET,
-                &path,
-                Some(expected),
-                Some(bytes),
-            )
-            .await?
+            return match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &path, Some(expected), Some(bytes)).await?
             {
                 EcstoreConditionalFileUpdate::Updated => Ok(()),
                 _ => Err(Error::Other(format!("Root heal recovery record changed for {}", request.id))),
@@ -1133,9 +1239,7 @@ impl RootHealRecovery {
         }
         let mut last_not_committed = None;
         for disk in &disks {
-            match EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, &path, None, Some(bytes.clone()))
-                .await
-            {
+            match compare_and_update_with_lock_retry(disk, RUSTFS_META_BUCKET, &path, None, Some(bytes.clone())).await {
                 Ok(EcstoreConditionalFileUpdate::Updated) => return Ok(()),
                 Ok(_) => return Err(Error::Other(format!("Root heal recovery record changed for {}", request.id))),
                 Err(error) if error.is_conditional_file_not_committed() => last_not_committed = Some(error),
@@ -1149,7 +1253,7 @@ impl RootHealRecovery {
     }
 
     pub(crate) async fn cluster_scope(&self, task: &HealTask) -> Result<Option<AdminClusterScope>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(None);
         }
@@ -1164,7 +1268,7 @@ impl RootHealRecovery {
 
     pub(crate) async fn checkpoint_cluster_scope(&self, task: &HealTask, scope: &AdminClusterScope) -> Result<()> {
         scope.validate()?;
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(());
         }
@@ -1191,14 +1295,8 @@ impl RootHealRecovery {
         }
         intent.cluster_scope = Some(scope.clone());
         let bytes = intent.encode()?;
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(&task.id)?,
-            Some(expected),
-            Some(bytes),
-        )
-        .await?
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(&task.id)?, Some(expected), Some(bytes))
+            .await?
         {
             EcstoreConditionalFileUpdate::Updated => Ok(()),
             _ => Err(Error::InvalidCheckpoint("Administrator cluster checkpoint owner changed".to_string())),
@@ -1209,7 +1307,7 @@ impl RootHealRecovery {
         if !is_admin_heal_recovery(heal_type, source) {
             return Ok(false);
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1221,15 +1319,7 @@ impl RootHealRecovery {
         let Some((disk, bytes)) = Self::find(&self.disks().await?, task_id).await? else {
             return Ok(false);
         };
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(task_id)?,
-            Some(bytes),
-            None,
-        )
-        .await?
-        {
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await? {
             EcstoreConditionalFileUpdate::Updated => Ok(true),
             _ => Err(Error::Other(format!("Root heal recovery record changed while retiring {task_id}"))),
         }
@@ -1251,8 +1341,7 @@ impl RootHealRecovery {
         };
         let mut intent = decode_intent(&task.id, &expected)?;
         intent.validate_task(task)?;
-        // A terminal timeout leaves no runtime owner for stop() to snapshot.
-        // Checkpoint its consumed budget before publishing terminal status;
+        // Checkpoint consumed execution budget before retrying or handing off;
         // never refund time if an earlier checkpoint is already stricter.
         intent.options.timeout = match (intent.options.timeout, remaining) {
             (Some(previous), Some(remaining)) => Some(previous.min(remaining)),
@@ -1260,14 +1349,8 @@ impl RootHealRecovery {
         };
         intent.retry_attempts = intent.retry_attempts.max(task.retry_attempts);
         let bytes = intent.encode()?;
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(&task.id)?,
-            Some(expected),
-            Some(bytes),
-        )
-        .await?
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(&task.id)?, Some(expected), Some(bytes))
+            .await?
         {
             EcstoreConditionalFileUpdate::Updated => Ok(()),
             _ => Err(Error::Other(format!("Root heal recovery record changed while checkpointing {}", task.id))),
@@ -1275,7 +1358,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn cancel_pending(&self, task_id: &str) -> Result<bool> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1286,14 +1369,8 @@ impl RootHealRecovery {
         let disks = self.disks().await?;
         if Self::find_terminal(&disks, task_id).await?.is_some() {
             if let Some((disk, bytes)) = Self::find(&disks, task_id).await? {
-                match EcstoreDiskAPI::compare_and_update_file(
-                    disk.as_ref(),
-                    RUSTFS_META_BUCKET,
-                    &intent_path(task_id)?,
-                    Some(bytes),
-                    None,
-                )
-                .await?
+                match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None)
+                    .await?
                 {
                     EcstoreConditionalFileUpdate::Updated => {}
                     _ => return Err(Error::Other(format!("Root heal recovery record changed while cancelling {task_id}"))),
@@ -1309,15 +1386,7 @@ impl RootHealRecovery {
         let terminal = RootHealTerminal::cancelled(task_id, &heal_type, pending.options)?;
         let completed = terminal.clone().into_completed();
         let _ = Self::persist_terminal_locked(&disks, task_id, terminal, &completed).await?;
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(task_id)?,
-            Some(bytes),
-            None,
-        )
-        .await?
-        {
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await? {
             EcstoreConditionalFileUpdate::Updated => Ok(true),
             _ => Err(Error::Other(format!("Root heal recovery record changed while cancelling {task_id}"))),
         }
@@ -1333,7 +1402,7 @@ impl RootHealRecovery {
         if !is_admin_heal_recovery(heal_type, source) || completed.heal_type != *heal_type {
             return Ok(false);
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1350,14 +1419,7 @@ impl RootHealRecovery {
             return Err(Error::Io(std::io::Error::other("injected failure after terminal report publication")));
         }
         if let Some((disk, bytes)) = pending {
-            match EcstoreDiskAPI::compare_and_update_file(
-                disk.as_ref(),
-                RUSTFS_META_BUCKET,
-                &intent_path(task_id)?,
-                Some(bytes),
-                None,
-            )
-            .await?
+            match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await?
             {
                 EcstoreConditionalFileUpdate::Updated => {
                     if matches!(heal_type, HealType::ErasureSet { .. }) && CheckpointManager::has_checkpoint(&disk, task_id).await
@@ -1382,7 +1444,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn completed(&self, task_id: &str) -> Result<Option<CompletedHealStatus>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(None);
         }
@@ -1408,7 +1470,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn completed_matches_path(&self, heal_path: &str) -> Result<bool> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1441,7 +1503,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn gc_terminal_receipts_once(&self, now: SystemTime) -> Result<RootTerminalGcReport> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(RootTerminalGcReport::default());
         }
@@ -1515,8 +1577,8 @@ impl RootHealRecovery {
                 continue;
             }
             if let Some((pending_disk, pending_bytes)) = Self::find(&disks, &task_id).await? {
-                match EcstoreDiskAPI::compare_and_update_file(
-                    pending_disk.as_ref(),
+                match compare_and_update_with_lock_retry(
+                    &pending_disk,
                     RUSTFS_META_BUCKET,
                     &intent_path(&task_id)?,
                     Some(pending_bytes),
@@ -1550,8 +1612,8 @@ impl RootHealRecovery {
                     break;
                 }
             }
-            match EcstoreDiskAPI::compare_and_update_file(
-                terminal_disk.as_ref(),
+            match compare_and_update_with_lock_retry(
+                &terminal_disk,
                 RUSTFS_META_BUCKET,
                 &terminal_path(&task_id)?,
                 Some(terminal_bytes),
@@ -1570,7 +1632,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn inventory(&self) -> Result<RootHealInventory> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(RootHealInventory::default());
         }
@@ -1579,11 +1641,51 @@ impl RootHealRecovery {
         for disk in &disks {
             EcstoreDiskAPI::stat_volume(disk.as_ref(), RUSTFS_META_BUCKET).await?;
         }
-        self.inventory_locked(&disks).await
+        self.inventory_locked(&disks, true).await
+    }
+
+    pub(super) async fn diagnostics(&self) -> Result<crate::LocalHealRecoveryDiagnostics> {
+        let _guard = self.mutation.lock().await;
+        let disks = self.disks().await?;
+        for disk in &disks {
+            EcstoreDiskAPI::stat_volume(disk.as_ref(), RUSTFS_META_BUCKET).await?;
+        }
+        let inventory = self.inventory_locked(&disks, false).await?;
+        // Checkpoints have their own persistence locks; their read-only
+        // listing must not hold up root admission or terminal publication.
+        drop(_guard);
+        let mut blocked = inventory.quarantined_reasons;
+        blocked.extend(inventory.conflicted);
+        let root_blocked = blocked
+            .into_iter()
+            .map(|(task_id, reason)| crate::RootHealRecoveryBlock { task_id, reason })
+            .collect();
+        let mut checkpoint_blocked = Vec::new();
+        for disk in &disks {
+            checkpoint_blocked.extend(CheckpointManager::blocked_records(disk).await?);
+        }
+        Ok(crate::LocalHealRecoveryDiagnostics {
+            scope: "local_disks",
+            definitive: true,
+            reason: None,
+            root_blocked,
+            checkpoint_blocked,
+        })
     }
 
     pub(super) async fn pending(&self) -> Result<Vec<HealRequest>> {
         Ok(self.inventory().await?.requests)
+    }
+
+    /// Why a durable record for `task_id` cannot run, if the inventory can be
+    /// read. Status queries are best-effort: an unreadable inventory reports
+    /// no issue rather than failing the query.
+    pub(crate) async fn record_issue(&self, task_id: &str) -> Option<String> {
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
+        if self.disabled_for_tests {
+            return None;
+        }
+        self.inventory().await.ok()?.record_issue(task_id)
     }
 }
 
@@ -1592,7 +1694,20 @@ impl HealManager {
         // Decode every record before admitting anything. These are already
         // accepted responsibilities, so restore distinct IDs even when their
         // paths overlap or the configured admission capacity has changed.
-        let pending = self.root_recovery.inventory().await?.requests;
+        let inventory = self.root_recovery.inventory().await?;
+        for (task_id, reason) in &inventory.conflicted {
+            warn!(
+                target: "rustfs::heal::manager",
+                event = EVENT_HEAL_MANAGER_STATE,
+                component = LOG_COMPONENT_HEAL,
+                subsystem = LOG_SUBSYSTEM_MANAGER,
+                task_id,
+                result = "conflicting_record_skipped",
+                reason,
+                "Root heal recovery record skipped; operator repair required"
+            );
+        }
+        let pending = inventory.requests;
         let mut requests = Vec::with_capacity(pending.len());
         for request in pending {
             if let HealType::Bucket { bucket } = &request.heal_type {
@@ -1645,5 +1760,135 @@ impl HealManager {
         }
         publish_heal_queue_length(&queue);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_transient_cas_lock_contention_does_not_retry_non_would_block_or_unmarked_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let fatal_attempts = AtomicUsize::new(0);
+        let fatal_err = retry_transient_cas_lock_contention(|| {
+            fatal_attempts.fetch_add(1, Ordering::AcqRel);
+            async { Err(DiskError::FileCorrupt) }
+        })
+        .await
+        .expect_err("non-WouldBlock error must fail immediately");
+        assert_eq!(fatal_err, DiskError::FileCorrupt);
+        assert_eq!(fatal_attempts.load(Ordering::Acquire), 1);
+
+        let unmarked_attempts = AtomicUsize::new(0);
+        let unmarked_err = retry_transient_cas_lock_contention(|| {
+            unmarked_attempts.fetch_add(1, Ordering::AcqRel);
+            async { Err(DiskError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock))) }
+        })
+        .await
+        .expect_err("unmarked WouldBlock must fail closed without retrying");
+        assert!(matches!(
+            &unmarked_err,
+            DiskError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(!unmarked_err.is_conditional_file_not_committed());
+        assert_eq!(unmarked_attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compare_and_update_with_lock_retry_succeeds_after_transient_would_block() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::TempDir::new().expect("temporary CAS retry disk");
+        let endpoint = Endpoint::try_from(temp.path().to_string_lossy().as_ref()).expect("disk endpoint");
+        let disk = crate::heal::new_disk(
+            &endpoint,
+            &crate::heal::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("local disk");
+        match EcstoreDiskAPI::make_volume(disk.as_ref(), RUSTFS_META_BUCKET).await {
+            Ok(()) | Err(DiskError::VolumeExists) => {}
+            Err(error) => panic!("metadata volume setup failed: {error}"),
+        }
+
+        // Capture a genuine LocalDisk conditional_file_not_committed(WouldBlock) error
+        // produced when `.rustfs-cas.lock` is held.
+        let lock_path = temp.path().join(RUSTFS_META_BUCKET).join(".rustfs-cas.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open CAS lock file");
+        lock_file.lock().expect("acquire exclusive CAS lock");
+        let contended_err = EcstoreDiskAPI::compare_and_update_file(
+            disk.as_ref(),
+            RUSTFS_META_BUCKET,
+            "cas-probe.json",
+            None,
+            Some(EcstoreDiskBytes::from_static(b"probe")),
+        )
+        .await
+        .expect_err("contended CAS must return WouldBlock");
+        assert!(
+            is_transient_cas_lock_contention(&contended_err),
+            "expected conditional_file_not_committed(WouldBlock), got {contended_err:?}"
+        );
+        drop(lock_file);
+
+        // Succeeds when the first 2 attempts return conditional_file_not_committed(WouldBlock).
+        let retry_attempts = AtomicUsize::new(0);
+        let retry_result = retry_transient_cas_lock_contention(|| {
+            let attempt = retry_attempts.fetch_add(1, Ordering::AcqRel);
+            let err = contended_err.clone();
+            async move {
+                if attempt < 2 {
+                    Err(err)
+                } else {
+                    Ok(EcstoreConditionalFileUpdate::Updated)
+                }
+            }
+        })
+        .await;
+        assert_eq!(retry_result.expect("3rd attempt must succeed"), EcstoreConditionalFileUpdate::Updated);
+        assert_eq!(retry_attempts.load(Ordering::Acquire), 3);
+
+        // End-to-end against a real transiently-locked `.rustfs-cas.lock` on LocalDisk.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("reopen CAS lock file");
+        lock_file.lock().expect("re-acquire exclusive CAS lock");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            drop(lock_file);
+        });
+        let outcome = compare_and_update_with_lock_retry(
+            &disk,
+            RUSTFS_META_BUCKET,
+            "cas-retry-e2e.json",
+            None,
+            Some(EcstoreDiskBytes::from_static(b"committed")),
+        )
+        .await
+        .expect("transient CAS contention must recover via bounded retry");
+        releaser.join().expect("lock releaser thread should finish");
+        assert_eq!(outcome, EcstoreConditionalFileUpdate::Updated);
+        assert_eq!(
+            EcstoreDiskAPI::read_all(disk.as_ref(), RUSTFS_META_BUCKET, "cas-retry-e2e.json")
+                .await
+                .expect("committed CAS file should be readable"),
+            EcstoreDiskBytes::from_static(b"committed")
+        );
     }
 }

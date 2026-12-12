@@ -15,25 +15,27 @@
 use super::is_admin::IsAdminHandler;
 use crate::admin::handlers::account_audit::AccountAuditContext;
 use crate::admin::handlers::mfa::verify_for_session as mfa_verify_for_session;
-use crate::admin::runtime_sources::object_store_from_req;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::service::federated_identity::DefaultFederatedSessionBinding;
 use crate::admin::service::session_policy::populate_session_policy;
-use crate::admin::storage_api::bucket::utils::serialize;
+use crate::app::RequestCredentials;
 use crate::{
     admin::runtime_sources::{current_action_credentials, current_federated_identity_service, current_token_signing_key},
     admin::{
         handlers::site_replication::site_replication_iam_change_hook,
-        router::{AdminOperation, Operation, S3Router},
+        router::{AdminOperation, S3Router},
     },
     auth::{check_key_valid, get_session_token},
     server::ADMIN_PREFIX,
-    server::RemoteAddr,
 };
+use futures::future::BoxFuture;
 use http::StatusCode;
 use http::header::HeaderValue;
 use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
+use rustfs_iam::error::Error as IamError;
 use rustfs_iam::federation::{FederatedSessionBindingError, FederationError};
 use rustfs_iam::mfa::service as mfa_service;
 use rustfs_madmin::account::{ERR_MFA_REQUIRED, IdentityType};
@@ -45,15 +47,12 @@ use rustfs_policy::{
         action::{Action, StsAction},
     },
 };
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::MaskedAccessKey;
-use s3s::{
-    Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
-    dto::{AssumeRoleOutput, Credentials, Timestamp},
-    s3_error,
-};
 use serde::Deserialize;
 use serde_json::Value;
 use serde_urlencoded::from_bytes;
+use std::collections::HashMap;
 use time::{Duration, OffsetDateTime};
 use tracing::{debug, error, warn};
 
@@ -80,6 +79,12 @@ fn clamp_assume_role_duration(duration_seconds: usize) -> usize {
     } else {
         duration_seconds.clamp(STS_MIN_DURATION_SECS, STS_MAX_DURATION_SECS)
     }
+}
+
+fn set_assume_role_duration_condition(conditions: &mut HashMap<String, Vec<String>>, requested: usize) -> usize {
+    let duration = clamp_assume_role_duration(requested);
+    conditions.insert("DurationSeconds".to_string(), vec![duration.to_string()]);
+    duration
 }
 
 /// Record that AssumeRole assembled its session claims without echoing any claim values.
@@ -109,10 +114,54 @@ fn assume_role_site_replication_item(cred: &rustfs_credentials::Credentials, upd
     }
 }
 
+fn sts_session_publication_error(error: IamError) -> S3Error {
+    match error {
+        IamError::IAMActionNotAllowed => s3_error!(AccessDenied, "Access Denied"),
+        other => super::iam_error::iam_error_to_s3_error(other),
+    }
+}
+
+/// Map internal JWT verification diagnostics to safe, static client-facing reasons.
+///
+/// Full operator diagnostics (including internal discovery/JWKS URLs when metadata refresh
+/// fails) are logged by the handler and must never be echoed to unauthenticated callers.
+fn sanitize_web_identity_verification_error(message: &str) -> &'static str {
+    // Strip backend metadata-refresh diagnostics before classifying so internal discovery
+    // errors (e.g., `config_url` transport or TLS cert errors) never leak or distort the
+    // client-visible category.
+    let client_reason = message
+        .split("; failed to refresh provider metadata")
+        .next()
+        .unwrap_or(message);
+    let lower = client_reason.to_ascii_lowercase();
+    if lower.contains("missing 'iss' claim") {
+        return "token verification failed: missing issuer claim";
+    }
+    if lower.contains("no oidc provider configured for issuer") {
+        return "token verification failed: untrusted issuer";
+    }
+    if lower.contains("failed to parse jwt") {
+        return "token verification failed: malformed token";
+    }
+    if lower.contains("expired") {
+        return "token verification failed: token expired";
+    }
+    if lower.contains("audience") {
+        return "token verification failed: invalid audience";
+    }
+    if lower.contains("issuer") {
+        return "token verification failed: invalid issuer";
+    }
+    if lower.contains("signature") || lower.contains("signing") || lower.contains("jwk") {
+        return "token verification failed: invalid signature";
+    }
+    "token verification failed"
+}
+
 fn web_identity_federation_error(error: FederationError) -> S3Error {
     match error {
         FederationError::TokenVerification(message) => {
-            S3Error::with_message(S3ErrorCode::AccessDenied, format!("token verification failed: {message}"))
+            S3Error::with_message(S3ErrorCode::AccessDenied, sanitize_web_identity_verification_error(&message))
         }
         FederationError::NoAuthorizationContext => {
             s3_error!(InvalidArgument, "no policies are available for this OIDC token")
@@ -164,15 +213,15 @@ pub struct AssumeRoleRequest {
 pub struct AssumeRoleHandle {}
 #[async_trait::async_trait]
 impl Operation for AssumeRoleHandle {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         debug!("handle AssumeRoleHandle");
 
         // Captured before the body is consumed: the second-factor gate needs the
         // object store, and its audit entries need the request metadata.
-        let store = object_store_from_req(&req);
-        let audit = AccountAuditContext::from_request(&req);
+        let store = object_store_from_envelope(req.envelope());
+        let audit = AccountAuditContext::from_envelope(req.envelope());
 
-        let mut input = req.input;
+        let mut input = req.take_body();
 
         let bytes = match input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await {
             Ok(b) => b,
@@ -186,8 +235,18 @@ impl Operation for AssumeRoleHandle {
 
         match body.action.as_str() {
             ASSUME_ROLE_ACTION => {
-                let remote_addr = req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0));
-                handle_assume_role(req.credentials, req.uri, req.headers, remote_addr, body, store, &audit).await
+                let remote_addr = req.policy_source_addr();
+                handle_assume_role(
+                    req.credentials(),
+                    req.uri(),
+                    req.headers(),
+                    remote_addr,
+                    req.client_info(),
+                    body,
+                    store,
+                    &audit,
+                )
+                .await
             }
             ASSUME_ROLE_WITH_WEB_IDENTITY_ACTION => handle_assume_role_with_web_identity(body).await,
             _ => Err(s3_error!(InvalidArgument, "unsupported Action")),
@@ -196,149 +255,169 @@ impl Operation for AssumeRoleHandle {
 }
 
 /// Handle the standard AssumeRole action (requires SigV4 credentials).
-async fn handle_assume_role(
-    credentials: Option<s3s::auth::Credentials>,
-    uri: http::Uri,
-    headers: http::HeaderMap,
+#[allow(clippy::too_many_arguments)]
+fn handle_assume_role<'a>(
+    credentials: Option<&'a RequestCredentials>,
+    uri: &'a http::Uri,
+    headers: &'a http::HeaderMap,
     remote_addr: Option<std::net::SocketAddr>,
+    client_info: Option<&'a rustfs_trusted_proxies::ClientInfo>,
     body: AssumeRoleRequest,
     store: Option<std::sync::Arc<crate::admin::storage_api::runtime::ECStore>>,
-    audit: &AccountAuditContext,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
-    let Some(user) = credentials else {
-        return Err(s3_error!(InvalidRequest, "get cred failed"));
-    };
+    audit: &'a AccountAuditContext,
+) -> BoxFuture<'a, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let Some(user) = credentials else {
+            return Err(s3_error!(InvalidRequest, "get cred failed"));
+        };
 
-    let session_token = get_session_token(&uri, &headers);
-    if session_token.is_some() {
-        return Err(s3_error!(AccessDenied, "Access Denied"));
-    }
+        let session_token = get_session_token(uri, headers);
+        if session_token.is_some() {
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
 
-    let (cred, owner) = check_key_valid(get_session_token(&uri, &headers).unwrap_or_default(), &user.access_key).await?;
+        let (cred, owner) = check_key_valid(get_session_token(uri, headers).unwrap_or_default(), user.access_key()).await?;
 
-    if cred.is_temp() || cred.is_service_account() {
-        return Err(s3_error!(AccessDenied, "Access Denied"));
-    }
+        // The signature was verified before the request body was consumed. A fresh
+        // IAM lookup must not silently replace the secret that authenticated it.
+        if !user.secret_key_matches(&cred.secret_key) {
+            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Access Denied"));
+        }
 
-    let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
-    let conditions = crate::auth::get_condition_values(&headers, &cred, None, None, remote_addr);
-    if !iam_store
-        .is_allowed(&Args {
-            account: &cred.access_key,
-            groups: &cred.groups,
-            action: Action::StsAction(StsAction::AssumeRoleAction),
-            conditions: &conditions,
-            is_owner: owner,
-            claims: cred.claims_or_empty(),
-            deny_only: true,
-            bucket: "",
-            object: "",
-        })
-        .await
-    {
-        return Err(s3_error!(AccessDenied, "Access Denied"));
-    }
+        if cred.is_temp() || cred.is_service_account() {
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
 
-    if body.version.as_str() != ASSUME_ROLE_VERSION {
-        return Err(s3_error!(InvalidArgument, "not support version"));
-    }
+        let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
+        };
+        let mut conditions =
+            crate::auth::get_condition_values_with_client_info(headers, &cred, None, None, remote_addr, client_info);
+        let exp = set_assume_role_duration_condition(&mut conditions, body.duration_seconds);
+        if !iam_store
+            .is_allowed(&Args {
+                account: &cred.access_key,
+                groups: &cred.groups,
+                action: Action::StsAction(StsAction::AssumeRoleAction),
+                conditions: &conditions,
+                is_owner: owner,
+                claims: cred.claims_or_empty(),
+                deny_only: true,
+                bucket: "",
+                object: "",
+            })
+            .await
+        {
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
 
-    // Second-factor gate.
-    //
-    // This is the only place a second factor can be enforced, because minting an
-    // STS session is the only interactive login RustFS has. Note what is
-    // deliberately *not* gated: a request signed directly with a long-term
-    // access key. Gating that would break every script and CLI the moment a
-    // human enabled 2FA on their own account, and it would not add protection —
-    // whoever holds the secret key already has full access without ever
-    // presenting a code. Making 2FA meaningful for direct API access needs a
-    // policy condition on the session, which is tracked separately.
-    //
-    // An identity with no enrollment takes no new code path at all, so the
-    // behaviour of every existing deployment is unchanged.
-    let mfa_verified = enforce_second_factor(&cred.access_key, &body, store, audit).await?;
+        if body.version.as_str() != ASSUME_ROLE_VERSION {
+            return Err(s3_error!(InvalidArgument, "not support version"));
+        }
 
-    let mut claims = cred.claims.unwrap_or_default();
+        // Second-factor gate.
+        //
+        // This is the only place a second factor can be enforced, because minting an
+        // STS session is the only interactive login RustFS has. Note what is
+        // deliberately *not* gated: a request signed directly with a long-term
+        // access key. Gating that would break every script and CLI the moment a
+        // human enabled 2FA on their own account, and it would not add protection —
+        // whoever holds the secret key already has full access without ever
+        // presenting a code. Making 2FA meaningful for direct API access needs a
+        // policy condition on the session, which is tracked separately.
+        //
+        // An identity with no enrollment takes no new code path at all, so the
+        // behaviour of every existing deployment is unchanged.
+        let mfa_verified = enforce_second_factor(&cred.access_key, &body, store, audit).await?;
 
-    if mfa_verified {
-        // Recorded on the session so a later policy condition can require it,
-        // and so an audit consumer can tell a two-factor session from a
-        // single-factor one.
-        claims.insert(MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true));
-    }
+        let mut claims = cred.claims.clone().unwrap_or_default();
 
-    populate_session_policy(&mut claims, &body.policy)?;
+        if mfa_verified {
+            // Recorded on the session so a later policy condition can require it,
+            // and so an audit consumer can tell a two-factor session from a
+            // single-factor one.
+            claims.insert(MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true));
+        }
 
-    let exp = clamp_assume_role_duration(body.duration_seconds);
+        populate_session_policy(&mut claims, &body.policy)?;
 
-    claims.insert(
-        "exp".to_string(),
-        Value::Number(serde_json::Number::from(
-            OffsetDateTime::now_utc().unix_timestamp().saturating_add(exp as i64),
-        )),
-    );
-
-    claims.insert("parent".to_string(), Value::String(cred.access_key.clone()));
-
-    if let Err(_err) = iam_store.policy_db_get(&cred.access_key, &cred.groups).await {
-        error!(
-            "AssumeRole get policy failed, err: {:?}, access_key: {:?}, groups: {:?}",
-            _err, cred.access_key, cred.groups
+        claims.insert(
+            "exp".to_string(),
+            Value::Number(serde_json::Number::from(
+                OffsetDateTime::now_utc().unix_timestamp().saturating_add(exp as i64),
+            )),
         );
-        return Err(s3_error!(InvalidArgument, "invalid policy arg"));
+
+        claims.insert("parent".to_string(), Value::String(cred.access_key.clone()));
+
+        if let Err(_err) = iam_store.policy_db_get(&cred.access_key, &cred.groups).await {
+            error!(
+                "AssumeRole get policy failed, err: {:?}, access_key: {:?}, groups: {:?}",
+                _err, cred.access_key, cred.groups
+            );
+            return Err(s3_error!(InvalidArgument, "invalid policy arg"));
+        }
+
+        let Some(secret) = current_token_signing_key() else {
+            return Err(s3_error!(InvalidArgument, "global active sk not init"));
+        };
+
+        trace_assume_role_claims(&claims);
+
+        let mut new_cred = get_new_credentials_with_metadata(&claims, &secret)
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("get new cred failed {e}")))?;
+
+        new_cred.parent_user = cred.access_key.clone();
+
+        debug!(
+            access_key = %new_cred.access_key,
+            parent_user = %new_cred.parent_user,
+            expiration = ?new_cred.expiration,
+            "AssumeRole generated temporary credentials"
+        );
+
+        let updated_at = iam_store
+            .set_temp_user_from_parent(&new_cred, &cred)
+            .await
+            .map_err(sts_session_publication_error)?;
+
+        let root_access_key = current_action_credentials().map(|cred| cred.access_key);
+        if root_access_key.as_deref() != Some(new_cred.parent_user.as_str())
+            && let Err(err) = site_replication_iam_change_hook(assume_role_site_replication_item(&new_cred, updated_at)).await
+        {
+            warn!("site replication STS hook failed, err: {err}");
+        }
+
+        let expiration = new_cred
+            .expiration
+            .unwrap_or_else(|| OffsetDateTime::now_utc().saturating_add(Duration::seconds(3600)));
+        let output = assume_role_response_xml(&new_cred, expiration)?;
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(output)))
+    })
+}
+
+fn assume_role_response_xml(credentials: &rustfs_credentials::Credentials, expiration: OffsetDateTime) -> S3Result<String> {
+    // The STS codec writes local clock fields with millisecond precision and a four-digit year.
+    if !(0..=9999).contains(&expiration.year()) {
+        return Err(s3_error!(InternalError, "cannot serialize STS expiration year"));
     }
-
-    let Some(secret) = current_token_signing_key() else {
-        return Err(s3_error!(InvalidArgument, "global active sk not init"));
-    };
-
-    trace_assume_role_claims(&claims);
-
-    let mut new_cred = get_new_credentials_with_metadata(&claims, &secret)
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("get new cred failed {e}")))?;
-
-    new_cred.parent_user = cred.access_key.clone();
-
-    debug!(
-        access_key = %new_cred.access_key,
-        parent_user = %new_cred.parent_user,
-        expiration = ?new_cred.expiration,
-        "AssumeRole generated temporary credentials"
-    );
-
-    let updated_at = iam_store
-        .set_temp_user(&new_cred.access_key, &new_cred, None)
-        .await
-        .map_err(|_| s3_error!(InternalError, "set_temp_user failed"))?;
-
-    let root_access_key = current_action_credentials().map(|cred| cred.access_key);
-    if root_access_key.as_deref() != Some(new_cred.parent_user.as_str())
-        && let Err(err) = site_replication_iam_change_hook(assume_role_site_replication_item(&new_cred, updated_at)).await
-    {
-        warn!("site replication STS hook failed, err: {err}");
-    }
-
-    let resp = AssumeRoleOutput {
-        credentials: Some(Credentials {
-            access_key_id: new_cred.access_key,
-            expiration: Timestamp::from(
-                new_cred
-                    .expiration
-                    .unwrap_or_else(|| OffsetDateTime::now_utc().saturating_add(Duration::seconds(3600))),
-            ),
-            secret_access_key: new_cred.secret_key,
-            session_token: new_cred.session_token,
-        }),
-        ..Default::default()
-    };
-
-    // getAssumeRoleCredentials
-    let output = serialize::<AssumeRoleOutput>(&resp)
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize assume role output failed: {e}")))?;
-
-    Ok(S3Response::new((StatusCode::OK, Body::from(output))))
+    let expiration = expiration
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .map_err(|_| s3_error!(InternalError, "cannot serialize STS expiration"))?;
+    Ok(format!(
+        concat!(
+            "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials>",
+            "<AccessKeyId>{}</AccessKeyId><Expiration>{}</Expiration>",
+            "<SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken>",
+            "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+        ),
+        xml_escape(&credentials.access_key),
+        expiration,
+        xml_escape(&credentials.secret_key),
+        xml_escape(&credentials.session_token),
+    ))
 }
 
 /// Session claim marking a session that presented a second factor.
@@ -351,95 +430,98 @@ pub(crate) const MFA_VERIFIED_CLAIM: &str = "x-rustfs-mfa-verified";
 ///
 /// Returns whether a factor was actually presented and verified. `false` means
 /// the identity has no enrollment, not that verification was skipped.
-async fn enforce_second_factor(
-    access_key: &str,
-    body: &AssumeRoleRequest,
+fn enforce_second_factor<'a>(
+    access_key: &'a str,
+    body: &'a AssumeRoleRequest,
     store: Option<std::sync::Arc<crate::admin::storage_api::runtime::ECStore>>,
-    audit: &AccountAuditContext,
-) -> S3Result<bool> {
-    let Some(store) = store else {
-        // Failing closed here would make every login depend on the store being
-        // reachable, but failing *open* would let a store outage disable the
-        // second factor. The store is required for the lookup, so an
-        // unavailable one is reported as unavailable.
-        return Err(crate::admin::storage_api::s3::error(
-            S3ErrorCode::ServiceUnavailable,
-            "the object store is not ready",
-        ));
-    };
+    audit: &'a AccountAuditContext,
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let Some(store) = store else {
+            // Failing closed here would make every login depend on the store being
+            // reachable, but failing *open* would let a store outage disable the
+            // second factor. The store is required for the lookup, so an
+            // unavailable one is reported as unavailable.
+            return Err(crate::admin::storage_api::s3::error(
+                S3ErrorCode::ServiceUnavailable,
+                "the object store is not ready",
+            ));
+        };
 
-    let now = OffsetDateTime::now_utc();
-    let required = mfa_service::is_enabled(store.clone(), access_key, now)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, err.to_string()))?;
+        let now = OffsetDateTime::now_utc();
+        let required = mfa_service::is_enabled(store.clone(), access_key, now)
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, err.to_string()))?;
 
-    if !required {
-        return Ok(false);
-    }
+        if !required {
+            return Ok(false);
+        }
 
-    if body.token_code.is_empty() {
-        debug!(
-            access_key = %MaskedAccessKey(access_key),
-            "AssumeRole requires a second factor"
-        );
-        // The message carries the sentinel clients match on to decide whether to
-        // prompt for a code rather than report a failed login.
-        return Err(S3Error::with_message(
-            S3ErrorCode::AccessDenied,
-            format!("{ERR_MFA_REQUIRED}: a second authentication factor is required"),
-        ));
-    }
+        if body.token_code.is_empty() {
+            debug!(
+                access_key = %MaskedAccessKey(access_key),
+                "AssumeRole requires a second factor"
+            );
+            // The message carries the sentinel clients match on to decide whether to
+            // prompt for a code rather than report a failed login.
+            return Err(S3Error::with_message(
+                S3ErrorCode::AccessDenied,
+                format!("{ERR_MFA_REQUIRED}: a second authentication factor is required"),
+            ));
+        }
 
-    let challenge = (!body.serial_number.is_empty()).then_some(body.serial_number.as_str());
-    mfa_verify_for_session(store, audit, access_key, IdentityType::Iam, challenge, &body.token_code).await?;
+        let challenge = (!body.serial_number.is_empty()).then_some(body.serial_number.as_str());
+        mfa_verify_for_session(store, audit, access_key, IdentityType::Iam, challenge, &body.token_code).await?;
 
-    Ok(true)
+        Ok(true)
+    })
 }
 
 /// Handle the AssumeRoleWithWebIdentity action.
 /// The JWT (id_token) in the request is the authentication — no SigV4 needed.
-async fn handle_assume_role_with_web_identity(body: AssumeRoleRequest) -> S3Result<S3Response<(StatusCode, Body)>> {
-    if body.web_identity_token.is_empty() {
-        return Err(s3_error!(InvalidArgument, "WebIdentityToken is required"));
-    }
+fn handle_assume_role_with_web_identity(body: AssumeRoleRequest) -> BoxFuture<'static, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        if body.web_identity_token.is_empty() {
+            return Err(s3_error!(InvalidArgument, "WebIdentityToken is required"));
+        }
 
-    if body.version.as_str() != ASSUME_ROLE_VERSION {
-        return Err(s3_error!(InvalidArgument, "not support version"));
-    }
+        if body.version.as_str() != ASSUME_ROLE_VERSION {
+            return Err(s3_error!(InvalidArgument, "not support version"));
+        }
 
-    let mut duration = if body.duration_seconds > 0 {
-        body.duration_seconds
-    } else {
-        3600
-    };
+        let mut duration = if body.duration_seconds > 0 {
+            body.duration_seconds
+        } else {
+            3600
+        };
 
-    // Enforce reasonable bounds for STS credentials duration (similar to AWS STS)
-    duration = duration.clamp(900, 43200);
-    let federation = current_federated_identity_service().ok_or_else(|| s3_error!(InternalError, "OIDC not initialized"))?;
-    let session = federation
-        .assume_role_with_web_identity(
-            &body.web_identity_token,
-            duration,
-            if body.policy.is_empty() { None } else { Some(body.policy) },
-            &DefaultFederatedSessionBinding,
-        )
-        .await
-        .map_err(|error| {
-            if let FederationError::TokenVerification(message) = &error {
-                warn!("AssumeRoleWithWebIdentity JWT verification failed: {}", message);
-            }
-            web_identity_federation_error(error)
-        })?;
-    let authorization = &session.authorization;
-    let new_cred = &session.credentials;
-    let subject = authorization.session_identity();
+        // Enforce reasonable bounds for STS credentials duration (similar to AWS STS)
+        duration = duration.clamp(900, 43200);
+        let federation = current_federated_identity_service().ok_or_else(|| s3_error!(InternalError, "OIDC not initialized"))?;
+        let session = federation
+            .assume_role_with_web_identity(
+                &body.web_identity_token,
+                duration,
+                if body.policy.is_empty() { None } else { Some(body.policy) },
+                &DefaultFederatedSessionBinding,
+            )
+            .await
+            .map_err(|error| {
+                if let FederationError::TokenVerification(message) = &error {
+                    warn!("AssumeRoleWithWebIdentity JWT verification failed: {}", message);
+                }
+                web_identity_federation_error(error)
+            })?;
+        let authorization = &session.authorization;
+        let new_cred = &session.credentials;
+        let subject = authorization.session_identity();
 
-    let xml = assume_role_with_web_identity_response_xml(new_cred, &subject);
+        let xml = assume_role_with_web_identity_response_xml(new_cred, &subject);
 
-    let mut resp = S3Response::new((StatusCode::OK, Body::from(xml.into_bytes())));
-    resp.headers
-        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-    Ok(resp)
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(xml.into_bytes()), headers))
+    })
 }
 
 fn assume_role_with_web_identity_response_xml(credentials: &rustfs_credentials::Credentials, subject: &str) -> String {
@@ -556,6 +638,29 @@ mod tests {
     }
 
     #[test]
+    fn assume_role_xml_matches_the_pinned_sts_response() {
+        let credentials = rustfs_credentials::Credentials {
+            access_key: "access<&".to_owned(),
+            secret_key: "synthetic>'".to_owned(),
+            session_token: "quoted\"token".to_owned(),
+            ..Default::default()
+        };
+        let expiration = time::macros::datetime!(2024-02-29 11:22:33.123456789 +05:30);
+        let answer = assume_role_response_xml(&credentials, expiration).expect("valid timestamp");
+        // Captured from the pinned 5761ddfe STS writer, including field order and escaping.
+        assert_eq!(
+            answer,
+            concat!(
+                "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials>",
+                "<AccessKeyId>access&lt;&amp;</AccessKeyId><Expiration>2024-02-29T11:22:33.123Z</Expiration>",
+                "<SecretAccessKey>synthetic&gt;&apos;</SecretAccessKey><SessionToken>quoted&quot;token</SessionToken>",
+                "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+            )
+        );
+        assert!(assume_role_response_xml(&credentials, time::macros::datetime!(-1-01-01 00:00 UTC)).is_err());
+    }
+
+    #[test]
     fn test_xml_escape() {
         assert_eq!(xml_escape("hello"), "hello");
         assert_eq!(xml_escape("<script>"), "&lt;script&gt;");
@@ -604,6 +709,40 @@ mod tests {
         assert_eq!(clamp(999999), 43200); // clamped to max
     }
 
+    #[tokio::test]
+    async fn assume_role_duration_condition_enforces_policy_after_clamping() {
+        use rustfs_policy::policy::Policy;
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{
+            "Effect":"Deny","Action":"sts:AssumeRole","Resource":"*",
+            "Condition":{"NumericGreaterThan":{"sts:DurationSeconds":"3600"}}
+        }]}"#,
+        )
+        .expect("duration policy");
+        for (requested, allowed) in [(0, true), (1, true), (3600, true), (3601, false), (usize::MAX, false)] {
+            let mut conditions = HashMap::from([("DurationSeconds".to_string(), vec!["1".to_string()])]);
+            let lifetime = set_assume_role_duration_condition(&mut conditions, requested);
+            assert_eq!(conditions["DurationSeconds"], [lifetime.to_string()]);
+            assert_eq!(
+                policy
+                    .is_allowed(&Args {
+                        account: "user",
+                        groups: &None,
+                        action: Action::StsAction(StsAction::AssumeRoleAction),
+                        conditions: &conditions,
+                        is_owner: false,
+                        claims: &HashMap::new(),
+                        deny_only: true,
+                        bucket: "",
+                        object: "",
+                    })
+                    .await,
+                allowed,
+                "requested={requested}"
+            );
+        }
+    }
+
     #[test]
     fn test_assume_role_duration_is_clamped_to_max() {
         // Regression: the standard AssumeRole path previously used the raw client-supplied
@@ -647,12 +786,81 @@ mod tests {
     }
 
     #[test]
+    fn sts_session_publication_errors_distinguish_parent_denial_from_server_failure() {
+        let denied = sts_session_publication_error(IamError::IAMActionNotAllowed);
+        assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(denied.status_code(), Some(StatusCode::FORBIDDEN));
+
+        let failed = sts_session_publication_error(IamError::IamSysNotInitialized);
+        assert_eq!(failed.code(), &S3ErrorCode::InternalError);
+        assert_eq!(failed.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[test]
     fn web_identity_errors_preserve_existing_s3_semantics() {
         let cases = [
             (
                 FederationError::TokenVerification("invalid token".to_string()),
                 S3ErrorCode::AccessDenied,
-                "token verification failed: invalid token",
+                "token verification failed",
+            ),
+            (
+                FederationError::TokenVerification("JWT missing 'iss' claim".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: missing issuer claim",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "no OIDC provider configured for issuer: https://untrusted.example".to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: untrusted issuer",
+            ),
+            (
+                FederationError::TokenVerification("failed to parse JWT as ID token: invalid base64".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: malformed token",
+            ),
+            (
+                FederationError::TokenVerification("ID token verification failed: Token expired".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: token expired",
+            ),
+            (
+                FederationError::TokenVerification("ID token verification failed: Invalid audience".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid audience",
+            ),
+            (
+                FederationError::TokenVerification("ID token verification failed: Invalid issuer".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid issuer",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "ID token verification failed: InvalidSignature; failed to refresh provider metadata: \
+                     discovery failed: HTTP status code 503 at http://keycloak.keycloak.svc.cluster.local:8080/realms/rustfs"
+                        .to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid signature",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "ID token verification failed: InvalidSignature; failed to refresh provider metadata: \
+                     TLS certificate expired at http://keycloak.keycloak.svc.cluster.local:8080/realms/rustfs"
+                        .to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid signature",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "discovery failed: HTTP status code 503 at http://keycloak.keycloak.svc.cluster.local:8080/realms/rustfs"
+                        .to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed",
             ),
             (
                 FederationError::NoAuthorizationContext,
@@ -674,7 +882,12 @@ mod tests {
         for (error, expected_code, expected_message) in cases {
             let error = web_identity_federation_error(error);
             assert_eq!(error.code(), &expected_code);
-            assert_eq!(error.message(), Some(expected_message));
+            let message = error.message().expect("error should carry a message");
+            assert_eq!(message, expected_message);
+            assert!(
+                !message.contains("keycloak.keycloak.svc.cluster.local"),
+                "internal discovery URL must never leak in client error: {message}"
+            );
         }
     }
 }

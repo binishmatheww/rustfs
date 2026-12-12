@@ -14,12 +14,19 @@
 // limitations under the License.
 
 use crate::disk::error_reduce::count_errs;
+
+static ENDPOINT_RECONNECT_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+pub(crate) fn notify_endpoint_reconnect() {
+    ENDPOINT_RECONNECT_NOTIFY.notify_waiters();
+}
+#[cfg(any(test, feature = "test-util"))]
+use crate::disk::new_disk;
 use crate::error::{Error, Result, is_all_volume_not_found, is_err_object_not_found, is_err_strict_volume_not_found};
 use crate::layout::set_heal::{formats_to_drives_info, new_heal_format_sets};
 use crate::multipart_listing::paginate_multipart_listing;
 use crate::storage_api_contracts::{
     bucket::{BucketInfo, BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions},
-    list::{StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions},
     multipart::{CompletePart, ListMultipartsInfo, ListPartsInfo, MultipartInfo, MultipartUploadResult, PartInfo},
     object::{DeleteAccounting, DeletedObject, ObjectIO as _, ObjectOperations as _, ObjectToDelete},
     range::HTTPRangeSpec,
@@ -29,7 +36,6 @@ use crate::{
         DiskAPI, DiskOption, DiskStore,
         error::DiskError,
         format::{DistributionAlgoVersion, FormatV3},
-        new_disk,
     },
     error::StorageError,
     layout::endpoints::{Endpoints, PoolEndpoints},
@@ -44,7 +50,7 @@ use crate::{
 };
 use futures::{
     future::join_all,
-    stream::{FuturesUnordered, StreamExt},
+    stream::{self, StreamExt},
 };
 use http::HeaderMap;
 use rustfs_filemeta::FileInfo;
@@ -60,17 +66,43 @@ use std::{
 use tokio::sync::RwLock;
 use tokio::sync::broadcast::{Receiver, Sender};
 use tokio::time::Duration;
-use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use tracing::{error, info};
 use uuid::Uuid;
 
-type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
-type ListObjectVersionsInfo = StorageListObjectVersionsInfo<ObjectInfo>;
-type ObjectInfoOrErr = StorageObjectInfoOrErr<ObjectInfo, Error>;
-type WalkOptions = StorageWalkOptions<fn(&FileInfo) -> bool>;
-
 const LIST_MULTIPART_SETS_CONCURRENCY: usize = 4;
+
+#[cfg(test)]
+type TestSetLockers = HashMap<usize, Vec<Arc<dyn rustfs_lock::LockClient>>>;
+
+#[cfg(test)]
+static TEST_SET_LOCKERS: std::sync::LazyLock<std::sync::Mutex<TestSetLockers>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Keep a fixture's real locker domain scoped to its owning instance.
+#[cfg(test)]
+pub(crate) struct ScopedSetLockers(Arc<InstanceContext>);
+
+#[cfg(test)]
+impl ScopedSetLockers {
+    pub(crate) fn install(ctx: Arc<InstanceContext>, lockers: Vec<Arc<dyn rustfs_lock::LockClient>>) -> Self {
+        let key = Arc::as_ptr(&ctx) as usize;
+        let mut domains = TEST_SET_LOCKERS.lock().expect("test set lockers mutex");
+        assert!(!domains.contains_key(&key), "the instance already owns a test locker domain");
+        domains.insert(key, lockers);
+        Self(ctx)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedSetLockers {
+    fn drop(&mut self) {
+        TEST_SET_LOCKERS
+            .lock()
+            .expect("test set lockers mutex")
+            .remove(&(Arc::as_ptr(&self.0) as usize));
+    }
+}
 
 fn is_idempotent_delete_prefix_error(err: &Error) -> bool {
     is_err_object_not_found(err) || is_err_strict_volume_not_found(err)
@@ -214,67 +246,121 @@ impl Sets {
         parity_count: usize,
         instance_ctx: Arc<InstanceContext>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_staged_resources(disks, endpoints, fm, pool_idx, parity_count, instance_ctx, None, None, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_with_staged_resources(
+        disks: Vec<Option<DiskStore>>,
+        endpoints: &PoolEndpoints,
+        fm: &FormatV3,
+        pool_idx: usize,
+        parity_count: usize,
+        instance_ctx: Arc<InstanceContext>,
+        staged_is_dist_erasure: Option<bool>,
+        staged_local_set_drives: Option<&[Vec<Option<DiskStore>>]>,
+        staged_lock_registry: Option<&runtime_sources::LockRegistry>,
+        staged_local_node_name: Option<String>,
+    ) -> Result<Arc<Self>> {
         let set_count = fm.erasure.sets.len();
         let set_drive_count = fm.erasure.sets[0].len();
 
         let mut disk_set = Vec::with_capacity(set_count);
 
-        let pool_lockers = runtime_sources::lock_registry()
-            .as_ref()
-            .map(|registry| registry.clients_for_endpoints(endpoints.endpoints.as_ref()))
-            .unwrap_or_default();
+        let pool_lockers = match staged_lock_registry {
+            Some(registry) => registry.clients_for_endpoints(endpoints.endpoints.as_ref()),
+            None => runtime_sources::lock_registry()
+                .as_ref()
+                .map(|registry| registry.clients_for_endpoints(endpoints.endpoints.as_ref()))
+                .unwrap_or_default(),
+        };
+        let is_dist = match staged_is_dist_erasure {
+            Some(flag) => flag,
+            None => instance_ctx.is_dist_erasure().await,
+        };
+        let resolved_node_name = match staged_local_node_name {
+            Some(name) => name,
+            None => runtime_sources::local_node_name().await,
+        };
+        let pool_commit_lock_wait_queue = Arc::new(crate::set_disk::CommitLockWaitQueue::new());
+
+        let total_drives = set_count * set_drive_count;
+        let mut resolved_disks: Vec<Option<DiskStore>> = vec![None; total_drives];
+        for i in 0..set_count {
+            for j in 0..set_drive_count {
+                let idx = i * set_drive_count + j;
+                let Some(mut disk) = disks[idx].clone() else {
+                    warn!("sets new set_drive {}-{} is none", i, j);
+                    continue;
+                };
+                if disk.is_local() && is_dist {
+                    let local_disk_opt = match staged_local_set_drives {
+                        Some(pool_sets) => pool_sets.get(i).and_then(|s| s.get(j)).cloned().flatten(),
+                        None => runtime_sources::local_disk_set_drive(&instance_ctx, pool_idx, i, j).await,
+                    };
+                    let Some(local_disk) = local_disk_opt else {
+                        warn!("sets new set_drive {}-{} local_disk is none", i, j);
+                        continue;
+                    };
+
+                    // Format loading may have reused the registered disk that will serve this slot.
+                    if !Arc::ptr_eq(&disk, &local_disk) {
+                        let _ = disk.close().await;
+                    }
+                    disk = local_disk;
+                }
+                resolved_disks[idx] = Some(disk);
+            }
+        }
+
+        // Resolve disk IDs concurrently (bounded) instead of serially across up to 4,096 drives.
+        let mut verified_disks: Vec<Option<DiskStore>> = vec![None; total_drives];
+        let mut id_checks = futures::stream::iter(resolved_disks.into_iter().enumerate().map(|(idx, disk_opt)| async move {
+            let Some(disk) = disk_opt else {
+                return (idx, None);
+            };
+            let set_idx = idx / set_drive_count;
+            let drive_idx = idx % set_drive_count;
+            let has_disk_id = disk.get_disk_id().await.unwrap_or_else(|err| {
+                if err == DiskError::UnformattedDisk {
+                    error!("get_disk_id err {:?}", err);
+                } else {
+                    warn!("get_disk_id err {:?}", err);
+                }
+                None
+            });
+            if has_disk_id.is_some() {
+                (idx, Some(disk))
+            } else {
+                error!("sets new set_drive {}-{} get_disk_id is none", set_idx, drive_idx);
+                (idx, None)
+            }
+        }))
+        .buffer_unordered(64);
+        while let Some((idx, disk_opt)) = id_checks.next().await {
+            verified_disks[idx] = disk_opt;
+        }
 
         for i in 0..set_count {
             let mut set_drive = Vec::with_capacity(set_drive_count);
             let mut set_endpoints = Vec::with_capacity(set_drive_count);
             for j in 0..set_drive_count {
                 let idx = i * set_drive_count + j;
-                let mut disk = disks[idx].clone();
-
                 let endpoint = endpoints.endpoints.as_ref()[idx].clone();
-
                 set_endpoints.push(endpoint);
-
-                if disk.is_none() {
-                    warn!("sets new set_drive {}-{} is none", i, j);
-                    set_drive.push(None);
-                    continue;
-                }
-
-                if disk.as_ref().unwrap().is_local() && instance_ctx.is_dist_erasure().await {
-                    let local_disk = runtime_sources::local_disk_set_drive(&instance_ctx, pool_idx, i, j).await;
-
-                    if local_disk.is_none() {
-                        warn!("sets new set_drive {}-{} local_disk is none", i, j);
-                        set_drive.push(None);
-                        continue;
-                    }
-
-                    let _ = disk.as_ref().unwrap().close().await;
-
-                    disk = local_disk;
-                }
-
-                let has_disk_id = disk.as_ref().unwrap().get_disk_id().await.unwrap_or_else(|err| {
-                    if err == DiskError::UnformattedDisk {
-                        error!("get_disk_id err {:?}", err);
-                    } else {
-                        warn!("get_disk_id err {:?}", err);
-                    }
-
-                    None
-                });
-
-                if let Some(_disk_id) = has_disk_id {
-                    set_drive.push(disk);
-                } else {
-                    error!("sets new set_drive {}-{} get_disk_id is none", i, j);
-                    set_drive.push(None);
-                }
+                set_drive.push(verified_disks[idx].take());
             }
 
-            let set_disks = SetDisks::new_with_instance_ctx(
-                runtime_sources::local_node_name().await,
+            #[cfg(test)]
+            let pool_lockers = TEST_SET_LOCKERS
+                .lock()
+                .expect("test set lockers mutex")
+                .get(&(Arc::as_ptr(&instance_ctx) as usize))
+                .cloned()
+                .unwrap_or_else(|| pool_lockers.clone());
+
+            let mut set_disks = SetDisks::new_with_instance_ctx(
+                resolved_node_name.clone(),
                 Arc::new(RwLock::new(set_drive)),
                 set_drive_count,
                 parity_count,
@@ -286,6 +372,7 @@ impl Sets {
                 instance_ctx.clone(),
             )
             .await;
+            Arc::make_mut(&mut set_disks).set_shared_commit_lock_wait_queue(Arc::clone(&pool_commit_lock_wait_queue));
 
             disk_set.push(set_disks);
         }
@@ -324,6 +411,26 @@ impl Sets {
         &self.ctx
     }
 
+    /// Signal the background endpoint reconnect monitor to stop immediately
+    /// when a store generation is retired during hot-reload or aborted staging.
+    pub fn stop_endpoint_monitor(&self) {
+        if let Some(exit_signal) = &self.exit_signal {
+            let _ = exit_signal.send(());
+        }
+    }
+
+    /// Stop endpoint reconnection and wait for any in-flight pass before a test owns disk probes.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn stop_endpoint_monitor_for_test(&self) {
+        if let Some(exit_signal) = &self.exit_signal {
+            let _ = exit_signal.send(());
+            // Wait for an in-flight reconnect pass as well as its receiver to exit.
+            while exit_signal.receiver_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// Keep simulated peers' metadata ownership separate while sharing disks and lock clients.
     #[cfg(test)]
     pub(crate) fn set_instance_ctx_for_test(&mut self, ctx: Arc<InstanceContext>) {
@@ -334,11 +441,19 @@ impl Sets {
     }
 
     async fn monitor_and_connect_endpoints_task(sets: Weak<Sets>, mut rx: Receiver<()>) {
-        let startup_delay = tokio::time::sleep(Duration::from_secs(5));
+        let large_cluster = sets.upgrade().is_some_and(|s| s.disk_set.len() >= 32);
+        let startup_delay = tokio::time::sleep(if cfg!(any(test, feature = "test-util")) {
+            Duration::from_secs(5)
+        } else if large_cluster {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(1)
+        });
         tokio::pin!(startup_delay);
 
         tokio::select! {
             _ = &mut startup_delay => {}
+            _ = ENDPOINT_RECONNECT_NOTIFY.notified() => {}
             _ = rx.recv() => {
                 warn!("monitor_and_connect_endpoints ctx cancelled");
                 return;
@@ -354,17 +469,26 @@ impl Sets {
         current.connect_disks().await;
         drop(current);
 
-        // TODO(backlog): make monitor_and_connect interval configurable instead of hardcoded 15s
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(if cfg!(any(test, feature = "test-util")) || large_cluster {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        });
         loop {
             tokio::select! {
-               _= interval.tick()=>{
-                // debug!("tick...");
+               _ = interval.tick() => {
                 let Some(current) = sets.upgrade() else {
                     break;
                 };
                 current.connect_disks().await;
 
+                interval.reset();
+               },
+               _ = ENDPOINT_RECONNECT_NOTIFY.notified() => {
+                let Some(current) = sets.upgrade() else {
+                    break;
+                };
+                current.connect_disks().await;
                 interval.reset();
                },
 
@@ -431,18 +555,18 @@ impl Sets {
         }
     }
 
-    pub(crate) async fn local_storage_info_snapshot(&self) -> rustfs_madmin::StorageInfo {
+    pub(crate) async fn local_storage_info_snapshot(&self, include_metrics: bool) -> rustfs_madmin::StorageInfo {
         let mut futures = Vec::with_capacity(self.disk_set.len());
 
         for set in self.disk_set.iter() {
-            futures.push(set.local_storage_info_snapshot())
+            futures.push(set.local_storage_info_snapshot(include_metrics))
         }
 
         let results = join_all(futures).await;
         let mut disks = Vec::new();
 
         for res in results.into_iter() {
-            disks.extend_from_slice(&res.disks);
+            disks.extend(res.disks);
         }
 
         rustfs_madmin::StorageInfo {
@@ -460,19 +584,24 @@ impl Sets {
     }
 
     async fn delete_prefix(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
-        let mut futures = Vec::new();
         let mut opt = opts.clone();
         opt.delete_prefix = true;
 
-        for set in self.disk_set.iter() {
-            futures.push(set.delete_object(bucket, object, opt.clone()));
-        }
-
-        let errs = join_all(futures)
+        let set_count = self.disk_set.len();
+        let results = if set_count > 32 {
+            let limit = if set_count > 64 { 16 } else { 32 };
+            stream::iter(self.disk_set.iter().cloned().map(|set| {
+                let opt = opt.clone();
+                async move { set.delete_object(bucket, object, opt).await }
+            }))
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
             .await
-            .into_iter()
-            .map(|result| result.err())
-            .collect::<Vec<_>>();
+        } else {
+            join_all(self.disk_set.iter().map(|set| set.delete_object(bucket, object, opt.clone()))).await
+        };
+
+        let errs = results.into_iter().map(|result| result.err()).collect::<Vec<_>>();
         if is_all_volume_not_found(&errs) {
             return Err(StorageError::BucketNotFound(bucket.to_string()));
         }
@@ -496,39 +625,39 @@ impl Sets {
 //     pub default_parity_count: usize,
 // }
 
-struct DelObj {
-    // set_idx: usize,
-    orig_idx: usize,
-    obj: ObjectToDelete,
+#[derive(Default)]
+struct SetDeleteBatch {
+    indices: Vec<usize>,
+    objects: Vec<ObjectToDelete>,
 }
 
 fn apply_delete_objects_results(
     del_objects: &mut [DeletedObject],
     del_errs: &mut [Option<Error>],
-    set_objects: &[DelObj],
-    dobjects: &[DeletedObject],
+    indices: &[usize],
+    deleted: Vec<DeletedObject>,
     errs: Vec<Option<Error>>,
 ) {
+    let mut deleted = deleted.into_iter();
     for (i, err) in errs.into_iter().enumerate() {
-        let obj = set_objects
+        let index = *indices
             .get(i)
             .expect("delete_objects should return errors aligned with input objects");
 
-        del_errs[obj.orig_idx] = err;
-        del_objects[obj.orig_idx] = dobjects
-            .get(i)
-            .expect("delete_objects should return objects aligned with input objects")
-            .clone();
+        del_errs[index] = err;
+        del_objects[index] = deleted
+            .next()
+            .expect("delete_objects should return objects aligned with input objects");
     }
 }
 
 fn apply_delete_accounting_results(
     accounting: &mut [Option<DeleteAccounting>],
-    set_objects: &[DelObj],
-    set_accounting: &[Option<DeleteAccounting>],
+    indices: &[usize],
+    set_accounting: Vec<Option<DeleteAccounting>>,
 ) {
-    for (obj, value) in set_objects.iter().zip(set_accounting.iter()) {
-        accounting[obj.orig_idx] = value.clone();
+    for (&index, value) in indices.iter().zip(set_accounting) {
+        accounting[index] = value;
     }
 }
 
@@ -539,43 +668,60 @@ impl Sets {
         objects: Vec<ObjectToDelete>,
         opts: ObjectOptions,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        let [first, rest @ ..] = objects.as_slice() else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        if let [set] = self.disk_set.as_slice() {
+            return set.delete_objects_with_accounting(bucket, objects, opts).await;
+        }
+
+        let first_set = self.get_hashed_set_index(&first.object_name);
+        let Some(prefix_len) = rest
+            .iter()
+            .position(|object| self.get_hashed_set_index(&object.object_name) != first_set)
+            .map(|offset| offset + 1)
+        else {
+            return self.disk_set[first_set]
+                .delete_objects_with_accounting(bucket, objects, opts)
+                .await;
+        };
+
         let mut del_objects = vec![DeletedObject::default(); objects.len()];
         let mut del_errs = vec![None; objects.len()];
         let mut accounting = vec![None; objects.len()];
-        let mut set_obj_map = HashMap::new();
 
-        for (i, obj) in objects.iter().enumerate() {
-            let idx = self.get_hashed_set_index(obj.object_name.as_str());
-            set_obj_map.entry(idx).or_insert_with(Vec::new).push(DelObj {
-                orig_idx: i,
-                obj: obj.clone(),
-            });
+        let mut objects = objects.into_iter().enumerate();
+        let (indices, first_objects) = objects.by_ref().take(prefix_len).unzip();
+        let mut batches = HashMap::new();
+        batches.insert(
+            first_set,
+            SetDeleteBatch {
+                indices,
+                objects: first_objects,
+            },
+        );
+
+        for (index, object) in objects {
+            let set_index = self.get_hashed_set_index(&object.object_name);
+            let batch = batches.entry(set_index).or_default();
+            batch.indices.push(index);
+            batch.objects.push(object);
         }
 
-        let max_concurrent = set_obj_map.len().min(num_cpus::get()).max(1);
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-        let mut futures = FuturesUnordered::new();
-        let bucket = bucket.to_owned();
+        let mut pending = stream::iter(batches)
+            .map(|(set_index, batch)| {
+                let disks = self.get_disks(set_index);
+                let opts = opts.clone();
+                async move {
+                    let (deleted, errors, accounting) = disks.delete_objects_with_accounting(bucket, batch.objects, opts).await;
+                    (batch.indices, deleted, errors, accounting)
+                }
+            })
+            .buffer_unordered(self.ctx.worker_parallelism().get());
 
-        for (set_index, set_objects) in set_obj_map {
-            let disks = self.get_disks(set_index);
-            let objects = set_objects.iter().map(|entry| entry.obj.clone()).collect::<Vec<_>>();
-            let bucket = bucket.clone();
-            let opts = opts.clone();
-            let semaphore = semaphore.clone();
-            futures.push(async move {
-                let _permit = semaphore
-                    .acquire_owned()
-                    .await
-                    .expect("delete_objects semaphore should remain open");
-                let (deleted, errors, accounting) = disks.delete_objects_with_accounting(&bucket, objects, opts).await;
-                (set_objects, deleted, errors, accounting)
-            });
-        }
-
-        while let Some((set_objects, deleted, errors, set_accounting)) = futures.next().await {
-            apply_delete_objects_results(&mut del_objects, &mut del_errs, &set_objects, &deleted, errors);
-            apply_delete_accounting_results(&mut accounting, &set_objects, &set_accounting);
+        while let Some((indices, deleted, errors, set_accounting)) = pending.next().await {
+            apply_delete_objects_results(&mut del_objects, &mut del_errs, &indices, deleted, errors);
+            apply_delete_accounting_results(&mut accounting, &indices, set_accounting);
         }
 
         (del_objects, del_errs, accounting)
@@ -620,6 +766,18 @@ impl Sets {
     ) -> Result<PreparedGetObjectMetadata> {
         self.get_disks_by_key(object)
             .prepare_get_object_metadata(bucket, object, opts)
+            .await
+    }
+
+    pub(crate) async fn prepare_get_object_reader_metadata_for_range(
+        &self,
+        bucket: &str,
+        object: &str,
+        range: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+    ) -> Result<PreparedGetObjectMetadata> {
+        self.get_disks_by_key(object)
+            .prepare_get_object_reader_metadata(bucket, object, range, opts)
             .await
     }
 
@@ -669,7 +827,7 @@ impl Sets {
 impl BucketOperations for Sets {
     type Error = Error;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         for set in &self.disk_set {
             set.make_bucket(bucket, opts).await?;
@@ -677,7 +835,7 @@ impl BucketOperations for Sets {
 
         Ok(())
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         let mut first_err = None;
         for set in &self.disk_set {
@@ -691,7 +849,7 @@ impl BucketOperations for Sets {
         Err(first_err.unwrap_or_else(|| StorageError::BucketNotFound(bucket.to_string())))
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         let mut buckets = HashMap::new();
         let mut first_err = None;
@@ -719,7 +877,7 @@ impl BucketOperations for Sets {
         Ok(buckets)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         for set in &self.disk_set {
             set.delete_bucket(bucket, opts).await?;
@@ -727,6 +885,26 @@ impl BucketOperations for Sets {
 
         Ok(())
     }
+}
+
+fn materialized_set_copy_user_defined(source: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut metadata = source.clone();
+    for suffix in [
+        rustfs_utils::http::SUFFIX_INLINE_DATA,
+        rustfs_utils::http::SUFFIX_TRANSITION_STATUS,
+        rustfs_utils::http::SUFFIX_TRANSITIONED_OBJECTNAME,
+        rustfs_utils::http::SUFFIX_TRANSITIONED_VERSION_ID,
+        rustfs_utils::http::SUFFIX_TRANSITIONED_VERSION_STATE,
+        rustfs_utils::http::SUFFIX_TRANSITION_TIER,
+        rustfs_utils::http::SUFFIX_TRANSITION_TIER_DESTINATION_ID,
+        rustfs_utils::http::SUFFIX_TRANSITION_TRANSACTION_ID,
+        rustfs_utils::http::SUFFIX_FREE_VERSION,
+        rustfs_utils::http::SUFFIX_TIER_FV_ID,
+        rustfs_utils::http::SUFFIX_TIER_FV_MARKER,
+    ] {
+        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, suffix);
+    }
+    metadata
 }
 
 #[async_trait::async_trait]
@@ -753,7 +931,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object(
         &self,
         src_bucket: &str,
@@ -778,7 +956,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
                     .await;
             }
 
-            if !dst_opts.versioned && src_opts.version_id.is_none() {
+            if !dst_opts.versioned
+                && src_opts.version_id.is_none()
+                && src_info.metadata_only
+                && src_info.version_id.is_none_or(|v| v.is_nil())
+            {
                 return src_set
                     .copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
                     .await;
@@ -793,12 +975,25 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         }
 
         let put_opts = ObjectOptions {
-            user_defined: dst_opts.user_defined.clone(),
+            user_defined: materialized_set_copy_user_defined(if dst_opts.user_defined.is_empty() {
+                src_info.user_defined.as_ref()
+            } else {
+                &dst_opts.user_defined
+            }),
             shard_integrity_write_mode: Some(src_info.shard_integrity_write_mode()),
             versioned: dst_opts.versioned,
+            version_suspended: dst_opts.version_suspended,
             version_id: dst_opts.version_id.clone(),
+            no_lock: dst_opts.no_lock,
+            write_completion: dst_opts.write_completion,
             mod_time: dst_opts.mod_time,
             http_preconditions: dst_opts.http_preconditions.clone(),
+            expected_current_version_id: dst_opts.expected_current_version_id.clone(),
+            expected_bucket_incarnation_id: dst_opts.expected_bucket_incarnation_id,
+            namespace_lock_fence: dst_opts.namespace_lock_fence.clone(),
+            write_lock_context: dst_opts.write_lock_context.clone(),
+            bucket_lifecycle_lock_fence: dst_opts.bucket_lifecycle_lock_fence.clone(),
+            object_lock_config_snapshot: dst_opts.object_lock_config_snapshot.clone(),
             quota_admission: dst_opts.quota_admission,
             ..Default::default()
         };
@@ -814,14 +1009,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         ))
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_object_version(&self, bucket: &str, object: &str, fi: &FileInfo, force_del_marker: bool) -> Result<()> {
         self.get_disks_by_key(object)
             .delete_object_version(bucket, object, fi, force_del_marker)
             .await
     }
 
-    #[tracing::instrument(skip(self, opts))]
+    #[tracing::instrument(level = "trace", skip(self, opts))]
     async fn delete_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
         if opts.delete_prefix && !opts.delete_prefix_object {
             self.delete_prefix(bucket, object, &opts).await?;
@@ -831,7 +1026,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         self.get_disks_by_key(object).delete_object(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self, objects, opts))]
+    #[tracing::instrument(level = "trace", skip(self, objects, opts))]
     async fn delete_objects(
         &self,
         bucket: &str,
@@ -842,12 +1037,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         (deleted, errors)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.get_disks_by_key(object).put_object_metadata(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         self.get_disks_by_key(object).get_object_tags(bucket, object, opts).await
     }
@@ -859,87 +1054,26 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.get_disks_by_key(object).delete_object_tags(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         self.get_disks_by_key(object).add_partial(bucket, object, version_id).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn transition_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.get_disks_by_key(object).transition_object(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn restore_transitioned_object(self: Arc<Self>, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.get_disks_by_key(object)
             .restore_transitioned_object(bucket, object, opts)
             .await
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::storage_api_contracts::list::ListOperations for Sets {
-    type Error = Error;
-    type ListObjectsV2Info = ListObjectsV2Info;
-    type ListObjectVersionsInfo = ListObjectVersionsInfo;
-    type ObjectInfoOrErr = ObjectInfoOrErr;
-    type WalkOptions = WalkOptions;
-    type WalkCancellation = CancellationToken;
-    type WalkResultSender = tokio::sync::mpsc::Sender<ObjectInfoOrErr>;
-
-    #[tracing::instrument(level = "trace", skip(self))]
-    async fn list_objects_v2(
-        self: Arc<Self>,
-        bucket: &str,
-        prefix: &str,
-        continuation_token: Option<String>,
-        delimiter: Option<String>,
-        max_keys: i32,
-        fetch_owner: bool,
-        start_after: Option<String>,
-        incl_deleted: bool,
-    ) -> Result<ListObjectsV2Info> {
-        self.inner_list_objects_v2(
-            bucket,
-            prefix,
-            continuation_token,
-            delimiter,
-            max_keys,
-            fetch_owner,
-            start_after,
-            incl_deleted,
-        )
-        .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    async fn list_object_versions(
-        self: Arc<Self>,
-        bucket: &str,
-        prefix: &str,
-        marker: Option<String>,
-        version_marker: Option<String>,
-        delimiter: Option<String>,
-        max_keys: i32,
-    ) -> Result<ListObjectVersionsInfo> {
-        self.inner_list_object_versions(bucket, prefix, marker, version_marker, delimiter, max_keys)
-            .await
-    }
-
-    async fn walk(
-        self: Arc<Self>,
-        rx: CancellationToken,
-        bucket: &str,
-        prefix: &str,
-        result: tokio::sync::mpsc::Sender<ObjectInfoOrErr>,
-        opts: WalkOptions,
-    ) -> Result<()> {
-        self.walk_internal(rx, bucket, prefix, result, opts).await
     }
 }
 
@@ -956,7 +1090,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -1002,14 +1136,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             source_truncated |= page.is_truncated;
         }
 
-        let page = paginate_multipart_listing(
-            uploads,
-            common_prefixes.into_iter().collect(),
-            key_marker.as_deref(),
-            key_marker.as_ref().and(upload_id_marker.as_deref()),
-            max_uploads,
-            source_truncated,
-        );
+        // The per-set pages are already filtered by the request markers; filtering
+        // them again here would apply upload-ID ordering to creation-time-ordered
+        // pages for a timestamp-less marker and drop uploads made after it.
+        let page =
+            paginate_multipart_listing(uploads, common_prefixes.into_iter().collect(), None, None, max_uploads, source_truncated);
 
         Ok(ListMultipartsInfo {
             key_marker,
@@ -1024,12 +1155,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             delimiter,
         })
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn new_multipart_upload(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<MultipartUploadResult> {
         self.get_disks_by_key(object).new_multipart_upload(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object_part(
         &self,
         _src_bucket: &str,
@@ -1047,7 +1178,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
         Err(StorageError::NotImplemented)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_part(
         &self,
         bucket: &str,
@@ -1062,7 +1193,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
@@ -1089,14 +1220,14 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
         self.get_disks_by_key(object)
             .abort_multipart_upload(bucket, object, upload_id, opts)
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -1121,6 +1252,7 @@ impl Sets {
         F: FnMut() -> bool + Send,
     {
         let (disks, init_errs) = init_storage_disks_with_errors(
+            &self.ctx,
             &self.endpoints.endpoints,
             &DiskOption {
                 cleanup: false,
@@ -1284,7 +1416,7 @@ impl crate::storage_api_contracts::heal::HealOperations for Sets {
             .heal_object(bucket, object, version_id, opts)
             .await
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_pool_and_set(&self, id: &str) -> Result<(Option<usize>, Option<usize>, Option<usize>)> {
         for (set_idx, set) in self.format.erasure.sets.iter().enumerate() {
             for (disk_idx, disk_id) in set.iter().enumerate() {
@@ -1326,6 +1458,7 @@ async fn _close_storage_disks(disks: &[Option<DiskStore>]) {
 }
 
 async fn init_storage_disks_with_errors(
+    instance: &InstanceContext,
     endpoints: &Endpoints,
     opts: &DiskOption,
 ) -> (Vec<Option<DiskStore>>, Vec<Option<DiskError>>) {
@@ -1334,7 +1467,7 @@ async fn init_storage_disks_with_errors(
     // let errs = Arc::new(RwLock::new(vec![None; endpoints.as_ref().len()]));
     let mut futures = Vec::with_capacity(endpoints.as_ref().len());
     for endpoint in endpoints.as_ref().iter() {
-        futures.push(new_disk(endpoint, opts));
+        futures.push(crate::disk::new_disk_for_instance(instance, endpoint, opts));
 
         // let ep = endpoint.clone();
         // let opt = opts.clone();
@@ -1494,11 +1627,12 @@ impl Sets {
         version_id: &str,
         opts: &HealOpts,
         proof: crate::set_disk::AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
     ) -> Result<(HealResultItem, Option<Error>, Option<crate::set_disk::HealedObjectAbsence>)> {
         let mut absence = None;
         let (item, error) = self
             .get_disks_for_heal_object(object, opts)?
-            .heal_object_with_retirement(bucket, object, version_id, opts, &mut absence, proof)
+            .heal_object_for_store(bucket, object, version_id, opts, &mut absence, proof, capacity_store)
             .await?;
         // A caller-owned lock does not expose its lease to this boundary.
         // Keep cleanup unverified when that lease cannot be checked here.
@@ -1515,9 +1649,7 @@ mod tests {
     use crate::layout::endpoint::Endpoint;
     use crate::layout::endpoints::SetupType;
     use crate::storage_api_contracts::heal::HealOperations as _;
-    use crate::storage_api_contracts::list::ListOperations as _;
     use crate::storage_api_contracts::multipart::MultipartOperations as _;
-    use rustfs_lock::client::local::LocalClient;
     use serial_test::serial;
 
     struct SetupTypeGuard {
@@ -1549,35 +1681,14 @@ mod tests {
         let mut del_objects = vec![DeletedObject::default(); 3];
         let mut del_errs = vec![None, None, None];
 
-        let early_batch = vec![DelObj {
-            orig_idx: 1,
-            obj: ObjectToDelete {
-                object_name: "second".to_string(),
-                ..Default::default()
-            },
-        }];
+        let early_indices = [1];
         let early_objects = vec![DeletedObject {
             object_name: "second".to_string(),
             found: true,
             ..Default::default()
         }];
 
-        let late_batch = vec![
-            DelObj {
-                orig_idx: 2,
-                obj: ObjectToDelete {
-                    object_name: "third".to_string(),
-                    ..Default::default()
-                },
-            },
-            DelObj {
-                orig_idx: 0,
-                obj: ObjectToDelete {
-                    object_name: "first".to_string(),
-                    ..Default::default()
-                },
-            },
-        ];
+        let late_indices = [2, 0];
         let late_objects = vec![
             DeletedObject {
                 object_name: "third".to_string(),
@@ -1591,12 +1702,12 @@ mod tests {
             },
         ];
 
-        apply_delete_objects_results(&mut del_objects, &mut del_errs, &early_batch, &early_objects, vec![None]);
+        apply_delete_objects_results(&mut del_objects, &mut del_errs, &early_indices, early_objects, vec![None]);
         apply_delete_objects_results(
             &mut del_objects,
             &mut del_errs,
-            &late_batch,
-            &late_objects,
+            &late_indices,
+            late_objects,
             vec![Some(Error::other("third failed")), None],
         );
 
@@ -2097,100 +2208,6 @@ mod tests {
         assert_eq!(second.common_prefixes, expected_prefixes[1..]);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn sets_list_objects_v2_lists_objects_within_the_pool() {
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::Erasure).await;
-        let format = FormatV3::new(1, 2);
-        let mut endpoints = Vec::new();
-        let mut disks = Vec::new();
-
-        for disk_idx in 0..2 {
-            let dir = tempfile::tempdir().expect("tempdir should be created");
-            let mut endpoint =
-                Endpoint::try_from(dir.path().to_str().expect("tempdir path should be utf8")).expect("endpoint should parse");
-            endpoint.set_pool_index(0);
-            endpoint.set_set_index(0);
-            endpoint.set_disk_index(disk_idx);
-
-            let disk = new_disk(
-                &endpoint,
-                &DiskOption {
-                    cleanup: false,
-                    health_check: false,
-                },
-            )
-            .await
-            .expect("disk should be created");
-
-            let mut disk_format = format.clone();
-            disk_format.erasure.this = format.erasure.sets[0][disk_idx];
-            save_format_file(&Some(disk.clone()), &Some(disk_format))
-                .await
-                .expect("format should be saved");
-
-            std::mem::forget(dir);
-            endpoints.push(endpoint);
-            disks.push(Some(disk));
-        }
-
-        let set_disks = SetDisks::new(
-            "test-owner".to_string(),
-            Arc::new(RwLock::new(disks)),
-            2,
-            1,
-            0,
-            0,
-            endpoints.clone(),
-            format.clone(),
-            vec![Arc::new(LocalClient::new()), Arc::new(LocalClient::new())],
-        )
-        .await;
-
-        let sets = Arc::new(Sets {
-            id: format.id,
-            disk_set: vec![set_disks],
-            pool_idx: 0,
-            endpoints: PoolEndpoints {
-                legacy: false,
-                set_count: 1,
-                drives_per_set: 2,
-                endpoints: Endpoints::from(endpoints),
-                cmd_line: String::new(),
-                platform: String::new(),
-            },
-            format,
-            parity_count: 1,
-            set_count: 1,
-            set_drive_count: 2,
-            default_parity_count: 1,
-            distribution_algo: DistributionAlgoVersion::V1,
-            exit_signal: None,
-            ctx: bootstrap_ctx(),
-        });
-
-        let bucket = format!("bucket-{}", Uuid::new_v4().simple());
-        let object = format!("object-{}", Uuid::new_v4().simple());
-
-        sets.make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("bucket should be created");
-
-        let mut reader = PutObjReader::from_vec(b"hello".to_vec());
-        sets.put_object(&bucket, &object, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("object should be written");
-
-        let result = sets
-            .clone()
-            .list_objects_v2(&bucket, "", None, None, 1000, false, None, false)
-            .await
-            .expect("pool-level listing should succeed");
-
-        assert_eq!(result.objects.len(), 1);
-        assert_eq!(result.objects[0].name, object);
-    }
-
     #[tokio::test]
     async fn sets_check_abandoned_parts_rejects_invalid_set_scope() {
         let format = FormatV3::new(1, 1);
@@ -2452,6 +2469,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn distributed_set_retires_only_displaced_local_disk_wrappers() {
+        let (dirs, format, fixture) = setup_heal_format_sets(3, false).await;
+        let pool = &fixture.endpoints;
+        let ctx = Arc::new(InstanceContext::new());
+        ctx.update_erasure_type(SetupType::DistErasure).await;
+        let options = DiskOption {
+            cleanup: false,
+            health_check: false,
+        };
+        runtime_sources::initialize_local_disk_maps(&ctx, vec![pool.clone()].into(), &options)
+            .await
+            .expect("register local disks");
+        let (mut disks, errors) = crate::store::init_format::init_disks(&ctx, &pool.endpoints, &options).await;
+        assert!(errors.iter().all(Option::is_none));
+        let registered = disks.clone();
+        let displaced = new_disk(&pool.endpoints.as_ref()[1], &options)
+            .await
+            .expect("open separate wrapper");
+        disks[1] = Some(displaced.clone());
+
+        let sets = Sets::new_with_instance_ctx(disks, pool, &format, 0, 1, ctx)
+            .await
+            .expect("assemble distributed set");
+        sets.stop_endpoint_monitor_for_test().await;
+        let slots = sets.disk_set[0].disks.read().await;
+        assert_eq!(slots.len(), dirs.len());
+        for (slot, expected) in slots.iter().zip(&registered) {
+            let active = slot.as_ref().expect("formatted slot must be populated");
+            assert!(Arc::ptr_eq(active, expected.as_ref().expect("registered wrapper")));
+            assert!(!active.local_retirement_token().expect("local disk").is_cancelled());
+        }
+        let displaced_retired = displaced.local_retirement_token().expect("local disk").is_cancelled();
+        assert!(displaced_retired);
+        println!(
+            "usage_assertion: {}",
+            serde_json::json!({
+                "case_id": "USAGE-21",
+                "assertion_id": "USAGE-21-A02",
+                "status": "PASS",
+                "evidence": {"active_registered_wrappers": slots.len(), "displaced_wrapper_retired": displaced_retired}
+            })
+        );
+        drop(slots);
+        drop(sets);
+        drop(registered);
+        drop(displaced);
+        for dir in dirs {
+            dir.close().expect("remove formatted disk fixture");
+        }
+        println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-21", "status": "PASS"}));
+    }
+
     fn instance_ctx_test_pool_endpoints() -> (FormatV3, PoolEndpoints) {
         let format = FormatV3::new(1, 2);
         let endpoints = vec![
@@ -2510,6 +2580,142 @@ mod tests {
         assert!(
             Arc::ptr_eq(sets.instance_ctx(), &bootstrap_ctx()),
             "legacy Sets::new must keep adopting the process bootstrap context"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_object_preserves_uuid_version_and_keeps_null_and_explicit_version_in_place() {
+        let (_dirs, format, fixture) = setup_heal_format_sets(3, false).await;
+        let pool = &fixture.endpoints;
+        let ctx = Arc::new(InstanceContext::new());
+        let options = DiskOption {
+            cleanup: false,
+            health_check: false,
+        };
+        let (disks, errors) = crate::store::init_format::init_disks(&ctx, &pool.endpoints, &options).await;
+        assert!(errors.iter().all(Option::is_none), "disk init errors: {errors:?}");
+
+        let sets = Sets::new_with_instance_ctx(disks, pool, &format, 0, 1, ctx)
+            .await
+            .expect("assemble local Sets fixture");
+        sets.stop_endpoint_monitor_for_test().await;
+
+        let bucket = "sets-copy-suspended";
+        let key = "victim.txt";
+        let payload = b"sets copy preserved payload".to_vec();
+        let original_mod_time = time::OffsetDateTime::now_utc() - time::Duration::seconds(300);
+
+        sets.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create Sets fixture bucket");
+
+        let seeded = sets
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(payload.clone()),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(original_mod_time),
+                    user_defined: HashMap::from([("x-amz-meta-author".to_owned(), "alice".to_owned())]),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed versioned object on Sets");
+        let preserved_vid = seeded.version_id.expect("seeded object must carry a UUID version");
+        assert!(!preserved_vid.is_nil());
+
+        // 1. Non-versioned self-copy over a preserved UUID version must create a new `null`
+        //    version via put_object rather than rewriting the UUID version in place.
+        let mut src_info = seeded.clone();
+        src_info.metadata_only = true;
+        src_info.user_defined = Arc::new(HashMap::from([("x-amz-meta-author".to_owned(), "mallory".to_owned())]));
+        src_info.put_object_reader = Some(PutObjReader::from_vec(payload.clone()));
+
+        let no_object_lock = Some(Arc::new(crate::object_api::ObjectLockConfigSnapshot::new(
+            crate::bucket::metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
+        )));
+        let src_opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        let dst_opts = ObjectOptions {
+            versioned: false,
+            version_suspended: true,
+            object_lock_config_snapshot: no_object_lock.clone(),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+
+        let copied = sets
+            .copy_object(bucket, key, bucket, key, &mut src_info, &src_opts, &dst_opts)
+            .await
+            .expect("Sets::copy_object on suspended bucket should create null version");
+        assert!(copied.version_id.is_none_or(|v| v.is_nil()));
+        assert_ne!(copied.data_dir, seeded.data_dir);
+        assert_eq!(copied.user_defined.get("x-amz-meta-author").map(String::as_str), Some("mallory"));
+        assert!(copied.mod_time > Some(original_mod_time));
+
+        let preserved = sets
+            .get_object_info(
+                bucket,
+                key,
+                &ObjectOptions {
+                    version_id: Some(preserved_vid.to_string()),
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("preserved UUID version must stay intact on Sets");
+        assert_eq!(preserved.user_defined.get("x-amz-meta-author").map(String::as_str), Some("alice"));
+        assert_eq!(preserved.mod_time, Some(original_mod_time));
+        assert_eq!(preserved.data_dir, seeded.data_dir);
+
+        // 2. Subsequent metadata-only self-copy on the `null` version stays zero-copy in place.
+        let null_data_dir = copied.data_dir;
+        let mut null_src_info = copied;
+        null_src_info.metadata_only = true;
+        null_src_info.user_defined = Arc::new(HashMap::from([("x-amz-meta-author".to_owned(), "null-v2".to_owned())]));
+        null_src_info.put_object_reader = None;
+
+        let updated_null = sets
+            .copy_object(bucket, key, bucket, key, &mut null_src_info, &src_opts, &dst_opts)
+            .await
+            .expect("Sets::copy_object on null version should update in place");
+        assert!(updated_null.version_id.is_none_or(|v| v.is_nil()));
+        assert_eq!(updated_null.data_dir, null_data_dir);
+        assert_eq!(updated_null.user_defined.get("x-amz-meta-author").map(String::as_str), Some("null-v2"));
+
+        // 3. Explicit same-version copy (RestoreObject path) stays in place on that UUID version.
+        let mut explicit_src = seeded.clone();
+        explicit_src.metadata_only = true;
+        explicit_src.user_defined = Arc::new(HashMap::from([
+            ("x-amz-meta-author".to_owned(), "alice".to_owned()),
+            (rustfs_utils::http::headers::AMZ_RESTORE.to_owned(), "ongoing-request=\"true\"".to_owned()),
+        ]));
+        explicit_src.put_object_reader = None;
+        let explicit_opts = ObjectOptions {
+            version_id: Some(preserved_vid.to_string()),
+            mod_time: Some(original_mod_time),
+            object_lock_config_snapshot: no_object_lock,
+            ..Default::default()
+        };
+
+        let explicit_copied = sets
+            .copy_object(bucket, key, bucket, key, &mut explicit_src, &explicit_opts, &explicit_opts)
+            .await
+            .expect("explicit same-version Sets::copy_object must stay unaffected");
+        assert_eq!(explicit_copied.version_id, Some(preserved_vid));
+        assert_eq!(explicit_copied.data_dir, seeded.data_dir);
+        assert_eq!(
+            explicit_copied
+                .user_defined
+                .get(rustfs_utils::http::headers::AMZ_RESTORE)
+                .map(String::as_str),
+            Some("ongoing-request=\"true\"")
         );
     }
 }

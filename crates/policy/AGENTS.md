@@ -13,7 +13,7 @@ Applies to `crates/policy/`.
 - Validate compatibility with IAM and request-auth call sites:
   - `crates/iam/`
   - `rustfs/src/auth.rs`
-  - `rustfs/src/storage/access.rs`
+  - `rustfs/src/storage/authorization/`
 
 ## Error and Observability
 
@@ -22,4 +22,4 @@ Applies to `crates/policy/`.
 
 ## Suggested Validation
 
-- `cargo test -p rustfs-policy`
+- `cargo nextest run -p rustfs-policy --no-tests fail`, narrowed to the affected tests.

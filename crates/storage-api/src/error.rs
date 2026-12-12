@@ -109,6 +109,8 @@ pub enum StorageErrorCode {
     RemoteNotInitialized,
     ConditionalDeleteConflict,
     GuardedDeleteUnsupported,
+    DeleteRecoveryLegacyAmbiguous,
+    DeleteRecoveryWorkLimit,
 }
 
 impl StorageErrorCode {
@@ -200,6 +202,8 @@ impl StorageErrorCode {
             Self::RemoteNotInitialized => 0x55,
             Self::ConditionalDeleteConflict => 0x57,
             Self::GuardedDeleteUnsupported => 0x58,
+            Self::DeleteRecoveryLegacyAmbiguous => 0x59,
+            Self::DeleteRecoveryWorkLimit => 0x5A,
         }
     }
 
@@ -291,6 +295,8 @@ impl StorageErrorCode {
             0x55 => Some(Self::RemoteNotInitialized),
             0x57 => Some(Self::ConditionalDeleteConflict),
             0x58 => Some(Self::GuardedDeleteUnsupported),
+            0x59 => Some(Self::DeleteRecoveryLegacyAmbiguous),
+            0x5A => Some(Self::DeleteRecoveryWorkLimit),
             _ => None,
         }
     }
@@ -390,6 +396,8 @@ mod tests {
         (StorageErrorCode::InvalidPath, 0x52),
         (StorageErrorCode::ConditionalDeleteConflict, 0x57),
         (StorageErrorCode::GuardedDeleteUnsupported, 0x58),
+        (StorageErrorCode::DeleteRecoveryLegacyAmbiguous, 0x59),
+        (StorageErrorCode::DeleteRecoveryWorkLimit, 0x5A),
     ];
 
     #[test]

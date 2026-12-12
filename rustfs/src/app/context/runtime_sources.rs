@@ -33,12 +33,12 @@ use rustfs_io_metrics::{
 use rustfs_kms::KmsServiceManager;
 use rustfs_lock::LockClient;
 use rustfs_notify::{EventArgs, NotificationError, notifier_global};
+use rustfs_s3select_api::request::SelectObjectContentInput;
 use rustfs_s3select_api::{QueryResult, server::dbms::DatabaseManagerSystem};
 use rustfs_targets::{EventName, arn::TargetID};
 use rustfs_tls_runtime::{
     GlobalPublishedOutboundTlsState, TlsGeneration, load_global_outbound_tls_generation, load_global_outbound_tls_state,
 };
-use s3s::dto::SelectObjectContentInput;
 use std::{collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::sync::RwLock;
 
@@ -77,18 +77,6 @@ pub async fn validate_event_specific_rules(
     event_rules: &[(Vec<EventName>, String, String, Vec<TargetID>)],
 ) -> Result<(), NotificationError> {
     notifier_global::validate_event_specific_rules(bucket_name, region, event_rules).await
-}
-
-pub async fn add_event_specific_rules(
-    bucket_name: &str,
-    region: &str,
-    event_rules: &[(Vec<EventName>, String, String, Vec<TargetID>)],
-) -> Result<(), NotificationError> {
-    notifier_global::add_event_specific_rules(bucket_name, region, event_rules).await
-}
-
-pub async fn clear_bucket_notification_rules(bucket_name: &str) -> Result<(), NotificationError> {
-    notifier_global::clear_bucket_notification_rules(bucket_name).await
 }
 
 pub fn notification_system() -> Option<Arc<NotificationSys>> {
@@ -139,8 +127,8 @@ pub fn lock_client() -> Option<Arc<dyn LockClient>> {
     get_global_lock_client()
 }
 
-pub fn lock_clients() -> Option<HashMap<String, Arc<dyn LockClient>>> {
-    get_global_lock_clients().cloned()
+pub fn lock_clients() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    get_global_lock_clients()
 }
 
 pub fn performance_metrics() -> Arc<PerformanceMetrics> {
@@ -166,7 +154,16 @@ pub fn action_credentials() -> Option<Credentials> {
     get_global_action_cred()
 }
 
-pub fn region() -> Option<s3s::region::Region> {
+pub fn action_credentials_shared() -> Option<Arc<Credentials>> {
+    static GLOBAL_SHARED: std::sync::OnceLock<Arc<Credentials>> = std::sync::OnceLock::new();
+    if let Some(shared) = GLOBAL_SHARED.get() {
+        return Some(Arc::clone(shared));
+    }
+    let cred = get_global_action_cred()?;
+    Some(Arc::clone(GLOBAL_SHARED.get_or_init(|| Arc::new(cred))))
+}
+
+pub fn region() -> Option<rustfs_s3_types::Region> {
     get_global_region()
 }
 

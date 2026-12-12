@@ -31,24 +31,70 @@
 
 #[cfg(feature = "webdav")]
 use crate::common::client::s3::SessionCapacityView;
-use crate::common::client::s3::StorageBackend;
-#[cfg(feature = "webdav")]
+use crate::common::client::s3::{MultipartRequest, StorageBackend};
 use crate::common::session::SessionContext;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, Stream, StreamExt};
 use rustfs_credentials::Credentials;
-use s3s::dto::{
+use rustfs_gateway_stream::{ByteStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
+use rustfs_gateway_types::dto::{
     AbortMultipartUploadInput, AbortMultipartUploadOutput, CompleteMultipartUploadInput, CompleteMultipartUploadOutput,
-    CopyObjectInput, CopyObjectOutput, CopyPartResult, CreateBucketOutput, CreateMultipartUploadInput,
-    CreateMultipartUploadOutput, DeleteBucketOutput, DeleteObjectOutput, ETag, GetObjectOutput, HeadBucketOutput,
-    HeadObjectOutput, ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output, Object, ObjectKey, PutObjectInput,
-    PutObjectOutput, StreamingBlob, Timestamp, UploadPartCopyInput, UploadPartCopyOutput, UploadPartInput, UploadPartOutput,
+    CopyObjectInput, CopyObjectOutput, CreateBucketOutput, CreateMultipartUploadInput, CreateMultipartUploadOutput,
+    DeleteBucketOutput, DeleteObjectOutput, GetObjectOutput, HeadBucketOutput, HeadObjectOutput, ListBucketsOutput,
+    ListObjectsV2Input, ListObjectsV2Output, Object, PutObjectInput, PutObjectOutput, UploadPartCopyInput, UploadPartCopyOutput,
+    UploadPartInput, UploadPartOutput,
 };
+use rustfs_gateway_types::{BucketName, ETag, ObjectKey, Timestamp};
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use thiserror::Error;
 use tokio::sync::Notify;
+
+const OPAQUE_UPLOAD_ID: &str = "<opaque>";
+
+struct StreamPayload<S> {
+    inner: Pin<Box<S>>,
+}
+
+impl<S> PayloadStream for StreamPayload<S>
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<PayloadRead, StreamError>> {
+        let this = self.get_mut();
+        loop {
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => continue,
+                Poll::Ready(Some(Ok(bytes))) => return Poll::Ready(Ok(PayloadRead::Chunk(bytes))),
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(StreamError::from(error))),
+                Poll::Ready(None) => {
+                    return Poll::Ready(Ok(PayloadRead::Eof {
+                        trailers: TrailingHeaders::empty(),
+                    }));
+                }
+            }
+        }
+    }
+
+    fn caps(&self) -> PayloadCaps {
+        PayloadCaps::PUSH
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        None
+    }
+}
+
+fn stream_body<S>(stream: S) -> ByteStream
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    ByteStream::new(Box::pin(StreamPayload { inner: Box::pin(stream) })).expect("unbounded test stream has valid capabilities")
+}
 
 /// Error type returned by DummyBackend. Variants model the backend error
 /// categories that SFTP maps onto wire status codes.
@@ -147,10 +193,10 @@ struct Inner {
     head_bucket: VecDeque<Result<HeadBucketOutput, DummyError>>,
     list_objects_v2: VecDeque<Result<ListObjectsV2Output, DummyError>>,
     list_buckets: VecDeque<Result<ListBucketsOutput, DummyError>>,
-    session_list_buckets: VecDeque<s3s::S3Result<ListBucketsOutput>>,
+    session_list_buckets: VecDeque<rustfs_s3_types::S3Result<ListBucketsOutput>>,
     last_session_list_context: Option<(http::HeaderMap, bool)>,
     #[cfg(feature = "webdav")]
-    session_capacity_view: VecDeque<s3s::S3Result<Option<SessionCapacityView>>>,
+    session_capacity_view: VecDeque<rustfs_s3_types::S3Result<Option<SessionCapacityView>>>,
     create_bucket: VecDeque<Result<CreateBucketOutput, DummyError>>,
     delete_bucket: VecDeque<Result<DeleteBucketOutput, DummyError>>,
     copy_object: VecDeque<Result<CopyObjectOutput, DummyError>>,
@@ -170,6 +216,7 @@ struct Inner {
     complete_multipart_calls: Vec<CompleteCall>,
     head_object_calls: Vec<HeadObjectCall>,
     delete_object_calls: Vec<DeleteObjectCall>,
+    create_bucket_calls: Vec<String>,
     delete_bucket_calls: Vec<String>,
 
     // Cancellation-test support. When stall_upload_part is true every
@@ -229,6 +276,7 @@ impl Inner {
             complete_multipart_calls: Vec::new(),
             head_object_calls: Vec::new(),
             delete_object_calls: Vec::new(),
+            create_bucket_calls: Vec::new(),
             delete_bucket_calls: Vec::new(),
             stall_upload_part: false,
             upload_part_entered: None,
@@ -254,6 +302,9 @@ impl Inner {
 pub struct DummyBackend {
     inner: Arc<Mutex<Inner>>,
     deny_authorization: bool,
+    stall_authorization: bool,
+    #[cfg(any(feature = "webdav", feature = "sftp"))]
+    stall_session_listing: bool,
 }
 
 // Drivers whose trait bounds require `Debug` (for example FtpsDriver) cannot be
@@ -278,6 +329,9 @@ impl DummyBackend {
         Self {
             inner: Arc::new(Mutex::new(Inner::new())),
             deny_authorization: false,
+            stall_authorization: false,
+            #[cfg(any(feature = "webdav", feature = "sftp"))]
+            stall_session_listing: false,
         }
     }
 
@@ -294,6 +348,19 @@ impl DummyBackend {
         self
     }
 
+    /// Make every authorize_operation await std::future::pending, so a
+    /// caller's authorization deadline elapses instead of an allow or deny.
+    pub fn stall_authorization(mut self) -> Self {
+        self.stall_authorization = true;
+        self
+    }
+
+    #[cfg(any(feature = "webdav", feature = "sftp"))]
+    pub fn stall_session_listing(mut self) -> Self {
+        self.stall_session_listing = true;
+        self
+    }
+
     /// Opt in to consuming upload bodies for byte-for-byte protocol tests.
     pub fn capture_upload_bodies(&self) {
         self.inner.lock().expect("lock").capture_upload_bodies = true;
@@ -303,14 +370,16 @@ impl DummyBackend {
         self.inner.lock().expect("lock").upload_bodies.clone()
     }
 
-    async fn record_upload_body(&self, body: &mut Option<StreamingBlob>) -> Result<(), DummyError> {
-        use futures_util::TryStreamExt;
+    async fn record_upload_body(&self, body: &mut Option<ByteStream>) -> Result<(), DummyError> {
         if !self.inner.lock().expect("lock").capture_upload_bodies {
             return Ok(());
         }
         let mut bytes = Vec::new();
         if let Some(mut stream) = body.take() {
-            while let Some(chunk) = stream.try_next().await.map_err(|e| DummyError::Injected(e.to_string()))? {
+            while let PayloadRead::Chunk(chunk) = futures_util::future::poll_fn(|cx| Pin::new(&mut stream).poll_read(cx))
+                .await
+                .map_err(|e| DummyError::Injected(e.to_string()))?
+            {
                 bytes.extend_from_slice(&chunk);
             }
         }
@@ -385,7 +454,7 @@ impl DummyBackend {
     }
 
     /// Queue a session-aware list_buckets error.
-    pub fn queue_session_list_buckets_err(&self, error: s3s::S3Error) {
+    pub fn queue_session_list_buckets_err(&self, error: rustfs_s3_types::S3Error) {
         self.inner.lock().expect("lock").session_list_buckets.push_back(Err(error));
     }
 
@@ -403,7 +472,7 @@ impl DummyBackend {
 
     /// Queue a session_capacity_view error.
     #[cfg(feature = "webdav")]
-    pub fn queue_session_capacity_view_err(&self, error: s3s::S3Error) {
+    pub fn queue_session_capacity_view_err(&self, error: rustfs_s3_types::S3Error) {
         self.inner.lock().expect("lock").session_capacity_view.push_back(Err(error));
     }
 
@@ -431,28 +500,26 @@ impl DummyBackend {
     /// Queue a create_multipart_upload Ok carrying the given upload_id.
     pub fn queue_create_multipart_upload_ok(&self, upload_id: impl Into<String>) {
         let out = CreateMultipartUploadOutput {
-            upload_id: Some(upload_id.into()),
+            upload_id: upload_id.into(),
             ..Default::default()
         };
         self.inner.lock().expect("lock").create_multipart_upload.push_back(Ok(out));
     }
 
     /// Queue an upload_part Ok response carrying the given ETag. The
-    /// string is wrapped in ETag::Strong. Callers that need ETag::Weak
-    /// can queue a custom UploadPartOutput instead of using this helper.
+    /// string is wrapped in a strong ETag.
     pub fn queue_upload_part_ok(&self, e_tag: impl Into<String>) {
         let out = UploadPartOutput {
-            e_tag: Some(ETag::Strong(e_tag.into())),
+            e_tag: ETag::new(e_tag.into()).expect("test ETag"),
             ..Default::default()
         };
         self.inner.lock().expect("lock").upload_part.push_back(Ok(out));
     }
 
-    /// Queue an upload_part Ok response with no ETag. Exercises the
-    /// missing-ETag branch a driver may guard against.
+    /// Queue an upload_part Ok response with the required ETag placeholder.
     pub fn queue_upload_part_ok_without_etag(&self) {
         let out = UploadPartOutput {
-            e_tag: None,
+            e_tag: ETag::default(),
             ..Default::default()
         };
         self.inner.lock().expect("lock").upload_part.push_back(Ok(out));
@@ -466,10 +533,7 @@ impl DummyBackend {
     /// Queue an upload_part_copy Ok response carrying the given ETag.
     pub fn queue_upload_part_copy_ok(&self, e_tag: impl Into<String>) {
         let out = UploadPartCopyOutput {
-            copy_part_result: Some(CopyPartResult {
-                e_tag: Some(ETag::Strong(e_tag.into())),
-                ..Default::default()
-            }),
+            e_tag: ETag::new(e_tag.into()).expect("test ETag"),
             ..Default::default()
         };
         self.inner.lock().expect("lock").upload_part_copy.push_back(Ok(out));
@@ -500,6 +564,11 @@ impl DummyBackend {
             .push_back(Ok(ListObjectsV2Output::default()));
     }
 
+    /// Queue a custom list_objects_v2 Ok response.
+    pub fn queue_list_objects_v2_ok(&self, out: ListObjectsV2Output) {
+        self.inner.lock().expect("lock").list_objects_v2.push_back(Ok(out));
+    }
+
     /// Queue a list_objects_v2 Ok response listing the given keys as a
     /// single, non-truncated page. Recursive-delete tests use this to give
     /// the delete loop something to iterate over.
@@ -507,13 +576,13 @@ impl DummyBackend {
         let contents = keys
             .iter()
             .map(|key| Object {
-                key: Some(ObjectKey::from((*key).to_string())),
+                key: ObjectKey::new((*key).to_string()).expect("test object key"),
                 ..Default::default()
             })
             .collect();
         let out = ListObjectsV2Output {
-            contents: Some(contents),
-            is_truncated: Some(false),
+            contents,
+            is_truncated: false,
             ..Default::default()
         };
         self.inner.lock().expect("lock").list_objects_v2.push_back(Ok(out));
@@ -555,10 +624,36 @@ impl DummyBackend {
     pub fn queue_get_object_bytes(&self, payload: Vec<u8>) {
         let output = GetObjectOutput {
             content_length: Some(i64::try_from(payload.len()).expect("test payload length")),
-            body: Some(StreamingBlob::from_bytes(Bytes::from(payload))),
+            body: Some(ByteStream::from_bytes(Bytes::from(payload))),
             ..Default::default()
         };
         self.inner.lock().expect("lock").get_object.push_back(Ok(output));
+    }
+
+    /// Queue a get_object Ok response whose body emits one initial chunk and
+    /// then stalls indefinitely on the next poll.
+    pub fn queue_get_object_stalling_after_chunk(&self, initial_chunk: Vec<u8>, reported_content_length: i64) {
+        let head = Bytes::from(initial_chunk);
+        let body_stream = stream::once(async move { Ok::<Bytes, std::io::Error>(head) })
+            .chain(stream::pending::<Result<Bytes, std::io::Error>>());
+        let out = GetObjectOutput {
+            body: Some(stream_body(body_stream)),
+            content_length: Some(reported_content_length),
+            ..Default::default()
+        };
+        self.inner.lock().expect("lock").get_object.push_back(Ok(out));
+    }
+
+    /// Queue a get_object Ok response backed by a scripted sequence of chunk
+    /// results (chunks and/or mid-stream I/O errors).
+    pub fn queue_get_object_chunks(&self, chunks: Vec<Result<Vec<u8>, std::io::Error>>, reported_content_length: i64) {
+        let items = chunks.into_iter().map(|chunk| chunk.map(Bytes::from));
+        let out = GetObjectOutput {
+            body: Some(stream_body(stream::iter(items))),
+            content_length: Some(reported_content_length),
+            ..Default::default()
+        };
+        self.inner.lock().expect("lock").get_object.push_back(Ok(out));
     }
 
     /// Queue a get_object_range Ok response carrying the given bytes as
@@ -566,7 +661,7 @@ impl DummyBackend {
     pub fn queue_get_object_range_bytes(&self, payload: Vec<u8>) {
         let size = payload.len() as i64;
         let body = Bytes::from(payload);
-        let blob = StreamingBlob::wrap(stream::once(async move { Ok::<Bytes, std::io::Error>(body) }));
+        let blob = stream_body(stream::once(async move { Ok::<Bytes, std::io::Error>(body) }));
         let out = GetObjectOutput {
             body: Some(blob),
             content_length: Some(size),
@@ -587,7 +682,7 @@ impl DummyBackend {
         let head = Bytes::from(initial_chunk);
         let body_stream = stream::once(async move { Ok::<Bytes, std::io::Error>(head) })
             .chain(stream::pending::<Result<Bytes, std::io::Error>>());
-        let blob = StreamingBlob::wrap(body_stream);
+        let blob = stream_body(body_stream);
         let out = GetObjectOutput {
             body: Some(blob),
             content_length: Some(reported_content_length),
@@ -671,6 +766,11 @@ impl DummyBackend {
         self.inner.lock().expect("lock").delete_object_calls.clone()
     }
 
+    /// Snapshot the buckets passed to create_bucket.
+    pub fn create_bucket_calls(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").create_bucket_calls.clone()
+    }
+
     /// Snapshot the buckets passed to delete_bucket.
     pub fn delete_bucket_calls(&self) -> Vec<String> {
         self.inner.lock().expect("lock").delete_bucket_calls.clone()
@@ -695,6 +795,9 @@ impl StorageBackend for DummyBackend {
         if self.deny_authorization {
             return Err(crate::common::gateway::AuthorizationError::AccessDenied);
         }
+        if self.stall_authorization {
+            std::future::pending::<()>().await;
+        }
         crate::common::gateway::authorize_operation(session, action, bucket, object).await
     }
 
@@ -711,7 +814,7 @@ impl StorageBackend for DummyBackend {
         self.authorize_operation(
             session,
             &crate::common::gateway::S3Action::ListBucket,
-            &input.bucket,
+            input.bucket.as_str(),
             input.prefix.as_deref(),
         )
         .await
@@ -752,9 +855,9 @@ impl StorageBackend for DummyBackend {
         let (stall, entered, popped) = {
             let mut inner = self.inner.lock().expect("lock");
             inner.put_object_calls.push(PutObjectCall {
-                bucket: input.bucket.to_string(),
-                key: input.key.to_string(),
-                metadata: input.metadata,
+                bucket: input.bucket.as_str().to_owned(),
+                key: input.key.as_str().to_owned(),
+                metadata: (!input.metadata.is_empty()).then(|| input.metadata.into_iter().collect()),
             });
             let stall = inner.stall_put_object;
             let entered = inner.put_object_entered.clone();
@@ -814,8 +917,8 @@ impl StorageBackend for DummyBackend {
 
     async fn list_objects_v2(
         &self,
+        _session: &SessionContext,
         input: ListObjectsV2Input,
-        _credentials: &Credentials,
     ) -> Result<ListObjectsV2Output, Self::Error> {
         // Decide control flow while holding the lock. Release before
         // awaiting so the stall path does not hold the Mutex across
@@ -848,20 +951,27 @@ impl StorageBackend for DummyBackend {
         }
     }
 
-    #[cfg(feature = "webdav")]
+    #[cfg(any(feature = "webdav", feature = "sftp"))]
     async fn list_buckets_for_session(
         &self,
         session_context: &SessionContext,
         request_headers: &http::HeaderMap,
         secure_transport: bool,
-    ) -> s3s::S3Result<ListBucketsOutput> {
+    ) -> rustfs_s3_types::S3Result<ListBucketsOutput> {
         let _ = session_context;
+        if self.stall_session_listing {
+            std::future::pending::<()>().await;
+        }
         let mut inner = self.inner.lock().expect("lock");
         inner.last_session_list_context = Some((request_headers.clone(), secure_transport));
-        inner
-            .session_list_buckets
-            .pop_front()
-            .unwrap_or_else(|| Ok(ListBucketsOutput::default()))
+        // Fail closed when nothing is queued, like the trait default for
+        // backends without session-aware listing.
+        inner.session_list_buckets.pop_front().unwrap_or_else(|| {
+            Err(rustfs_s3_types::S3Error::with_message(
+                rustfs_s3_types::S3ErrorCode::AccessDenied,
+                "Session-aware bucket listing is not supported",
+            ))
+        })
     }
 
     /// Capacity reporting is opt-in; an empty queue models a backend without
@@ -872,7 +982,7 @@ impl StorageBackend for DummyBackend {
         _session_context: &SessionContext,
         _request_headers: &http::HeaderMap,
         _secure_transport: bool,
-    ) -> s3s::S3Result<Option<SessionCapacityView>> {
+    ) -> rustfs_s3_types::S3Result<Option<SessionCapacityView>> {
         self.inner
             .lock()
             .expect("lock")
@@ -881,8 +991,10 @@ impl StorageBackend for DummyBackend {
             .unwrap_or(Ok(None))
     }
 
-    async fn create_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
-        match self.inner.lock().expect("lock").create_bucket.pop_front() {
+    async fn create_bucket(&self, bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.create_bucket_calls.push(bucket.to_string());
+        match inner.create_bucket.pop_front() {
             Some(r) => r,
             None => Err(DummyError::Unconfigured("create_bucket")),
         }
@@ -912,9 +1024,9 @@ impl StorageBackend for DummyBackend {
         {
             let mut inner = self.inner.lock().expect("lock");
             inner.create_multipart_calls.push(CreateMultipartCall {
-                bucket: input.bucket.to_string(),
-                key: input.key.to_string(),
-                metadata: input.metadata,
+                bucket: input.bucket.as_str().to_owned(),
+                key: input.key.as_str().to_owned(),
+                metadata: (!input.metadata.is_empty()).then(|| input.metadata.into_iter().collect()),
             });
         }
         match self.inner.lock().expect("lock").create_multipart_upload.pop_front() {
@@ -923,7 +1035,12 @@ impl StorageBackend for DummyBackend {
         }
     }
 
-    async fn upload_part(&self, mut input: UploadPartInput, _credentials: &Credentials) -> Result<UploadPartOutput, Self::Error> {
+    async fn upload_part(
+        &self,
+        input: MultipartRequest<UploadPartInput>,
+        _credentials: &Credentials,
+    ) -> Result<UploadPartOutput, Self::Error> {
+        let (mut input, _) = input.into_parts();
         self.record_upload_body(&mut input.body).await?;
         // Record the call and decide the control flow while holding the
         // lock. Release the lock before awaiting so the stall path does
@@ -931,11 +1048,11 @@ impl StorageBackend for DummyBackend {
         let (stall, entered, popped) = {
             let mut inner = self.inner.lock().expect("lock");
             inner.upload_part_calls.push(UploadPartCall {
-                bucket: input.bucket.to_string(),
-                key: input.key.to_string(),
-                upload_id: input.upload_id,
+                bucket: input.bucket.as_str().to_owned(),
+                key: input.key.as_str().to_owned(),
+                upload_id: OPAQUE_UPLOAD_ID.to_owned(),
                 part_number: input.part_number,
-                content_length: input.content_length,
+                content_length: Some(input.content_length),
             });
             let stall = inner.stall_upload_part;
             let entered = inner.upload_part_entered.clone();
@@ -957,20 +1074,17 @@ impl StorageBackend for DummyBackend {
 
     async fn complete_multipart_upload(
         &self,
-        input: CompleteMultipartUploadInput,
+        input: MultipartRequest<CompleteMultipartUploadInput>,
         _credentials: &Credentials,
     ) -> Result<CompleteMultipartUploadOutput, Self::Error> {
-        let part_count = input
-            .multipart_upload
-            .as_ref()
-            .and_then(|mpu| mpu.parts.as_ref().map(|p| p.len()))
-            .unwrap_or(0);
+        let input = input.input();
+        let part_count = input.multipart_upload.parts.len();
         {
             let mut inner = self.inner.lock().expect("lock");
             inner.complete_multipart_calls.push(CompleteCall {
-                bucket: input.bucket.to_string(),
-                key: input.key.to_string(),
-                upload_id: input.upload_id,
+                bucket: input.bucket.as_str().to_owned(),
+                key: input.key.as_str().to_owned(),
+                upload_id: OPAQUE_UPLOAD_ID.to_owned(),
                 part_count,
             });
         }
@@ -982,15 +1096,16 @@ impl StorageBackend for DummyBackend {
 
     async fn abort_multipart_upload(
         &self,
-        input: AbortMultipartUploadInput,
+        input: MultipartRequest<AbortMultipartUploadInput>,
         _credentials: &Credentials,
     ) -> Result<AbortMultipartUploadOutput, Self::Error> {
         {
+            let input = input.input();
             let mut inner = self.inner.lock().expect("lock");
             inner.abort_multipart_calls.push(AbortCall {
-                bucket: input.bucket.to_string(),
-                key: input.key.to_string(),
-                upload_id: input.upload_id,
+                bucket: input.bucket.as_str().to_owned(),
+                key: input.key.as_str().to_owned(),
+                upload_id: OPAQUE_UPLOAD_ID.to_owned(),
             });
         }
         match self.inner.lock().expect("lock").abort_multipart_upload.pop_front() {
@@ -1001,7 +1116,7 @@ impl StorageBackend for DummyBackend {
 
     async fn upload_part_copy(
         &self,
-        _input: UploadPartCopyInput,
+        _input: MultipartRequest<UploadPartCopyInput>,
         _credentials: &Credentials,
     ) -> Result<UploadPartCopyOutput, Self::Error> {
         match self.inner.lock().expect("lock").upload_part_copy.pop_front() {
@@ -1019,7 +1134,7 @@ mod tests {
     async fn dummy_backend_reports_not_found_by_default() {
         let backend = DummyBackend::new();
         let credentials = Credentials::default();
-        let result = backend.head_object("b", "k", &credentials).await;
+        let result = backend.head_object("bucket", "k", &credentials).await;
         let Err(err) = result else {
             panic!("default head_object must return an error");
         };
@@ -1034,7 +1149,7 @@ mod tests {
         let backend = DummyBackend::new();
         let credentials = Credentials::default();
         backend.queue_head_object_ok(42, None);
-        let out = backend.head_object("b", "k", &credentials).await.expect("queued Ok");
+        let out = backend.head_object("bucket", "k", &credentials).await.expect("queued Ok");
         assert_eq!(out.content_length, Some(42));
     }
 
@@ -1043,15 +1158,17 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         let credentials = Credentials::default();
         let input = AbortMultipartUploadInput::builder()
-            .bucket("b".to_string())
-            .key("k".to_string())
-            .upload_id("UP-1".to_string())
-            .build()
-            .expect("build");
-        backend.abort_multipart_upload(input, &credentials).await.expect("Ok");
+            .bucket(BucketName::new("bucket").expect("bucket"))
+            .key(ObjectKey::new("k").expect("key"))
+            .upload_id(rustfs_gateway_types::UploadIdClaim::from_wire("UP-1"))
+            .build();
+        backend
+            .abort_multipart_upload(MultipartRequest::abort(input, "UP-1"), &credentials)
+            .await
+            .expect("Ok");
         let calls = backend.abort_multipart_calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].upload_id, "UP-1");
+        assert_eq!(calls[0].upload_id, OPAQUE_UPLOAD_ID);
     }
 
     #[tokio::test]
@@ -1061,10 +1178,9 @@ mod tests {
         let err = backend
             .create_multipart_upload(
                 CreateMultipartUploadInput::builder()
-                    .bucket("b".to_string())
-                    .key("k".to_string())
-                    .build()
-                    .expect("build"),
+                    .bucket(BucketName::new("bucket").expect("bucket"))
+                    .key(ObjectKey::new("k").expect("key"))
+                    .build(),
                 &credentials,
             )
             .await

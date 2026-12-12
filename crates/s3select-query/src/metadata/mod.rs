@@ -64,6 +64,10 @@ impl MetadataProvider {
         }
     }
 
+    pub(crate) fn source_column_count(&self) -> usize {
+        self.provider.schema().fields().len()
+    }
+
     fn build_table_handle(&self) -> datafusion::common::Result<TableHandle> {
         self.current_session_table_provider.build_table_handle(self.provider.clone())
     }
@@ -86,10 +90,7 @@ impl ContextProvider for MetadataProvider {
     }
 
     fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
-        self.func_manager
-            .udf(name)
-            .ok()
-            .or_else(|| self.session.inner().scalar_functions().get(name).cloned())
+        self.func_manager.udf(name).ok()
     }
 
     fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {

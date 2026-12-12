@@ -16,9 +16,15 @@ use crate::SCANNER_SLEEPER;
 
 use super::*;
 
+pub(super) mod erasure_probe;
 mod mrf_ownership;
+mod pacing;
+use crate::data_usage_define::DATA_USAGE_CACHE_NAME;
 use crate::storage_api::VersionPurgeStatusType;
-use crate::{DiskOption, Endpoint, STORAGE_FORMAT_FILE, TierStats, new_disk, storageclass};
+use crate::storage_api::scan::{BucketOperations as _, MakeBucketOptions, ObjectIO as _};
+use crate::{
+    DiskOption, Endpoint, STORAGE_FORMAT_FILE, ScannerObjectOptions, ScannerPutObjReader, TierStats, new_disk, storageclass,
+};
 use rustfs_filemeta::{FileInfo, FileMeta, MetadataResolutionParams};
 use serial_test::serial;
 use std::io::Write;
@@ -28,7 +34,14 @@ use std::sync::Mutex;
 
 pub(super) mod checkpoint_fixture;
 pub(super) mod enumeration_restart;
+pub(super) mod fair_prefix_quantum;
 mod incremental_enumeration;
+mod listing_completion;
+mod metadata_visits;
+mod node_admission;
+#[cfg(feature = "diagnostic-prefix-attribution")]
+mod prefix_attribution_tests;
+mod usage_updates;
 
 /// Reset the process-global alert cooldown map; test-only.
 fn reset_alert_cooldowns() {
@@ -151,6 +164,29 @@ struct CapturedLogWriter {
 }
 
 impl CapturedLogs {
+    fn capture<F: std::future::Future>(&self, level: tracing::Level, future: F) -> impl std::future::Future<Output = F::Output> {
+        use tracing::instrument::WithSubscriber as _;
+
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(level)
+            .with_writer(self.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        // Re-enter the dispatcher on every poll instead of leaving a
+        // thread-local default installed while this future is suspended.
+        let captured = future.with_subscriber(subscriber);
+        // Match ecstore's test_tracing guard: with a single dispatcher,
+        // first registration on an unsubscribed sibling can cache Never.
+        // Construct both dispatchers before polling and retain the inert one.
+        let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        async move {
+            let _interest_guard = interest_guard;
+            captured.await
+        }
+    }
+
     fn contents(&self) -> String {
         let buffer = self
             .buffer
@@ -311,7 +347,10 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         .await
         .expect("failed to create test directory");
 
-    let endpoint = Endpoint::try_from(temp_dir.to_string_lossy().as_ref()).expect("failed to create endpoint");
+    let mut endpoint = Endpoint::try_from(temp_dir.to_string_lossy().as_ref()).expect("failed to create endpoint");
+    endpoint.set_pool_index(0);
+    endpoint.set_set_index(0);
+    endpoint.set_disk_index(0);
     let disk = new_disk(
         &endpoint,
         &DiskOption {
@@ -328,7 +367,6 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         root: temp_dir.to_string_lossy().to_string(),
         old_cache: DataUsageCache::default(),
         new_cache: DataUsageCache::default(),
-        update_cache: DataUsageCache::default(),
         data_usage_scanner_debug: false,
         heal_object_select: 0,
         scan_mode: HealScanMode::Normal,
@@ -339,20 +377,27 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         failed_object_paths_seen: HashSet::new(),
         resolved_failed_object_paths: HashSet::new(),
         sleeper: SCANNER_SLEEPER.clone(),
+        pacing_debt: PacingDebt::default(),
+        node_admission: None,
         disks: Vec::new(),
         disks_quorum: 0,
-        updates: None,
+        notification_bucket_incarnation: None,
+        usage_updates: None,
         checkpoint_tx: None,
         checkpoint_ancestors: Vec::new(),
         checkpoint_depth: 0,
-        last_update: SystemTime::UNIX_EPOCH,
         checkpoint_objects: 0,
+        object_metadata_visits: metrics::Counter::noop(),
+        #[cfg(feature = "diagnostic-prefix-attribution")]
+        prefix_attribution: None,
         last_checkpoint_objects: 0,
-        last_checkpoint_at: Instant::now(),
+        last_checkpoint_at: crate::sys::ScannerRuntime::prod().now_instant(),
+        last_checkpoint_build_time: Duration::ZERO,
         update_current_path,
         budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
         skip_heal: Arc::new(AtomicBool::new(false)),
         local_disk: disk,
+        local_stop: None,
         tier_registry: crate::TierRegistrySnapshot {
             generation: 0,
             names: Arc::new([]),
@@ -361,29 +406,24 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         pending_heals_changed: false,
         coverage_frontier: None,
         resume_frontier: None,
+        resume_failed_paths: Vec::new(),
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
-        pending_heal_sync_deferred: false,
-        pending_heal_batch_dirty: false,
-        pending_heal_sync_count: 0,
+        directory_checkpoints: HashMap::new(),
         pending_size_reconciliation_keys: HashSet::new(),
         pending_size_reconciliation_scopes: HashSet::new(),
         pending_size_reconciliation_truncated: false,
         list_path_raw_options_observer: None,
+        defer_abandoned_entries_until_finished: false,
+        partial_heal_candidate_limit: None,
+        partial_heal_discovery_observer: None,
     };
 
     (scanner, temp_dir)
 }
 
-#[tokio::test]
-async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait() {
+async fn build_checkpoint_scanner() -> (FolderScanner, std::path::PathBuf) {
     let (mut scanner, temp_dir) = build_test_scanner().await;
-    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
-    scanner.checkpoint_tx = Some(checkpoint_tx);
-    scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-    scanner.last_checkpoint_at = Instant::now()
-        .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
-        .expect("test instant subtraction");
     scanner.new_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.scan_progress = Some(crate::DataUsageScanProgress {
         started_plan: crate::DataUsageScanPlanDigest([1; 32]),
@@ -411,6 +451,21 @@ async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait()
         .seal_scan_frontier(Some("bucket/a"))
         .expect("fixture frontier");
     assert_eq!(scanner.new_cache.validated_scan_frontier(), Some("bucket/a"));
+    (scanner, temp_dir)
+}
+
+#[tokio::test]
+async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait() {
+    let (mut scanner, temp_dir) = build_checkpoint_scanner().await;
+    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
+    scanner.checkpoint_tx = Some(checkpoint_tx);
+    scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
+        .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
+        .expect("test instant subtraction");
     let checkpoint_folder = CachedFolder {
         name: "bucket".to_string(),
         parent: None,
@@ -421,14 +476,22 @@ async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait()
 
     scanner.maybe_send_checkpoint(&checkpoint_folder, &checkpoint_hash, &checkpoint_entry);
 
+    let build_time = scanner.last_checkpoint_build_time;
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL * 2;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("test instant subtraction");
     scanner.maybe_send_checkpoint(&checkpoint_folder, &checkpoint_hash, &checkpoint_entry);
     assert_eq!(
         scanner.last_checkpoint_objects, SCANNER_CHECKPOINT_OBJECT_INTERVAL,
         "a full checkpoint queue must reject before cloning or advancing progress"
+    );
+    assert_eq!(
+        scanner.last_checkpoint_build_time, build_time,
+        "a full queue must not reset the cost estimate"
     );
 
     let checkpoint = checkpoint_rx.try_recv().expect("object threshold emits a bounded checkpoint");
@@ -460,6 +523,99 @@ async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait()
         .expect("remove test scanner directory");
 }
 
+#[test]
+fn checkpoint_build_cost_interval_is_bounded() {
+    for (build_time, interval) in [
+        (Duration::ZERO, Duration::from_secs(5)),
+        (Duration::from_millis(500), Duration::from_secs(5)),
+        (Duration::from_millis(501), Duration::from_millis(5010)),
+        (Duration::from_secs(3), Duration::from_secs(30)),
+        (Duration::from_secs(6), Duration::from_secs(60)),
+        (Duration::MAX, Duration::from_secs(60)),
+    ] {
+        assert_eq!(checkpoint_interval_for_build_time(build_time), interval, "build time: {build_time:?}");
+    }
+}
+
+#[tokio::test]
+async fn periodic_checkpoint_build_cost_backoff_preserves_deadline_and_validation() {
+    let (mut scanner, temp_dir) = build_checkpoint_scanner().await;
+    let _guard = TestGuard {
+        temp_dir: Some(temp_dir),
+    };
+    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
+    scanner.checkpoint_tx = Some(checkpoint_tx);
+    let folder = CachedFolder {
+        name: "bucket".to_string(),
+        parent: None,
+        object_heal_prob_div: 1,
+    };
+    let hash = hash_path("bucket");
+    let mut entry = scanner.new_cache.root().expect("checkpoint fixture root");
+    scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
+    scanner.last_checkpoint_build_time = Duration::from_secs(3);
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
+        .checked_sub(Duration::from_secs(10))
+        .expect("backdate checkpoint attempt");
+    scanner.maybe_send_checkpoint(&folder, &hash, &entry);
+    assert!(
+        checkpoint_rx.try_recv().is_err(),
+        "expensive checkpoints must not rebuild at the old five-second floor"
+    );
+    assert_eq!(scanner.last_checkpoint_objects, 0, "a deferred checkpoint must not consume progress");
+    assert_eq!(scanner.last_checkpoint_build_time, Duration::from_secs(3));
+
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
+        .checked_sub(Duration::from_secs(30))
+        .expect("reach cost-adjusted interval");
+    scanner.maybe_send_checkpoint(&folder, &hash, &entry);
+    let snapshot = checkpoint_rx
+        .try_recv()
+        .expect("checkpoint is admitted at its adjusted interval");
+    assert_eq!(snapshot.validated_scan_frontier(), Some("bucket/a"));
+    assert!(snapshot.checked_flatten_complete_scope("bucket").is_some());
+    assert!(!snapshot.info.snapshot_complete);
+    assert!(
+        scanner.last_checkpoint_build_time <= scanner.sleeper.runtime().elapsed(scanner.last_checkpoint_at),
+        "record actual construction time"
+    );
+
+    scanner.last_checkpoint_build_time = Duration::MAX;
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
+        .checked_sub(SCANNER_CHECKPOINT_INTERVAL)
+        .expect("reach periodic deadline without another object batch");
+    scanner.maybe_send_checkpoint(&folder, &hash, &entry);
+    assert!(
+        checkpoint_rx.try_recv().is_ok(),
+        "even a costly snapshot retains the sixty-second periodic attempt"
+    );
+
+    scanner.new_cache.cache.get_mut("bucket/a").expect("fixture child").size = usize::MAX;
+    entry.size = 1;
+    scanner.last_checkpoint_build_time = Duration::from_secs(3);
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
+        .checked_sub(SCANNER_CHECKPOINT_INTERVAL)
+        .expect("reach periodic overflow check");
+    scanner.maybe_send_checkpoint(&folder, &hash, &entry);
+    assert!(checkpoint_rx.try_recv().is_err(), "backoff must not bypass overflow validation");
+    assert!(
+        scanner.last_checkpoint_build_time <= scanner.sleeper.runtime().elapsed(scanner.last_checkpoint_at),
+        "failed construction must also update the cost estimate"
+    );
+}
+
 #[tokio::test]
 async fn checkpoint_ancestor_depth_limit_preserves_suspended_accounting() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
@@ -482,21 +638,9 @@ async fn checkpoint_ancestor_depth_limit_preserves_suspended_accounting() {
         size: 7,
         ..Default::default()
     };
-    let mut child = DataUsageEntry::default();
     let error = scanner
-        .scan_child_folder(
-            CancellationToken::new(),
-            CachedFolder {
-                name: "bucket/parent/child".to_string(),
-                parent: Some(hash.clone()),
-                object_heal_prob_div: 1,
-            },
-            &mut hash,
-            &mut parent,
-            &mut child,
-        )
-        .await
-        .expect_err("unsupported depth must stop before recursion");
+        .suspend_checkpoint_parent(&mut hash, &mut parent)
+        .expect_err("unsupported checkpoint depth must preserve the parent");
     assert!(matches!(error, ScannerError::Other(message) if message.contains("depth limit")));
     assert_eq!(hash, hash_path("bucket/parent"));
     assert_eq!((parent.objects, parent.size), (3, 7));
@@ -590,7 +734,6 @@ async fn malformed_size_reconciliation_replays_after_restart() {
     scanner.finish_size_reconciliation_batch();
 
     assert_eq!(scanner.new_cache.info.size_reconciliation.len(), 1);
-    assert_eq!(scanner.update_cache.info.size_reconciliation.len(), 1);
     assert_eq!(scanner.new_cache.info.size_reconciliation[&entry.key].attempts, 2);
 
     let encoded = rmp_serde::to_vec_named(&scanner.new_cache.info).expect("size ledger should encode");
@@ -604,7 +747,6 @@ async fn malformed_size_reconciliation_replays_after_restart() {
     scanner.apply_size_reconciliation(&resolved);
     scanner.finish_size_reconciliation_batch();
     assert!(scanner.new_cache.info.size_reconciliation.is_empty());
-    assert!(scanner.update_cache.info.size_reconciliation.is_empty());
 }
 
 #[tokio::test]
@@ -646,13 +788,16 @@ fn test_classify_get_size_failure_marks_metadata_heal_object_path() {
         object_name: "xl.meta".to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
+        heal_scope: None,
         heal_enabled: false,
         heal_bitrot: false,
         debug: false,
+        notification_bucket_incarnation: None,
     };
-    let err = StorageError::other(format!("{}: corrupt metadata", crate::scanner_io::SCANNER_METADATA_CORRUPT_ERROR));
+    let err = StorageError::FileCorrupt;
 
     let action = classify_get_size_failure(&item, &err);
 
@@ -677,13 +822,17 @@ fn test_classify_get_size_failure_records_transient_metadata_error_without_heal(
         object_name: "xl.meta".to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
+        heal_scope: None,
         heal_enabled: false,
         heal_bitrot: false,
         debug: false,
+        notification_bucket_incarnation: None,
     };
-    let err = StorageError::other(format!("{}: temporary read failure", crate::scanner_io::SCANNER_METADATA_TRANSIENT_ERROR));
+    // An ambiguous I/O message is not storage evidence, even with the old diagnostic prefix.
+    let err = StorageError::other("scanner metadata corrupt: drive is faulty");
 
     let action = classify_get_size_failure(&item, &err);
 
@@ -710,7 +859,7 @@ fn test_should_account_replication_stats_only_for_live_object_versions() {
 
 #[tokio::test]
 #[serial]
-async fn test_heal_replication_only_queues_pending_null_deletes() {
+async fn test_heal_replication_skips_only_unversioned_data_versions() {
     async fn replication_skipped_count() -> u64 {
         global_metrics()
             .report()
@@ -733,24 +882,48 @@ async fn test_heal_replication_only_queues_pending_null_deletes() {
         object_name: "object".to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: Some(Arc::new(ReplicationConfig::new(None, None))),
+        heal_scope: None,
         heal_enabled: false,
         heal_bitrot: false,
         debug: false,
+        notification_bucket_incarnation: None,
     };
-    let null_object = ObjectInfo {
+    // An unversioned listing carries no version id: nothing can be replicated
+    // from it, so it never reaches replication admission.
+    let unversioned_object = ObjectInfo {
         bucket: "bucket".to_string(),
         name: "object".to_string(),
-        version_id: Some(Uuid::nil()),
+        version_id: None,
         mod_time: Some(OffsetDateTime::now_utc()),
         ..Default::default()
     };
     let mut size_summary = SizeSummary::default();
     let before = replication_skipped_count().await;
 
+    item.heal_replication(&unversioned_object, &mut size_summary).await;
+    assert_eq!(
+        replication_skipped_count().await,
+        before,
+        "an unversioned data version must not reach replication admission"
+    );
+
+    // A versioned bucket lists its null version (written before versioning
+    // was enabled) as the nil UUID; it is an existing object like any other
+    // and must reach admission (rustfs/rustfs#8747). Without rules the
+    // admission records it as skipped.
+    let null_object = ObjectInfo {
+        version_id: Some(Uuid::nil()),
+        ..unversioned_object
+    };
     item.heal_replication(&null_object, &mut size_summary).await;
-    assert_eq!(replication_skipped_count().await, before);
+    assert_eq!(
+        replication_skipped_count().await,
+        before + 1,
+        "a versioned null data version must reach replication admission"
+    );
 
     item.heal_replication(
         &ObjectInfo {
@@ -760,7 +933,7 @@ async fn test_heal_replication_only_queues_pending_null_deletes() {
         &mut size_summary,
     )
     .await;
-    assert_eq!(replication_skipped_count().await, before + 1);
+    assert_eq!(replication_skipped_count().await, before + 2);
 }
 
 #[tokio::test]
@@ -799,6 +972,17 @@ async fn test_scanner_ilm_action_accounting_requires_enqueue_success() {
     assert_eq!(lifecycle.executed, 7);
     assert_eq!(report.current_cycle_lifecycle_expiry_actions, 3);
     assert_eq!(report.current_cycle_lifecycle_transition_actions, 4);
+}
+
+#[test]
+fn test_scanner_lifecycle_source_work_separates_skipped_versions() {
+    let work = super::item_actions::lifecycle_source_work(7, 3);
+    assert_eq!(work.checked, 4);
+    assert_eq!(work.skipped, 3);
+    assert_eq!(work.queued, 0);
+    assert_eq!(work.executed, 0);
+    assert_eq!(work.failed, 0);
+    assert_eq!(work.missed, 0);
 }
 
 #[test]
@@ -923,6 +1107,7 @@ async fn test_scanner_heal_admission_accounting_maps_normal_scan_to_heal() {
         .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
         .expect("bitrot source work should be visible");
 
+    assert_eq!((heal.checked, bitrot.checked), (5, 0));
     assert_eq!(heal.queued, 1);
     assert_eq!(heal.skipped, 1);
     assert_eq!(heal.missed, 3);
@@ -935,7 +1120,16 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
     let metrics = Metrics::new();
 
     record_scanner_heal_admission(&metrics, HealScanMode::Deep, Ok(HealAdmissionResult::Accepted));
-    record_scanner_heal_admission(&metrics, HealScanMode::Deep, Ok(HealAdmissionResult::Merged));
+    assert!(record_scanner_heal_admission(
+        &metrics,
+        HealScanMode::Deep,
+        Ok(HealAdmissionResult::Merged)
+    ));
+    assert!(!record_scanner_heal_admission(
+        &metrics,
+        HealScanMode::Deep,
+        Ok(HealAdmissionResult::Dropped(HealAdmissionDropReason::PolicyDropped))
+    ));
     record_scanner_heal_admission(&metrics, HealScanMode::Deep, Ok(HealAdmissionResult::Full));
 
     let report = metrics.report().await;
@@ -950,11 +1144,85 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
         .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
         .expect("bitrot source work should be visible");
 
+    assert_eq!((bitrot.checked, heal.checked), (4, 0));
     assert_eq!(bitrot.queued, 1);
-    assert_eq!(bitrot.skipped, 1);
+    assert_eq!(bitrot.skipped, 2);
     assert_eq!(bitrot.missed, 1);
     assert_eq!(bitrot.executed, 0);
     assert_eq!(heal.queued + heal.skipped + heal.missed + heal.executed, 0);
+}
+
+#[tokio::test]
+async fn test_scanner_heal_admission_cancelled_or_stopping_records_skipped_instead_of_missed() {
+    let metrics = Metrics::new();
+
+    assert!(record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Accepted),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Full),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull)),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Err(()),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(&metrics, HealScanMode::Deep, Err(()), true));
+
+    let report = metrics.report().await;
+    let heal = report
+        .source_work
+        .iter()
+        .find(|work| work.source == ScannerWorkSource::Heal.as_str())
+        .expect("heal source work should be visible");
+    let bitrot = report
+        .source_work
+        .iter()
+        .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
+        .expect("bitrot source work should be visible");
+
+    assert_eq!(heal.checked, 4);
+    assert_eq!(heal.queued, 1);
+    assert_eq!(heal.skipped, 3);
+    assert_eq!(heal.missed, 0);
+    assert_eq!(bitrot.checked, 1);
+    assert_eq!(bitrot.skipped, 1);
+    assert_eq!(bitrot.missed, 0);
+
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal channel is stopping".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal manager is stopping".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "heal manager workers are stopping or terminally closed".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Failed to send heal receipt command: channel closed".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Failed to receive heal admission response: channel closed".to_string()
+    )));
+    assert!(!is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal channel not initialized".to_string()
+    )));
+    assert!(!is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal request queue is full".to_string()
+    )));
 }
 
 #[test]
@@ -1391,7 +1659,6 @@ async fn mrf_ownership_legacy_notices_preserve_pending_entries() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard::new(u64::MAX, usize::MAX, &mut scanner, temp_dir);
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.heal_object_select = 1;
 
     let version = Uuid::new_v4().to_string();
@@ -1538,7 +1805,6 @@ async fn test_pending_heal_prune_expires_stale_entries() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard::new(u64::MAX, usize::MAX, &mut scanner, temp_dir);
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     let mut stale = pending_heal(PendingScannerHealKind::Object, "bucket", Some("stale"), None, 1, 1);
     stale.first_seen = FolderScanner::now_secs().saturating_sub(MAX_PENDING_SCANNER_HEAL_AGE_SECS + 1);
@@ -1549,7 +1815,6 @@ async fn test_pending_heal_prune_expires_stale_entries() {
 
     assert_eq!(scanner.new_cache.info.pending_heals.len(), 1);
     assert_eq!(scanner.new_cache.info.pending_heals[0].object.as_deref(), Some("fresh"));
-    assert_eq!(scanner.update_cache.info.pending_heals, scanner.new_cache.info.pending_heals);
     assert!(scanner.pending_heals_changed);
 }
 
@@ -1558,7 +1823,6 @@ async fn test_pending_heal_update_keeps_stale_entry_until_retry_prune() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard::new(u64::MAX, usize::MAX, &mut scanner, temp_dir);
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     let mut stale = pending_heal(PendingScannerHealKind::Object, "bucket", Some("object"), None, 1, 1);
     stale.first_seen = FolderScanner::now_secs().saturating_sub(MAX_PENDING_SCANNER_HEAL_AGE_SECS + 1);
@@ -1576,7 +1840,6 @@ async fn test_pending_heal_update_keeps_stale_entry_until_retry_prune() {
     assert_eq!(scanner.new_cache.info.pending_heals.len(), 1);
     assert_eq!(scanner.new_cache.info.pending_heals[0].attempts, 1);
     assert_eq!(scanner.new_cache.info.pending_heals[0].object.as_deref(), Some("object"));
-    assert_eq!(scanner.update_cache.info.pending_heals, scanner.new_cache.info.pending_heals);
 }
 
 #[tokio::test]
@@ -1584,7 +1847,6 @@ async fn test_pending_heal_queue_full_deduplicates_object_entry() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard::new(u64::MAX, usize::MAX, &mut scanner, temp_dir);
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     scanner.update_pending_scanner_heal_after_admission(
         PendingScannerHealKind::Object,
@@ -1610,7 +1872,6 @@ async fn test_pending_heal_queue_full_deduplicates_object_entry() {
     assert_eq!(pending.attempts, 1);
     assert_eq!(pending.last_admission_result, "dropped");
     assert_eq!(pending.last_admission_reason, "queue_full");
-    assert_eq!(scanner.update_cache.info.pending_heals, scanner.new_cache.info.pending_heals);
     assert!(scanner.pending_heals_changed);
 }
 
@@ -1736,7 +1997,6 @@ async fn test_scan_folder_keeps_old_cache_bounded_by_loaded_entries() {
     let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.is_erasure_mode = true;
     for directory in 0..16 {
         for object in 0..32 {
@@ -2122,11 +2382,14 @@ async fn test_heal_actions_returns_actual_size_without_inline_heal() {
         object_name: "object".to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
+        heal_scope: None,
         heal_enabled: true,
         heal_bitrot: true,
         debug: false,
+        notification_bucket_incarnation: None,
     };
     let object_info = ObjectInfo {
         bucket: "bucket".to_string(),
@@ -2135,8 +2398,49 @@ async fn test_heal_actions_returns_actual_size_without_inline_heal() {
     };
     let mut size_summary = SizeSummary::default();
 
-    let size = item.heal_actions(&object_info, 123, &mut size_summary).await;
+    let size = item.heal_actions(&object_info, 123, &mut size_summary, None).await;
     assert_eq!(size, 123);
+}
+
+#[tokio::test]
+async fn stale_disk_abandons_nested_walk_without_failed_objects_or_heals() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    let _guard = TestGuard {
+        temp_dir: Some(temp_dir.clone()),
+    };
+    for object in ["prefix/a", "prefix/b", "other/c"] {
+        write_test_object_metadata(&temp_dir, "bucket", object).await;
+    }
+    // The wrapper expects a formatted disk, but the mounted directory has no format.
+    // Native directory listings still succeed; only the metadata read sees the fault.
+    crate::storage_api::owner::EcstoreDiskAPI::set_disk_id(scanner.local_disk.as_ref(), Some(Uuid::new_v4()))
+        .await
+        .expect("bind the wrapper to its former disk identity");
+    scanner.old_cache.info.name = "bucket".into();
+    scanner.new_cache.info.name = "bucket".into();
+    scanner.sleeper = DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest);
+    let visits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    scanner.object_metadata_visits = metrics::Counter::from_arc(visits.clone());
+    let mut root = DataUsageEntry::default();
+    let result = scanner
+        .scan_folder(
+            CancellationToken::new(),
+            CachedFolder {
+                name: "bucket".into(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            &mut root,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ScannerError::SourceUnavailable(ref err)) if matches!(err.as_ref(), StorageError::UnformattedDisk)),
+        "{result:?}"
+    );
+    assert_eq!(visits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(root.failed_objects, 0);
+    assert!(scanner.new_cache.info.failed_objects.is_empty());
+    assert!(scanner.new_cache.info.pending_heals.is_empty());
 }
 
 #[tokio::test]
@@ -2156,7 +2460,6 @@ async fn test_scan_folder_skips_unreadable_child_directory() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     let folder = CachedFolder {
         name: "bucket".to_string(),
@@ -2184,7 +2487,6 @@ async fn test_scan_folder_treats_child_removed_before_open_as_empty() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     let folder = CachedFolder {
         name: "bucket/gone".to_string(),
@@ -2200,6 +2502,246 @@ async fn test_scan_folder_treats_child_removed_before_open_as_empty() {
     assert_eq!(into.size, 0);
 }
 
+/// A child prefix that disappears between the parent listing and its open must
+/// not be charged as a bucket sweep failure: the sweep still certifies the
+/// bucket, so previously persisted `bucket_failure_debt` clears
+/// (rustfs/rustfs#9543).
+#[test]
+#[serial]
+fn vanished_child_directory_does_not_leave_bucket_failure_debt() {
+    // The full-cycle fixture keeps many scanner futures live at once and
+    // overflows libtest's default test-thread stack.
+    let handle = std::thread::Builder::new()
+        .name("scanner-vanished-child-debt".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("vanished-child cycle runtime should build");
+            runtime.block_on(vanished_child_directory_does_not_leave_bucket_failure_debt_case());
+        })
+        .expect("vanished-child cycle thread should spawn");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn vanished_child_directory_does_not_leave_bucket_failure_debt_case() {
+    const BUCKET: &str = "vanished-child-debt";
+    let (_directory, store) = crate::scanner_io::tests::setup_local_scanner_store(1, 1).await;
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(BUCKET, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    store
+        .put_object(
+            BUCKET,
+            "keep/object",
+            &mut ScannerPutObjReader::from_vec(vec![7; 13]),
+            &ScannerObjectOptions::default(),
+        )
+        .await
+        .expect("write object");
+    crate::scanner_io::tests::wait_for_namespace_commit_tails(store.as_ref()).await;
+
+    // Cycle 1: a failed bucket sweep persists debt for BUCKET.
+    let failing = crate::scanner_io::tests::fail_coordinator_bucket_scan(BUCKET);
+    let (failed, _) = crate::scanner_io::tests::run_full_cycle(&store, 1).await;
+    assert!(failed.has_failed_dirty_usage(), "the forced sweep failure must be recorded");
+    drop(failing);
+    let set = store.pools[0].disk_set[0].clone();
+    let mut cache = DataUsageCache::default();
+    cache
+        .load(set.clone(), DATA_USAGE_CACHE_NAME)
+        .await
+        .expect("load persisted service ledger");
+    let first = cache.info.scan_bucket_service.as_ref().expect("service ledger").buckets[BUCKET];
+    assert!(first.failure_debt > 0, "the failed sweep must leave debt");
+    assert!(
+        first.service_quanta >= 1,
+        "the failed sweep must be admitted into the service ledger: {first:?}"
+    );
+
+    // Cycle 2: the bucket's `gone` child is removed before the walk opens it.
+    let disk = crate::scanner_io::scanner_set_disk_inventory(&set)
+        .await
+        .pop()
+        .expect("fixture disk inventory");
+    let bucket_root = crate::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()).join(BUCKET);
+    tokio::fs::create_dir_all(bucket_root.join("gone"))
+        .await
+        .expect("create the child directory that will vanish");
+    let vanished = bucket_root.join("gone");
+    let _vanished = erasure_probe::OrderedDirectory::fail_open(&vanished, ErrorKind::NotFound);
+    let (swept, usage) = crate::scanner_io::tests::run_full_cycle(&store, 2).await;
+    let fail_open_hits = erasure_probe::fail_open_hits(&vanished);
+    assert!(
+        fail_open_hits >= 1,
+        "the vanished child's directory open must be injected, not skipped: {fail_open_hits}"
+    );
+    assert_eq!(swept.status, crate::scanner_io::ScannerCycleStatus::Complete, "{swept:?}");
+    assert!(
+        !swept.has_failed_dirty_usage(),
+        "a vanished child must not fail the bucket sweep: {swept:?}"
+    );
+    assert_eq!(usage.expect("a complete cycle publishes usage").buckets_usage[BUCKET].objects_count, 1);
+    cache = DataUsageCache::default();
+    cache.load(set, DATA_USAGE_CACHE_NAME).await.expect("reload service ledger");
+    let ledger = cache.info.scan_bucket_service.expect("service ledger");
+    let second = ledger.buckets[BUCKET];
+    assert_eq!(
+        second.failure_debt, 0,
+        "the completed sweep must pay off the bucket's failure debt: first={first:?} second={second:?}"
+    );
+    assert!(
+        second.service_quanta > first.service_quanta && second.service_quanta >= 2,
+        "the service ledger must continue across both cycles instead of restarting: first={first:?} second={second:?}"
+    );
+    assert_eq!(
+        second.incarnation, first.incarnation,
+        "the bucket incarnation must survive both cycles: first={first:?} second={second:?}"
+    );
+    assert!(second.last_certified.is_some());
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn scan_folder_charges_each_enumerated_entry_to_the_disk_budget() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
+    let bucket_dir = temp_dir.join("bucket");
+    tokio::fs::create_dir_all(&bucket_dir)
+        .await
+        .expect("failed to create bucket directory");
+    for name in ["one", "two", "three"] {
+        symlink("missing-target", bucket_dir.join(name)).expect("failed to create dangling symlink");
+    }
+
+    scanner.sleeper = SCANNER_SLEEPER.for_disk(&temp_dir);
+    scanner.old_cache.info.name = "bucket".to_string();
+    scanner.new_cache.info.name = "bucket".to_string();
+
+    let folder = CachedFolder {
+        name: "bucket".to_string(),
+        parent: None,
+        object_heal_prob_div: 1,
+    };
+    let mut into = DataUsageEntry::default();
+    scanner
+        .scan_folder(CancellationToken::new(), folder, &mut into)
+        .await
+        .expect("directory enumeration should complete");
+
+    let disk = temp_dir.to_string_lossy();
+    let status = crate::sleeper::scanner_disk_io_budget_status()
+        .into_iter()
+        .find(|status| status.disk == disk)
+        .expect("scanner disk budget should expose its charge count");
+    assert_eq!(status.charged_ops, 7, "one directory open, three entries, and three target stats");
+}
+
+#[tokio::test]
+#[serial]
+async fn scan_folder_budgets_payload_entries_without_metadata_io() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    let visits = metadata_visits::observe(&mut scanner);
+    let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
+    let bucket_dir = temp_dir.join("bucket");
+    tokio::fs::create_dir_all(&bucket_dir).await.expect("create bucket");
+    for index in 0..33 {
+        tokio::fs::write(bucket_dir.join(format!("part.{index}")), b"payload")
+            .await
+            .expect("create payload entry");
+    }
+    scanner.sleeper = DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest).for_disk_with_budget_for_tests(
+        &temp_dir,
+        crate::sleeper::ScannerDiskIoBudgetLimits {
+            iops: Some(1_000_000),
+            bytes_per_sec: Some(1_000_000),
+        },
+    );
+    let mut into = DataUsageEntry::default();
+    scanner
+        .scan_folder(
+            CancellationToken::new(),
+            CachedFolder {
+                name: "bucket".to_string(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            &mut into,
+        )
+        .await
+        .expect("scan payload entries across a directory prefetch boundary");
+    assert_eq!(visits.load(Ordering::Relaxed), 0, "payload enumeration is not a metadata visit");
+
+    let status = crate::sleeper::scanner_disk_io_budget_status()
+        .into_iter()
+        .find(|status| status.disk == temp_dir.to_string_lossy())
+        .expect("bound disk budget");
+    assert_eq!(status.charged_ops, 34, "one directory open and 33 entries, without size stats or reads");
+    assert_eq!(status.charged_bytes, 0);
+    assert_eq!(into.objects, 0);
+    assert_eq!(into.failed_objects, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn scan_folder_reuses_symlink_size_without_bypassing_disk_validation() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
+    let object_dir = temp_dir.join("bucket/object");
+    tokio::fs::create_dir_all(&object_dir).await.expect("create object directory");
+    let metadata = metadata_for_object("bucket", "object");
+    let target = temp_dir.join("metadata-target");
+    tokio::fs::write(&target, &metadata).await.expect("write metadata target");
+    symlink(&target, object_dir.join(STORAGE_FORMAT_FILE)).expect("create metadata symlink");
+    scanner.sleeper = DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest).for_disk_with_budget_for_tests(
+        &temp_dir,
+        crate::sleeper::ScannerDiskIoBudgetLimits {
+            iops: Some(1_000_000),
+            bytes_per_sec: Some(1_000_000),
+        },
+    );
+    let mut into = DataUsageEntry::default();
+    scanner
+        .scan_folder(
+            CancellationToken::new(),
+            CachedFolder {
+                name: "bucket/object".to_string(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            &mut into,
+        )
+        .await
+        .expect("scan symlinked object metadata");
+
+    let status = crate::sleeper::scanner_disk_io_budget_status()
+        .into_iter()
+        .find(|status| status.disk == temp_dir.to_string_lossy())
+        .expect("bound disk budget");
+    assert_eq!(
+        status.charged_ops, 4,
+        "directory, entry, target stat, and read reservation without a second stat"
+    );
+    assert_eq!(status.charged_bytes, u64::try_from(metadata.len()).expect("metadata length fits u64"));
+    assert_eq!(into.objects, 0, "the disk must continue rejecting symlinked metadata");
+    assert_eq!(into.failed_objects, 1);
+    assert!(
+        scanner
+            .new_cache
+            .info
+            .failed_objects
+            .contains_key(object_dir.join(STORAGE_FORMAT_FILE).to_string_lossy().as_ref())
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn test_scan_folder_missing_bucket_root_still_reports_not_found() {
@@ -2208,7 +2750,6 @@ async fn test_scan_folder_missing_bucket_root_still_reports_not_found() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     let folder = CachedFolder {
         name: "bucket".to_string(),
@@ -2232,22 +2773,23 @@ async fn test_scan_folder_exits_when_abandoned_child_listing_finishes() {
     let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
     let heal_starts = Arc::new(AtomicUsize::new(0));
     let heal_starts_clone = heal_starts.clone();
-    let healed_versions = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let healed_versions = Arc::new(Mutex::new(Vec::new()));
     let healed_versions_clone = healed_versions.clone();
-    let mut heal_rx =
-        rustfs_heal_contracts::heal_channel::init_heal_channel().expect("heal channel should initialize once for scanner tests");
+    let (_commands, mut heal_rx) = rustfs_heal_contracts::heal_channel::init_heal_channels()
+        .expect("heal channels should initialize once for scanner tests");
     let _heal_responder = tokio::spawn(async move {
         while let Some(command) = heal_rx.recv().await {
-            if let rustfs_heal_contracts::heal_channel::HealChannelCommand::Start {
-                request, response_tx, ..
-            } = command
+            let rustfs_heal_contracts::heal_channel::HealReceiptCommand { request, response_tx } = command;
             {
                 heal_starts_clone.fetch_add(1, Ordering::Relaxed);
                 healed_versions_clone
                     .lock()
                     .expect("heal version capture lock should not be poisoned")
-                    .push(request.object_version_id);
-                let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
+                    .push((request.object_prefix, request.object_version_id, request.pool_index, request.set_index));
+                let _ = response_tx.send(Ok(rustfs_heal_contracts::heal_channel::HealAdmissionReceipt {
+                    result: HealAdmissionResult::Accepted,
+                    task_id: request.id,
+                }));
             }
         }
     });
@@ -2324,8 +2866,89 @@ async fn test_scan_folder_exits_when_abandoned_child_listing_finishes() {
             .lock()
             .expect("heal version capture lock should not be poisoned")
             .iter()
-            .any(|version| version.as_deref() == Some(orphan_version_text.as_str())),
+            .any(|(_, version, _, _)| version.as_deref() == Some(orphan_version_text.as_str())),
         "sub-quorum orphan version must be submitted as an exact heal candidate"
+    );
+    assert!(
+        healed_versions
+            .lock()
+            .expect("heal scope capture lock should not be poisoned")
+            .iter()
+            .filter(|(object, _, _, _)| object.is_some())
+            .all(|(_, _, pool, set)| (*pool, *set) == (Some(0), Some(0))),
+        "high-priority discovered objects must retain the scanning disk's scope"
+    );
+    let bucket_admission = scanner
+        .send_required_scanner_heal_request(
+            PendingScannerHealKind::Bucket,
+            bucket.to_string(),
+            None,
+            None,
+            build_bucket_heal_request(bucket.to_string(), HealChannelPriority::High),
+        )
+        .await
+        .expect("submit bucket request");
+    assert_eq!(bucket_admission, HealAdmissionResult::Accepted);
+    assert_eq!(
+        healed_versions.lock().expect("read captured bucket scope").last(),
+        Some(&(None, None, None, None)),
+        "bucket healing must retain its cross-pool scope"
+    );
+    scanner.new_cache.info.name = bucket.to_string();
+    scanner.new_cache.info.pending_heals = vec![pending_heal(
+        PendingScannerHealKind::Object,
+        bucket,
+        Some("pending-object"),
+        Some(&orphan_version_text),
+        0,
+        1,
+    )];
+    scanner
+        .retry_pending_scanner_heals()
+        .await
+        .expect("retry persisted object heal");
+    assert_eq!(
+        healed_versions.lock().expect("read retried object scope").last(),
+        Some(&(Some("pending-object".to_string()), Some(orphan_version_text.clone()), Some(0), Some(0))),
+        "persisted retries must bind the current scanning disk"
+    );
+    let unscoped_endpoint = Endpoint::try_from(temp_dir.to_string_lossy().as_ref()).expect("parse uninitialized endpoint");
+    scanner.local_disk = new_disk(
+        &unscoped_endpoint,
+        &DiskOption {
+            cleanup: false,
+            health_check: false,
+        },
+    )
+    .await
+    .expect("open disk without initialized location");
+    let request_count = healed_versions.lock().expect("count admitted requests").len();
+    let deferred = scanner
+        .send_required_scanner_heal_request(
+            PendingScannerHealKind::Object,
+            bucket.to_string(),
+            Some("unscoped-object".to_string()),
+            Some(orphan_version_text.clone()),
+            build_object_heal_request(
+                bucket.to_string(),
+                "unscoped-object".to_string(),
+                Some(orphan_version_text),
+                HealScanMode::Deep,
+                HealChannelPriority::High,
+            ),
+        )
+        .await
+        .expect("defer object with unknown disk location");
+    assert_eq!(deferred, HealAdmissionResult::Full);
+    assert_eq!(healed_versions.lock().expect("count unchanged admissions").len(), request_count);
+    assert!(
+        scanner
+            .new_cache
+            .info
+            .pending_heals
+            .iter()
+            .any(|entry| entry.object.as_deref() == Some("unscoped-object")),
+        "an unscoped high-priority object must remain pending"
     );
     for (path, expected) in expected_metadata {
         assert_eq!(
@@ -2352,7 +2975,6 @@ async fn test_scan_folder_xl_meta_named_directory_uses_namespace_descent() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.is_erasure_mode = true;
 
     let parent = CancellationToken::new();
@@ -2389,16 +3011,13 @@ async fn test_scan_folder_xl_meta_named_directory_uses_namespace_descent() {
 #[serial]
 async fn test_scan_folder_corrupt_xl_meta_stops_erasure_data_dir_descent() {
     let logs = CapturedLogs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_max_level(tracing::Level::ERROR)
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .without_time()
-        .finish();
-    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+    logs.capture(tracing::Level::ERROR, scan_corrupt_metadata_with_captured_logs(&logs))
+        .await;
+}
 
+async fn scan_corrupt_metadata_with_captured_logs(logs: &CapturedLogs) {
     let (mut scanner, temp_dir) = build_test_scanner().await;
+    let visits = metadata_visits::observe(&mut scanner);
     // Canonicalize for the "drive" field comparison (scanner resolves symlinks).
     let canonical_temp_dir = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
     let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
@@ -2415,7 +3034,6 @@ async fn test_scan_folder_corrupt_xl_meta_stops_erasure_data_dir_descent() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.is_erasure_mode = true;
 
     let parent = CancellationToken::new();
@@ -2441,6 +3059,7 @@ async fn test_scan_folder_corrupt_xl_meta_stops_erasure_data_dir_descent() {
         .expect("failed metadata must not make scanner descend into erasure data directories");
 
     assert_eq!(into.failed_objects, 1);
+    assert_eq!(visits.load(Ordering::Relaxed), 1, "failed metadata reads still consume a visit");
     assert!(
         scanner
             .new_cache
@@ -2495,7 +3114,7 @@ async fn test_scan_folder_corrupt_xl_meta_stops_erasure_data_dir_descent() {
         .await
         .expect("cached metadata failure must still stop erasure data directory descent");
 
-    assert_eq!(retry_into.failed_objects, 0, "cached failure should not be counted twice");
+    assert_eq!(retry_into.failed_objects, 1, "a rebuilt entry must retain suppressed failure debt");
     assert!(!retry_budget.budget_elapsed());
     assert_eq!(retry_budget.reason(), None);
 
@@ -2565,8 +3184,14 @@ async fn test_scan_folder_missing_xl_meta_stops_erasure_data_dir_descent() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.is_erasure_mode = true;
+    scanner.sleeper = DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest).for_disk_with_budget_for_tests(
+        &temp_dir,
+        crate::sleeper::ScannerDiskIoBudgetLimits {
+            iops: Some(1_000_000),
+            bytes_per_sec: None,
+        },
+    );
 
     let parent = CancellationToken::new();
     let budget = ScannerCycleBudget::new_with_progress_tracking(
@@ -2589,6 +3214,11 @@ async fn test_scan_folder_missing_xl_meta_stops_erasure_data_dir_descent() {
         .await
         .expect("missing metadata must not make scanner descend into erasure data directories");
 
+    let disk_budget = crate::sleeper::scanner_disk_io_budget_status()
+        .into_iter()
+        .find(|status| status.disk == temp_dir.to_string_lossy())
+        .expect("bound disk budget");
+    assert_eq!(disk_budget.charged_ops, 4, "parent open/entry and part-directory probe open/entry");
     assert_eq!(into.failed_objects, 1);
     assert!(
         scanner
@@ -2620,7 +3250,7 @@ async fn test_scan_folder_missing_xl_meta_stops_erasure_data_dir_descent() {
         .await
         .expect("cached missing metadata must still stop erasure data directory descent");
 
-    assert_eq!(retry_into.failed_objects, 0, "cached failure should not be counted twice");
+    assert_eq!(retry_into.failed_objects, 1, "a rebuilt entry must retain suppressed failure debt");
     assert!(!retry_budget.budget_elapsed());
     assert_eq!(retry_budget.reason(), None);
 }
@@ -2646,8 +3276,9 @@ async fn test_scan_folder_uuid_namespace_part_name_directory_is_not_data_dir() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.is_erasure_mode = true;
+    let (sender, _receiver) = mpsc::channel(1);
+    scanner.usage_updates = Some(ScannerUsageUpdates::new(sender, "bucket".to_string()));
     let namespace_hash = hash_path(&format!("bucket/{namespace_name}"));
     scanner.old_cache.replace_hashed(
         &namespace_hash,
@@ -2682,7 +3313,13 @@ async fn test_scan_folder_uuid_namespace_part_name_directory_is_not_data_dir() {
     assert_eq!(budget.reason(), Some(crate::scanner_budget::ScannerCycleBudgetReason::Directories));
     assert!(scanner.new_cache.info.failed_objects.is_empty());
     assert!(
-        scanner.update_cache.find(&namespace_hash.key()).is_some(),
+        scanner
+            .usage_updates
+            .as_ref()
+            .expect("requested progress")
+            .cache
+            .find(&namespace_hash.key())
+            .is_some(),
         "an existing UUID namespace must retain its cached subtree"
     );
 }
@@ -2703,7 +3340,6 @@ async fn test_scan_folder_non_erasure_metadata_keeps_namespace_descent() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.is_erasure_mode = false;
 
     let parent = CancellationToken::new();
@@ -2731,6 +3367,112 @@ async fn test_scan_folder_non_erasure_metadata_keeps_namespace_descent() {
 
 #[tokio::test]
 #[serial]
+async fn cache_reuse_gates_report_only_the_first_production_condition() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir);
+    scanner.old_cache.info.name = "bucket".to_string();
+    scanner.old_cache.replace("bucket", "", DataUsageEntry::default());
+    scanner.old_cache.replace(
+        "bucket/child",
+        "bucket",
+        DataUsageEntry {
+            compacted: true,
+            objects: 2,
+            ..Default::default()
+        },
+    );
+    let hash = hash_path("bucket/child");
+    let folder = CachedFolder {
+        name: "bucket".to_string(),
+        parent: None,
+        object_heal_prob_div: 1,
+    };
+    let child = CachedFolder {
+        name: "bucket/child".to_string(),
+        parent: Some(hash_path("bucket")),
+        object_heal_prob_div: 1,
+    };
+    let abandoned = HashSet::from([hash.0.clone()]);
+    let before = global_metrics().scan_observation().snapshot();
+
+    assert!(!scanner.should_reuse_clean_root_child(&folder, &DataUsageEntry::default(), &child.name, &hash, &abandoned));
+    let missing_scope = global_metrics().scan_observation().snapshot();
+    assert_eq!(
+        missing_scope.reuse_decisions["clean_prefix"].not_evaluated["missing_scope"],
+        before.reuse_decisions["clean_prefix"].not_evaluated["missing_scope"] + 1
+    );
+    scanner.prefix_scan_scope = ScannerBucketPrefixScanScope::from_dirty_top_level_entries(HashSet::from(["dirty".to_string()]));
+    scanner.is_erasure_mode = true;
+    assert!(!scanner.should_reuse_clean_root_child(&folder, &DataUsageEntry::default(), &child.name, &hash, &abandoned));
+    let erasure = global_metrics().scan_observation().snapshot();
+    assert_eq!(
+        erasure.reuse_decisions["clean_prefix"].blocked["erasure_health_required"],
+        before.reuse_decisions["clean_prefix"].blocked["erasure_health_required"] + 1
+    );
+    assert_eq!(erasure.erasure_clean_prefix_walks, before.erasure_clean_prefix_walks + 1);
+
+    assert!(!scanner.can_reuse_covered_namespace("bucket/child", true));
+    scanner.old_cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: crate::DataUsageScanPlanDigest([1; 32]),
+        requested_plan: crate::DataUsageScanPlanDigest([1; 32]),
+    });
+    assert!(!scanner.can_reuse_covered_namespace("bucket/child", true));
+    assert!(!scanner.can_reuse_covered_namespace("bucket/child", false));
+    scanner.resume_frontier = Some("bucket/child".to_string());
+    scanner.resume_failed_paths = vec!["bucket/child/failed".to_string()];
+    assert!(!scanner.can_reuse_covered_namespace("bucket/child", false));
+    scanner.resume_failed_paths.clear();
+    assert!(scanner.can_reuse_covered_namespace("bucket/child", false));
+    let covered = global_metrics().scan_observation().snapshot();
+    let reasons = &covered.reuse_decisions["covered_namespace"];
+    let prior = &before.reuse_decisions["covered_namespace"];
+    assert_eq!(reasons.not_evaluated["no_resume_sweep"], prior.not_evaluated["no_resume_sweep"] + 1);
+    assert_eq!(reasons.blocked["compacted_parent"], prior.blocked["compacted_parent"] + 1);
+    assert_eq!(reasons.blocked["missing_coverage"], prior.blocked["missing_coverage"] + 1);
+    assert_eq!(reasons.blocked["cached_failures"], prior.blocked["cached_failures"] + 1);
+    assert_eq!(reasons.eligible, prior.eligible + 1);
+
+    with_var(ENV_DATA_USAGE_UPDATE_DIR_CYCLES, Some("16"), || {
+        scanner.scan_mode = HealScanMode::Deep;
+        assert_eq!(scanner.sampled_namespace_reuse(&hash, true, true), None);
+        scanner.scan_mode = HealScanMode::Normal;
+        assert_eq!(scanner.sampled_namespace_reuse(&hash, true, true), None);
+        let replication: ReplicationConfig = serde_json::from_value(serde_json::json!({
+            "config": { "role": "", "rules": [{ "destination": { "bucket": "arn:test" }, "id": "status", "prefix": "", "priority": 1, "status": "Enabled" }] },
+            "remotes": crate::storage_api::EcstoreBucketTargets::default(),
+        })).expect("active replication fixture");
+        scanner.old_cache.info.replication = Some(Arc::new(replication));
+        assert_eq!(scanner.sampled_namespace_reuse(&hash, true, false), None);
+        scanner.old_cache.info.replication = None;
+        assert_eq!(scanner.sampled_namespace_reuse(&hash, true, false), None);
+        let rescan_cycle = (0..16)
+            .find(|cycle| hash.mod_(*cycle, 16))
+            .expect("hash is visited in one sampling cycle");
+        scanner.old_cache.info.next_cycle = u64::from(rescan_cycle);
+        assert_eq!(scanner.sampled_namespace_reuse(&hash, false, false), Some(false));
+        scanner.old_cache.info.next_cycle = u64::from((rescan_cycle + 1) % 16);
+        assert_eq!(scanner.sampled_namespace_reuse(&hash, false, false), Some(true));
+    });
+    let after = global_metrics().scan_observation().snapshot();
+    let reasons = &after.reuse_decisions["namespace_sampling"];
+    let prior = &before.reuse_decisions["namespace_sampling"];
+    for label in ["deep_scan", "forward_sweep", "active_replication"] {
+        assert_eq!(
+            reasons.not_evaluated[label],
+            prior.not_evaluated[label] + 1,
+            "first sampling condition {label}"
+        );
+    }
+    assert_eq!(reasons.blocked["compacted_parent"], prior.blocked["compacted_parent"] + 1);
+    assert_eq!(reasons.blocked["selected_for_walk"], prior.blocked["selected_for_walk"] + 1);
+    assert_eq!(reasons.eligible, prior.eligible + 1);
+    for (kind, reuse) in &after.cache_reuse {
+        assert_eq!(reuse.count, before.cache_reuse[kind].count, "gate admission alone does not copy {kind}");
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn scoped_root_scan_reuses_clean_top_level_entries_and_rescans_dirty_entries() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
@@ -2744,7 +3486,6 @@ async fn scoped_root_scan_reuses_clean_top_level_entries_and_rescans_dirty_entri
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.old_cache.replace("bucket", "", DataUsageEntry::default());
     scanner.old_cache.replace(
         "bucket/clean",
@@ -2771,11 +3512,26 @@ async fn scoped_root_scan_reuses_clean_top_level_entries_and_rescans_dirty_entri
         parent: None,
         object_heal_prob_div: 1,
     };
+    // The sorted queue can reach a budget stop after linking a clean prefix
+    // but before the first dirty child advances the durable sweep frontier.
+    assert!(!scanner.can_reuse_covered_namespace("bucket/clean", false));
+    assert!(scanner.can_restore_linked_child(&folder, &DataUsageEntry::default(), "bucket/clean"));
+    assert!(!scanner.can_restore_linked_child(&folder, &DataUsageEntry::default(), "bucket/dirty"));
+    assert!(!scanner.can_restore_linked_child(&folder, &DataUsageEntry::default(), "bucket/absent"));
+    let before = global_metrics().scan_observation().snapshot();
     let mut root = DataUsageEntry::default();
     scanner
         .scan_folder(CancellationToken::new(), folder, &mut root)
         .await
         .expect("scoped root scan should finish successfully");
+
+    let observed = global_metrics().scan_observation().snapshot();
+    assert_eq!(observed.cache_reuse["clean_prefix"].count, before.cache_reuse["clean_prefix"].count + 1);
+    assert_eq!(observed.erasure_clean_prefix_walks, before.erasure_clean_prefix_walks);
+    assert_eq!(
+        observed.reuse_decisions["clean_prefix"].eligible,
+        before.reuse_decisions["clean_prefix"].eligible + 1
+    );
 
     let clean = scanner
         .new_cache
@@ -2794,15 +3550,87 @@ async fn scoped_root_scan_reuses_clean_top_level_entries_and_rescans_dirty_entri
     assert_eq!((bucket.size, bucket.objects), (17, 3));
 }
 
+#[tokio::test]
+#[serial]
+async fn scoped_cache_observations_distinguish_checkpoint_and_periodic_sampling() {
+    for covered in [true, false] {
+        let (mut scanner, temp_dir) = build_test_scanner().await;
+        let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
+        tokio::fs::create_dir_all(temp_dir.join("bucket/child"))
+            .await
+            .expect("create cached namespace");
+        scanner.old_cache.info.name = "bucket".to_string();
+        scanner.new_cache.info.name = "bucket".to_string();
+        scanner.old_cache.replace("bucket", "", DataUsageEntry::default());
+        scanner.old_cache.replace(
+            "bucket/child",
+            "bucket",
+            DataUsageEntry {
+                size: 17,
+                objects: 5,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+        let kind = if covered {
+            scanner.old_cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+                started_plan: crate::DataUsageScanPlanDigest([1; 32]),
+                requested_plan: crate::DataUsageScanPlanDigest([1; 32]),
+            });
+            scanner.resume_frontier = Some("bucket/child".to_string());
+            "covered_namespace"
+        } else {
+            let hash = hash_path("bucket/child");
+            let cycle = (0..data_usage_update_dir_cycles())
+                .find(|cycle| !hash.mod_(*cycle, data_usage_update_dir_cycles()))
+                .expect("a cycle samples other work");
+            scanner.old_cache.info.next_cycle = u64::from(cycle);
+            "sampled_namespace"
+        };
+        let before = global_metrics().scan_observation().snapshot();
+        let mut root = DataUsageEntry::default();
+        scanner
+            .scan_folder(
+                CancellationToken::new(),
+                CachedFolder {
+                    name: "bucket".to_string(),
+                    parent: None,
+                    object_heal_prob_div: 1,
+                },
+                &mut root,
+            )
+            .await
+            .expect("cached namespace reuses accounting");
+        let summary = scanner.new_cache.size_recursive("bucket").expect("complete bucket totals");
+        assert_eq!((summary.size, summary.objects), (17, 5));
+        let after = global_metrics().scan_observation().snapshot();
+        for label in [
+            "clean_prefix",
+            "covered_namespace",
+            "sampled_namespace",
+            "classified_namespace",
+        ] {
+            assert_eq!(
+                after.cache_reuse[label].count,
+                before.cache_reuse[label].count + u64::from(label == kind),
+                "reuse reason {label}"
+            );
+        }
+        assert_eq!(after.metadata_reads.attempts, before.metadata_reads.attempts);
+        let gate = if covered { "covered_namespace" } else { "namespace_sampling" };
+        assert_eq!(after.reuse_decisions[gate].eligible, before.reuse_decisions[gate].eligible + 1);
+    }
+}
+
 async fn scan_hot_cold_segment_fixture(scoped: bool) -> (DataUsageEntry, Vec<String>) {
     let (mut scanner, temp_dir) = build_test_scanner().await;
+    let visits = metadata_visits::observe(&mut scanner);
     let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
     write_test_object_metadata(&temp_dir, "bucket", "cold/object").await;
     write_test_object_metadata(&temp_dir, "bucket", "hot/object").await;
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     if scoped {
         scanner.old_cache.replace("bucket", "", DataUsageEntry::default());
         scanner.old_cache.replace(
@@ -2837,6 +3665,11 @@ async fn scan_hot_cold_segment_fixture(scoped: bool) -> (DataUsageEntry, Vec<Str
         .scan_folder(CancellationToken::new(), folder, &mut root)
         .await
         .expect("segment fixture scan should finish");
+    assert_eq!(
+        visits.load(Ordering::Relaxed),
+        if scoped { 1 } else { 2 },
+        "reused cold cache entries must not count as metadata visits"
+    );
     let root = scanner
         .new_cache
         .size_recursive("bucket")
@@ -2883,7 +3716,6 @@ async fn scoped_root_scan_preserves_erasure_health_walks() {
     scanner.is_erasure_mode = true;
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
     scanner.old_cache.replace("bucket", "", DataUsageEntry::default());
     scanner.old_cache.replace(
         "bucket/clean",
@@ -2901,6 +3733,7 @@ async fn scoped_root_scan_preserves_erasure_health_walks() {
         parent: None,
         object_heal_prob_div: 1,
     };
+    let before = global_metrics().scan_observation().snapshot();
     let mut root = DataUsageEntry::default();
     scanner
         .scan_folder(CancellationToken::new(), folder, &mut root)
@@ -2912,6 +3745,9 @@ async fn scoped_root_scan_preserves_erasure_health_walks() {
         .size_recursive("bucket/clean")
         .expect("erasure scan should visit the clean entry");
     assert_eq!((clean.size, clean.objects), (0, 0));
+    let observed = global_metrics().scan_observation().snapshot();
+    assert_eq!(observed.erasure_clean_prefix_walks, before.erasure_clean_prefix_walks + 1);
+    assert_eq!(observed.cache_reuse["clean_prefix"].count, before.cache_reuse["clean_prefix"].count);
 }
 
 #[tokio::test]
@@ -2927,11 +3763,9 @@ async fn test_scan_folder_compacted_parent_sends_partial_update() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
-    scanner.last_update = SystemTime::UNIX_EPOCH;
 
     let (tx, mut rx) = mpsc::channel(1);
-    scanner.updates = Some(tx);
+    scanner.usage_updates = Some(ScannerUsageUpdates::new(tx, "bucket".to_string()));
 
     let folder = CachedFolder {
         name: "bucket".to_string(),
@@ -3846,6 +4680,12 @@ async fn test_scan_data_folder_success_clears_resume_hint() {
 #[tokio::test]
 #[serial]
 async fn test_scan_data_folder_keeps_unresolved_objects_partial() {
+    let logs = CapturedLogs::default();
+    logs.capture(tracing::Level::DEBUG, scan_unresolved_objects_with_captured_logs(&logs))
+        .await;
+}
+
+async fn scan_unresolved_objects_with_captured_logs(logs: &CapturedLogs) {
     let (scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard {
         temp_dir: Some(temp_dir.clone()),
@@ -3896,6 +4736,18 @@ async fn test_scan_data_folder_keeps_unresolved_objects_partial() {
         "corrupt object failure should remain recorded: {:?}",
         partial.info.failed_objects
     );
+    let events = logs
+        .contents()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("scanner JSON event"))
+        .filter(|event| event["fields"]["state"] == "bucket_sweep_incomplete")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "the incomplete sweep must identify its blocker");
+    let fields = &events[0]["fields"];
+    assert_eq!(fields["bucket"], "bucket");
+    assert_eq!(fields["failed_objects"], 1);
+    assert_eq!(fields["mixed_coverage"], false);
+    assert!(!events[0].to_string().contains(&failed_path), "do not log individual object paths");
 }
 
 #[tokio::test]
@@ -3914,7 +4766,6 @@ async fn test_scan_folder_ignores_symlinked_child_directory() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.update_cache.info.name = "bucket".to_string();
 
     let folder = CachedFolder {
         name: "bucket".to_string(),
@@ -4082,4 +4933,111 @@ fn raw_enumeration_progress_retains_resume_index_until_unordered_entries_reappea
         progress.page_index.is_some(),
         "same source identity should keep the resume index even when read_dir order changes"
     );
+}
+
+#[test]
+fn reduce_children_of_wide_root_keeps_into_aligned_before_cancel_wait() {
+    // Non-checkpointed scans can reduce a reused wide root (>10k clean children)
+    // into a compacted aggregate. The live `into` accumulator must be refreshed
+    // from that cache entry before any await (flush_pacing): otherwise a cancel
+    // handler that replace_hashed's `into` reintroduces deleted child links.
+    const PREFIXES: usize = DATA_SCANNER_COMPACT_AT_CHILDREN + 1;
+    const {
+        assert!(PREFIXES > DATA_SCANNER_COMPACT_AT_CHILDREN);
+    }
+
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let root = hash_path("bucket");
+    cache.replace_hashed(&root, &None, &DataUsageEntry::default());
+    for index in 0..PREFIXES {
+        let child = hash_path(&format!("bucket/prefix-{index:05}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                objects: 1,
+                size: 1,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut into = cache.find("bucket").expect("root").clone();
+    assert!(!into.compacted);
+    assert_eq!(into.children.len(), PREFIXES);
+
+    cache.reduce_children_of(&root, DATA_SCANNER_COMPACT_AT_CHILDREN, true);
+    let cached = cache.find("bucket").expect("compacted root").clone();
+    assert!(cached.compacted);
+    assert!(cached.children.is_empty());
+    assert_eq!(cached.objects, PREFIXES);
+
+    // Pre-fix shape: into still holds the deleted child links.
+    assert_eq!(into.children.len(), PREFIXES);
+    assert!(!into.compacted);
+
+    // Production fix: copy the compacted aggregate back into the accumulator
+    // before any cancel-sensitive wait.
+    if cached.compacted {
+        into = cached;
+    }
+
+    // Simulate the interruption handler overwriting the cache from `into`.
+    cache.replace_hashed(&root, &None, &into);
+    let after_cancel = cache.find("bucket").expect("root after cancel overwrite");
+    assert!(after_cancel.compacted, "cancel must not resurrect a non-compacted root");
+    assert!(after_cancel.children.is_empty(), "cancel must not reintroduce dangling child links");
+    assert_eq!(after_cancel.objects, PREFIXES);
+    assert_eq!(cache.cache.len(), 1, "deleted children must stay deleted after cancel overwrite");
+}
+
+#[test]
+fn force_compact_limit_for_interrupted_sweep_keeps_frontier_above_ordinary_limit() {
+    const PREFIXES: usize = DATA_SCANNER_COMPACT_AT_CHILDREN + 1;
+    const {
+        assert!(PREFIXES > DATA_SCANNER_COMPACT_AT_CHILDREN);
+        assert!(PREFIXES < DATA_SCANNER_FORCE_COMPACT_AT_FOLDERS);
+    }
+
+    let frontier = format!("bucket/prefix-{:05}", PREFIXES / 2);
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let root = hash_path("bucket");
+    cache.replace_hashed(&root, &None, &DataUsageEntry::default());
+    for index in 0..PREFIXES {
+        let child = hash_path(&format!("bucket/prefix-{index:05}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                objects: 1,
+                size: 1,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut completed = cache.clone();
+    completed.force_compact(force_compact_limit_for_sweep(false));
+    assert!(completed.find("bucket").is_some_and(|entry| entry.compacted));
+    assert!(completed.find(&frontier).is_none());
+
+    cache.force_compact(force_compact_limit_for_sweep(true));
+    assert!(cache.find(&frontier).is_some(), "interrupted ceiling must keep the frontier child");
+    let root_entry = cache.find("bucket").expect("root retained");
+    assert!(!root_entry.compacted);
+    assert_eq!(root_entry.children.len(), PREFIXES);
 }

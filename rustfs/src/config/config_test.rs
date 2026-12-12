@@ -16,7 +16,7 @@
 #[allow(unsafe_op_in_unsafe_fn)]
 mod tests {
     use crate::config::cli::{InspectCommands, default_server_opts};
-    use crate::config::{CommandResult, Config, Opt, TlsCommands};
+    use crate::config::{CommandResult, Config, Opt, RETIRED_S3_STACK_SELECTOR, TlsCommands};
     use crate::storage_api::config_test::DisksLayout;
     use rustfs_config::{DEFAULT_CONSOLE_ADDRESS, DEFAULT_CONSOLE_ENABLE, DEFAULT_OBS_ENDPOINT, RUSTFS_REGION};
     use rustfs_credentials::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY};
@@ -363,6 +363,34 @@ mod tests {
                 assert_eq!(std::env::var("RUSTFS_ADDRESS").as_deref(), Ok(":9100"));
             },
         );
+    }
+
+    #[test]
+    #[serial]
+    fn root_credential_lengths_are_checked_after_resolving_key_files() {
+        let dir = tempfile::tempdir().expect("temporary credential directory");
+        let file = dir.path().join("secret");
+        let config = |access_key| {
+            Config::from_opt(Opt::parse_from([
+                "rustfs",
+                "server",
+                "--access-key",
+                access_key,
+                "--secret-key-file",
+                file.to_str().expect("temporary secret key path"),
+                "/data",
+            ]))
+        };
+
+        std::fs::write(&file, "1234567\n").expect("write short secret");
+        let err = config("root").expect_err("seven-byte secret must be rejected after trimming");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "RUSTFS_SECRET_KEY must be at least 8 bytes");
+
+        std::fs::write(&file, "12345678\n").expect("write eight-byte secret");
+        let err = config("ab").expect_err("two-byte access key must be rejected");
+        assert_eq!(err.to_string(), "RUSTFS_ACCESS_KEY must be at least 3 bytes");
+        assert!(config("abc").is_ok());
     }
 
     #[test]
@@ -915,5 +943,34 @@ mod tests {
                 });
             });
         });
+    }
+
+    /// Resolves the server configuration with the retired stack selector set to
+    /// `value` (`None` removes it), so each case starts from a known environment.
+    fn config_with_retired_stack_selector(value: Option<&str>) -> std::io::Result<Config> {
+        temp_env::with_var(RETIRED_S3_STACK_SELECTOR, value, || {
+            Config::from_opt(Opt::parse_from(["rustfs", "/data/vol1"]))
+        })
+    }
+
+    #[test]
+    #[serial]
+    fn an_unset_stack_selector_starts() {
+        config_with_retired_stack_selector(None).expect("an unset selector must not refuse startup");
+    }
+
+    #[test]
+    #[serial]
+    fn a_set_stack_selector_refuses_startup_whatever_its_value() {
+        for value in ["gateway", "legacy", "", "Gateway", "both"] {
+            let err = match config_with_retired_stack_selector(Some(value)) {
+                Ok(_) => panic!("{RETIRED_S3_STACK_SELECTOR}={value:?} must refuse startup"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{value:?}");
+            let message = err.to_string();
+            assert!(message.starts_with(RETIRED_S3_STACK_SELECTOR), "{value:?}: {message}");
+            assert!(message.contains(env!("CARGO_PKG_VERSION")), "{value:?}: {message}");
+        }
     }
 }

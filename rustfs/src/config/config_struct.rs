@@ -23,12 +23,38 @@ use rustfs_config::{
     DEFAULT_CONSOLE_ADDRESS, DEFAULT_CONSOLE_ENABLE, ENV_RUSTFS_ACCESS_KEY, ENV_RUSTFS_SECRET_KEY, RUSTFS_REGION,
 };
 use rustfs_credentials::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, Masked};
+use rustfs_policy::auth::{is_access_key_valid, is_secret_key_valid};
 use std::collections::HashSet;
+use std::io::{Error, ErrorKind};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) const LEGACY_ENV_RUSTFS_ROOT_USER: &str = "RUSTFS_ROOT_USER";
 pub(crate) const LEGACY_ENV_RUSTFS_ROOT_PASSWORD: &str = "RUSTFS_ROOT_PASSWORD";
 static LEGACY_CREDENTIAL_WARNED_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// The selector between the s3s-based S3 stack and the gateway stack while both
+/// existed (rustfs/backlog#2734). The gateway stack is the only one now, so a set
+/// selector, whatever its value, refuses startup rather than being ignored.
+pub const RETIRED_S3_STACK_SELECTOR: &str = "RUSTFS_S3_STACK";
+
+/// Refuses startup when the retired S3 stack selector is set to any value,
+/// the empty string included.
+///
+/// # Errors
+///
+/// `InvalidInput` naming the variable and this release when it is set.
+pub(crate) fn refuse_retired_s3_stack_selector() -> std::io::Result<()> {
+    if std::env::var_os(RETIRED_S3_STACK_SELECTOR).is_none() {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "{RETIRED_S3_STACK_SELECTOR} is no longer supported; the gateway stack is the only S3 stack since {}",
+            env!("CARGO_PKG_VERSION")
+        ),
+    ))
+}
 
 fn warn_legacy_credential_env_once(legacy_key: &str, canonical_key: &str) {
     let warned = LEGACY_CREDENTIAL_WARNED_KEYS.get_or_init(|| Mutex::new(HashSet::new()));
@@ -186,6 +212,16 @@ impl Config {
         DEFAULT_ACCESS_KEY.eq(&self.access_key) && DEFAULT_SECRET_KEY.eq(&self.secret_key)
     }
 
+    pub(crate) fn validate_root_credentials(access_key: &str, secret_key: &str) -> std::io::Result<()> {
+        if !is_access_key_valid(access_key) {
+            return Err(Error::new(ErrorKind::InvalidInput, "RUSTFS_ACCESS_KEY must be at least 3 bytes"));
+        }
+        if !is_secret_key_valid(secret_key) {
+            return Err(Error::new(ErrorKind::InvalidInput, "RUSTFS_SECRET_KEY must be at least 8 bytes"));
+        }
+        Ok(())
+    }
+
     /// Create Config from Opt
     pub(super) fn from_opt(opt: Opt) -> std::io::Result<Self> {
         let Opt {
@@ -229,9 +265,11 @@ impl Config {
             &[LEGACY_ENV_RUSTFS_ROOT_PASSWORD],
             DEFAULT_SECRET_KEY,
         )?;
+        Self::validate_root_credentials(&access_key, &secret_key)?;
 
         // Region is optional, but if not set, we should default to "us-east-1" for signing compatibility with AWS S3 clients
         let region = region.or_else(|| Some(RUSTFS_REGION.to_string()));
+        refuse_retired_s3_stack_selector()?;
 
         Ok(Config {
             volumes,

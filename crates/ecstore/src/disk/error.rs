@@ -172,6 +172,8 @@ pub enum DiskError {
 
     #[error("guarded batch deletion is not supported by this disk")]
     GuardedDeleteUnsupported,
+    #[error("foreground delete recovery work limit reached")]
+    DeleteRecoveryWorkLimit,
 
     #[error("erasure write quorum")]
     ErasureWriteQuorum,
@@ -442,6 +444,15 @@ impl DiskError {
             .is_some_and(|error| error.status().code() == tonic::Code::Cancelled)
     }
 
+    /// Local fail-closed rejection after a peer restart revokes the pinned replay
+    /// capability. The mutation was not sent; a later signed probe can admit it.
+    pub fn io_error_is_replay_capability_changed(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<RpcStatusError>())
+            .is_some_and(|error| status_is_replay_capability_changed(error.status()))
+    }
+
     pub(crate) fn clone_rpc_status_io_error(error: &io::Error) -> Option<io::Error> {
         let status = error.get_ref()?.downcast_ref::<RpcStatusError>()?;
         Some(io::Error::new(error.kind(), RpcStatusError(status.0.clone())))
@@ -597,6 +608,12 @@ impl From<DiskError> for std::io::Error {
 /// Both `DiskError` and `StorageError` wrap statuses in this type, so one
 /// downcast recovers the status regardless of which error the status was
 /// converted into first.
+pub(crate) const RPC_PEER_REPLAY_CAPABILITY_CHANGED: &str = "RPC peer replay capability changed";
+
+pub(crate) fn status_is_replay_capability_changed(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unauthenticated && status.message() == RPC_PEER_REPLAY_CAPABILITY_CHANGED
+}
+
 pub(crate) struct RpcStatusError(tonic::Status);
 
 impl RpcStatusError {
@@ -770,6 +787,7 @@ impl Clone for DiskError {
             DiskError::MethodNotAllowed => DiskError::MethodNotAllowed,
             DiskError::ConditionalDeleteConflict => DiskError::ConditionalDeleteConflict,
             DiskError::GuardedDeleteUnsupported => DiskError::GuardedDeleteUnsupported,
+            DiskError::DeleteRecoveryWorkLimit => DiskError::DeleteRecoveryWorkLimit,
             DiskError::ErasureWriteQuorum => DiskError::ErasureWriteQuorum,
             DiskError::ErasureReadQuorum => DiskError::ErasureReadQuorum,
             DiskError::ShortWrite => DiskError::ShortWrite,
@@ -829,6 +847,7 @@ impl DiskError {
             DiskError::RemoteClientUnavailable(_) => 0x2B,
             DiskError::ConditionalDeleteConflict => 0x2C,
             DiskError::GuardedDeleteUnsupported => 0x2D,
+            DiskError::DeleteRecoveryWorkLimit => 0x2E,
         }
     }
 
@@ -879,6 +898,7 @@ impl DiskError {
             0x2B => Some(DiskError::RemoteClientUnavailable(String::new())),
             0x2C => Some(DiskError::ConditionalDeleteConflict),
             0x2D => Some(DiskError::GuardedDeleteUnsupported),
+            0x2E => Some(DiskError::DeleteRecoveryWorkLimit),
             _ => None,
         }
     }
@@ -1621,7 +1641,7 @@ mod tests {
 
         for disk_error in disk_errors {
             let original_message = disk_error.to_string();
-            let io_error: std::io::Error = disk_error.clone().into();
+            let io_error: std::io::Error = disk_error.into();
 
             // The io::Error should contain the original error message
             assert!(io_error.to_string().contains(&original_message));
@@ -1662,6 +1682,7 @@ mod tests {
         for (error, code) in [
             (DiskError::ConditionalDeleteConflict, 0x2C),
             (DiskError::GuardedDeleteUnsupported, 0x2D),
+            (DiskError::DeleteRecoveryWorkLimit, 0x2E),
         ] {
             assert_eq!(error.to_u32(), code);
             assert_eq!(DiskError::from_u32(code), Some(error.clone()));

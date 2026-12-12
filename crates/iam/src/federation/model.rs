@@ -16,7 +16,7 @@ use rustfs_credentials::Credentials;
 use serde_json::Value;
 use std::{collections::HashMap, fmt};
 
-use super::FederatedAuthorization;
+use super::{FederatedAuthorization, FederatedProfile};
 
 pub const OIDC_VIRTUAL_PARENT_CLAIM: &str = "x-rustfs-internal-oidc-parent";
 
@@ -27,6 +27,8 @@ pub(crate) struct FederatedClaims {
     pub(crate) username: String,
     pub(crate) groups: Vec<String>,
     pub(crate) raw: HashMap<String, Value>,
+    /// Display-only metadata; never read by policy mapping.
+    pub(crate) profile: FederatedProfile,
 }
 
 impl FederatedClaims {
@@ -80,6 +82,7 @@ impl fmt::Debug for VerifiedFederatedIdentity {
             .field("username_present", &!self.claims.username.is_empty())
             .field("source_group_count", &self.claims.groups.len())
             .field("attribute_count", &self.claims.raw.len())
+            .field("profile", &self.claims.profile)
             .finish()
     }
 }
@@ -117,6 +120,10 @@ impl VerifiedFederatedIdentity {
         &self.claims.raw
     }
 
+    pub fn profile(&self) -> &FederatedProfile {
+        &self.claims.profile
+    }
+
     pub fn session_identity(&self) -> String {
         self.claims.session_identity()
     }
@@ -130,15 +137,20 @@ impl VerifiedFederatedIdentity {
 pub(crate) struct OpaqueLogoutContinuation {
     provider: FederatedProviderRef,
     id_token: String,
+    callback_origin: url::Origin,
 }
 
 impl OpaqueLogoutContinuation {
-    pub(crate) fn new(provider: FederatedProviderRef, id_token: String) -> Self {
-        Self { provider, id_token }
+    pub(crate) fn new(provider: FederatedProviderRef, id_token: String, callback_origin: url::Origin) -> Self {
+        Self {
+            provider,
+            id_token,
+            callback_origin,
+        }
     }
 
-    pub(crate) fn into_parts(self) -> (FederatedProviderRef, String) {
-        (self.provider, self.id_token)
+    pub(crate) fn into_parts(self) -> (FederatedProviderRef, String, url::Origin) {
+        (self.provider, self.id_token, self.callback_origin)
     }
 }
 
@@ -183,6 +195,7 @@ mod tests {
             username: username.to_string(),
             groups: Vec::new(),
             raw: HashMap::new(),
+            profile: Default::default(),
         }
     }
 
@@ -208,6 +221,7 @@ mod tests {
                 username: " username ".to_string(),
                 groups: vec![" source-b ".to_string(), "source-a".to_string(), " source-b ".to_string()],
                 raw: attributes.clone(),
+                profile: Default::default(),
             },
         };
         let debug = format!("{identity:?}");
@@ -228,10 +242,14 @@ mod tests {
 
     #[test]
     fn logout_continuation_binds_provider_and_redacts_token() {
-        let continuation =
-            OpaqueLogoutContinuation::new(FederatedProviderRef::new("standard_oidc".to_string()), "secret-id-token".to_string());
+        let continuation = OpaqueLogoutContinuation::new(
+            FederatedProviderRef::new("standard_oidc".to_string()),
+            "secret-id-token".to_string(),
+            url::Url::parse("https://console.example.test/callback").unwrap().origin(),
+        );
         let continuation_debug = format!("{continuation:?}");
-        let (provider, id_token) = continuation.into_parts();
+        let (provider, id_token, origin) = continuation.into_parts();
+        assert_eq!(origin.ascii_serialization(), "https://console.example.test");
 
         assert_eq!(provider.as_str(), "standard_oidc");
         assert_eq!(id_token, "secret-id-token");

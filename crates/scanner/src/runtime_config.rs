@@ -13,25 +13,37 @@
 // limitations under the License.
 
 use crate::resolve_scanner_server_config;
-use crate::scanner_budget::ScannerCycleBudgetConfig;
-use crate::sleeper::{SCANNER_SLEEPER, scanner_default_speed};
+use crate::scanner_budget::{ScannerBucketQuantum, ScannerCycleBudgetConfig};
+use crate::sleeper::{SCANNER_SLEEPER, ScannerDiskIoBudgetConfig, ScannerIoBudgetLimit, scanner_default_speed};
 use rustfs_config::{
     DEFAULT_DELIMITER, DEFAULT_HEAL_BITROT_CYCLE_SECS, DEFAULT_SCANNER_ALERT_EXCESS_FOLDERS,
     DEFAULT_SCANNER_ALERT_EXCESS_VERSION_SIZE, DEFAULT_SCANNER_ALERT_EXCESS_VERSIONS, DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS,
     DEFAULT_SCANNER_CYCLE_MAX_DIRECTORIES, DEFAULT_SCANNER_CYCLE_MAX_DURATION_SECS, DEFAULT_SCANNER_CYCLE_MAX_OBJECTS,
-    DEFAULT_SCANNER_IDLE_MODE, DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS, DEFAULT_SCANNER_MAX_CONCURRENT_SET_SCANS,
-    DEFAULT_SCANNER_SPEED, DEFAULT_SCANNER_WALKERS_PER_DISK, DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS,
-    ENV_SCANNER_ALERT_EXCESS_FOLDERS, ENV_SCANNER_ALERT_EXCESS_VERSION_SIZE, ENV_SCANNER_ALERT_EXCESS_VERSIONS,
-    ENV_SCANNER_BITROT_CYCLE_SECS, ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, ENV_SCANNER_CYCLE, ENV_SCANNER_CYCLE_MAX_DIRECTORIES,
-    ENV_SCANNER_CYCLE_MAX_DURATION_SECS, ENV_SCANNER_CYCLE_MAX_OBJECTS, ENV_SCANNER_DELAY, ENV_SCANNER_IDLE_MODE,
-    ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_MAX_WAIT_SECS, ENV_SCANNER_SPEED,
-    ENV_SCANNER_START_DELAY_SECS, ENV_SCANNER_WALKERS_PER_DISK, ENV_SCANNER_YIELD_EVERY_N_OBJECTS, HEAL_BITROT_CYCLE,
-    HEAL_SUB_SYS, MAX_SCANNER_WALKERS_PER_DISK, SCANNER_ALERT_EXCESS_FOLDERS, SCANNER_ALERT_EXCESS_VERSION_SIZE,
-    SCANNER_ALERT_EXCESS_VERSIONS, SCANNER_BITROT_CYCLE, SCANNER_CACHE_SAVE_TIMEOUT, SCANNER_CYCLE,
-    SCANNER_CYCLE_MAX_DIRECTORIES, SCANNER_CYCLE_MAX_DURATION, SCANNER_CYCLE_MAX_OBJECTS, SCANNER_DELAY, SCANNER_IDLE_MODE,
-    SCANNER_MAX_CONCURRENT_DISK_SCANS, SCANNER_MAX_CONCURRENT_SET_SCANS, SCANNER_MAX_WAIT, SCANNER_SPEED, SCANNER_START_DELAY,
-    SCANNER_SUB_SYS, SCANNER_WALKERS_PER_DISK, SCANNER_YIELD_EVERY_N_OBJECTS, ScannerSpeed,
+    DEFAULT_SCANNER_DISK_IO_BUDGET, DEFAULT_SCANNER_IDLE_MODE, DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS,
+    DEFAULT_SCANNER_MAX_CONCURRENT_SET_SCANS, DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS, DEFAULT_SCANNER_SPEED,
+    DEFAULT_SCANNER_WALKERS_PER_DISK, DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS, ENV_SCANNER_ALERT_EXCESS_FOLDERS,
+    ENV_SCANNER_ALERT_EXCESS_VERSION_SIZE, ENV_SCANNER_ALERT_EXCESS_VERSIONS, ENV_SCANNER_BITROT_CYCLE_SECS,
+    ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, ENV_SCANNER_CYCLE, ENV_SCANNER_CYCLE_MAX_DIRECTORIES,
+    ENV_SCANNER_CYCLE_MAX_DURATION_SECS, ENV_SCANNER_CYCLE_MAX_OBJECTS, ENV_SCANNER_DELAY,
+    ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, ENV_SCANNER_DISK_IO_BUDGET_IOPS, ENV_SCANNER_IDLE_MODE,
+    ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_MAX_WAIT_SECS,
+    ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, ENV_SCANNER_SPEED, ENV_SCANNER_START_DELAY_SECS, ENV_SCANNER_WALKERS_PER_DISK,
+    ENV_SCANNER_YIELD_EVERY_N_OBJECTS, HEAL_BITROT_CYCLE, HEAL_SUB_SYS, MAX_SCANNER_WALKERS_PER_DISK,
+    SCANNER_ALERT_EXCESS_FOLDERS, SCANNER_ALERT_EXCESS_VERSION_SIZE, SCANNER_ALERT_EXCESS_VERSIONS, SCANNER_BITROT_CYCLE,
+    SCANNER_CACHE_SAVE_TIMEOUT, SCANNER_CYCLE, SCANNER_CYCLE_MAX_DIRECTORIES, SCANNER_CYCLE_MAX_DURATION,
+    SCANNER_CYCLE_MAX_OBJECTS, SCANNER_DELAY, SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, SCANNER_DISK_IO_BUDGET_IOPS,
+    SCANNER_IDLE_MODE, SCANNER_MAX_CONCURRENT_DISK_SCANS, SCANNER_MAX_CONCURRENT_SET_SCANS, SCANNER_MAX_WAIT,
+    SCANNER_RECOVERY_BACKOFF_CAP, SCANNER_SPEED, SCANNER_START_DELAY, SCANNER_SUB_SYS, SCANNER_WALKERS_PER_DISK,
+    SCANNER_YIELD_EVERY_N_OBJECTS, ScannerSpeed,
     server_config::{Config as ServerConfig, KVS},
+};
+use rustfs_config::{
+    DEFAULT_SCANNER_BUCKET_QUANTUM_DIRECTORIES, DEFAULT_SCANNER_BUCKET_QUANTUM_DURATION_SECS,
+    DEFAULT_SCANNER_BUCKET_QUANTUM_ENTRIES, DEFAULT_SCANNER_BUCKET_QUANTUM_NAME_BYTES, DEFAULT_SCANNER_BUCKET_QUANTUM_OBJECTS,
+    ENV_SCANNER_BUCKET_QUANTUM_DIRECTORIES, ENV_SCANNER_BUCKET_QUANTUM_DURATION_SECS, ENV_SCANNER_BUCKET_QUANTUM_ENTRIES,
+    ENV_SCANNER_BUCKET_QUANTUM_NAME_BYTES, ENV_SCANNER_BUCKET_QUANTUM_OBJECTS, SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+    SCANNER_BUCKET_QUANTUM_DURATION, SCANNER_BUCKET_QUANTUM_ENTRIES, SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+    SCANNER_BUCKET_QUANTUM_OBJECTS,
 };
 use serde::Serialize;
 use std::fmt;
@@ -54,13 +66,23 @@ const NO_DEFAULT_CYCLE_OVERRIDE: u64 = 0;
 const MAX_SCANNER_DELAY_FACTOR: f64 = 10_000.0;
 const SCANNER_DELAY_RANGE_REASON: &str = "expected scanner delay between 0 and 10000";
 const SCANNER_WALKERS_PER_DISK_RANGE_REASON: &str = "expected walkers per disk between 1 and 16";
+const SCANNER_DISK_IO_BUDGET_REASON: &str = "expected auto, off, or a non-negative integer rate";
 
 static SCANNER_DEFAULT_CYCLE_SECS: AtomicU64 = AtomicU64::new(NO_DEFAULT_CYCLE_OVERRIDE);
 static SCANNER_RUNTIME_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SCANNER_RUNTIME_CONFIG_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-static SCANNER_RUNTIME_CONFIG: LazyLock<RwLock<ScannerRuntimeConfig>> =
-    LazyLock::new(|| RwLock::new(lookup_scanner_runtime_config(None).unwrap_or_default()));
+struct ScannerRuntimeConfigState {
+    config: ScannerRuntimeConfig,
+    applied: bool,
+}
+
+static SCANNER_RUNTIME_CONFIG: LazyLock<RwLock<ScannerRuntimeConfigState>> = LazyLock::new(|| {
+    RwLock::new(ScannerRuntimeConfigState {
+        config: lookup_scanner_runtime_config(None).unwrap_or_default(),
+        applied: false,
+    })
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,14 +113,25 @@ pub(crate) struct ScannerRuntimeConfig {
     pub(crate) cycle_max_duration_source: ScannerRuntimeConfigSource,
     pub(crate) cycle_max_objects_source: ScannerRuntimeConfigSource,
     pub(crate) cycle_max_directories_source: ScannerRuntimeConfigSource,
+    pub(crate) bucket_quantum_duration_source: ScannerRuntimeConfigSource,
+    pub(crate) bucket_quantum_objects_source: ScannerRuntimeConfigSource,
+    pub(crate) bucket_quantum_directories_source: ScannerRuntimeConfigSource,
+    pub(crate) bucket_quantum_entries_source: ScannerRuntimeConfigSource,
+    pub(crate) bucket_quantum_name_bytes_source: ScannerRuntimeConfigSource,
     pub(crate) cache_save_timeout: Duration,
     pub(crate) cache_save_timeout_source: ScannerRuntimeConfigSource,
+    pub(crate) recovery_backoff_cap: Duration,
+    pub(crate) recovery_backoff_cap_source: ScannerRuntimeConfigSource,
     pub(crate) max_concurrent_set_scans: usize,
     pub(crate) max_concurrent_set_scans_source: ScannerRuntimeConfigSource,
     pub(crate) max_concurrent_disk_scans: usize,
     pub(crate) max_concurrent_disk_scans_source: ScannerRuntimeConfigSource,
     pub(crate) walkers_per_disk: usize,
     pub(crate) walkers_per_disk_source: ScannerRuntimeConfigSource,
+    pub(crate) disk_io_budget_iops: ScannerIoBudgetLimit,
+    pub(crate) disk_io_budget_iops_source: ScannerRuntimeConfigSource,
+    pub(crate) disk_io_budget_bytes_per_sec: ScannerIoBudgetLimit,
+    pub(crate) disk_io_budget_bytes_per_sec_source: ScannerRuntimeConfigSource,
     pub(crate) yield_every_n_objects: u64,
     pub(crate) yield_every_n_objects_source: ScannerRuntimeConfigSource,
     pub(crate) alert_excess_versions: u64,
@@ -135,14 +168,25 @@ impl Default for ScannerRuntimeConfig {
             cycle_max_duration_source: ScannerRuntimeConfigSource::Default,
             cycle_max_objects_source: ScannerRuntimeConfigSource::Default,
             cycle_max_directories_source: ScannerRuntimeConfigSource::Default,
+            bucket_quantum_duration_source: ScannerRuntimeConfigSource::Default,
+            bucket_quantum_objects_source: ScannerRuntimeConfigSource::Default,
+            bucket_quantum_directories_source: ScannerRuntimeConfigSource::Default,
+            bucket_quantum_entries_source: ScannerRuntimeConfigSource::Default,
+            bucket_quantum_name_bytes_source: ScannerRuntimeConfigSource::Default,
             cache_save_timeout: Duration::from_secs(DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS),
             cache_save_timeout_source: ScannerRuntimeConfigSource::Default,
+            recovery_backoff_cap: Duration::from_secs(DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS),
+            recovery_backoff_cap_source: ScannerRuntimeConfigSource::Default,
             max_concurrent_set_scans: DEFAULT_SCANNER_MAX_CONCURRENT_SET_SCANS,
             max_concurrent_set_scans_source: ScannerRuntimeConfigSource::Default,
             max_concurrent_disk_scans: DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS,
             max_concurrent_disk_scans_source: ScannerRuntimeConfigSource::Default,
             walkers_per_disk: DEFAULT_SCANNER_WALKERS_PER_DISK,
             walkers_per_disk_source: ScannerRuntimeConfigSource::Default,
+            disk_io_budget_iops: ScannerIoBudgetLimit::Auto,
+            disk_io_budget_iops_source: ScannerRuntimeConfigSource::Default,
+            disk_io_budget_bytes_per_sec: ScannerIoBudgetLimit::Auto,
+            disk_io_budget_bytes_per_sec_source: ScannerRuntimeConfigSource::Default,
             yield_every_n_objects: DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS,
             yield_every_n_objects_source: ScannerRuntimeConfigSource::Default,
             alert_excess_versions: DEFAULT_SCANNER_ALERT_EXCESS_VERSIONS,
@@ -183,10 +227,19 @@ pub struct ScannerRuntimeConfigStatus {
     pub cycle_max_duration_seconds: ScannerRuntimeConfigValue<Option<u64>>,
     pub cycle_max_objects: ScannerRuntimeConfigValue<Option<u64>>,
     pub cycle_max_directories: ScannerRuntimeConfigValue<Option<u64>>,
+    pub bucket_quantum_duration_seconds: ScannerRuntimeConfigValue<Option<u64>>,
+    pub bucket_quantum_objects: ScannerRuntimeConfigValue<Option<u64>>,
+    pub bucket_quantum_directories: ScannerRuntimeConfigValue<Option<u64>>,
+    pub bucket_quantum_entries: ScannerRuntimeConfigValue<Option<u64>>,
+    pub bucket_quantum_name_bytes: ScannerRuntimeConfigValue<Option<u64>>,
     pub cache_save_timeout_seconds: ScannerRuntimeConfigValue<u64>,
+    pub recovery_backoff_cap_seconds: ScannerRuntimeConfigValue<u64>,
     pub max_concurrent_set_scans: ScannerRuntimeConfigValue<usize>,
     pub max_concurrent_disk_scans: ScannerRuntimeConfigValue<usize>,
     pub walkers_per_disk: ScannerRuntimeConfigValue<usize>,
+    /// `auto`, `off`, or an explicit rate, as configured.
+    pub disk_io_budget_iops: ScannerRuntimeConfigValue<String>,
+    pub disk_io_budget_bytes_per_sec: ScannerRuntimeConfigValue<String>,
     pub yield_every_n_objects: ScannerRuntimeConfigValue<u64>,
     pub alert_excess_versions: ScannerRuntimeConfigValue<u64>,
     pub alert_excess_version_size: ScannerRuntimeConfigValue<u64>,
@@ -278,6 +331,24 @@ fn parse_config_bool(key: &'static str, value: String) -> Result<bool, ScannerRu
 
 fn parse_config_speed(value: String) -> Result<ScannerSpeed, ScannerRuntimeConfigError> {
     ScannerSpeed::parse_str(&value).ok_or_else(|| invalid_value(SCANNER_SPEED, value, "expected scanner speed preset"))
+}
+
+fn parse_config_io_budget(key: &'static str, value: String) -> Result<ScannerIoBudgetLimit, ScannerRuntimeConfigError> {
+    ScannerIoBudgetLimit::parse(&value).ok_or_else(|| invalid_value(key, value, SCANNER_DISK_IO_BUDGET_REASON))
+}
+
+fn lookup_io_budget(
+    kvs: Option<&KVS>,
+    key: &'static str,
+    env_key: &'static str,
+) -> Result<(ScannerIoBudgetLimit, ScannerRuntimeConfigSource), ScannerRuntimeConfigError> {
+    if let Some(value) = rustfs_utils::get_env_opt_str(env_key) {
+        return parse_config_io_budget(env_key, value).map(|limit| (limit, ScannerRuntimeConfigSource::Env));
+    }
+    if let Some(value) = config_value(kvs, key, DEFAULT_SCANNER_DISK_IO_BUDGET) {
+        return parse_config_io_budget(key, value).map(|limit| (limit, ScannerRuntimeConfigSource::Config));
+    }
+    Ok((ScannerIoBudgetLimit::Auto, ScannerRuntimeConfigSource::Default))
 }
 
 fn parse_config_delay(key: &'static str, value: String) -> Result<f64, ScannerRuntimeConfigError> {
@@ -389,6 +460,23 @@ fn validate_persisted_scanner_runtime_config(config: &ServerConfig) -> Result<()
     }
     validate_optional_config_u64(scanner_kvs, SCANNER_CYCLE_MAX_OBJECTS, DEFAULT_SCANNER_CYCLE_MAX_OBJECTS)?;
     validate_optional_config_u64(scanner_kvs, SCANNER_CYCLE_MAX_DIRECTORIES, DEFAULT_SCANNER_CYCLE_MAX_DIRECTORIES)?;
+    validate_persisted_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_DURATION,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_DURATION_SECS,
+    )?;
+    validate_persisted_bucket_quantum_limit(scanner_kvs, SCANNER_BUCKET_QUANTUM_OBJECTS, DEFAULT_SCANNER_BUCKET_QUANTUM_OBJECTS)?;
+    validate_persisted_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+    )?;
+    validate_persisted_bucket_quantum_limit(scanner_kvs, SCANNER_BUCKET_QUANTUM_ENTRIES, DEFAULT_SCANNER_BUCKET_QUANTUM_ENTRIES)?;
+    validate_persisted_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+    )?;
     if let Some(value) = config_value(heal_kvs, HEAL_BITROT_CYCLE, DEFAULT_HEAL_BITROT_CYCLE_SECS) {
         parse_config_bitrot_cycle(HEAL_BITROT_CYCLE, value)?;
     }
@@ -396,10 +484,19 @@ fn validate_persisted_scanner_runtime_config(config: &ServerConfig) -> Result<()
         parse_config_bitrot_cycle(SCANNER_BITROT_CYCLE, value)?;
     }
     validate_optional_config_u64(scanner_kvs, SCANNER_CACHE_SAVE_TIMEOUT, DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS)?;
+    if let Some(value) = config_value(scanner_kvs, SCANNER_RECOVERY_BACKOFF_CAP, DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS) {
+        recovery_backoff_cap_from_secs(SCANNER_RECOVERY_BACKOFF_CAP, parse_config_u64(SCANNER_RECOVERY_BACKOFF_CAP, value)?)?;
+    }
     validate_optional_config_usize(scanner_kvs, SCANNER_MAX_CONCURRENT_SET_SCANS, DEFAULT_SCANNER_MAX_CONCURRENT_SET_SCANS)?;
     validate_optional_config_usize(scanner_kvs, SCANNER_MAX_CONCURRENT_DISK_SCANS, DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS)?;
     if let Some(value) = config_value(scanner_kvs, SCANNER_WALKERS_PER_DISK, DEFAULT_SCANNER_WALKERS_PER_DISK) {
         walkers_per_disk_from_count(SCANNER_WALKERS_PER_DISK, parse_config_usize(SCANNER_WALKERS_PER_DISK, value)?)?;
+    }
+    if let Some(value) = config_value(scanner_kvs, SCANNER_DISK_IO_BUDGET_IOPS, DEFAULT_SCANNER_DISK_IO_BUDGET) {
+        parse_config_io_budget(SCANNER_DISK_IO_BUDGET_IOPS, value)?;
+    }
+    if let Some(value) = config_value(scanner_kvs, SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, DEFAULT_SCANNER_DISK_IO_BUDGET) {
+        parse_config_io_budget(SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, value)?;
     }
     validate_optional_config_u64(scanner_kvs, SCANNER_YIELD_EVERY_N_OBJECTS, DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS)?;
     validate_optional_config_u64(scanner_kvs, SCANNER_ALERT_EXCESS_VERSIONS, DEFAULT_SCANNER_ALERT_EXCESS_VERSIONS)?;
@@ -493,6 +590,47 @@ fn cycle_duration_from_secs(key: &'static str, secs: u64) -> Result<Option<Durat
     Ok(Some(duration))
 }
 
+fn recovery_backoff_cap_from_secs(key: &'static str, secs: u64) -> Result<Duration, ScannerRuntimeConfigError> {
+    if secs == 0 {
+        return Err(invalid_value(key, "0", "expected positive integer seconds"));
+    }
+    let duration = Duration::from_secs(secs);
+    if std::time::Instant::now().checked_add(duration).is_none() {
+        return Err(invalid_value(key, "<overflow>", "duration exceeds the timer range"));
+    }
+    Ok(duration)
+}
+
+fn lookup_recovery_backoff_cap(kvs: Option<&KVS>) -> Result<(Duration, ScannerRuntimeConfigSource), ScannerRuntimeConfigError> {
+    // Validate durable input even when an environment override takes precedence.
+    let persisted = config_value(kvs, SCANNER_RECOVERY_BACKOFF_CAP, DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS)
+        .map(|value| {
+            recovery_backoff_cap_from_secs(SCANNER_RECOVERY_BACKOFF_CAP, parse_config_u64(SCANNER_RECOVERY_BACKOFF_CAP, value)?)
+        })
+        .transpose()?;
+    match rustfs_utils::get_env_parse_outcome::<u64>(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS) {
+        rustfs_utils::EnvParseOutcome::Parsed(secs) => {
+            return recovery_backoff_cap_from_secs(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, secs)
+                .map(|duration| (duration, ScannerRuntimeConfigSource::Env));
+        }
+        rustfs_utils::EnvParseOutcome::Invalid => {
+            return Err(invalid_value(
+                ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS,
+                "<invalid>",
+                "expected positive integer seconds",
+            ));
+        }
+        rustfs_utils::EnvParseOutcome::Absent => {}
+    }
+    if let Some(duration) = persisted {
+        return Ok((duration, ScannerRuntimeConfigSource::Config));
+    }
+    Ok((
+        Duration::from_secs(DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS),
+        ScannerRuntimeConfigSource::Default,
+    ))
+}
+
 fn walkers_per_disk_from_count(key: &'static str, count: usize) -> Result<usize, ScannerRuntimeConfigError> {
     if (1..=MAX_SCANNER_WALKERS_PER_DISK).contains(&count) {
         Ok(count)
@@ -536,6 +674,48 @@ fn lookup_start_delay(kvs: Option<&KVS>) -> Result<(Option<Duration>, ScannerRun
             .map(|secs| (Some(Duration::from_secs(secs)), ScannerRuntimeConfigSource::Config));
     }
     Ok((None, ScannerRuntimeConfigSource::Default))
+}
+
+fn validate_persisted_bucket_quantum_limit(
+    kvs: Option<&KVS>,
+    key: &'static str,
+    default: u64,
+) -> Result<Option<u64>, ScannerRuntimeConfigError> {
+    let count = config_value(kvs, key, default)
+        .map(|value| parse_config_u64(key, value))
+        .transpose()?;
+    if key == SCANNER_BUCKET_QUANTUM_DURATION {
+        cycle_duration_from_secs(key, count.unwrap_or(default))?;
+    }
+    Ok(count)
+}
+
+fn lookup_bucket_quantum_limit(
+    kvs: Option<&KVS>,
+    key: &'static str,
+    env_key: &'static str,
+    default: u64,
+) -> Result<(Option<u64>, ScannerRuntimeConfigSource), ScannerRuntimeConfigError> {
+    // An environment override must not hide an invalid durable control.
+    let persisted = validate_persisted_bucket_quantum_limit(kvs, key, default)?;
+    let (count, source) = match rustfs_utils::get_env_parse_outcome::<u64>(env_key) {
+        rustfs_utils::EnvParseOutcome::Parsed(count) => (count, ScannerRuntimeConfigSource::Env),
+        rustfs_utils::EnvParseOutcome::Invalid => {
+            return Err(invalid_value(env_key, "<invalid>", "expected an unsigned integer limit"));
+        }
+        rustfs_utils::EnvParseOutcome::Absent => persisted.map_or((default, ScannerRuntimeConfigSource::Default), |count| {
+            (count, ScannerRuntimeConfigSource::Config)
+        }),
+    };
+    if key == SCANNER_BUCKET_QUANTUM_DURATION {
+        let source_key = if source == ScannerRuntimeConfigSource::Env {
+            env_key
+        } else {
+            key
+        };
+        cycle_duration_from_secs(source_key, count)?;
+    }
+    Ok(((count != 0).then_some(count), source))
 }
 
 fn lookup_count_budget(
@@ -641,10 +821,49 @@ pub(crate) fn lookup_scanner_runtime_config(
         ENV_SCANNER_CYCLE_MAX_DIRECTORIES,
         DEFAULT_SCANNER_CYCLE_MAX_DIRECTORIES,
     )?;
+    let (bucket_quantum_duration, bucket_quantum_duration_source) = lookup_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_DURATION,
+        ENV_SCANNER_BUCKET_QUANTUM_DURATION_SECS,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_DURATION_SECS,
+    )?;
+    let (bucket_quantum_objects, bucket_quantum_objects_source) = lookup_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_OBJECTS,
+        ENV_SCANNER_BUCKET_QUANTUM_OBJECTS,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_OBJECTS,
+    )?;
+    let (bucket_quantum_directories, bucket_quantum_directories_source) = lookup_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+        ENV_SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+    )?;
+    let (bucket_quantum_entries, bucket_quantum_entries_source) = lookup_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_ENTRIES,
+        ENV_SCANNER_BUCKET_QUANTUM_ENTRIES,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_ENTRIES,
+    )?;
+    let (bucket_quantum_name_bytes, bucket_quantum_name_bytes_source) = lookup_bucket_quantum_limit(
+        scanner_kvs,
+        SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+        ENV_SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+        DEFAULT_SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+    )?;
+    let bucket_quantum = ScannerBucketQuantum {
+        max_duration: bucket_quantum_duration.map(Duration::from_secs),
+        max_objects: bucket_quantum_objects,
+        max_directories: bucket_quantum_directories,
+        max_entries: bucket_quantum_entries,
+        max_entry_name_bytes: bucket_quantum_name_bytes,
+    };
     let cycle_budget = ScannerCycleBudgetConfig {
         max_duration: cycle_max_duration.filter(|duration| !duration.is_zero()),
         max_objects: cycle_max_objects,
         max_directories: cycle_max_directories,
+        bucket_quantum: (bucket_quantum != ScannerBucketQuantum::default()).then_some(bucket_quantum),
+        ..Default::default()
     };
 
     let (bitrot_cycle, bitrot_cycle_source) = if let Some(value) = rustfs_utils::get_env_opt_str(ENV_SCANNER_BITROT_CYCLE_SECS) {
@@ -669,6 +888,7 @@ pub(crate) fn lookup_scanner_runtime_config(
         ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS,
         DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS,
     )?;
+    let (recovery_backoff_cap, recovery_backoff_cap_source) = lookup_recovery_backoff_cap(scanner_kvs)?;
     let (max_concurrent_set_scans, max_concurrent_set_scans_source) = lookup_usize(
         scanner_kvs,
         SCANNER_MAX_CONCURRENT_SET_SCANS,
@@ -682,6 +902,13 @@ pub(crate) fn lookup_scanner_runtime_config(
         DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS,
     )?;
     let (walkers_per_disk, walkers_per_disk_source) = lookup_walkers_per_disk(scanner_kvs)?;
+    let (disk_io_budget_iops, disk_io_budget_iops_source) =
+        lookup_io_budget(scanner_kvs, SCANNER_DISK_IO_BUDGET_IOPS, ENV_SCANNER_DISK_IO_BUDGET_IOPS)?;
+    let (disk_io_budget_bytes_per_sec, disk_io_budget_bytes_per_sec_source) = lookup_io_budget(
+        scanner_kvs,
+        SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
+        ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
+    )?;
     let (yield_every_n_objects, yield_every_n_objects_source) = lookup_u64(
         scanner_kvs,
         SCANNER_YIELD_EVERY_N_OBJECTS,
@@ -726,14 +953,25 @@ pub(crate) fn lookup_scanner_runtime_config(
         cycle_max_duration_source,
         cycle_max_objects_source,
         cycle_max_directories_source,
+        bucket_quantum_duration_source,
+        bucket_quantum_objects_source,
+        bucket_quantum_directories_source,
+        bucket_quantum_entries_source,
+        bucket_quantum_name_bytes_source,
         cache_save_timeout: Duration::from_secs(cache_save_timeout.max(1)),
         cache_save_timeout_source,
+        recovery_backoff_cap,
+        recovery_backoff_cap_source,
         max_concurrent_set_scans,
         max_concurrent_set_scans_source,
         max_concurrent_disk_scans,
         max_concurrent_disk_scans_source,
         walkers_per_disk,
         walkers_per_disk_source,
+        disk_io_budget_iops,
+        disk_io_budget_iops_source,
+        disk_io_budget_bytes_per_sec,
+        disk_io_budget_bytes_per_sec_source,
         yield_every_n_objects,
         yield_every_n_objects_source,
         alert_excess_versions,
@@ -745,11 +983,33 @@ pub(crate) fn lookup_scanner_runtime_config(
     })
 }
 
-fn apply_resolved_runtime_config(config: ScannerRuntimeConfig) {
-    SCANNER_SLEEPER.update_from_runtime_config(config.delay, config.max_wait, config.idle_mode, config.yield_every_n_objects);
-    if let Ok(mut guard) = SCANNER_RUNTIME_CONFIG.write() {
-        *guard = config;
+fn apply_resolved_runtime_config(config: Option<ScannerRuntimeConfig>) -> bool {
+    let Ok(mut state) = SCANNER_RUNTIME_CONFIG.write() else {
+        return false;
+    };
+    // Failed resolution can initialize the retained startup snapshot, but
+    // must not replace a newer configuration accepted by another caller.
+    let config = config.unwrap_or_else(|| state.config.clone());
+    if state.applied && state.config == config {
+        return false;
     }
+    // Lock order: runtime configuration -> sleeper parameters / disk-budget registry.
+    SCANNER_SLEEPER.update_from_runtime_config(config.delay, config.max_wait, config.idle_mode, config.yield_every_n_objects);
+    SCANNER_SLEEPER.update_disk_io_budget(ScannerDiskIoBudgetConfig {
+        iops: config.disk_io_budget_iops,
+        bytes_per_sec: config.disk_io_budget_bytes_per_sec,
+        speed: config.speed,
+    });
+    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_cycle_config(
+        config.cycle_interval,
+        config.bitrot_cycle,
+        config.cycle_budget.max_duration,
+        config.cycle_budget.max_objects,
+        config.cycle_budget.max_directories,
+    );
+    state.config = config;
+    state.applied = true;
+    true
 }
 
 fn current_server_config() -> Option<ServerConfig> {
@@ -783,9 +1043,10 @@ pub fn validate_scanner_runtime_config(config: &ServerConfig) -> Result<(), Scan
 pub fn apply_scanner_runtime_config(config: &ServerConfig) -> Result<(), ScannerRuntimeConfigError> {
     validate_scanner_runtime_config(config)?;
     let resolved = lookup_scanner_runtime_config(Some(config))?;
-    apply_resolved_runtime_config(resolved);
-    SCANNER_RUNTIME_CONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
-    SCANNER_RUNTIME_CONFIG_NOTIFY.notify_one();
+    if apply_resolved_runtime_config(Some(resolved)) {
+        SCANNER_RUNTIME_CONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
+        SCANNER_RUNTIME_CONFIG_NOTIFY.notify_one();
+    }
     Ok(())
 }
 
@@ -799,20 +1060,30 @@ pub(crate) async fn scanner_runtime_config_changed() {
 
 pub(crate) fn refresh_scanner_runtime_config_from_global() -> Result<(), ScannerRuntimeConfigError> {
     let config = current_server_config();
-    let resolved = lookup_scanner_runtime_config(config.as_ref())?;
-    apply_resolved_runtime_config(resolved);
-    Ok(())
+    match lookup_scanner_runtime_config(config.as_ref()) {
+        Ok(resolved) => {
+            apply_resolved_runtime_config(Some(resolved));
+            Ok(())
+        }
+        Err(error) => {
+            apply_resolved_runtime_config(None);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn refresh_scanner_runtime_config_for_tests() {
     if let Ok(resolved) = lookup_scanner_runtime_config(None) {
-        apply_resolved_runtime_config(resolved);
+        apply_resolved_runtime_config(Some(resolved));
     }
 }
 
 pub(crate) fn current_scanner_runtime_config() -> ScannerRuntimeConfig {
-    SCANNER_RUNTIME_CONFIG.read().map(|guard| guard.clone()).unwrap_or_default()
+    SCANNER_RUNTIME_CONFIG
+        .read()
+        .map(|state| state.config.clone())
+        .unwrap_or_default()
 }
 
 pub fn scanner_runtime_config_status() -> ScannerRuntimeConfigStatus {
@@ -858,9 +1129,40 @@ pub fn scanner_runtime_config_status() -> ScannerRuntimeConfigStatus {
             value: config.cycle_budget.max_directories,
             source: config.cycle_max_directories_source,
         },
+        bucket_quantum_duration_seconds: ScannerRuntimeConfigValue {
+            value: config
+                .cycle_budget
+                .bucket_quantum
+                .and_then(|quantum| quantum.max_duration)
+                .map(|duration| duration.as_secs()),
+            source: config.bucket_quantum_duration_source,
+        },
+        bucket_quantum_objects: ScannerRuntimeConfigValue {
+            value: config.cycle_budget.bucket_quantum.and_then(|quantum| quantum.max_objects),
+            source: config.bucket_quantum_objects_source,
+        },
+        bucket_quantum_directories: ScannerRuntimeConfigValue {
+            value: config.cycle_budget.bucket_quantum.and_then(|quantum| quantum.max_directories),
+            source: config.bucket_quantum_directories_source,
+        },
+        bucket_quantum_entries: ScannerRuntimeConfigValue {
+            value: config.cycle_budget.bucket_quantum.and_then(|quantum| quantum.max_entries),
+            source: config.bucket_quantum_entries_source,
+        },
+        bucket_quantum_name_bytes: ScannerRuntimeConfigValue {
+            value: config
+                .cycle_budget
+                .bucket_quantum
+                .and_then(|quantum| quantum.max_entry_name_bytes),
+            source: config.bucket_quantum_name_bytes_source,
+        },
         cache_save_timeout_seconds: ScannerRuntimeConfigValue {
             value: config.cache_save_timeout.as_secs(),
             source: config.cache_save_timeout_source,
+        },
+        recovery_backoff_cap_seconds: ScannerRuntimeConfigValue {
+            value: config.recovery_backoff_cap.as_secs(),
+            source: config.recovery_backoff_cap_source,
         },
         max_concurrent_set_scans: ScannerRuntimeConfigValue {
             value: config.max_concurrent_set_scans,
@@ -873,6 +1175,14 @@ pub fn scanner_runtime_config_status() -> ScannerRuntimeConfigStatus {
         walkers_per_disk: ScannerRuntimeConfigValue {
             value: config.walkers_per_disk,
             source: config.walkers_per_disk_source,
+        },
+        disk_io_budget_iops: ScannerRuntimeConfigValue {
+            value: config.disk_io_budget_iops.to_string(),
+            source: config.disk_io_budget_iops_source,
+        },
+        disk_io_budget_bytes_per_sec: ScannerRuntimeConfigValue {
+            value: config.disk_io_budget_bytes_per_sec.to_string(),
+            source: config.disk_io_budget_bytes_per_sec_source,
         },
         yield_every_n_objects: ScannerRuntimeConfigValue {
             value: config.yield_every_n_objects,
@@ -897,10 +1207,6 @@ pub(crate) fn scanner_cycle_interval() -> Duration {
     current_scanner_runtime_config().cycle_interval
 }
 
-pub(crate) fn scanner_start_delay() -> Option<Duration> {
-    current_scanner_runtime_config().start_delay
-}
-
 pub(crate) fn scanner_bitrot_cycle() -> Option<Duration> {
     current_scanner_runtime_config().bitrot_cycle
 }
@@ -911,6 +1217,10 @@ pub(crate) fn scanner_yield_every_n_objects() -> u64 {
 
 pub(crate) fn scanner_cache_save_timeout() -> Duration {
     current_scanner_runtime_config().cache_save_timeout
+}
+
+pub(crate) fn scanner_recovery_backoff_cap() -> Duration {
+    current_scanner_runtime_config().recovery_backoff_cap
 }
 
 pub(crate) fn scanner_max_concurrent_set_scans_configured() -> usize {
@@ -939,15 +1249,25 @@ pub(crate) fn scanner_alert_excess_folders() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ENV_SCANNER_BUCKET_QUANTUM_DIRECTORIES, ENV_SCANNER_BUCKET_QUANTUM_DURATION_SECS, ENV_SCANNER_BUCKET_QUANTUM_ENTRIES,
+        ENV_SCANNER_BUCKET_QUANTUM_NAME_BYTES, ENV_SCANNER_BUCKET_QUANTUM_OBJECTS, SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+        SCANNER_BUCKET_QUANTUM_DURATION, SCANNER_BUCKET_QUANTUM_ENTRIES, SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+        SCANNER_BUCKET_QUANTUM_OBJECTS,
+    };
     use super::{ScannerRuntimeConfigSource, lookup_scanner_runtime_config, validate_scanner_runtime_config};
     use crate::init_ecstore_config_for_scanner_tests;
+    use crate::sleeper::ScannerIoBudgetLimit;
     use rustfs_config::server_config::{Config as ServerConfig, KVS};
     use rustfs_config::{
-        DEFAULT_DELIMITER, DEFAULT_HEAL_BITROT_CYCLE_SECS, ENV_SCANNER_BITROT_CYCLE_SECS, ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS,
-        ENV_SCANNER_CYCLE, ENV_SCANNER_CYCLE_MAX_DURATION_SECS, ENV_SCANNER_CYCLE_MAX_OBJECTS, ENV_SCANNER_DELAY,
-        ENV_SCANNER_MAX_WAIT_SECS, ENV_SCANNER_SPEED, ENV_SCANNER_WALKERS_PER_DISK, HEAL_BITROT_CYCLE, HEAL_SUB_SYS,
+        DEFAULT_DELIMITER, DEFAULT_HEAL_BITROT_CYCLE_SECS, DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS,
+        ENV_SCANNER_BITROT_CYCLE_SECS, ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, ENV_SCANNER_CYCLE,
+        ENV_SCANNER_CYCLE_MAX_DURATION_SECS, ENV_SCANNER_CYCLE_MAX_OBJECTS, ENV_SCANNER_DELAY,
+        ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, ENV_SCANNER_DISK_IO_BUDGET_IOPS, ENV_SCANNER_MAX_WAIT_SECS,
+        ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, ENV_SCANNER_SPEED, ENV_SCANNER_WALKERS_PER_DISK, HEAL_BITROT_CYCLE, HEAL_SUB_SYS,
         SCANNER_BITROT_CYCLE, SCANNER_CACHE_SAVE_TIMEOUT, SCANNER_CYCLE, SCANNER_CYCLE_MAX_DIRECTORIES,
-        SCANNER_CYCLE_MAX_DURATION, SCANNER_CYCLE_MAX_OBJECTS, SCANNER_DELAY, SCANNER_IDLE_MODE, SCANNER_SPEED, SCANNER_SUB_SYS,
+        SCANNER_CYCLE_MAX_DURATION, SCANNER_CYCLE_MAX_OBJECTS, SCANNER_DELAY, SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
+        SCANNER_DISK_IO_BUDGET_IOPS, SCANNER_IDLE_MODE, SCANNER_RECOVERY_BACKOFF_CAP, SCANNER_SPEED, SCANNER_SUB_SYS,
         SCANNER_WALKERS_PER_DISK, ScannerSpeed,
     };
     use serial_test::serial;
@@ -997,6 +1317,132 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn applying_runtime_config_publishes_cycle_metrics_before_first_cycle() {
+        let metrics = rustfs_scanner_metrics::metrics::global_metrics();
+        metrics.record_scanner_cycle_config(Duration::ZERO, None, None, None, None);
+        let before = metrics.report().await;
+        let mut config = super::ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(21600),
+            bitrot_cycle: Some(Duration::from_secs(2592000)),
+            cycle_budget: crate::scanner_budget::ScannerCycleBudgetConfig {
+                max_duration: Some(Duration::from_secs(1800)),
+                max_objects: Some(1000),
+                max_directories: Some(8000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        super::apply_resolved_runtime_config(Some(config.clone()));
+        let report = metrics.report().await;
+        assert_eq!(report.cycle_interval_seconds, 21600.0);
+        assert!(report.bitrot_cycle_enabled);
+        assert_eq!(report.bitrot_cycle_seconds, 2592000.0);
+        assert_eq!(report.cycle_max_duration_seconds, 1800.0);
+        assert_eq!(report.cycle_max_objects, 1000);
+        assert_eq!(report.cycle_max_directories, 8000);
+        assert_eq!(report.current_cycle, before.current_cycle);
+        assert_eq!(report.current_cycle_active, before.current_cycle_active);
+        assert_eq!(report.cycles_completed_at, before.cycles_completed_at);
+
+        config.bitrot_cycle = None;
+        config.cycle_budget = Default::default();
+        super::apply_resolved_runtime_config(Some(config));
+        let report = metrics.report().await;
+        assert!(!report.bitrot_cycle_enabled);
+        assert_eq!(report.bitrot_cycle_seconds, 0.0);
+        assert_eq!(report.cycle_max_duration_seconds, 0.0);
+        assert_eq!(report.cycle_max_objects, 0);
+        assert_eq!(report.cycle_max_directories, 0);
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn invalid_first_refresh_publishes_retained_config_without_reverting_newer_state() {
+        temp_env::async_with_vars([(ENV_SCANNER_WALKERS_PER_DISK, Some("0"))], async {
+            let retained = super::ScannerRuntimeConfig::default();
+            {
+                let mut state = super::SCANNER_RUNTIME_CONFIG.write().expect("runtime config state");
+                state.config = retained.clone();
+                state.applied = false;
+            }
+            let metrics = rustfs_scanner_metrics::metrics::global_metrics();
+            metrics.record_scanner_cycle_config(Duration::ZERO, None, None, None, None);
+            assert!(matches!(
+                super::refresh_scanner_runtime_config_from_global(),
+                Err(super::ScannerRuntimeConfigError::InvalidValue {
+                    key: ENV_SCANNER_WALKERS_PER_DISK,
+                    ..
+                })
+            ));
+            let report = metrics.report().await;
+            assert_eq!(report.cycle_interval_seconds, retained.cycle_interval.as_secs_f64());
+            assert_eq!(report.bitrot_cycle_enabled, retained.bitrot_cycle.is_some());
+            assert_eq!(
+                report.cycle_max_duration_seconds,
+                retained.cycle_budget.max_duration.unwrap_or_default().as_secs_f64()
+            );
+            assert!(super::SCANNER_RUNTIME_CONFIG.read().expect("runtime config state").applied);
+
+            let newer = super::ScannerRuntimeConfig {
+                cycle_interval: Duration::from_secs(120),
+                ..retained
+            };
+            super::apply_resolved_runtime_config(Some(newer.clone()));
+            metrics.record_scanner_cycle_timeout(true, Duration::from_secs(17));
+            assert!(matches!(
+                super::refresh_scanner_runtime_config_from_global(),
+                Err(super::ScannerRuntimeConfigError::InvalidValue {
+                    key: ENV_SCANNER_WALKERS_PER_DISK,
+                    ..
+                })
+            ));
+            assert_eq!(super::current_scanner_runtime_config(), newer);
+            let report = metrics.report().await;
+            assert_eq!(report.cycle_interval_seconds, 120.0);
+            assert_eq!(report.cycle_last_progress_age, 17);
+            assert!(report.leader_lease_without_progress);
+        })
+        .await;
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn first_runtime_config_application_publishes_default_equal_values() {
+        let config = lookup_scanner_runtime_config(None).expect("initial resolved configuration");
+        {
+            let mut state = super::SCANNER_RUNTIME_CONFIG.write().expect("runtime config state");
+            state.config = config.clone();
+            state.applied = false;
+        }
+        let metrics = rustfs_scanner_metrics::metrics::global_metrics();
+        metrics.record_scanner_cycle_config(Duration::ZERO, None, None, None, None);
+        assert!(super::apply_resolved_runtime_config(Some(config.clone())));
+        assert_eq!(metrics.report().await.cycle_interval_seconds, config.cycle_interval.as_secs_f64());
+        metrics.record_scanner_cycle_timeout(true, Duration::from_secs(17));
+        assert!(!super::apply_resolved_runtime_config(Some(config)));
+        let unchanged = metrics.report().await;
+        assert_eq!(unchanged.cycle_last_progress_age, 17);
+        assert!(unchanged.leader_lease_without_progress);
+    }
+
+    #[test]
+    #[serial]
+    fn repeated_runtime_config_application_does_not_reconfigure_or_notify() {
+        let config = server_config_with_scanner(&[]);
+        super::apply_scanner_runtime_config(&config).expect("initial configuration should apply");
+        let generation = super::scanner_runtime_config_generation();
+        let resolved = super::current_scanner_runtime_config();
+        for _ in 0..1000 {
+            assert!(!super::apply_resolved_runtime_config(Some(resolved.clone())));
+        }
+        super::apply_scanner_runtime_config(&config).expect("unchanged configuration should be accepted");
+        assert_eq!(super::scanner_runtime_config_generation(), generation);
+    }
+
     #[test]
     #[serial]
     fn scanner_runtime_config_uses_persisted_values_when_env_is_unset() {
@@ -1042,6 +1488,154 @@ mod tests {
         });
     }
 
+    const QUANTUM_KEYS: [(&str, &str); 5] = [
+        (SCANNER_BUCKET_QUANTUM_DURATION, ENV_SCANNER_BUCKET_QUANTUM_DURATION_SECS),
+        (SCANNER_BUCKET_QUANTUM_OBJECTS, ENV_SCANNER_BUCKET_QUANTUM_OBJECTS),
+        (SCANNER_BUCKET_QUANTUM_DIRECTORIES, ENV_SCANNER_BUCKET_QUANTUM_DIRECTORIES),
+        (SCANNER_BUCKET_QUANTUM_ENTRIES, ENV_SCANNER_BUCKET_QUANTUM_ENTRIES),
+        (SCANNER_BUCKET_QUANTUM_NAME_BYTES, ENV_SCANNER_BUCKET_QUANTUM_NAME_BYTES),
+    ];
+
+    #[test]
+    #[serial]
+    fn bucket_quantum_defaults_remain_disabled_and_all_dimensions_are_configurable() {
+        temp_env::with_vars(QUANTUM_KEYS.map(|(_, env)| (env, None::<&str>)), || {
+            let defaults = lookup_scanner_runtime_config(None).expect("default quantum config");
+            assert_eq!(defaults.cycle_budget.bucket_quantum, None);
+            assert_eq!(super::ScannerRuntimeConfig::default().cycle_budget.bucket_quantum, None);
+
+            let config = server_config_with_scanner(&[
+                (SCANNER_BUCKET_QUANTUM_DURATION, "2"),
+                (SCANNER_BUCKET_QUANTUM_OBJECTS, "17"),
+                (SCANNER_BUCKET_QUANTUM_DIRECTORIES, "3"),
+                (SCANNER_BUCKET_QUANTUM_ENTRIES, "128"),
+                (SCANNER_BUCKET_QUANTUM_NAME_BYTES, "4096"),
+            ]);
+            validate_scanner_runtime_config(&config).expect("registered quantum controls");
+            let resolved = lookup_scanner_runtime_config(Some(&config)).expect("persisted quantum config");
+            assert_eq!(
+                resolved.cycle_budget.bucket_quantum,
+                Some(super::ScannerBucketQuantum {
+                    max_duration: Some(Duration::from_secs(2)),
+                    max_objects: Some(17),
+                    max_directories: Some(3),
+                    max_entries: Some(128),
+                    max_entry_name_bytes: Some(4096),
+                })
+            );
+            for source in [
+                resolved.bucket_quantum_duration_source,
+                resolved.bucket_quantum_objects_source,
+                resolved.bucket_quantum_directories_source,
+                resolved.bucket_quantum_entries_source,
+                resolved.bucket_quantum_name_bytes_source,
+            ] {
+                assert_eq!(source, ScannerRuntimeConfigSource::Config);
+            }
+            for (key, _) in QUANTUM_KEYS {
+                let config = server_config_with_scanner(&[(key, "1")]);
+                let quantum = lookup_scanner_runtime_config(Some(&config))
+                    .expect("single dimension quantum")
+                    .cycle_budget
+                    .bucket_quantum
+                    .expect("one nonzero dimension enables quantum");
+                assert_eq!(
+                    [
+                        quantum.max_duration.is_some(),
+                        quantum.max_objects.is_some(),
+                        quantum.max_directories.is_some(),
+                        quantum.max_entries.is_some(),
+                        quantum.max_entry_name_bytes.is_some()
+                    ]
+                    .into_iter()
+                    .filter(|value| *value)
+                    .count(),
+                    1
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn bucket_quantum_environment_overrides_and_reports_each_source() {
+        let config = server_config_with_scanner(&QUANTUM_KEYS.map(|(key, _)| (key, "8")));
+        temp_env::with_vars(QUANTUM_KEYS.map(|(_, env)| (env, Some("1"))), || {
+            super::apply_scanner_runtime_config(&config).expect("valid quantum env overrides");
+            let status = super::scanner_runtime_config_status();
+            for field in [
+                status.bucket_quantum_duration_seconds,
+                status.bucket_quantum_objects,
+                status.bucket_quantum_directories,
+                status.bucket_quantum_entries,
+                status.bucket_quantum_name_bytes,
+            ] {
+                assert_eq!(field.value, Some(1));
+                assert_eq!(field.source, ScannerRuntimeConfigSource::Env);
+            }
+            with_var(ENV_SCANNER_BUCKET_QUANTUM_OBJECTS, Some("0"), || {
+                let resolved = lookup_scanner_runtime_config(Some(&config)).expect("disable one quantum dimension");
+                let quantum = resolved
+                    .cycle_budget
+                    .bucket_quantum
+                    .expect("remaining dimensions stay active");
+                assert_eq!(quantum.max_objects, None);
+                assert_eq!(quantum.max_directories, Some(1));
+                assert_eq!(resolved.bucket_quantum_objects_source, ScannerRuntimeConfigSource::Env);
+            });
+        });
+        temp_env::with_vars(QUANTUM_KEYS.map(|(_, env)| (env, Some("0"))), || {
+            let resolved = lookup_scanner_runtime_config(Some(&config)).expect("disable every quantum dimension");
+            assert_eq!(resolved.cycle_budget.bucket_quantum, None);
+        });
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn bucket_quantum_invalid_environment_never_silently_falls_back() {
+        for (key, env) in QUANTUM_KEYS {
+            let config = server_config_with_scanner(&[(key, "7")]);
+            for value in ["-1", "1.5", "secret-invalid-value", "18446744073709551616"] {
+                with_var(env, Some(value), || {
+                    let error = lookup_scanner_runtime_config(Some(&config)).expect_err("invalid quantum env must fail");
+                    assert!(matches!(error, super::ScannerRuntimeConfigError::InvalidValue { key, .. } if key == env));
+                    assert!(!error.to_string().contains("secret-invalid-value"));
+                });
+            }
+        }
+        with_var(ENV_SCANNER_BUCKET_QUANTUM_DURATION_SECS, Some("18446744073709551615"), || {
+            assert!(lookup_scanner_runtime_config(None).is_err(), "timer overflow must fail");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn bucket_quantum_invalid_persisted_control_preserves_applied_configuration() {
+        temp_env::with_vars(QUANTUM_KEYS.map(|(_, env)| (env, Some("1"))), || {
+            let before = super::current_scanner_runtime_config();
+            let generation = super::scanner_runtime_config_generation();
+            for (key, _) in QUANTUM_KEYS {
+                for value in ["-1", "1.5", "invalid", "18446744073709551616"] {
+                    let config = server_config_with_scanner(&[(key, value)]);
+                    assert!(validate_scanner_runtime_config(&config).is_err(), "persisted {key}={value}");
+                    assert!(
+                        lookup_scanner_runtime_config(Some(&config)).is_err(),
+                        "override must not hide {key}={value}"
+                    );
+                    assert!(super::apply_scanner_runtime_config(&config).is_err());
+                    assert_eq!(super::current_scanner_runtime_config(), before);
+                    assert_eq!(super::scanner_runtime_config_generation(), generation);
+                }
+            }
+            let config = server_config_with_scanner(&[(SCANNER_BUCKET_QUANTUM_DURATION, "18446744073709551615")]);
+            assert!(
+                lookup_scanner_runtime_config(Some(&config)).is_err(),
+                "override must not hide a persisted timer overflow"
+            );
+        });
+    }
+
     #[test]
     fn cycle_budget_invalid_or_overflow_config_is_rejected() {
         with_var(ENV_SCANNER_CYCLE_MAX_DURATION_SECS, Some("invalid"), || {
@@ -1058,6 +1652,89 @@ mod tests {
         });
         let config = server_config_with_scanner(&[(SCANNER_CYCLE_MAX_DURATION, "not-a-duration")]);
         assert!(lookup_scanner_runtime_config(Some(&config)).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn recovery_backoff_cap_defaults_and_persisted_values() {
+        with_var_unset(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, || {
+            let default = lookup_scanner_runtime_config(None).expect("default scanner runtime config");
+            assert_eq!(default.recovery_backoff_cap, Duration::from_secs(600));
+            assert_eq!(default.recovery_backoff_cap_source, ScannerRuntimeConfigSource::Default);
+            assert_eq!(super::ScannerRuntimeConfig::default().recovery_backoff_cap, default.recovery_backoff_cap);
+
+            for (value, secs, source) in [
+                ("1", 1, ScannerRuntimeConfigSource::Config),
+                (" 17 ", 17, ScannerRuntimeConfigSource::Config),
+                ("1200", 1200, ScannerRuntimeConfigSource::Config),
+                ("600", DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS, ScannerRuntimeConfigSource::Default),
+            ] {
+                let config = server_config_with_scanner(&[(SCANNER_RECOVERY_BACKOFF_CAP, value)]);
+                validate_scanner_runtime_config(&config).expect("valid persisted cap");
+                let resolved = lookup_scanner_runtime_config(Some(&config)).expect("persisted scanner runtime config");
+                assert_eq!(resolved.recovery_backoff_cap, Duration::from_secs(secs), "persisted {value}");
+                assert_eq!(resolved.recovery_backoff_cap_source, source, "persisted {value}");
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn recovery_backoff_cap_env_precedes_config_and_reports_source() {
+        let config = server_config_with_scanner(&[(SCANNER_RECOVERY_BACKOFF_CAP, "1200")]);
+        with_var(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, Some("17"), || {
+            super::apply_scanner_runtime_config(&config).expect("valid env override");
+            assert_eq!(super::scanner_recovery_backoff_cap(), Duration::from_secs(17));
+            let status = super::scanner_runtime_config_status();
+            assert_eq!(status.recovery_backoff_cap_seconds.value, 17);
+            assert_eq!(status.recovery_backoff_cap_seconds.source, ScannerRuntimeConfigSource::Env);
+        });
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn recovery_backoff_cap_invalid_environment_is_rejected() {
+        let config = server_config_with_scanner(&[(SCANNER_RECOVERY_BACKOFF_CAP, "17")]);
+        for value in ["0", "-1", "1.5", "not-a-cap", "18446744073709551616", "18446744073709551615"] {
+            with_var(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, Some(value), || {
+                let err = lookup_scanner_runtime_config(Some(&config)).expect_err("invalid env must not fall back to config");
+                assert!(matches!(
+                    err,
+                    super::ScannerRuntimeConfigError::InvalidValue { key, .. } if key == ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS
+                ));
+            });
+        }
+        with_var(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, Some("sensitive-invalid-value"), || {
+            let err = lookup_scanner_runtime_config(None).expect_err("invalid env cap");
+            assert!(err.to_string().contains("<invalid>"));
+            assert!(!err.to_string().contains("sensitive-invalid-value"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn recovery_backoff_cap_invalid_persisted_value_cannot_be_hidden_by_environment() {
+        with_var(ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS, Some("17"), || {
+            let before = super::current_scanner_runtime_config();
+            let generation = super::scanner_runtime_config_generation();
+            for value in ["0", "-1", "1.5", "not-a-cap", "18446744073709551616", "18446744073709551615"] {
+                let config = server_config_with_scanner(&[(SCANNER_RECOVERY_BACKOFF_CAP, value)]);
+                let err = validate_scanner_runtime_config(&config).expect_err("invalid persisted cap must be validated");
+                assert!(matches!(
+                    err,
+                    super::ScannerRuntimeConfigError::InvalidValue { key, .. } if key == SCANNER_RECOVERY_BACKOFF_CAP
+                ));
+                assert!(lookup_scanner_runtime_config(Some(&config)).is_err(), "persisted {value}");
+                assert!(super::apply_scanner_runtime_config(&config).is_err(), "persisted {value}");
+                assert_eq!(
+                    super::current_scanner_runtime_config(),
+                    before,
+                    "a rejected update must not change runtime state"
+                );
+                assert_eq!(super::scanner_runtime_config_generation(), generation);
+            }
+        });
     }
 
     #[test]
@@ -1122,7 +1799,7 @@ mod tests {
 
         with_var_unset(ENV_SCANNER_BITROT_CYCLE_SECS, || {
             let resolved = lookup_scanner_runtime_config(Some(&config)).expect("scanner runtime config");
-            super::apply_resolved_runtime_config(resolved);
+            super::apply_resolved_runtime_config(Some(resolved));
 
             let encoded = serde_json::to_value(super::scanner_runtime_config_status()).expect("scanner status should serialize");
 
@@ -1219,6 +1896,58 @@ mod tests {
 
     #[test]
     #[serial]
+    fn scanner_runtime_config_disk_io_budget_defaults_to_auto_and_parses_overrides() {
+        let config = server_config_with_scanner(&[
+            (SCANNER_DISK_IO_BUDGET_IOPS, "250"),
+            (SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, "off"),
+        ]);
+
+        with_var_unset(ENV_SCANNER_DISK_IO_BUDGET_IOPS, || {
+            with_var_unset(ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, || {
+                let resolved =
+                    lookup_scanner_runtime_config(Some(&server_config_with_scanner(&[]))).expect("default budget config");
+                assert_eq!(resolved.disk_io_budget_iops, ScannerIoBudgetLimit::Auto);
+                assert_eq!(resolved.disk_io_budget_iops_source, ScannerRuntimeConfigSource::Default);
+                assert_eq!(resolved.disk_io_budget_bytes_per_sec, ScannerIoBudgetLimit::Auto);
+                assert_eq!(resolved.disk_io_budget_bytes_per_sec_source, ScannerRuntimeConfigSource::Default);
+
+                let resolved = lookup_scanner_runtime_config(Some(&config)).expect("persisted budget config");
+                assert_eq!(resolved.disk_io_budget_iops, ScannerIoBudgetLimit::Explicit(250));
+                assert_eq!(resolved.disk_io_budget_iops_source, ScannerRuntimeConfigSource::Config);
+                assert_eq!(resolved.disk_io_budget_bytes_per_sec, ScannerIoBudgetLimit::Unlimited);
+                assert_eq!(resolved.disk_io_budget_bytes_per_sec_source, ScannerRuntimeConfigSource::Config);
+
+                let invalid = server_config_with_scanner(&[(SCANNER_DISK_IO_BUDGET_IOPS, "fast")]);
+                let err = validate_scanner_runtime_config(&invalid).expect_err("a non-numeric budget must be rejected");
+                assert!(err.to_string().contains(SCANNER_DISK_IO_BUDGET_IOPS), "{err}");
+                assert!(lookup_scanner_runtime_config(Some(&invalid)).is_err());
+            });
+        });
+
+        with_var(ENV_SCANNER_DISK_IO_BUDGET_IOPS, Some("0"), || {
+            with_var(ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, Some("auto"), || {
+                let resolved = lookup_scanner_runtime_config(Some(&config)).expect("env budget config");
+                assert_eq!(resolved.disk_io_budget_iops, ScannerIoBudgetLimit::Explicit(0));
+                assert_eq!(resolved.disk_io_budget_iops_source, ScannerRuntimeConfigSource::Env);
+                assert_eq!(resolved.disk_io_budget_bytes_per_sec, ScannerIoBudgetLimit::Auto);
+                assert_eq!(resolved.disk_io_budget_bytes_per_sec_source, ScannerRuntimeConfigSource::Env);
+
+                super::apply_resolved_runtime_config(Some(resolved));
+                let status = super::scanner_runtime_config_status();
+                assert_eq!(status.disk_io_budget_iops.value, "0");
+                assert_eq!(status.disk_io_budget_iops.source, ScannerRuntimeConfigSource::Env);
+                assert_eq!(status.disk_io_budget_bytes_per_sec.value, "auto");
+                assert_eq!(status.disk_io_budget_bytes_per_sec.source, ScannerRuntimeConfigSource::Env);
+            });
+        });
+        with_var(ENV_SCANNER_DISK_IO_BUDGET_IOPS, Some("-5"), || {
+            assert!(lookup_scanner_runtime_config(Some(&config)).is_err());
+        });
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[test]
+    #[serial]
     fn scanner_runtime_config_walkers_per_disk_accepts_persisted_range_and_rejects_zero_or_excess() {
         with_var_unset(ENV_SCANNER_WALKERS_PER_DISK, || {
             for (value, expected) in [("1", 1), ("4", 4), ("16", 16)] {
@@ -1279,7 +2008,7 @@ mod tests {
         with_var_unset(ENV_SCANNER_CYCLE_MAX_OBJECTS, || {
             with_var_unset(ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, || {
                 let resolved = lookup_scanner_runtime_config(Some(&config)).expect("scanner runtime config");
-                super::apply_resolved_runtime_config(resolved);
+                super::apply_resolved_runtime_config(Some(resolved));
 
                 let status = super::scanner_runtime_config_status();
 
@@ -1317,7 +2046,7 @@ mod tests {
         with_var_unset("RUSTFS_SCANNER_DELAY", || {
             with_var_unset("RUSTFS_SCANNER_MAX_WAIT_SECS", || {
                 let resolved = lookup_scanner_runtime_config(Some(&config)).expect("scanner runtime config");
-                super::apply_resolved_runtime_config(resolved);
+                super::apply_resolved_runtime_config(Some(resolved));
 
                 let encoded =
                     serde_json::to_value(super::scanner_runtime_config_status()).expect("scanner status should serialize");
@@ -1339,7 +2068,7 @@ mod tests {
         with_var("RUSTFS_SCANNER_DELAY", Some("1.25"), || {
             with_var("RUSTFS_SCANNER_MAX_WAIT_SECS", Some("2"), || {
                 let resolved = lookup_scanner_runtime_config(Some(&config)).expect("scanner runtime config");
-                super::apply_resolved_runtime_config(resolved);
+                super::apply_resolved_runtime_config(Some(resolved));
 
                 let encoded =
                     serde_json::to_value(super::scanner_runtime_config_status()).expect("scanner status should serialize");
@@ -1361,7 +2090,7 @@ mod tests {
         with_var_unset(ENV_SCANNER_SPEED, || {
             with_var_unset(ENV_SCANNER_MAX_WAIT_SECS, || {
                 let resolved = lookup_scanner_runtime_config(Some(&config)).expect("scanner runtime config");
-                super::apply_resolved_runtime_config(resolved);
+                super::apply_resolved_runtime_config(Some(resolved));
 
                 let status = super::scanner_runtime_config_status();
 

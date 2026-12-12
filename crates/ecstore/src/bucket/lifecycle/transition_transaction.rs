@@ -14,6 +14,7 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
+use futures::FutureExt as _;
 use rustfs_utils::crypto::{hex_sha256, is_sha256_checksum};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -61,16 +62,10 @@ pub type Result<T> = std::result::Result<T, TransitionTransactionError>;
 #[derive(Debug, thiserror::Error)]
 pub enum TransitionTransactionError {
     #[error("transition transaction already exists")]
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "reserved for a duplicate transition transaction (backlog#1823)")]
     AlreadyExists,
     #[error("transition transaction is not found")]
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "reserved for a missing transition transaction (backlog#1823)")]
     NotFound,
     #[error("transition transaction is corrupt: {0}")]
     Corrupt(&'static str),
@@ -647,7 +642,7 @@ pub(crate) async fn save_transition_transaction_record(
     // Box::pin: the durable-receipt state machine is large and sits on the
     // already-deep transition worker poll chain; keeping it inline overflows
     // the default 2 MiB tokio worker stack in debug builds.
-    Box::pin(api.record_durable_ilm_decommission_progress(&object, &data)).await
+    api.record_durable_ilm_decommission_progress(&object, &data).boxed().await
 }
 
 pub(crate) async fn save_transition_transaction_record_if_current(
@@ -692,7 +687,7 @@ pub(crate) async fn save_transition_transaction_record_if_current(
     )
     .await?;
     // Box::pin: see save_transition_transaction_record.
-    Box::pin(api.record_durable_ilm_decommission_progress(&object, &data)).await
+    api.record_durable_ilm_decommission_progress(&object, &data).boxed().await
 }
 
 pub(crate) async fn load_transition_transaction_record(
@@ -734,7 +729,7 @@ pub(crate) async fn delete_transition_transaction_record(
     }
     let data = current.encode().map_err(transition_transaction_store_error)?;
     // Box::pin: see save_transition_transaction_record.
-    Box::pin(api.record_durable_ilm_decommission_terminal(&object, &data)).await?;
+    api.record_durable_ilm_decommission_terminal(&object, &data).boxed().await?;
     match config_boundary::delete_config_if_match(api, &object, &etag).await {
         Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
         Err(err) => Err(err),
@@ -1340,12 +1335,9 @@ pub async fn process_transition_transaction_record(
     transaction.validate().map_err(transition_transaction_store_error)?;
     // Box the expanded recovery state machine so callers on Tokio's default
     // worker stack do not inline its full future into an already-deep scan.
-    Box::pin(process_transition_transaction_record_at(
-        api,
-        transaction,
-        time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
-    ))
-    .await
+    process_transition_transaction_record_at(api, transaction, time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+        .boxed()
+        .await
 }
 
 async fn process_transition_transaction_record_at(
@@ -2071,7 +2063,9 @@ async fn recover_transition_transaction_records_with_now(
 
         let recovery = match now_unix_nanos {
             Some(now_unix_nanos) => {
-                Box::pin(process_transition_transaction_record_at(api.clone(), &transaction, now_unix_nanos)).await
+                process_transition_transaction_record_at(api.clone(), &transaction, now_unix_nanos)
+                    .boxed()
+                    .await
             }
             None => process_transition_transaction_record(api.clone(), &transaction).await,
         };
@@ -2118,6 +2112,9 @@ async fn recover_transition_transaction_records_with_now(
 }
 
 pub async fn run_transition_transaction_recovery_loop(api: Arc<ECStore>, cancel_token: CancellationToken) {
+    let instance_ctx = api.ctx.clone();
+    let fallback_api = std::sync::Arc::downgrade(&api);
+    drop(api);
     let mut interval = tokio::time::interval(TRANSITION_TRANSACTION_RECOVERY_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut marker: Option<String> = None;
@@ -2129,8 +2126,10 @@ pub async fn run_transition_transaction_recovery_loop(api: Arc<ECStore>, cancel_
             _ = interval.tick() => {},
         }
 
-        let recovery =
-            recover_transition_transaction_records(api.clone(), DEFAULT_TRANSITION_TRANSACTION_RECOVERY_LIMIT, marker.clone());
+        let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+            return;
+        };
+        let recovery = recover_transition_transaction_records(api, DEFAULT_TRANSITION_TRANSACTION_RECOVERY_LIMIT, marker.clone());
         let Some(result) =
             await_transition_transaction_recovery(&cancel_token, TRANSITION_TRANSACTION_RECOVERY_TIMEOUT, recovery).await
         else {

@@ -27,24 +27,28 @@ documentation = "https://docs.rs/rustfs-signer/latest/rustfs_signer/"
 
 [features]
 default = []
-hotpath = ["hotpath/hotpath", "rustfs-utils/hotpath"]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "rustfs-utils/hotpath-alloc"]
-hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-utils/hotpath-cpu"]
+fips = ["rustfs-utils/fips"]
+hotpath = ["rustfs-utils/hotpath"]
+hotpath-alloc = ["hotpath", "rustfs-utils/hotpath-alloc"]
+hotpath-cpu = ["hotpath", "rustfs-utils/hotpath-cpu"]
 
 [dependencies]
-hotpath.workspace = true
 tracing.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 http.workspace = true
 time = { workspace = true, features = ["parsing", "formatting", "macros", "serde"] }
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
 serde_urlencoded.workspace = true
-rustfs-utils = { workspace = true, features = ["full"] }
-s3s = { workspace = true, features = ["minio"] }
+rustfs-utils = { workspace = true, features = ["crypto", "hash"] }
 base64-simd.workspace = true
 thiserror.workspace = true
+url.workspace = true
 
 [dev-dependencies]
+# The signer is generic over the body; its tests sign requests carrying the
+# RustFS-owned body that the outbound clients send.
+http-body.workspace = true
+rustfs-s3-types.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [lints]

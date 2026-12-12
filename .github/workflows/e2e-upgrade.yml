@@ -12,27 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Single-node upgrade and rollback lane.
+#
+# The weekly Monday schedule, version tags, and workflow_dispatch run this
+# suite. Distributed upgrade cases stay on the nightly e2e-distributed lane.
+
 name: Upgrade Compatibility
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/e2e-upgrade.yml"
-      - "crates/e2e_test/src/common.rs"
-      - "crates/e2e_test/src/fake_s3_target/**"
-      - "crates/e2e_test/src/lib.rs"
-      - "crates/e2e_test/src/replication_extension_test.rs"
-      - "crates/e2e_test/src/upgrade_compatibility_test.rs"
-      - "crates/ecstore/**"
-      - "crates/filemeta/**"
-      - "crates/kms/**"
-      - "crates/storage-api/**"
-      - "rustfs/**"
-      - "Cargo.lock"
   push:
     tags:
       - "[0-9]*.[0-9]*.[0-9]*"
   schedule:
+    # 03:17 UTC every Monday.
     - cron: "17 3 * * 1"
   workflow_dispatch:
 
@@ -41,7 +33,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -50,7 +42,7 @@ env:
 jobs:
   build:
     name: Build upgrade candidate
-    runs-on: sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -63,8 +55,8 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: e2e-upgrade-server
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: "false"
           install-build-packaging-tools: "false"
           install-test-tools: "false"
 
@@ -83,26 +75,79 @@ jobs:
           compression-level: 0
           overwrite: true
 
+  lance-rollback:
+    name: S3 Vectors Lance upgrade and rollback
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the pre-upgrade RustFS writer
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          ref: defe1c025002f9283d94d084eb4db69b16381f94 # Lance 14.0.2
+          persist-credentials: false
+
+      - name: Set up the previous build
+        uses: ./.github/actions/setup
+        with:
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: "false"
+          install-build-packaging-tools: "false"
+          install-test-tools: "false"
+
+      - name: Build the previous RustFS binary
+        run: python3 scripts/e2e_binary.py build
+
+      - name: Checkout the upgrade candidate
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Download the upgrade candidate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: upgrade-candidate-${{ github.run_id }}
+          path: candidate/target/debug
+
+      - name: Read and write the same vector index across both versions
+        working-directory: candidate
+        run: |
+          chmod +x target/debug/rustfs
+          python3 -m venv "$RUNNER_TEMP/lance-rollback"
+          "$RUNNER_TEMP/lance-rollback/bin/pip" install 'boto3==1.42.79'
+          python3 scripts/e2e_binary.py run -- "$RUNNER_TEMP/lance-rollback/bin/python" \
+            scripts/test/lance_upgrade_rollback.py --previous-source .. ../target/debug/rustfs target/debug/rustfs
+
   upgrade:
     name: Upgrade compatibility (${{ matrix.source.version }})
     needs: build
-    runs-on: sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         source:
+          - version: 1.0.0-beta.11
+            asset: rustfs-linux-x86_64-gnu-v1.0.0-beta.11.zip
+            sha256: ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5
+            revision: 1c8088d0b2af0a1afc8df128014b2176037a0622
           - version: 1.0.0-rc.5
             asset: rustfs-linux-x86_64-gnu-v1.0.0-rc.5.zip
             sha256: 3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d
           - version: 1.0.1
             asset: rustfs-linux-x86_64-gnu-v1.0.1.zip
             sha256: 9742e183cb0dfb0d48fa909797af572fe47b7f827569036baa4156e0d3958ee5
+          - version: 1.0.5
+            asset: rustfs-linux-x86_64-gnu-v1.0.5.zip
+            sha256: 5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0
+            revision: 34e6449ed90e3d3a106f6655342e0b3127f33082
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       UPGRADE_SOURCE_VERSION: ${{ matrix.source.version }}
       UPGRADE_SOURCE_ASSET: ${{ matrix.source.asset }}
       UPGRADE_SOURCE_SHA256: ${{ matrix.source.sha256 }}
+      UPGRADE_SOURCE_REVISION: ${{ matrix.source.revision }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -112,8 +157,8 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: e2e-upgrade-tests
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: "false"
           install-build-packaging-tools: "false"
           install-test-tools: "false"
 
@@ -127,6 +172,7 @@ jobs:
         run: chmod +x target/debug/rustfs
 
       - name: Verify and unpack pinned previous release
+        id: verify_source
         env:
           SOURCE_DIR: ${{ runner.temp }}/rustfs-upgrade-source
         run: |
@@ -139,6 +185,13 @@ jobs:
           unzip -q "$archive" -d "$SOURCE_DIR"
           chmod +x "$SOURCE_DIR/rustfs"
           test -x "$SOURCE_DIR/rustfs"
+          if [[ -n "$UPGRADE_SOURCE_REVISION" ]]; then
+            mkdir -p "$RUNNER_TEMP/rustfs-upgrade-logs"
+            version_log="$RUNNER_TEMP/rustfs-upgrade-logs/source-version.txt"
+            "$SOURCE_DIR/rustfs" --version | tee "$version_log"
+            grep -Fx "rustfs $UPGRADE_SOURCE_VERSION" "$version_log"
+            grep -Eq "^git commit[[:space:]]*:[[:space:]]*$UPGRADE_SOURCE_REVISION$" "$version_log"
+          fi
           echo "RUSTFS_UPGRADE_SOURCE_BINARY=$SOURCE_DIR/rustfs" >> "$GITHUB_ENV"
           echo "RUSTFS_E2E_LOG_DIR=$RUNNER_TEMP/rustfs-upgrade-logs" >> "$GITHUB_ENV"
 
@@ -158,11 +211,15 @@ jobs:
             multipart-layout-upgrade:direct_upgrade_from_previous_release_preserves_multipart_layouts
             multipart-layout-baseline:previous_release_baseline_replicates_multipart_layouts
           )
-          if [[ "$UPGRADE_SOURCE_VERSION" == "1.0.0-rc.5" ]]; then
-            cases+=(odm-config-rollback:rc5_rollback_requires_restoring_odm_configuration)
-          else
-            cases+=(legacy-delete-reservation:stable_upgrade_deletes_foreign_reservations_without_losing_live_objects)
-          fi
+          case "$UPGRADE_SOURCE_VERSION" in
+            1.0.0-beta.11) ;;
+            1.0.0-rc.5)
+              cases+=(odm-config-rollback:rc5_rollback_requires_restoring_odm_configuration)
+              cases+=(checkpoint-upgrade:rc5_checkpoint_upgrade_rewinds_signed_progress_without_losing_objects) ;;
+            1.0.1) cases+=(legacy-delete-reservation:stable_upgrade_deletes_foreign_reservations_without_losing_live_objects) ;;
+            1.0.5) ;; # The bucket rollback case also completes an in-flight multipart upload.
+            *) echo "::error::Unknown upgrade source $UPGRADE_SOURCE_VERSION"; exit 1 ;;
+          esac
           status=0
           for entry in "${cases[@]}"; do
             artifact="${entry%%:*}"
@@ -182,6 +239,46 @@ jobs:
             echo "::endgroup::"
           done
           exit "$status"
+
+      - name: Run mixed-version MPU recovery
+        if: ${{ !cancelled() && steps.verify_source.outcome == 'success' && matrix.source.version != '1.0.5' }}
+        timeout-minutes: 15
+        env:
+          NO_PROXY: 127.0.0.1,localhost,::1
+          HTTP_PROXY: ""
+          HTTPS_PROXY: ""
+          ALL_PROXY: ""
+          RUSTFS_E2E_LOG_FILTER: "warn,rustfs_ecstore::cluster::rpc::client=debug"
+        run: |
+          set -euo pipefail
+          export no_proxy="$NO_PROXY"
+          export RUSTFS_E2E_LOG_DIR="$RUNNER_TEMP/rustfs-upgrade-logs/mpu-mixed-recovery"
+          mkdir -p "$RUSTFS_E2E_LOG_DIR"
+          mpu_test='distributed::multipart_fence_acceptance_test::mixed_version_failed_complete_requires_current_coordinator_for_abort'
+          python3 scripts/e2e_binary.py run -- cargo test --locked -p e2e_test --lib \
+            "$mpu_test" -- --list --exact | tee "$RUSTFS_E2E_LOG_DIR/list.log"
+          test "$(grep -Fxc "${mpu_test}: test" "$RUSTFS_E2E_LOG_DIR/list.log")" -eq 1
+          python3 scripts/e2e_binary.py run -- cargo test --locked -p e2e_test --lib \
+            "$mpu_test" -- --exact --nocapture --test-threads=1 \
+            2>&1 | tee "$RUSTFS_E2E_LOG_DIR/test.log"
+
+      - name: Verify gateway baseline G09 evidence
+        if: ${{ success() && matrix.source.version == '1.0.5' }}
+        shell: bash
+        run: |
+          for field in mixed_version_reader_evidence mixed_version_writer_evidence rollback_payload_evidence; do
+            directory=mixed-version-upgrade
+            if [[ "$field" == rollback_payload_evidence ]]; then directory=bucket-config-rollback; fi
+            jq -e --arg field "$field" --arg current "$GITHUB_SHA" --arg previous "$UPGRADE_SOURCE_REVISION" \
+              '.gate == "G09" and .field == $field and .current_revision == $current and .previous_revision == $previous
+               and ($field != "rollback_payload_evidence" or .rollback_payload_replayed == true)' \
+              "$RUNNER_TEMP/rustfs-upgrade-g09-evidence/$directory/G09-$field.json"
+          done
+          jq -e --arg current "$GITHUB_SHA" --arg previous "$UPGRADE_SOURCE_REVISION" \
+            '.current_revision == $current and .previous_revision == $previous
+             and .part_sizes == [5242880, 5242880, 4096] and .bytes == (.part_sizes | add)
+             and (.rollback_read_sha256 | test("^[a-f0-9]{64}$")) and .rollback_read_sha256 == .roll_forward_read_sha256' \
+            "$RUNNER_TEMP/rustfs-upgrade-g09-evidence/bucket-config-rollback/inflight-multipart-rollback.json"
 
       - name: Upload scanner/heal G09 evidence
         if: always()

@@ -13,27 +13,37 @@
 // limitations under the License.
 
 //! Bucket application use-case contracts.
+//!
+//! The struct, admission control and helpers shared by every configuration family stay here. Each family
+//! keeps its operations and their tests in its own file under `bucket_usecase/`.
 
 use super::storage_api::bucket_usecase::ECStore;
+use super::storage_api::managed;
+use super::storage_api::managed::{
+    AccountNamespaceId, BucketHandle, BucketIdentityError, BucketIncarnationFenceGuard, BucketKind, BucketPublicName,
+    StorageBucketId,
+};
+
+pub(crate) type ManagedBucketSnapshotList = Vec<(BucketHandle, Arc<managed::BucketMetadata>)>;
+
 use super::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
 #[cfg(test)]
 use super::storage_api::bucket_usecase::access::ReqInfo;
 use super::storage_api::bucket_usecase::access::{
-    TableDataPlaneListAccess, authorize_request, bucket_config_mutation_incarnation, log_list_buckets_iam_implicit_deny,
+    authorize_request, bucket_config_mutation_incarnation, log_list_buckets_iam_implicit_deny,
     prepare_list_buckets_iam_authorization, prepare_odm_read_generation, req_info_ref,
 };
 #[cfg(test)]
 use super::storage_api::bucket_usecase::bucket::target::BucketTarget;
 use super::storage_api::bucket_usecase::bucket::{
-    ObjectLockConfigExt as _, VersioningConfigExt as _,
     lifecycle::bucket_lifecycle_ops::{
         LIFECYCLE_MALFORMED_XML_ERROR_KIND, enqueue_expiry_for_existing_objects, enqueue_transition_for_existing_objects,
         run_stale_multipart_upload_cleanup_once, validate_lifecycle_config, validate_transition_tier,
     },
     metadata::{
-        BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_NOTIFICATION_CONFIG, BUCKET_POLICY_CONFIG,
-        BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, BUCKET_REPLICATION_CONFIG, BUCKET_SSECONFIG, BUCKET_TAGGING_CONFIG,
-        BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG,
+        BUCKET_ACCELERATE_CONFIG, BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_NOTIFICATION_CONFIG, BUCKET_POLICY_CONFIG,
+        BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, BUCKET_REPLICATION_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG, BUCKET_SSECONFIG,
+        BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BUCKET_WEBSITE_CONFIG,
     },
     metadata_sys,
     policy_sys::PolicySys,
@@ -43,29 +53,27 @@ use super::storage_api::bucket_usecase::bucket::{
         unsupported_replication_config_field, validate_replication_config_structure, validate_replication_config_target_arns,
     },
     target::{BucketTargetType, BucketTargets},
-    utils::serialize,
+    utils::{BucketConfigXml, serialize},
     versioning_sys::BucketVersioningSys,
 };
-use super::storage_api::bucket_usecase::contract::bucket::{
-    BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
-};
+#[cfg(test)]
+use super::storage_api::bucket_usecase::contract::bucket::DeleteBucketOptions;
+use super::storage_api::bucket_usecase::contract::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
 use super::storage_api::bucket_usecase::contract::list::{
-    ListObjectVersionsInfo as StorageListObjectVersionsInfo, ListObjectsV2Info as StorageListObjectsV2Info, ListOperations as _,
+    ListObjectVersionsInfo as StorageListObjectVersionsInfo, ListObjectsV2Info as StorageListObjectsV2Info,
 };
 use super::storage_api::bucket_usecase::error::StorageError;
 use super::storage_api::bucket_usecase::helper::{OperationHelper, spawn_background_with_context};
-use super::storage_api::bucket_usecase::object_utils::to_s3s_etag;
 use super::storage_api::bucket_usecase::s3_api::bucket::{
-    ListObjectVersionsParams, ListObjectsV2Params, build_list_buckets_output, build_list_object_versions_output,
-    build_list_objects_output, build_list_objects_v2_output, parse_list_object_versions_params, parse_list_objects_v2_params,
-    rustfs_owner,
+    ListObjectVersionsParams, ListObjectsV2Params, encode_list_objects_v2_continuation_token, parse_list_object_versions_params,
+    parse_list_objects_v2_params, rustfs_owner,
 };
-use super::storage_api::bucket_usecase::{
-    get_validated_store, process_lambda_configurations, process_queue_configurations, process_topic_configurations,
-    request_context, validate_list_object_unordered_with_delimiter,
-};
+use super::storage_api::bucket_usecase::{get_validated_store, request_context, validate_list_object_unordered_with_delimiter};
+#[cfg(feature = "diagnostic-read-version-caller")]
+use super::storage_api::diagnostic;
+use crate::app::RequestEnvelope;
 use crate::app::bucket_list_through as list_through;
-use crate::app::object::shared::mark_on_demand_migration_list_local_only;
+use crate::app::dto_values;
 use crate::app::object_data_cache::invalidate_object_data_cache_bucket_after_delete;
 use crate::app::runtime_sources::{
     AppContext, current_app_context, current_encryption_service, current_notification_system,
@@ -74,57 +82,39 @@ use crate::app::runtime_sources::{
 };
 use crate::app::table_list_isolation;
 use crate::auth::get_condition_values_with_client_info;
+use crate::bucket_engine::{self, EngineRegistry};
 use crate::error::ApiError;
-use crate::shared_types::RemoteAddr;
 use crate::site_replication::{
     cancel_site_replication_delete_bucket, commit_site_replication_delete_bucket, prepare_site_replication_delete_bucket,
     site_replication_bucket_meta_hook, site_replication_make_bucket_hook, with_site_replication_bucket_mutation_lock,
 };
 use crate::storage::storage_api::lock_bucket_targets_metadata;
+use futures::{FutureExt as _, future::BoxFuture};
 use http::StatusCode;
 use metrics::counter;
 use rustfs_config::RUSTFS_REGION;
-use rustfs_io_metrics::record_s3_op;
+use rustfs_gateway_types::OpaqueString;
+use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
+use rustfs_gateway_types::dto as gateway_dto;
+use rustfs_gateway_types::persistence::{
+    PersistedBucketEncryptionConfiguration, PersistedNotificationConfiguration,
+    PersistedObjectLockConfiguration as ObjectLockConfiguration, PersistedPublicAccessBlockConfiguration,
+    PersistedVersioningConfiguration,
+};
+use rustfs_gateway_types::persistence::{PersistedLifecycleConfiguration, PersistedReplicationConfiguration};
 use rustfs_madmin::{SITE_REPL_API_VERSION, SRBucketMeta};
 use rustfs_policy::policy::{
     action::{Action, S3Action},
-    {BucketPolicy, BucketPolicyArgs, Effect, Validator},
+    {BucketPolicy, BucketPolicyArgs, Effect},
 };
 use rustfs_s3_ops::S3Operation;
+use rustfs_s3_types::{Region, S3Error, S3ErrorCode, S3Result};
 use rustfs_targets::{
     EventName,
     arn::{ARN, TargetID, TargetIDError},
 };
-use rustfs_trusted_proxies::ClientInfo;
-use rustfs_utils::http::{force_delete_header, get_header};
+use rustfs_utils::http::get_header;
 use rustfs_utils::obj::extract_user_defined_metadata;
-use s3s::dto::{
-    BucketLifecycleConfiguration, BucketLocationConstraint, BucketVersioningStatus, CommonPrefix, CreateBucketInput,
-    CreateBucketOutput, DeleteBucketCorsInput, DeleteBucketCorsOutput, DeleteBucketEncryptionInput, DeleteBucketEncryptionOutput,
-    DeleteBucketInput, DeleteBucketLifecycleInput, DeleteBucketLifecycleOutput, DeleteBucketOutput, DeleteBucketPolicyInput,
-    DeleteBucketPolicyOutput, DeleteBucketReplicationInput, DeleteBucketReplicationOutput, DeleteBucketTaggingInput,
-    DeleteBucketTaggingOutput, DeleteMarkerEntry, DeletePublicAccessBlockInput, DeletePublicAccessBlockOutput, EncodingType,
-    ExpirationStatus, GetBucketCorsInput, GetBucketCorsOutput, GetBucketEncryptionInput, GetBucketEncryptionOutput,
-    GetBucketLifecycleConfigurationInput, GetBucketLifecycleConfigurationOutput, GetBucketLocationInput, GetBucketLocationOutput,
-    GetBucketNotificationConfigurationInput, GetBucketNotificationConfigurationOutput, GetBucketPolicyInput,
-    GetBucketPolicyOutput, GetBucketPolicyStatusInput, GetBucketPolicyStatusOutput, GetBucketReplicationInput,
-    GetBucketReplicationOutput, GetBucketTaggingInput, GetBucketTaggingOutput, GetBucketVersioningInput,
-    GetBucketVersioningOutput, GetPublicAccessBlockInput, GetPublicAccessBlockOutput, HeadBucketInput, HeadBucketOutput,
-    LifecycleRule, ListBucketsInput, ListBucketsOutput, ListObjectVersionsInput, ListObjectVersionsOutput, ListObjectsInput,
-    ListObjectsOutput, ListObjectsV2Input, ListObjectsV2Output, MetadataEntry, NotificationConfiguration,
-    NotificationConfigurationFilter, Object, ObjectLockConfiguration, ObjectStorageClass, ObjectVersion,
-    ObjectVersionStorageClass, PolicyStatus, PutBucketCorsInput, PutBucketCorsOutput, PutBucketEncryptionInput,
-    PutBucketEncryptionOutput, PutBucketLifecycleConfigurationInput, PutBucketLifecycleConfigurationOutput,
-    PutBucketNotificationConfigurationInput, PutBucketNotificationConfigurationOutput, PutBucketPolicyInput,
-    PutBucketPolicyOutput, PutBucketReplicationInput, PutBucketReplicationOutput, PutBucketTaggingInput, PutBucketTaggingOutput,
-    PutBucketVersioningInput, PutBucketVersioningOutput, PutPublicAccessBlockInput, PutPublicAccessBlockOutput,
-    ReplicationConfiguration, ServerSideEncryption, ServerSideEncryptionConfiguration, Tagging, Timestamp, UserMetadata,
-    VersioningConfiguration,
-};
-use s3s::region::Region;
-use s3s::xml;
-use s3s::xml::{SerResult, SerializeContent};
-use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -136,6 +126,35 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{Instrument as _, debug, error, info, instrument, warn};
+
+mod accelerate;
+mod acl;
+mod core;
+pub(crate) use self::core::requested_location_constraint;
+mod cors;
+#[cfg(test)]
+mod delete_config_tests;
+mod encryption;
+#[cfg(test)]
+mod guards;
+mod lifecycle;
+pub(crate) use lifecycle::{PreparedLifecycleConfiguration, validate_lifecycle_rule_status};
+mod list_object_versions;
+pub(crate) mod list_objects;
+mod listing;
+mod logging;
+mod notification;
+pub(crate) use notification::NotificationDestination;
+mod object_lock;
+mod policy;
+mod public_access_block;
+mod replication;
+mod request_payment;
+mod tagging;
+#[cfg(test)]
+mod test_support;
+mod versioning;
+mod website;
 
 const LOG_COMPONENT_APP: &str = "app";
 const LOG_SUBSYSTEM_BUCKET: &str = "bucket";
@@ -164,30 +183,33 @@ impl BucketOperationAdmission {
         }
     }
 
-    async fn acquire(&self, operation: &'static str) -> S3Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-        // Reserve the entire operation before mutation, including post-commit
-        // work that can outlive both its execution slot and the request.
-        let in_flight = self.in_flight.clone().try_acquire_owned().map_err(|err| match err {
-            TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "in-flight limit reached"),
-            TryAcquireError::Closed => bucket_admission_closed(operation),
-        })?;
-        match self.active.clone().try_acquire_owned() {
-            Ok(permit) => return Ok((permit, in_flight)),
-            Err(TryAcquireError::Closed) => return Err(bucket_admission_closed(operation)),
-            Err(TryAcquireError::NoPermits) => {}
-        }
+    fn acquire(&self, operation: &'static str) -> BoxFuture<'_, S3Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)>> {
+        async move {
+            // Reserve the entire operation before mutation, including post-commit
+            // work that can outlive both its execution slot and the request.
+            let in_flight = self.in_flight.clone().try_acquire_owned().map_err(|err| match err {
+                TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "in-flight limit reached"),
+                TryAcquireError::Closed => bucket_admission_closed(operation),
+            })?;
+            match self.active.clone().try_acquire_owned() {
+                Ok(permit) => return Ok((permit, in_flight)),
+                Err(TryAcquireError::Closed) => return Err(bucket_admission_closed(operation)),
+                Err(TryAcquireError::NoPermits) => {}
+            }
 
-        // Wait on the request task; only admitted mutations become detached tasks.
-        // The queue permit bounds waiting requests and is released on cancellation.
-        let _waiting = self.waiting.try_acquire().map_err(|err| match err {
-            TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "queue is full"),
-            TryAcquireError::Closed => bucket_admission_closed(operation),
-        })?;
-        let active = tokio::time::timeout(BUCKET_OPERATION_QUEUE_TIMEOUT, self.active.clone().acquire_owned())
-            .await
-            .map_err(|_| bucket_admission_slow_down(operation, "queue wait timed out"))?
-            .map_err(|_| bucket_admission_closed(operation))?;
-        Ok((active, in_flight))
+            // Wait on the request task; only admitted mutations become detached tasks.
+            // The queue permit bounds waiting requests and is released on cancellation.
+            let _waiting = self.waiting.try_acquire().map_err(|err| match err {
+                TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "queue is full"),
+                TryAcquireError::Closed => bucket_admission_closed(operation),
+            })?;
+            let active = tokio::time::timeout(BUCKET_OPERATION_QUEUE_TIMEOUT, self.active.clone().acquire_owned())
+                .await
+                .map_err(|_| bucket_admission_slow_down(operation, "queue wait timed out"))?
+                .map_err(|_| bucket_admission_closed(operation))?;
+            Ok((active, in_flight))
+        }
+        .boxed()
     }
 }
 
@@ -204,409 +226,41 @@ fn bucket_admission_slow_down(operation: &'static str, reason: &'static str) -> 
 }
 use urlencoding::encode;
 
-type ListObjectVersionsInfo = StorageListObjectVersionsInfo<ObjectInfo>;
-type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
-
-const XMLNS_S3: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ObjectInternalInfo {
-    pub k: i32,
-    pub m: i32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ObjectMetadataExtension {
-    pub user_metadata: Option<UserMetadata>,
-    pub user_tags: Option<String>,
-    pub internal: Option<ObjectInternalInfo>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ListObjectVersionMetadataEntry {
-    DeleteMarker(DeleteMarkerEntry, ObjectMetadataExtension),
-    Version(ObjectVersion, ObjectMetadataExtension),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ListObjectVersionsMetadataOutput {
-    pub output: ListObjectVersionsOutput,
-    pub entries: Vec<ListObjectVersionMetadataEntry>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ObjectMetadataEntry {
-    pub object: Object,
-    pub extension: ObjectMetadataExtension,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ListObjectsV2MetadataOutput {
-    pub output: ListObjectsV2Output,
-    pub contents: Vec<ObjectMetadataEntry>,
-}
-
-impl xml::Serialize for ListObjectVersionsMetadataOutput {
-    fn serialize<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        s.content_with_ns("ListVersionsResult", XMLNS_S3, self)
-    }
-}
-
-impl SerializeContent for ListObjectVersionsMetadataOutput {
-    fn serialize_content<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        if let Some(iter) = &self.output.common_prefixes {
-            s.flattened_list("CommonPrefixes", iter)?;
-        }
-        if let Some(ref val) = self.output.delimiter {
-            s.content("Delimiter", val)?;
-        }
-        if let Some(ref val) = self.output.encoding_type {
-            s.content("EncodingType", val)?;
-        }
-        if let Some(ref val) = self.output.is_truncated {
-            s.content("IsTruncated", val)?;
-        }
-        if let Some(ref val) = self.output.key_marker {
-            s.content("KeyMarker", val)?;
-        }
-        if let Some(ref val) = self.output.max_keys {
-            s.content("MaxKeys", val)?;
-        }
-        if let Some(ref val) = self.output.name {
-            s.content("Name", val)?;
-        }
-        if let Some(ref val) = self.output.next_key_marker {
-            s.content("NextKeyMarker", val)?;
-        }
-        if let Some(ref val) = self.output.next_version_id_marker {
-            s.content("NextVersionIdMarker", val)?;
-        }
-        if let Some(ref val) = self.output.prefix {
-            s.content("Prefix", val)?;
-        }
-        if let Some(ref val) = self.output.version_id_marker {
-            s.content("VersionIdMarker", val)?;
-        }
-        for entry in &self.entries {
-            match entry {
-                ListObjectVersionMetadataEntry::DeleteMarker(marker, extension) => {
-                    s.content(
-                        "DeleteMarker",
-                        &VersionMetadataContent {
-                            value: marker,
-                            extension,
-                        },
-                    )?;
-                }
-                ListObjectVersionMetadataEntry::Version(version, extension) => {
-                    s.content(
-                        "Version",
-                        &VersionMetadataContent {
-                            value: version,
-                            extension,
-                        },
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl xml::Serialize for ListObjectsV2MetadataOutput {
-    fn serialize<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        s.content_with_ns("ListBucketResult", XMLNS_S3, self)
-    }
-}
-
-impl SerializeContent for ListObjectsV2MetadataOutput {
-    fn serialize_content<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        if let Some(ref val) = self.output.name {
-            s.content("Name", val)?;
-        }
-        if let Some(ref val) = self.output.prefix {
-            s.content("Prefix", val)?;
-        }
-        if let Some(ref val) = self.output.max_keys {
-            s.content("MaxKeys", val)?;
-        }
-        if let Some(ref val) = self.output.key_count {
-            s.content("KeyCount", val)?;
-        }
-        if let Some(ref val) = self.output.continuation_token {
-            s.content("ContinuationToken", val)?;
-        }
-        if let Some(ref val) = self.output.is_truncated {
-            s.content("IsTruncated", val)?;
-        }
-        if let Some(ref val) = self.output.next_continuation_token {
-            s.content("NextContinuationToken", val)?;
-        }
-        for entry in &self.contents {
-            s.content("Contents", entry)?;
-        }
-        if let Some(iter) = &self.output.common_prefixes {
-            s.flattened_list("CommonPrefixes", iter)?;
-        }
-        if let Some(ref val) = self.output.delimiter {
-            s.content("Delimiter", val)?;
-        }
-        if let Some(ref val) = self.output.encoding_type {
-            s.content("EncodingType", val)?;
-        }
-        if let Some(ref val) = self.output.start_after {
-            s.content("StartAfter", val)?;
-        }
-        Ok(())
-    }
-}
-
-struct VersionMetadataContent<'a, T> {
-    value: &'a T,
-    extension: &'a ObjectMetadataExtension,
-}
-
-impl<T: SerializeContent> SerializeContent for VersionMetadataContent<'_, T> {
-    fn serialize_content<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        self.value.serialize_content(s)?;
-        self.extension.serialize_content(s)
-    }
-}
-
-impl SerializeContent for ObjectMetadataEntry {
-    fn serialize_content<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        self.object.serialize_content(s)?;
-        self.extension.serialize_content(s)
-    }
-}
-
-/// Whether `name` is a legal XML 1.0 element name.
-///
-/// User metadata keys are emitted as XML *element names* in the `metadata=true`
-/// listing (`<key>value</key>`). Keys derived from HTTP headers can legally
-/// contain characters that are illegal in an XML `Name` (spaces, `$`, `%`, `#`,
-/// leading digits, control bytes, ...). Emitting such a key verbatim as a tag
-/// produces a malformed document that the console's XML parser rejects wholesale,
-/// blanking the entire prefix in the Web UI while plain `ListObjectsV2` (which
-/// never serializes user metadata) keeps working. See issue #2743.
-fn is_valid_xml_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let is_name_start = |c: char| c == '_' || c == ':' || c.is_alphabetic();
-    let is_name_char = |c: char| is_name_start(c) || c == '-' || c == '.' || c.is_numeric();
-    is_name_start(first) && chars.all(is_name_char)
-}
-
-/// Drop characters that are illegal in XML 1.0 text content.
-///
-/// XML 1.0 permits tab/newline/carriage-return but forbids the other C0 control
-/// characters. The serializer escapes `< > & ' "` but does not strip these, so a
-/// metadata value carrying e.g. a `\u{1}` byte would still emit an unparsable
-/// document. Returns a borrowed slice when nothing needs stripping.
-fn sanitize_xml_text(value: &str) -> Cow<'_, str> {
-    let is_illegal = |c: char| (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r';
-    if value.contains(is_illegal) {
-        Cow::Owned(value.chars().filter(|c| !is_illegal(*c)).collect())
-    } else {
-        Cow::Borrowed(value)
-    }
-}
-
-impl SerializeContent for ObjectMetadataExtension {
-    fn serialize_content<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        if let Some(metadata) = &self.user_metadata {
-            s.element("UserMetadata", |s| {
-                for entry in metadata {
-                    if let (Some(name), Some(value)) = (&entry.name, &entry.value) {
-                        // Skip entries whose key is not a valid XML element name and strip
-                        // XML-illegal control characters from the value, so a single poison
-                        // object can never corrupt the whole listing document. See issue #2743.
-                        if is_valid_xml_name(name) {
-                            let sanitized = sanitize_xml_text(value);
-                            s.content(name, sanitized.as_ref())?;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        if let Some(tags) = &self.user_tags {
-            s.content("UserTags", tags)?;
-        }
-        if let Some(internal) = &self.internal {
-            s.content("Internal", internal)?;
-        }
-        Ok(())
-    }
-}
-
-impl SerializeContent for ObjectInternalInfo {
-    fn serialize_content<W: Write>(&self, s: &mut xml::Serializer<W>) -> SerResult {
-        s.content("K", &self.k)?;
-        s.content("M", &self.m)
-    }
-}
-
-fn serialize_config<T: xml::Serialize>(value: &T) -> S3Result<Vec<u8>> {
+fn serialize_config<T: BucketConfigXml>(value: &T) -> S3Result<Vec<u8>> {
     serialize(value).map_err(to_internal_error)
 }
 
-async fn update_bucket_config_for_incarnation(
-    bucket: &str,
-    config_file: &str,
+fn update_bucket_config_for_incarnation<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     data: Vec<u8>,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> Result<time::OffsetDateTime, StorageError> {
-    match expected_incarnation_id {
-        Some(incarnation_id) => metadata_sys::update_if_incarnation(bucket, config_file, data, incarnation_id).await,
-        None => metadata_sys::update(bucket, config_file, data).await,
+) -> BoxFuture<'a, Result<time::OffsetDateTime, StorageError>> {
+    async move {
+        match expected_incarnation_id {
+            Some(incarnation_id) => metadata_sys::update_if_incarnation(bucket, config_file, data, incarnation_id).await,
+            None => metadata_sys::update(bucket, config_file, data).await,
+        }
     }
+    .boxed()
 }
 
-async fn delete_bucket_config_for_incarnation(
-    bucket: &str,
-    config_file: &str,
+fn delete_bucket_config_for_incarnation<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> Result<time::OffsetDateTime, StorageError> {
-    match expected_incarnation_id {
-        Some(incarnation_id) => metadata_sys::delete_if_incarnation(bucket, config_file, incarnation_id).await,
-        None => metadata_sys::delete(bucket, config_file).await,
+) -> BoxFuture<'a, Result<time::OffsetDateTime, StorageError>> {
+    async move {
+        match expected_incarnation_id {
+            Some(incarnation_id) => metadata_sys::delete_if_incarnation(bucket, config_file, incarnation_id).await,
+            None => metadata_sys::delete(bucket, config_file).await,
+        }
     }
+    .boxed()
 }
 
 fn to_internal_error(err: impl Display) -> S3Error {
     S3Error::with_message(S3ErrorCode::InternalError, format!("{err}"))
-}
-
-fn is_valid_notification_filter_value(value: &str) -> bool {
-    if value.len() > 1024 || value.contains('\\') {
-        return false;
-    }
-    !value.split('/').any(|segment| segment == "." || segment == "..")
-}
-
-fn invalid_filter_value_message(cfg_scope: &str, value: &str) -> String {
-    format!("invalid notification filter value (len={}) ({cfg_scope})", value.len())
-}
-
-fn invalid_filter_name_message(cfg_scope: &str, name: &str) -> String {
-    format!(
-        "invalid notification filter name (len={}) (only 'prefix'/'suffix' are supported) ({cfg_scope})",
-        name.len()
-    )
-}
-
-fn validate_notification_filter_rules(
-    filter: Option<&NotificationConfigurationFilter>,
-    cfg_kind: &str,
-    cfg_id: Option<&str>,
-) -> S3Result<()> {
-    let Some(filter) = filter else {
-        return Ok(());
-    };
-    let Some(s3key_filter) = filter.key.as_ref() else {
-        return Ok(());
-    };
-    let Some(rules) = s3key_filter.filter_rules.as_ref() else {
-        return Ok(());
-    };
-
-    let mut has_prefix = false;
-    let mut has_suffix = false;
-    let cfg_scope = cfg_id.map_or_else(|| cfg_kind.to_string(), |id| format!("{cfg_kind} id={id}"));
-
-    for rule in rules {
-        let Some(name) = rule.name.as_ref() else {
-            return Err(s3_error!(InvalidArgument, "invalid notification filter rule: missing Name ({cfg_scope})"));
-        };
-        let Some(value) = rule.value.as_ref() else {
-            return Err(s3_error!(
-                InvalidArgument,
-                "invalid notification filter rule: missing Value ({cfg_scope})"
-            ));
-        };
-
-        if !is_valid_notification_filter_value(value) {
-            return Err(s3_error!(InvalidArgument, "{}", invalid_filter_value_message(&cfg_scope, value)));
-        }
-
-        if name.as_str().eq_ignore_ascii_case("prefix") {
-            if has_prefix {
-                return Err(s3_error!(InvalidArgument, "duplicate notification filter name 'prefix' ({cfg_scope})"));
-            }
-            has_prefix = true;
-        } else if name.as_str().eq_ignore_ascii_case("suffix") {
-            if has_suffix {
-                return Err(s3_error!(InvalidArgument, "duplicate notification filter name 'suffix' ({cfg_scope})"));
-            }
-            has_suffix = true;
-        } else {
-            return Err(s3_error!(InvalidArgument, "{}", invalid_filter_name_message(&cfg_scope, name.as_str())));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_notification_configuration_filters(notification_configuration: &NotificationConfiguration) -> S3Result<()> {
-    if let Some(queue_configs) = notification_configuration.queue_configurations.as_ref() {
-        for cfg in queue_configs {
-            validate_notification_filter_rules(cfg.filter.as_ref(), "QueueConfiguration", cfg.id.as_deref())?;
-        }
-    }
-    if let Some(topic_configs) = notification_configuration.topic_configurations.as_ref() {
-        for cfg in topic_configs {
-            validate_notification_filter_rules(cfg.filter.as_ref(), "TopicConfiguration", cfg.id.as_deref())?;
-        }
-    }
-    if let Some(lambda_configs) = notification_configuration.lambda_function_configurations.as_ref() {
-        for cfg in lambda_configs {
-            validate_notification_filter_rules(cfg.filter.as_ref(), "LambdaFunctionConfiguration", cfg.id.as_deref())?;
-        }
-    }
-    Ok(())
-}
-
-fn parse_notification_target_id(arn_str: &str) -> Result<TargetID, TargetIDError> {
-    ARN::parse(arn_str)
-        .map(|arn| arn.target_id)
-        .map_err(|e| TargetIDError::InvalidFormat(e.to_string()))
-}
-
-type NotificationEventRule = (Vec<EventName>, String, String, Vec<TargetID>);
-
-/// Builds the notify runtime rules for a bucket notification configuration
-/// without touching the store or the runtime rule state.
-fn build_notification_event_rules(
-    notification_configuration: &NotificationConfiguration,
-) -> S3Result<Vec<NotificationEventRule>> {
-    let mut event_rules = Vec::new();
-    let invalid_arn = |e: TargetIDError| {
-        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Invalid ARN in notification configuration: {e}"))
-    };
-
-    process_queue_configurations(
-        &mut event_rules,
-        notification_configuration.queue_configurations.clone(),
-        parse_notification_target_id,
-    )
-    .map_err(invalid_arn)?;
-    process_topic_configurations(
-        &mut event_rules,
-        notification_configuration.topic_configurations.clone(),
-        parse_notification_target_id,
-    )
-    .map_err(invalid_arn)?;
-    process_lambda_configurations(
-        &mut event_rules,
-        notification_configuration.lambda_function_configurations.clone(),
-        parse_notification_target_id,
-    )
-    .map_err(invalid_arn)?;
-
-    Ok(event_rules)
 }
 
 fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
@@ -620,44 +274,137 @@ fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
     }
 }
 
-async fn notify_bucket_metadata_reload(
+fn notify_bucket_metadata_reload(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,
     scanner_maintenance_change: bool,
-) {
-    notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None).await;
+) -> BoxFuture<'static, ()> {
+    notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None)
 }
 
-async fn notify_bucket_metadata_reload_with_context(
+pub(crate) fn publish_hourly_lifecycle_update<'a>(
+    bucket: String,
+    store: Arc<ECStore>,
+    context: Arc<AppContext>,
+    request_context: Option<request_context::RequestContext>,
+    config: &'a metadata_sys::HourlyLifecycleConfiguration,
+) -> BoxFuture<'a, ()> {
+    async move {
+        notify_bucket_metadata_reload_with_context(
+            bucket.clone(),
+            "put hourly lifecycle",
+            request_context.clone(),
+            true,
+            Some(context),
+        )
+        .await;
+        if config.has_active_rules("") {
+            lifecycle::spawn_expiry_scan(store, bucket, request_context);
+        }
+    }
+    .boxed()
+}
+
+pub(crate) fn notify_table_bucket_metadata_reload(
+    bucket: String,
+    operation: &'static str,
+    app_context: Option<Arc<AppContext>>,
+) -> BoxFuture<'static, ()> {
+    notify_bucket_metadata_reload_with_context(bucket, operation, None, false, app_context)
+}
+
+#[cfg(test)]
+type BucketMetadataReloadObserver = Box<dyn Fn(bool, &'static str, bool) + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static BUCKET_METADATA_RELOAD_PROBE: (String, BucketMetadataReloadObserver);
+}
+
+#[cfg(test)]
+type ListManagedBucketsPauseHook = Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+static LIST_MANAGED_BUCKETS_PAUSE_HOOK: std::sync::Mutex<Option<ListManagedBucketsPauseHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct ListManagedBucketsPauseGuard;
+
+#[cfg(test)]
+impl ListManagedBucketsPauseGuard {
+    pub(crate) fn install<F, Fut>(hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut slot = LIST_MANAGED_BUCKETS_PAUSE_HOOK.lock().expect("list managed buckets hook");
+        assert!(slot.is_none(), "list_managed_buckets pause hook already installed");
+        *slot = Some(Arc::new(move || Box::pin(hook())));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ListManagedBucketsPauseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = LIST_MANAGED_BUCKETS_PAUSE_HOOK.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+fn record_bucket_metadata_reload(bucket: &str, completed: bool, operation: &'static str, scanner_maintenance_change: bool) {
+    let _ = BUCKET_METADATA_RELOAD_PROBE.try_with(|(observed_bucket, record)| {
+        if observed_bucket == bucket {
+            record(completed, operation, scanner_maintenance_change);
+        }
+    });
+}
+
+fn notify_bucket_metadata_reload_with_context(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,
     scanner_maintenance_change: bool,
     app_context: Option<Arc<AppContext>>,
-) {
-    record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);
-    // Keep reload detached across request cancellation, but wait before a healthy peer can serve the previous config.
-    let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-    spawn_background_with_context(request_context, async move {
-        let notification_sys = if let Some(context) = app_context.as_deref() {
-            current_notification_system_for_context(Some(context))
-        } else {
-            current_notification_system()
-        };
-        if let Some(notification_sys) = notification_sys {
-            let result = if scanner_maintenance_change {
-                notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+) -> BoxFuture<'static, ()> {
+    async move {
+        #[cfg(test)]
+        record_bucket_metadata_reload(&bucket, false, operation, scanner_maintenance_change);
+        #[cfg(test)]
+        let observed_bucket = bucket.clone();
+
+        record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);
+        // Keep reload detached across request cancellation, but wait before a healthy peer can serve the previous config.
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        spawn_background_with_context(request_context, async move {
+            let notification_sys = if let Some(context) = app_context.as_deref() {
+                current_notification_system_for_context(Some(context))
             } else {
-                notification_sys.load_bucket_metadata(&bucket).await
+                current_notification_system()
             };
-            if let Err(err) = result {
-                warn!(bucket = %bucket, error = %err, "failed to notify peers after {operation}");
+            if let Some(notification_sys) = notification_sys {
+                let result = if scanner_maintenance_change {
+                    notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+                } else {
+                    notification_sys.load_bucket_metadata(&bucket).await
+                };
+                if let Err(err) = result {
+                    warn!(bucket = %bucket, error = %err, "failed to notify peers after {operation}");
+                }
             }
+            let _ = completed_tx.send(());
+        });
+        let completed = completed_rx.await;
+        #[cfg(test)]
+        if completed.is_ok() {
+            record_bucket_metadata_reload(&observed_bucket, true, operation, scanner_maintenance_change);
         }
-        let _ = completed_tx.send(());
-    });
-    let _ = completed_rx.await;
+        let _ = completed;
+    }
+    .boxed()
 }
 
 fn record_local_scanner_maintenance_reload(bucket: &str, scanner_maintenance_change: bool) {
@@ -669,7 +416,7 @@ fn record_local_scanner_maintenance_reload(bucket: &str, scanner_maintenance_cha
 /// Notify peers to drop their cached metadata for a bucket that was just deleted,
 /// so they stop serving stale bucket configuration. Runs in the background to
 /// avoid blocking the delete response.
-fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request_context::RequestContext>) {
+pub(crate) fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request_context::RequestContext>) {
     spawn_background_with_context(request_context, async move {
         if let Some(notification_sys) = current_notification_system() {
             for peer_err in notification_sys
@@ -689,696 +436,42 @@ fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request
     });
 }
 
-fn validate_replication_config_targets(targets: &BucketTargets, config: &ReplicationConfiguration) -> S3Result<()> {
-    let configured_arns = targets
-        .targets
-        .iter()
-        .filter(|target| target.target_type == BucketTargetType::ReplicationService)
-        .map(|target| target.arn.as_str());
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BucketResolveError {
+    #[error(transparent)]
+    InvalidIdentity(#[from] BucketIdentityError),
+    #[error("bucket identity is missing")]
+    MissingIdentity,
+    #[error("bucket kind differs from the requested kind")]
+    KindMismatch,
+    #[error("bucket identity differs from the requested identity")]
+    IdentityMismatch,
+    #[error("managed bucket deployment capability is unavailable")]
+    CapabilityUnavailable,
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
 
-    match validate_replication_config_target_arns(configured_arns, config) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let message = match err {
-                ReplicationTargetValidationError::RoleWithMultipleDestinations => {
-                    "replication config with Role cannot define multiple destination targets"
-                }
-                ReplicationTargetValidationError::StaleTarget => "replication config has a stale target",
-            };
-            Err(S3Error::with_message(S3ErrorCode::InvalidRequest, message))
-        }
+pub(crate) fn vector_storage_bucket_id(
+    account: &AccountNamespaceId,
+    region: &str,
+    public_name: &BucketPublicName,
+) -> Result<StorageBucketId, BucketResolveError> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"rustfs.vector-bucket.v1");
+    for value in [account.as_str(), region, public_name.as_str()] {
+        let length = u32::try_from(value.len()).map_err(|_| BucketIdentityError::InvalidPublicName)?;
+        digest.update(length.to_be_bytes());
+        digest.update(value.as_bytes());
     }
-}
-
-fn validate_replication_config_capabilities(config: &ReplicationConfiguration) -> S3Result<()> {
-    if let Err(err) = validate_replication_config_structure(config) {
-        return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, err.message()));
+    let digest = digest.finalize();
+    let mut name = String::from(managed::BUCKET_VECTOR_STORAGE_PREFIX);
+    for byte in &digest[..24] {
+        use std::fmt::Write;
+        write!(&mut name, "{byte:02x}").map_err(|_| BucketIdentityError::InvalidStorageBucketId)?;
     }
-    if let Some(field) = invalid_replication_config_status_field(config) {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!("replication field {field} has an invalid status"),
-        ));
-    }
-    if let Some(field) = unsupported_replication_config_field(config) {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!("replication field {field} is not supported by this RustFS version"),
-        ));
-    }
-    Ok(())
-}
-
-async fn validate_bucket_replication_update(bucket: &str, config: &ReplicationConfiguration) -> S3Result<()> {
-    if !BucketVersioningSys::enabled(bucket).await {
-        return Err(s3_error!(
-            InvalidRequest,
-            "bucket versioning must be enabled before replication can be configured"
-        ));
-    }
-
-    let targets = metadata_sys::get_bucket_targets_config(bucket)
-        .await
-        .map_err(|err| match err {
-            StorageError::ConfigNotFound => {
-                S3Error::with_message(S3ErrorCode::InvalidRequest, "replication target configuration not found".to_string())
-            }
-            other => ApiError::from(other).into(),
-        })?;
-
-    validate_replication_config_targets(&targets, config)
-}
-
-/// Defense in depth for site-replication-managed buckets (issue #1948): an S3
-/// PutBucketReplication replaces the operator-authored rules but must not wipe
-/// the rules the reconciler derived for the current remote peers
-/// (`site_peer_deployment_ids`) — until its next pass (600s period) every
-/// peer link on this bucket would be silently dead. The same merge also drops
-/// incoming impostors of those rules. An empty peer set (site replication
-/// disabled) keeps the verbatim overwrite semantics: rule ids are not
-/// reserved, so an operator's own `site-repl-*` rule is ordinary state there.
-/// `contract` is what the peers were probed to support; the merged config is
-/// what gets broadcast, so it is built the way every peer will merge it.
-fn merge_user_replication_config_update(
-    incoming: ReplicationConfiguration,
-    existing: Option<ReplicationConfiguration>,
-    site_peer_deployment_ids: &HashSet<String>,
-    contract: OperatorRuleContract,
-) -> ReplicationConfiguration {
-    if site_peer_deployment_ids.is_empty() {
-        return incoming;
-    }
-    // `incoming` passed structure validation, so it holds at least one rule;
-    // `None` is only reachable when every incoming rule impersonates a
-    // reconciler rule, and then the stored reconciler rules are what remains.
-    merge_user_replication_config(Some(incoming.clone()), existing, site_peer_deployment_ids, contract).unwrap_or(incoming)
-}
-
-/// Split of an S3 DeleteBucketReplication on the stored config (issue #1948):
-/// the operator-authored rules are removed, the rules the reconciler derived
-/// for the current remote peers survive (`None` means nothing survives and
-/// the config is deleted), and the returned ARNs are the ones whose bucket
-/// targets may be garbage-collected — never an ARN a surviving reconciler
-/// rule still points at.
-fn split_replication_config_for_user_delete(
-    config: ReplicationConfiguration,
-    site_peer_deployment_ids: &HashSet<String>,
-    contract: OperatorRuleContract,
-) -> (Option<ReplicationConfiguration>, HashSet<String>) {
-    let mut removable_arns = replication_target_arns(&config);
-    let remaining = merge_user_replication_config(None, Some(config), site_peer_deployment_ids, contract);
-    if let Some(remaining) = remaining.as_ref() {
-        for rule in &remaining.rules {
-            removable_arns.remove(rule.destination.bucket.trim());
-        }
-    }
-    (remaining, removable_arns)
-}
-
-async fn replication_targets_without_arns(
-    bucket: &str,
-    target_arns: &HashSet<String>,
-) -> S3Result<Option<(BucketTargets, usize)>> {
-    if target_arns.is_empty() {
-        return Ok(None);
-    }
-
-    let mut targets = match metadata_sys::get_bucket_targets_config(bucket).await {
-        Ok(targets) => targets,
-        Err(StorageError::ConfigNotFound) => return Ok(None),
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-
-    let removed = remove_replication_targets_from_config_targets(&mut targets, target_arns);
-    if removed == 0 {
-        return Ok(None);
-    }
-
-    Ok(Some((targets, removed)))
-}
-
-fn remove_replication_targets_from_config_targets(targets: &mut BucketTargets, target_arns: &HashSet<String>) -> usize {
-    let original_len = targets.targets.len();
-    targets.targets.retain(|target| {
-        !should_remove_replication_target(
-            target.arn.as_str(),
-            target.target_type == BucketTargetType::ReplicationService,
-            target_arns,
-        )
-    });
-
-    original_len - targets.targets.len()
-}
-
-async fn write_replication_targets_after_config_delete(
-    bucket: &str,
-    targets: &BucketTargets,
-    removed: usize,
-    expected_incarnation_id: Option<uuid::Uuid>,
-) -> S3Result<()> {
-    let json_targets = serde_json::to_vec(&targets).map_err(to_internal_error)?;
-    update_bucket_config_for_incarnation(bucket, BUCKET_TARGETS_FILE, json_targets, expected_incarnation_id)
-        .await
-        .map_err(ApiError::from)?;
-    info!(bucket = %bucket, removed, "removed replication remote targets referenced by deleted bucket replication config");
-
-    Ok(())
-}
-
-async fn restore_replication_config_after_target_cleanup_failure(
-    bucket: &str,
-    config: &ReplicationConfiguration,
-    cleanup_err: S3Error,
-    expected_incarnation_id: Option<uuid::Uuid>,
-) -> S3Error {
-    match serialize(config) {
-        Ok(data) => {
-            if let Err(restore_err) =
-                update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id).await
-            {
-                error!(
-                    bucket = %bucket,
-                    error = ?restore_err,
-                    cleanup_error = ?cleanup_err,
-                    "failed to restore bucket replication config after target cleanup failure"
-                );
-            }
-        }
-        Err(restore_err) => {
-            error!(
-                bucket = %bucket,
-                error = ?restore_err,
-                cleanup_error = ?cleanup_err,
-                "failed to serialize bucket replication config for restore after target cleanup failure"
-            );
-        }
-    }
-
-    cleanup_err
-}
-
-fn versioning_configuration_has_object_lock_incompatible_settings(config: &VersioningConfiguration) -> bool {
-    config.suspended()
-        || config.exclude_folders.unwrap_or(false)
-        || config
-            .excluded_prefixes
-            .as_ref()
-            .is_some_and(|excluded_prefixes| !excluded_prefixes.is_empty())
-}
-
-async fn validate_bucket_versioning_update(bucket: &str, config: &VersioningConfiguration) -> S3Result<()> {
-    if config
-        .status
-        .as_ref()
-        .is_some_and(|status| !matches!(status.as_str(), BucketVersioningStatus::ENABLED | BucketVersioningStatus::SUSPENDED))
-    {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidArgument,
-            "bucket versioning configuration has an invalid status",
-        ));
-    }
-    match metadata_sys::get_object_lock_config(bucket).await {
-        Ok((object_lock_config, _)) => {
-            if object_lock_config.enabled() && versioning_configuration_has_object_lock_incompatible_settings(config) {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidBucketState,
-                    "An Object Lock configuration is present on this bucket, versioning cannot be suspended.".to_string(),
-                ));
-            }
-        }
-        Err(StorageError::ConfigNotFound) => {}
-        Err(err) => return Err(ApiError::from(err).into()),
-    }
-    // AWS S3 and MinIO both refuse to suspend versioning while a replication
-    // configuration exists: suspension would start minting null versions that
-    // the replication engine (versioned by contract) can never converge.
-    if config.suspended() {
-        match metadata_sys::get_replication_config(bucket).await {
-            Ok(_) => {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidBucketState,
-                    "A replication configuration is present on this bucket, bucket wide versioning cannot be suspended."
-                        .to_string(),
-                ));
-            }
-            Err(StorageError::ConfigNotFound) => {}
-            Err(err) => return Err(ApiError::from(err).into()),
-        }
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ObjectMetadataPermissions {
-    metadata_allowed: bool,
-    tags_allowed: bool,
-}
-
-fn encode_list_versions_value(value: &str, encoding_type: Option<&EncodingType>) -> String {
-    if encoding_type.is_some_and(|encoding| encoding.as_str() == EncodingType::URL) {
-        encode(value).into_owned()
-    } else {
-        value.to_string()
-    }
-}
-
-fn encode_list_objects_v2_value(value: &str, encoding_type: Option<&EncodingType>) -> String {
-    if encoding_type.is_some_and(|encoding| encoding.as_str() == EncodingType::URL) {
-        value
-            .split('/')
-            .map(|part| encode(part).into_owned())
-            .collect::<Vec<_>>()
-            .join("/")
-    } else {
-        value.to_string()
-    }
-}
-
-fn build_metadata_extension_user_metadata(user_defined: &HashMap<String, String>) -> Option<UserMetadata> {
-    let mut items = extract_user_defined_metadata(user_defined)
-        .into_iter()
-        .filter(|(key, _)| !key.is_empty())
-        .map(|(key, value)| MetadataEntry {
-            name: Some(key),
-            value: Some(value),
-        })
-        .collect::<Vec<_>>();
-    items.sort_by(|left, right| left.name.cmp(&right.name));
-
-    if items.is_empty() { None } else { Some(items) }
-}
-
-fn metadata_count_to_i32(value: usize) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-async fn is_list_objects_metadata_action_allowed<T>(
-    req: &S3Request<T>,
-    bucket: &str,
-    object: &str,
-    action: S3Action,
-) -> S3Result<bool> {
-    let mut auth_req = S3Request {
-        input: (),
-        method: req.method.clone(),
-        uri: req.uri.clone(),
-        headers: req.headers.clone(),
-        extensions: req.extensions.clone(),
-        credentials: req.credentials.clone(),
-        region: req.region.clone(),
-        service: req.service.clone(),
-        trailing_headers: req.trailing_headers.clone(),
-    };
-
-    let mut req_info = req_info_ref(req)?.clone();
-    req_info.bucket = Some(bucket.to_string());
-    req_info.object = Some(object.to_string());
-    req_info.version_id = None;
-    // Denial here is an expected filter outcome, not an error (issue #5740).
-    req_info.suppress_denial_log = true;
-    auth_req.extensions.insert(req_info);
-
-    match authorize_request(&mut auth_req, Action::S3Action(action)).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-async fn collect_list_objects_metadata_permissions<T>(
-    req: &S3Request<T>,
-    bucket: &str,
-    objects: &[ObjectInfo],
-) -> S3Result<HashMap<String, ObjectMetadataPermissions>> {
-    let mut permissions = HashMap::new();
-
-    for object in objects {
-        if object.name.is_empty() || permissions.contains_key(&object.name) {
-            continue;
-        }
-
-        let metadata_allowed =
-            is_list_objects_metadata_action_allowed(req, bucket, &object.name, S3Action::GetObjectAction).await?;
-        let tags_allowed =
-            is_list_objects_metadata_action_allowed(req, bucket, &object.name, S3Action::GetObjectTaggingAction).await?;
-
-        permissions.insert(
-            object.name.clone(),
-            ObjectMetadataPermissions {
-                metadata_allowed,
-                tags_allowed,
-            },
-        );
-    }
-
-    Ok(permissions)
-}
-
-fn build_list_object_versions_metadata_output(
-    object_infos: ListObjectVersionsInfo,
-    bucket: &str,
-    params: &ListObjectVersionsParams,
-    encoding_type: Option<&EncodingType>,
-    permissions: &HashMap<String, ObjectMetadataPermissions>,
-) -> ListObjectVersionsMetadataOutput {
-    let owner = rustfs_owner();
-    let common_prefixes = object_infos
-        .prefixes
-        .into_iter()
-        .map(|prefix_value| CommonPrefix {
-            prefix: Some(encode_list_versions_value(&prefix_value, encoding_type)),
-        })
-        .collect::<Vec<_>>();
-
-    let entries = object_infos
-        .objects
-        .into_iter()
-        .filter(|object| !object.name.is_empty())
-        .map(|object| {
-            let object_name = encode_list_versions_value(&object.name, encoding_type);
-            // A null version surfaces as `Some(Uuid::nil())` on the
-            // client-facing `ObjectInfo`; AWS advertises it as the literal
-            // string `null`, and a nil UUID must never reach the wire
-            // (issue #6745).
-            let version_id = object
-                .version_id
-                .filter(|version| !version.is_nil())
-                .map(|version| version.to_string())
-                .unwrap_or_else(|| "null".to_string());
-            let permission = permissions.get(&object.name).copied().unwrap_or_default();
-            let user_metadata = if permission.metadata_allowed {
-                build_metadata_extension_user_metadata(&object.user_defined)
-            } else {
-                None
-            };
-            let user_tags = if permission.tags_allowed && !object.user_tags.is_empty() {
-                Some((*object.user_tags).clone())
-            } else {
-                None
-            };
-            let internal = if permission.metadata_allowed && (object.data_blocks > 0 || object.parity_blocks > 0) {
-                Some(ObjectInternalInfo {
-                    k: metadata_count_to_i32(object.data_blocks),
-                    m: metadata_count_to_i32(object.parity_blocks),
-                })
-            } else {
-                None
-            };
-
-            let extension = ObjectMetadataExtension {
-                user_metadata,
-                user_tags,
-                internal,
-            };
-
-            if object.delete_marker {
-                ListObjectVersionMetadataEntry::DeleteMarker(
-                    DeleteMarkerEntry {
-                        key: Some(object_name),
-                        last_modified: object.mod_time.map(Timestamp::from),
-                        owner: Some(owner.clone()),
-                        version_id: Some(version_id),
-                        is_latest: Some(object.is_latest),
-                    },
-                    extension,
-                )
-            } else {
-                ListObjectVersionMetadataEntry::Version(
-                    ObjectVersion {
-                        key: Some(object_name),
-                        last_modified: object.mod_time.map(Timestamp::from),
-                        size: Some(object.size),
-                        version_id: Some(version_id),
-                        is_latest: Some(object.is_latest),
-                        e_tag: object
-                            .etag
-                            .as_ref()
-                            .filter(|_| rustfs_utils::http::etag_can_be_listed(&object.user_defined))
-                            .map(|etag| to_s3s_etag(etag)),
-                        storage_class: Some(ObjectVersionStorageClass::from(
-                            object
-                                .storage_class
-                                .unwrap_or_else(|| ObjectVersionStorageClass::STANDARD.to_string()),
-                        )),
-                        owner: Some(owner.clone()),
-                        ..Default::default()
-                    },
-                    extension,
-                )
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let next_key_marker = object_infos
-        .next_marker
-        .filter(|marker| !marker.is_empty())
-        .map(|marker| encode_list_versions_value(&marker, encoding_type));
-    let next_version_id_marker = object_infos.next_version_idmarker.filter(|marker| !marker.is_empty());
-
-    ListObjectVersionsMetadataOutput {
-        output: ListObjectVersionsOutput {
-            common_prefixes: Some(common_prefixes),
-            delimiter: params
-                .delimiter
-                .clone()
-                .map(|value| encode_list_versions_value(&value, encoding_type)),
-            encoding_type: encoding_type.cloned(),
-            is_truncated: Some(object_infos.is_truncated),
-            key_marker: Some(encode_list_versions_value(
-                params.key_marker.as_deref().unwrap_or_default(),
-                encoding_type,
-            )),
-            max_keys: Some(params.max_keys),
-            name: Some(bucket.to_owned()),
-            next_key_marker,
-            next_version_id_marker,
-            prefix: Some(encode_list_versions_value(&params.prefix, encoding_type)),
-            request_charged: None,
-            version_id_marker: Some(params.version_id_marker.clone().unwrap_or_default()),
-            ..Default::default()
-        },
-        entries,
-    }
-}
-
-fn build_list_objects_v2_metadata_output(
-    object_infos: ListObjectsV2Info,
-    bucket: &str,
-    params: &ListObjectsV2Params,
-    encoding_type: Option<&EncodingType>,
-    fetch_owner: bool,
-    permissions: &HashMap<String, ObjectMetadataPermissions>,
-) -> ListObjectsV2MetadataOutput {
-    let owner = rustfs_owner();
-
-    let contents = object_infos
-        .objects
-        .iter()
-        .filter(|object| !object.name.is_empty())
-        .map(|object| {
-            let permission = permissions.get(&object.name).copied().unwrap_or_default();
-            let user_metadata = if permission.metadata_allowed {
-                build_metadata_extension_user_metadata(&object.user_defined)
-            } else {
-                None
-            };
-            let user_tags = if permission.tags_allowed && !object.user_tags.is_empty() {
-                Some((*object.user_tags).clone())
-            } else {
-                None
-            };
-            let internal = if permission.metadata_allowed && (object.data_blocks > 0 || object.parity_blocks > 0) {
-                Some(ObjectInternalInfo {
-                    k: metadata_count_to_i32(object.data_blocks),
-                    m: metadata_count_to_i32(object.parity_blocks),
-                })
-            } else {
-                None
-            };
-
-            ObjectMetadataEntry {
-                object: Object {
-                    key: Some(encode_list_objects_v2_value(&object.name, encoding_type)),
-                    last_modified: object.mod_time.map(Timestamp::from),
-                    size: Some(object.get_actual_size_or_physical()),
-                    e_tag: object
-                        .etag
-                        .as_ref()
-                        .filter(|_| rustfs_utils::http::etag_can_be_listed(&object.user_defined))
-                        .map(|etag| to_s3s_etag(etag)),
-                    storage_class: Some(ObjectStorageClass::from(
-                        object
-                            .storage_class
-                            .clone()
-                            .unwrap_or_else(|| ObjectStorageClass::STANDARD.to_string()),
-                    )),
-                    owner: fetch_owner.then_some(owner.clone()),
-                    ..Default::default()
-                },
-                extension: ObjectMetadataExtension {
-                    user_metadata,
-                    user_tags,
-                    internal,
-                },
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let common_prefixes = object_infos
-        .prefixes
-        .into_iter()
-        .map(|prefix| CommonPrefix {
-            prefix: Some(encode_list_objects_v2_value(&prefix, encoding_type)),
-        })
-        .collect::<Vec<_>>();
-
-    let key_count = metadata_count_to_i32(contents.len() + common_prefixes.len());
-    let next_continuation_token = object_infos
-        .next_continuation_token
-        .map(|token| base64_simd::STANDARD.encode_to_string(token.as_bytes()));
-
-    ListObjectsV2MetadataOutput {
-        output: ListObjectsV2Output {
-            name: Some(bucket.to_owned()),
-            prefix: Some(params.prefix.clone()),
-            max_keys: Some(params.max_keys),
-            key_count: Some(key_count),
-            continuation_token: params.response_continuation_token.clone(),
-            is_truncated: Some(object_infos.is_truncated),
-            next_continuation_token,
-            common_prefixes: Some(common_prefixes),
-            delimiter: params.delimiter.clone(),
-            encoding_type: encoding_type.cloned(),
-            start_after: params.response_start_after.clone(),
-            ..Default::default()
-        },
-        contents,
-    }
-}
-
-fn create_bucket_exists_response(is_owner: bool, region: &str) -> S3Result<S3Response<CreateBucketOutput>> {
-    if is_owner && region == RUSTFS_REGION {
-        // AWS preserves the legacy idempotent response for buckets recreated in
-        // us-east-1 (the default RustFS region).
-        return Ok(S3Response::new(CreateBucketOutput::default()));
-    }
-
-    let error_code = if is_owner {
-        S3ErrorCode::BucketAlreadyOwnedByYou
-    } else {
-        S3ErrorCode::BucketAlreadyExists
-    };
-    Err(S3Error::with_message(error_code, "The requested bucket already exists."))
-}
-
-fn resolve_notification_region(global_region: Option<Region>, request_region: Option<Region>) -> String {
-    global_region
-        .or(request_region)
-        .map(|region| region.to_string())
-        .unwrap_or_else(|| RUSTFS_REGION.to_string())
-}
-
-const ERR_LIFECYCLE_RULE_STATUS: &str = "Rule status must be either Enabled or Disabled";
-
-fn assign_lifecycle_rule_ids(rules: &mut [LifecycleRule]) {
-    let mut rule_ids: HashSet<String> = HashSet::new();
-
-    for rule in rules.iter() {
-        if let Some(id) = rule.id.as_ref() {
-            rule_ids.insert(id.to_string());
-        }
-    }
-
-    for (idx, rule) in rules.iter_mut().enumerate() {
-        if rule.id.is_none() {
-            let mut suffix = 0usize;
-            let mut generated_id = format!("rule-{}", idx);
-
-            while rule_ids.contains(&generated_id) {
-                suffix += 1;
-                generated_id = format!("rule-{idx}-{suffix}");
-            }
-
-            rule_ids.insert(generated_id.clone());
-            rule.id = Some(generated_id);
-        }
-    }
-}
-
-fn validate_lifecycle_rule_status(rules: &[LifecycleRule]) -> std::result::Result<(), &'static str> {
-    for rule in rules {
-        if rule.status != ExpirationStatus::from_static(ExpirationStatus::ENABLED)
-            && rule.status != ExpirationStatus::from_static(ExpirationStatus::DISABLED)
-        {
-            return Err(ERR_LIFECYCLE_RULE_STATUS);
-        }
-    }
-
-    Ok(())
-}
-
-/// Map a lifecycle validation failure onto the S3 error the client should see.
-///
-/// The validator reports a schema-shape violation (a `Filter` with more than
-/// one predicate, a one-member `And`) with
-/// [`LIFECYCLE_MALFORMED_XML_ERROR_KIND`]; AWS answers those with
-/// `MalformedXML`. Everything else is a value the schema allows but S3 refuses,
-/// which stays `InvalidArgument` — the code this path has always returned
-/// (backlog#2201).
-fn lifecycle_validation_error(err: &std::io::Error) -> S3Error {
-    if err.kind() == LIFECYCLE_MALFORMED_XML_ERROR_KIND {
-        return S3Error::with_message(S3ErrorCode::MalformedXML, format!("Malformed XML: {err}"));
-    }
-    s3_error!(InvalidArgument, "{err}")
-}
-
-fn lifecycle_has_transition_rules(config: &BucketLifecycleConfiguration) -> bool {
-    config.rules.iter().any(|rule| {
-        rule.status == ExpirationStatus::from_static(ExpirationStatus::ENABLED)
-            && (rule.transitions.as_ref().is_some_and(|transitions| {
-                transitions.iter().any(|transition| {
-                    transition
-                        .storage_class
-                        .as_ref()
-                        .is_some_and(|storage_class| !storage_class.as_str().is_empty())
-                })
-            }) || rule.noncurrent_version_transitions.as_ref().is_some_and(|transitions| {
-                transitions.iter().any(|transition| {
-                    transition
-                        .storage_class
-                        .as_ref()
-                        .is_some_and(|storage_class| !storage_class.as_str().is_empty())
-                })
-            }))
-    })
-}
-
-fn lifecycle_has_expiry_rules(config: &BucketLifecycleConfiguration) -> bool {
-    config.rules.iter().any(|rule| {
-        rule.status == ExpirationStatus::from_static(ExpirationStatus::ENABLED)
-            && (rule.expiration.is_some() || rule.del_marker_expiration.is_some() || rule.noncurrent_version_expiration.is_some())
-    })
-}
-
-/// Status-independent presence of the expiry subset that site replication
-/// propagates (`replicateILMExpiry`): expiration / noncurrent-version
-/// expiration only. Distinct from [`lifecycle_has_expiry_rules`], which
-/// filters on ENABLED for scanner scheduling — editing a Disabled expiry rule
-/// must still advance the replication axis. Del-marker expiration and
-/// abort-multipart are site-local and never travel.
-fn lifecycle_rules_have_expiry(config: &BucketLifecycleConfiguration) -> bool {
-    config
-        .rules
-        .iter()
-        .any(|rule| rule.expiration.is_some() || rule.noncurrent_version_expiration.is_some())
-}
-
-fn lifecycle_has_abort_multipart_rules(config: &BucketLifecycleConfiguration) -> bool {
-    config.rules.iter().any(|rule| {
-        rule.status == ExpirationStatus::from_static(ExpirationStatus::ENABLED)
-            && rule.abort_incomplete_multipart_upload.is_some()
-    })
+    Ok(StorageBucketId::try_new(name)?)
 }
 
 #[derive(Clone, Default)]
@@ -1386,38 +479,539 @@ pub struct DefaultBucketUsecase {
     context: Option<Arc<AppContext>>,
 }
 
-async fn await_bucket_usecase_on_fresh_task<T, F, MakeFuture>(operation: &'static str, make_future: MakeFuture) -> S3Result<T>
+fn await_bucket_usecase_on_fresh_task<T, F, MakeFuture>(
+    operation: &'static str,
+    make_future: MakeFuture,
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: Future<Output = S3Result<T>> + Send + 'static,
     MakeFuture: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
 {
-    await_bucket_usecase_on_fresh_task_with_admission(operation, Arc::clone(&BUCKET_OPERATION_ADMISSION), make_future).await
+    await_bucket_usecase_on_fresh_task_with_admission(operation, Arc::clone(&BUCKET_OPERATION_ADMISSION), make_future)
 }
 
-async fn await_bucket_usecase_on_fresh_task_with_admission<T, F, MakeFuture>(
+fn await_bucket_usecase_on_fresh_task_with_admission<T, F, MakeFuture>(
     operation: &'static str,
     admission: Arc<BucketOperationAdmission>,
     make_future: MakeFuture,
-) -> S3Result<T>
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: Future<Output = S3Result<T>> + Send + 'static,
     MakeFuture: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
 {
-    let (mutation_permit, in_flight) = admission.acquire(operation).await?;
-    tokio::spawn(
-        async move {
+    async move {
+        let (mutation_permit, in_flight) = admission.acquire(operation).await?;
+        let future = async move {
             let _in_flight = in_flight;
             make_future(mutation_permit).await
-        }
-        .in_current_span(),
+        };
+        #[cfg(feature = "diagnostic-read-version-caller")]
+        let future = diagnostic::with_captured_read_version_context(diagnostic::ReadVersionContextBoundary::BucketTask, future);
+        #[cfg(not(feature = "diagnostic-read-version-caller"))]
+        let future = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
+            rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
+            future,
+        );
+        tokio::spawn(future.in_current_span())
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
+    }
+    .boxed()
+}
+
+fn is_managed_bucket_absent_error(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::ConfigNotFound
+            | StorageError::BucketNotFound(_)
+            | StorageError::VolumeNotFound
+            | StorageError::ObjectNotFound(_, _)
     )
-    .await
-    .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
+}
+
+fn acquire_managed_bucket_incarnation_fence_checked<'a>(
+    store: &'a Arc<ECStore>,
+    bucket_id: &'a str,
+    expected: uuid::Uuid,
+) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, StorageError>> {
+    async move {
+        match managed::acquire_bucket_incarnation_fence(store, bucket_id, expected).await {
+            Ok(guard) => Ok(guard),
+            Err(error) if is_managed_bucket_absent_error(&error) => Err(StorageError::BucketNotFound(bucket_id.to_owned())),
+            Err(error)
+                if matches!(
+                    &error,
+                    StorageError::Io(io_err)
+                        if io_err
+                            .to_string()
+                            .contains("bucket incarnation metadata is not authoritative")
+                ) =>
+            {
+                match managed::get_bucket_metadata(store, bucket_id).await {
+                    Err(meta_err) if is_managed_bucket_absent_error(&meta_err) => {
+                        Err(StorageError::BucketNotFound(bucket_id.to_owned()))
+                    }
+                    Ok(_) | Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+    .boxed()
+}
+
+const LIST_BUCKETS_DEFAULT_MAX: usize = 10_000;
+const LIST_BUCKETS_MAX: i32 = 10_000;
+
+#[derive(Debug)]
+struct ListBucketsPagination {
+    prefix: Option<String>,
+    max_buckets: usize,
+    start_after: Option<String>,
+    bucket_region: Option<String>,
+    parameterized: bool,
+}
+
+/// The region this deployment reports for its buckets.
+///
+/// Kept in step with `HeadBucket`'s `x-amz-bucket-region`: the primary region,
+/// falling back to `RUSTFS_REGION` when none is configured.
+fn list_buckets_deployment_region(region: Option<Region>) -> String {
+    region.map_or_else(|| RUSTFS_REGION.to_owned(), |region| region.to_string())
+}
+
+/// Validates a requested `bucket-region` against this deployment's endpoint.
+///
+/// AWS rejects a request whose `bucket-region` does not match the regional
+/// endpoint it was sent to with `InvalidArgument` (400); it does not answer an
+/// empty page. The comparison is ASCII case-insensitive, as on AWS.
+fn validate_list_buckets_region(requested: Option<&str>, deployment_region: &str) -> rustfs_s3_types::S3Result<()> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if requested.eq_ignore_ascii_case(deployment_region) {
+        return Ok(());
+    }
+    if Region::new(requested.to_ascii_lowercase()).is_err() {
+        return Err(rustfs_s3_types::s3_error!(
+            InvalidArgument,
+            "Argument value {requested} is not a valid AWS Region"
+        ));
+    }
+    Err(rustfs_s3_types::s3_error!(
+        InvalidArgument,
+        "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+    ))
+}
+
+fn decode_list_buckets_continuation_token(token: &str) -> rustfs_s3_types::S3Result<String> {
+    let bytes = base64_simd::STANDARD
+        .decode_to_vec(token.as_bytes())
+        .map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "Invalid continuation token"))?;
+    String::from_utf8(bytes).map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "Invalid continuation token"))
+}
+
+fn parse_list_buckets_pagination(
+    prefix: Option<String>,
+    continuation_token: Option<OpaqueString>,
+    max_buckets: Option<i32>,
+    bucket_region: Option<String>,
+) -> rustfs_s3_types::S3Result<ListBucketsPagination> {
+    let token_text = continuation_token.as_ref().map(OpaqueString::as_str);
+    let parameterized =
+        prefix.is_some() || token_text.is_some_and(|token| !token.is_empty()) || max_buckets.is_some() || bucket_region.is_some();
+    let max_buckets = match max_buckets {
+        Some(value) if (1..=LIST_BUCKETS_MAX).contains(&value) => usize::try_from(value).unwrap_or(LIST_BUCKETS_DEFAULT_MAX),
+        Some(_) => {
+            return Err(rustfs_s3_types::s3_error!(InvalidArgument, "max-buckets must be between 1 and 10000"));
+        }
+        None => LIST_BUCKETS_DEFAULT_MAX,
+    };
+    let start_after = match token_text {
+        Some("") | None => None,
+        Some(token) => Some(decode_list_buckets_continuation_token(token)?),
+    };
+    Ok(ListBucketsPagination {
+        prefix,
+        max_buckets,
+        start_after,
+        bucket_region,
+        parameterized,
+    })
+}
+
+fn page_list_buckets(
+    buckets: Vec<gateway_dto::Bucket>,
+    params: &ListBucketsPagination,
+) -> (Vec<gateway_dto::Bucket>, Option<String>, Option<String>) {
+    let mut buckets = buckets;
+    if let Some(prefix) = params.prefix.as_deref() {
+        buckets.retain(|bucket| bucket.name.as_str().starts_with(prefix));
+    }
+    buckets.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    if let Some(start_after) = params.start_after.as_deref() {
+        buckets.retain(|bucket| bucket.name.as_str() > start_after);
+    }
+    let continuation_token = if buckets.len() > params.max_buckets {
+        buckets.truncate(params.max_buckets);
+        buckets
+            .last()
+            .map(|bucket| encode_list_objects_v2_continuation_token(bucket.name.as_str()))
+    } else {
+        None
+    };
+    (buckets, continuation_token, params.prefix.clone())
 }
 
 impl DefaultBucketUsecase {
+    fn validate_managed_bucket_deployment(&self, account: &AccountNamespaceId, region: &str) -> Result<(), BucketResolveError> {
+        if self.context.is_none() {
+            return Err(BucketResolveError::CapabilityUnavailable);
+        }
+        let current_region = self
+            .global_region()
+            .map(|region| region.to_string())
+            .unwrap_or_else(|| RUSTFS_REGION.to_owned());
+        if !account.as_str().is_empty() || region != current_region {
+            return Err(BucketResolveError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn checked_storage_bucket_id(
+        &self,
+        kind: BucketKind,
+        account: &AccountNamespaceId,
+        region: &str,
+        public_name: &BucketPublicName,
+    ) -> Result<StorageBucketId, BucketResolveError> {
+        self.validate_managed_bucket_deployment(account, region)?;
+        if kind == BucketKind::Vector {
+            let name = public_name.as_str().as_bytes();
+            if !(3..=63).contains(&name.len())
+                || !name
+                    .iter()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+                || !name.first().is_some_and(u8::is_ascii_alphanumeric)
+                || !name.last().is_some_and(u8::is_ascii_alphanumeric)
+            {
+                return Err(BucketIdentityError::InvalidPublicName.into());
+            }
+            vector_storage_bucket_id(account, region, public_name)
+        } else {
+            Ok(StorageBucketId::try_new(public_name.as_str().to_owned())?)
+        }
+    }
+
+    pub(crate) fn resolve_bucket_handle<'a>(
+        &'a self,
+        kind: BucketKind,
+        account_namespace_id: &'a AccountNamespaceId,
+        region: &'a str,
+        public_name: &'a BucketPublicName,
+    ) -> BoxFuture<'a, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            let storage_id = self.checked_storage_bucket_id(kind, account_namespace_id, region, public_name)?;
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let metadata = managed::get_bucket_metadata(&store, storage_id.as_str())
+                .await
+                .map_err(|error| match error {
+                    StorageError::ConfigNotFound => BucketResolveError::MissingIdentity,
+                    other => BucketResolveError::Storage(other),
+                })?;
+            if metadata.bucket_kind()? != kind {
+                return Err(BucketResolveError::KindMismatch);
+            }
+            let handle = metadata.bucket_handle(account_namespace_id, region)?;
+            if handle.public_name() != public_name || handle.storage_bucket_id() != &storage_id {
+                return Err(BucketResolveError::IdentityMismatch);
+            }
+            self.validate_bucket_handle(&handle).await?;
+            Ok(handle)
+        }
+        .boxed()
+    }
+
+    /// Creation retains the existing lifecycle/metadata/namespace lock order and EC commit behavior.
+    pub(crate) fn create_managed_bucket(
+        &self,
+        identity: BucketHandle,
+        encryption_config_xml: Vec<u8>,
+        tagging_config_xml: Vec<u8>,
+    ) -> BoxFuture<'_, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            if identity.kind() != BucketKind::Vector {
+                return Err(BucketResolveError::KindMismatch);
+            }
+            let expected_storage = self.checked_storage_bucket_id(
+                identity.kind(),
+                identity.account_namespace_id(),
+                identity.region(),
+                identity.public_name(),
+            )?;
+            if &expected_storage != identity.storage_bucket_id() {
+                return Err(BucketResolveError::IdentityMismatch);
+            }
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            match managed::make_managed_bucket(
+                &store,
+                &identity,
+                &encryption_config_xml,
+                &tagging_config_xml,
+                &MakeBucketOptions::default(),
+            )
+            .await
+            {
+                Ok(()) => self.validate_bucket_handle(&identity).await?,
+                Err(StorageError::PreconditionFailed) => {
+                    let _guard = match self.acquire_bucket_handle_guard(&identity).await {
+                        Ok(guard) => guard,
+                        Err(BucketResolveError::Storage(StorageError::BucketNotFound(_))) => {
+                            return Err(StorageError::PreconditionFailed.into());
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str()).await?;
+                    if metadata.encryption_config_xml != encryption_config_xml
+                        || metadata.tagging_config_xml != tagging_config_xml
+                    {
+                        return Err(BucketResolveError::IdentityMismatch);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(identity)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn acquire_bucket_handle_guard<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, BucketResolveError>> {
+        async move {
+            if self.context.is_none() {
+                return Err(BucketResolveError::CapabilityUnavailable);
+            }
+            if expected.kind() == BucketKind::Vector {
+                let storage_id = self.checked_storage_bucket_id(
+                    expected.kind(),
+                    expected.account_namespace_id(),
+                    expected.region(),
+                    expected.public_name(),
+                )?;
+                if &storage_id != expected.storage_bucket_id() {
+                    return Err(BucketResolveError::IdentityMismatch);
+                }
+            }
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let storage_id = expected.storage_bucket_id().as_str();
+            let guard =
+                acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, expected.incarnation().as_uuid()).await?;
+            let metadata = match managed::get_bucket_metadata(&store, storage_id).await {
+                Ok(metadata) => metadata,
+                Err(error) if is_managed_bucket_absent_error(&error) => {
+                    return Err(StorageError::BucketNotFound(storage_id.to_owned()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            metadata.validate_bucket_handle(expected)?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
+            }
+            Ok(guard)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn checked_vector_store(&self, identity: &BucketHandle) -> Result<Arc<ECStore>, BucketResolveError> {
+        if identity.kind() != BucketKind::Vector {
+            return Err(BucketResolveError::KindMismatch);
+        }
+        let expected_storage = self.checked_storage_bucket_id(
+            identity.kind(),
+            identity.account_namespace_id(),
+            identity.region(),
+            identity.public_name(),
+        )?;
+        if &expected_storage != identity.storage_bucket_id() {
+            return Err(BucketResolveError::IdentityMismatch);
+        }
+        self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)
+    }
+
+    /// Update one Vector bucket configuration through its exact store after verifying
+    /// `precheck` under the storage engine's lifecycle and metadata-transaction locks.
+    ///
+    /// The caller owns the accepted operation through storage and Vector audit completion,
+    /// and must not hold a separate lifecycle guard across this call.
+    pub(crate) fn mutate_managed_bucket_config_with_precheck<'a, P, PFut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
+        mutation: managed::ManagedBucketConfigMutation,
+        precheck: P,
+    ) -> BoxFuture<'a, Result<time::OffsetDateTime, managed::ManagedBucketPrecheckError<E, BucketResolveError>>>
+    where
+        P: FnOnce(&managed::BucketMetadata) -> PFut + Send + 'a,
+        PFut: Future<Output = Result<(), E>> + Send + 'a,
+        E: Send + 'a,
+    {
+        async move {
+            let store = self
+                .checked_vector_store(identity)
+                .map_err(managed::ManagedBucketPrecheckError::Storage)?;
+            managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, precheck)
+                .await
+                .map_err(|error| match error {
+                    managed::ManagedBucketPrecheckError::Precheck(error) => managed::ManagedBucketPrecheckError::Precheck(error),
+                    managed::ManagedBucketPrecheckError::Storage(error) => {
+                        managed::ManagedBucketPrecheckError::Storage(error.into())
+                    }
+                })
+        }
+        .boxed()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn mutate_managed_bucket_config(
+        &self,
+        identity: &BucketHandle,
+        mutation: managed::ManagedBucketConfigMutation,
+    ) -> Result<time::OffsetDateTime, BucketResolveError> {
+        match self
+            .mutate_managed_bucket_config_with_precheck(identity, mutation, |_| async { Ok::<(), std::convert::Infallible>(()) })
+            .await
+        {
+            Ok(updated) => Ok(updated),
+            Err(managed::ManagedBucketPrecheckError::Precheck(never)) => match never {},
+            Err(managed::ManagedBucketPrecheckError::Storage(error)) => Err(error),
+        }
+    }
+
+    /// The service retains its admitted lifecycle guard and owns Vector authorization and audit.
+    pub(crate) fn read_managed_bucket_metadata<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> BoxFuture<'a, Result<Arc<managed::BucketMetadata>, BucketResolveError>> {
+        async move {
+            use rustfs_policy::policy::Validator;
+            let store = self.checked_vector_store(expected)?;
+            let storage_id = expected.storage_bucket_id();
+            managed::validate_bucket_incarnation_fence(&store, guard, storage_id.as_str())?;
+            let metadata = match managed::get_bucket_metadata(&store, storage_id.as_str()).await {
+                Ok(metadata) => metadata,
+                Err(error) if is_managed_bucket_absent_error(&error) => {
+                    return Err(StorageError::BucketNotFound(storage_id.as_str().to_owned()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(policy) = managed::ConfigState::of(&metadata.policy_config_json, &metadata.policy_config)
+                .require(storage_id.as_str(), BUCKET_POLICY_CONFIG)?
+            {
+                policy.is_valid().map_err(StorageError::other)?;
+            }
+            managed::ConfigState::of(&metadata.encryption_config_xml, &metadata.sse_config)
+                .require(storage_id.as_str(), BUCKET_SSECONFIG)?;
+            managed::ConfigState::of(&metadata.tagging_config_xml, &metadata.tagging_config)
+                .require(storage_id.as_str(), managed::BUCKET_TAGGING_CONFIG)?;
+            metadata.validate_bucket_handle(expected)?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
+            }
+            Ok(metadata)
+        }
+        .boxed()
+    }
+
+    /// Returns current validated snapshots for an already-authorized Vector list request.
+    /// Later resource operations must reacquire their protection and resolve current authorization.
+    pub(crate) fn list_managed_buckets<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+    ) -> BoxFuture<'a, Result<ManagedBucketSnapshotList, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let buckets = store
+                .list_bucket(&BucketOptions {
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await?;
+            #[cfg(test)]
+            {
+                let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
+                    .lock()
+                    .expect("list managed buckets hook")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
+            let mut snapshots = Vec::new();
+            for bucket in buckets {
+                if !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                    continue;
+                }
+                let mut observed = None;
+                for _attempt in 0..2 {
+                    let metadata = match managed::get_bucket_metadata(&store, &bucket.name).await {
+                        Ok(metadata) => metadata,
+                        Err(error) if is_managed_bucket_absent_error(&error) => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if metadata.is_uncommitted_vector_creation_intent()? {
+                        break;
+                    }
+                    if metadata.bucket_kind()? != BucketKind::Vector {
+                        break;
+                    }
+                    let identity = metadata.bucket_handle(account, region)?;
+                    let guard = match acquire_managed_bucket_incarnation_fence_checked(
+                        &store,
+                        &bucket.name,
+                        identity.incarnation().as_uuid(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => guard,
+                        Err(error) if is_managed_bucket_absent_error(&error) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    match self.read_managed_bucket_metadata(&identity, &guard).await {
+                        Ok(snapshot) => {
+                            observed = Some((identity, snapshot));
+                            break;
+                        }
+                        Err(BucketResolveError::Storage(error)) if is_managed_bucket_absent_error(&error) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(entry) = observed {
+                    snapshots.push(entry);
+                }
+            }
+            snapshots.sort_by(|left, right| left.0.public_name().as_str().cmp(right.0.public_name().as_str()));
+            Ok(snapshots)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn validate_bucket_handle<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<(), BucketResolveError>> {
+        async move {
+            let _guard = self.acquire_bucket_handle_guard(expected).await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     #[cfg(test)]
     pub fn without_context() -> Self {
         Self { context: None }
@@ -1441,1921 +1035,390 @@ impl DefaultBucketUsecase {
         self.context.as_ref().and_then(|context| context.region().get())
     }
 
+    fn additional_regions(&self) -> Vec<Region> {
+        self.context
+            .as_ref()
+            .map(|context| context.region().additional())
+            .unwrap_or_default()
+    }
+
     fn object_store(&self) -> Option<Arc<ECStore>> {
         current_object_store_handle_for_context(self.context.as_deref())
     }
 
-    #[instrument(
-        level = "debug",
-        skip(self, req),
-        fields(start_time=?time::OffsetDateTime::now_utc())
-    )]
-    pub async fn execute_create_bucket(&self, req: S3Request<CreateBucketInput>) -> S3Result<S3Response<CreateBucketOutput>> {
-        let usecase = self.clone();
-        await_bucket_usecase_on_fresh_task("bucket creation", move |mutation_permit| async move {
-            usecase.execute_create_bucket_inner(req, mutation_permit).await
-        })
-        .await
-    }
-
-    async fn execute_create_bucket_inner(
+    /// Lists the buckets the caller of `envelope` may see, for either edge.
+    ///
+    /// The access phase must have installed the caller's `ReqInfo`. A caller allowed
+    /// `s3:ListAllMyBuckets` sees every bucket; any other caller sees the buckets it may list or
+    /// locate. `prefix`, `max-buckets`, `continuation-token` and `bucket-region` are honored. A
+    /// `bucket-region` that does not name this deployment's endpoint region is `InvalidArgument`,
+    /// as AWS answers a request sent to the wrong regional endpoint. A parameterized listing
+    /// reports this deployment's region on every bucket; an unparameterized listing omits it.
+    ///
+    /// # Errors
+    ///
+    /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InvalidArgument`
+    /// for `max-buckets` outside `1..=10000`, an undecodable continuation token, or a
+    /// `bucket-region` that is not this deployment's endpoint region; `InternalError` when the
+    /// store or IAM is not initialized or the access phase did not run; otherwise the storage
+    /// error of the listing.
+    pub fn execute_list_buckets(
         &self,
-        req: S3Request<CreateBucketInput>,
-        mutation_permit: OwnedSemaphorePermit,
-    ) -> S3Result<S3Response<CreateBucketOutput>> {
-        let helper = OperationHelper::new(&req, EventName::BucketCreated, S3Operation::CreateBucket);
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let requester_is_owner = match req_info_ref(&req) {
-            Ok(r) => r.is_owner,
-            Err(_) => {
-                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Missing request info".to_string()));
-            }
-        };
-        let CreateBucketInput {
-            bucket,
-            object_lock_enabled_for_bucket,
-            ..
-        } = req.input;
-        let lock_enabled = object_lock_enabled_for_bucket.is_some_and(|v| v);
+        envelope: RequestEnvelope,
+        input: gateway_dto::ListBucketsInput,
+    ) -> BoxFuture<'_, rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput>> {
+        async move {
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        // Keep the local namespace mutation and its peer hook ordered across
-        // every node in this site. Otherwise a delete waiting for repair
-        // coordination can arrive after this create on remote sites.
-        let operation_bucket = bucket.clone();
-        let operation_store = store.clone();
-        let make_result = with_site_replication_bucket_mutation_lock(store, &bucket, move || async move {
-            let make_result = operation_store
-                .make_bucket(
-                    &operation_bucket,
-                    &MakeBucketOptions {
-                        force_create: false,
-                        lock_enabled,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            if make_result.is_ok() {
-                crate::storage::invalidate_bucket_validation_cache(&operation_bucket);
-                if let Err(err) = site_replication_make_bucket_hook(&operation_bucket, lock_enabled).await {
-                    warn!(bucket = %operation_bucket, error = ?err, "site replication make bucket hook failed");
-                }
-            }
-            make_result
-        })
-        .await?;
-
-        // The storage/site mutation and its lock fences have finished. Keep
-        // the operation's in-flight slot while peers reload, without holding
-        // an execution slot needed by other creates and deletes.
-        drop(mutation_permit);
-
-        match make_result {
-            Ok(()) => {
-                // A peer may have cached this bucket as missing before the
-                // create. Refresh peer metadata after the namespace and
-                // metadata commit fences are released so the peer reload can
-                // acquire its bucket namespace read lock without an ABBA
-                // interleaving with creation.
-                notify_bucket_metadata_reload_with_context(
-                    bucket.clone(),
-                    "create bucket",
-                    request_context,
-                    false,
-                    self.context.clone(),
-                )
-                .await;
-            }
-            Err(StorageError::BucketExists(_)) => {
-                // Match AWS CreateBucket semantics: an owned bucket is idempotent in
-                // us-east-1 and returns BucketAlreadyOwnedByYou elsewhere.
-                let region = self
-                    .global_region()
-                    .map(|region| region.to_string())
-                    .unwrap_or_else(|| RUSTFS_REGION.to_string());
-                let result = create_bucket_exists_response(requester_is_owner, &region);
-                let _ = helper.complete(&result);
-                return result;
-            }
-            Err(e) => return Err(ApiError::from(e).into()),
-        }
-
-        let output = CreateBucketOutput::default();
-        counter!("rustfs_create_bucket_total").increment(1);
-        let result = Ok(S3Response::new(output));
-        let _ = helper.complete(&result);
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            &bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        result
-    }
-
-    #[instrument(level = "debug", skip(self, req))]
-    pub async fn execute_delete_bucket(&self, req: S3Request<DeleteBucketInput>) -> S3Result<S3Response<DeleteBucketOutput>> {
-        let usecase = self.clone();
-        await_bucket_usecase_on_fresh_task("bucket deletion", move |mutation_permit| async move {
-            let _mutation_permit = mutation_permit;
-            usecase.execute_delete_bucket_inner(req).await
-        })
-        .await
-    }
-
-    async fn execute_delete_bucket_inner(
-        &self,
-        mut req: S3Request<DeleteBucketInput>,
-    ) -> S3Result<S3Response<DeleteBucketOutput>> {
-        let helper = OperationHelper::new(&req, EventName::BucketRemoved, S3Operation::DeleteBucket);
-        let input = req.input.clone();
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        let force = match force_delete_header(&req.headers) {
-            Ok(value) => value.unwrap_or(false),
-            Err(_) => return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, "Invalid force-delete header value")),
-        };
-
-        if force {
-            authorize_request(&mut req, Action::S3Action(S3Action::ForceDeleteBucketAction)).await?;
-        }
-
-        // Keep the local namespace mutation and its peer hook ordered across
-        // every node in this site so an older delete cannot overtake a new
-        // same-name make while it waits for repair coordination.
-        let operation_bucket = input.bucket.clone();
-        let operation_store = store.clone();
-        with_site_replication_bucket_mutation_lock(store, &input.bucket, move || async move {
-            let intent = prepare_site_replication_delete_bucket(&operation_bucket, force).await?;
-            let delete_result = operation_store
-                .delete_bucket(
-                    &operation_bucket,
-                    &DeleteBucketOptions {
-                        force,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            match delete_result {
-                Ok(()) => {
-                    crate::storage::invalidate_bucket_validation_cache(&operation_bucket);
-                    if let Some(intent) = intent
-                        && let Err(err) = commit_site_replication_delete_bucket(&intent).await
-                    {
-                        warn!(bucket = %operation_bucket, error = ?err, "site replication delete bucket hook failed");
-                    }
-                    Ok::<(), S3Error>(())
-                }
-                Err(err) => {
-                    if let Some(intent) = intent {
-                        cancel_site_replication_delete_bucket(intent).await;
-                    }
-                    Err(S3Error::from(ApiError::from(err)))
-                }
-            }
-        })
-        .await??;
-
-        // Drop every cached object body for the now-deleted bucket so dead
-        // bytes do not sit resident until TTL. Covers both the normal and the
-        // force-delete path, which share this single delete_bucket call
-        // (ODC-28, backlog#1133).
-        let cache_adapter = current_object_data_cache_for_context(self.context.as_deref());
-        let _ = invalidate_object_data_cache_bucket_after_delete(&cache_adapter, &input.bucket).await;
-
-        // Re-evaluate lifecycle and replication after bucket removal.
-        rustfs_scanner::record_scanner_maintenance_change(&input.bucket);
-
-        // Notify peers to drop their cached metadata for the now-deleted bucket.
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        notify_bucket_metadata_delete(input.bucket.clone(), request_context);
-
-        let result = Ok(S3Response::new(DeleteBucketOutput {}));
-        let _ = helper.complete(&result);
-        result
-    }
-
-    #[instrument(level = "debug", skip(self, req))]
-    pub async fn execute_head_bucket(&self, req: S3Request<HeadBucketInput>) -> S3Result<S3Response<HeadBucketOutput>> {
-        record_s3_op(S3Operation::HeadBucket);
-        let input = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&input.bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        Ok(S3Response::new(HeadBucketOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self, req))]
-    pub async fn execute_get_bucket_location(
-        &self,
-        req: S3Request<GetBucketLocationInput>,
-    ) -> S3Result<S3Response<GetBucketLocationOutput>> {
-        let input = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&input.bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        if let Some(region) = self.global_region() {
-            return Ok(S3Response::new(GetBucketLocationOutput {
-                location_constraint: Some(BucketLocationConstraint::from(region.to_string())),
-            }));
-        }
-
-        Ok(S3Response::new(GetBucketLocationOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_list_buckets(&self, req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        if req.credentials.as_ref().is_none_or(|cred| cred.access_key.is_empty()) {
-            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Access Denied"));
-        }
-
-        let iam_authorization = prepare_list_buckets_iam_authorization(&req).await?;
-        let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
-            store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
-        } else {
-            log_list_buckets_iam_implicit_deny(&req)?;
-            let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-            let mut visible_bucket_infos = Vec::new();
-            for info in bucket_infos {
-                if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
-                    || iam_authorization
-                        .is_allowed(&info.name, S3Action::GetBucketLocationAction)
-                        .await
-                {
-                    visible_bucket_infos.push(info);
-                }
+            if envelope
+                .credentials()
+                .is_none_or(|credentials| credentials.access_key().is_empty())
+            {
+                return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
             }
 
-            if visible_bucket_infos.is_empty() {
-                return Err(ApiError::access_denied().into());
-            }
-            visible_bucket_infos
-        };
-
-        Ok(S3Response::new(build_list_buckets_output(&bucket_infos)))
-    }
-
-    pub async fn execute_delete_bucket_encryption(
-        &self,
-        req: S3Request<DeleteBucketEncryptionInput>,
-    ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeleteBucketEncryptionInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        delete_bucket_config_for_incarnation(&bucket, BUCKET_SSECONFIG, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete bucket encryption", request_context, false).await;
-
-        let item = sr_bucket_meta_item(bucket.clone(), "sse-config");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket encryption delete hook failed");
-        }
-
-        Ok(S3Response::with_status(DeleteBucketEncryptionOutput::default(), StatusCode::NO_CONTENT))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_delete_bucket_cors(
-        &self,
-        req: S3Request<DeleteBucketCorsInput>,
-    ) -> S3Result<S3Response<DeleteBucketCorsOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeleteBucketCorsInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        delete_bucket_config_for_incarnation(&bucket, BUCKET_CORS_CONFIG, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete bucket cors", request_context, false).await;
-
-        let item = sr_bucket_meta_item(bucket.clone(), "cors-config");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket cors delete hook failed");
-        }
-
-        Ok(S3Response::new(DeleteBucketCorsOutput {}))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_delete_bucket_lifecycle(
-        &self,
-        req: S3Request<DeleteBucketLifecycleInput>,
-    ) -> S3Result<S3Response<DeleteBucketLifecycleOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeleteBucketLifecycleInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        delete_bucket_config_for_incarnation(&bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete bucket lifecycle", request_context, true).await;
-
-        let item = sr_bucket_meta_item(bucket.clone(), "lc-config");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle delete hook failed");
-        }
-
-        Ok(S3Response::new(DeleteBucketLifecycleOutput::default()))
-    }
-
-    pub async fn execute_delete_bucket_policy(
-        &self,
-        req: S3Request<DeleteBucketPolicyInput>,
-    ) -> S3Result<S3Response<DeleteBucketPolicyOutput>> {
-        record_s3_op(S3Operation::DeleteBucketPolicy);
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeleteBucketPolicyInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        delete_bucket_config_for_incarnation(&bucket, BUCKET_POLICY_CONFIG, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete bucket policy", request_context, false).await;
-
-        let item = sr_bucket_meta_item(bucket.clone(), "policy");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket policy delete hook failed");
-        }
-
-        Ok(S3Response::new(DeleteBucketPolicyOutput {}))
-    }
-
-    /// `site_peers` is the set of remote site-replication peer deployment ids
-    /// (empty when site replication is disabled). The interface layer reads it
-    /// from the persisted state and fails closed on a read error, so this
-    /// usecase stays a pure function of its inputs (layer rule: app never
-    /// imports interface).
-    pub async fn execute_delete_bucket_replication(
-        &self,
-        req: S3Request<DeleteBucketReplicationInput>,
-        site_peers: HashSet<String>,
-        contract: OperatorRuleContract,
-    ) -> S3Result<S3Response<DeleteBucketReplicationOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeleteBucketReplicationInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-        let targets_guard = lock_bucket_targets_metadata(&bucket).await;
-        let replication_config = match metadata_sys::get_replication_config(&bucket).await {
-            Ok((config, _)) => Some(config),
-            Err(StorageError::ConfigNotFound) => None,
-            Err(err) => return Err(ApiError::from(err).into()),
-        };
-        let (remaining_config, updated_targets) = if let Some(config) = replication_config.as_ref() {
-            let (remaining, removable_arns) = split_replication_config_for_user_delete(config.clone(), &site_peers, contract);
-            let targets = replication_targets_without_arns(&bucket, &removable_arns).await?;
-            (remaining, targets)
-        } else {
-            (None, None)
-        };
-
-        match remaining_config {
-            // Site-replication rules and the targets backing them survive the
-            // S3 delete (issue #1948); only the operator-authored rules go.
-            Some(remaining) => {
-                let data = serialize_config(&remaining)?;
-                update_bucket_config_for_incarnation(&bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
-            }
-            None => {
-                delete_bucket_config_for_incarnation(&bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
-            }
-        }
-        if let Some((targets, removed)) = updated_targets
-            && let Err(err) =
-                write_replication_targets_after_config_delete(&bucket, &targets, removed, expected_incarnation_id).await
-        {
-            if let Some(config) = replication_config.as_ref() {
-                return Err(restore_replication_config_after_target_cleanup_failure(
-                    &bucket,
-                    config,
-                    err,
-                    expected_incarnation_id,
-                )
-                .await);
-            }
-            return Err(err);
-        }
-        drop(targets_guard);
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete bucket replication", request_context, true).await;
-
-        let item = sr_bucket_meta_item(bucket.clone(), "replication-config");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config delete hook failed");
-        }
-
-        info!(bucket = %bucket, "deleted bucket replication config");
-
-        Ok(S3Response::new(DeleteBucketReplicationOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_delete_bucket_tagging(
-        &self,
-        req: S3Request<DeleteBucketTaggingInput>,
-    ) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeleteBucketTaggingInput { bucket, .. } = req.input;
-
-        delete_bucket_config_for_incarnation(&bucket, BUCKET_TAGGING_CONFIG, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete bucket tagging", request_context, false).await;
-
-        let item = sr_bucket_meta_item(bucket.clone(), "tags");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket tagging delete hook failed");
-        }
-
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            &bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        Ok(S3Response::new(DeleteBucketTaggingOutput {}))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_delete_public_access_block(
-        &self,
-        req: S3Request<DeletePublicAccessBlockInput>,
-    ) -> S3Result<S3Response<DeletePublicAccessBlockOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let DeletePublicAccessBlockInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        delete_bucket_config_for_incarnation(&bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "delete public access block", request_context, false).await;
-
-        Ok(S3Response::with_status(DeletePublicAccessBlockOutput::default(), StatusCode::NO_CONTENT))
-    }
-
-    pub async fn execute_get_bucket_encryption(
-        &self,
-        req: S3Request<GetBucketEncryptionInput>,
-    ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
-        let GetBucketEncryptionInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let server_side_encryption_configuration = match metadata_sys::get_sse_config(&bucket).await {
-            Ok((cfg, _)) => Some(cfg),
-            Err(err) => {
-                if err == StorageError::ConfigNotFound {
-                    return Err(s3_error!(ServerSideEncryptionConfigurationNotFoundError));
-                }
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_sse_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket SSE configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        Ok(S3Response::new(GetBucketEncryptionOutput {
-            server_side_encryption_configuration,
-        }))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_get_bucket_cors(&self, req: S3Request<GetBucketCorsInput>) -> S3Result<S3Response<GetBucketCorsOutput>> {
-        let GetBucketCorsInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let cors_configuration = match metadata_sys::get_cors_config(&bucket).await {
-            Ok((config, _)) => config,
-            Err(err) => {
-                if err == StorageError::ConfigNotFound {
-                    return Err(S3Error::with_message(
-                        S3ErrorCode::NoSuchCORSConfiguration,
-                        "The CORS configuration does not exist".to_string(),
-                    ));
-                }
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_cors_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket CORS configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        Ok(S3Response::new(GetBucketCorsOutput {
-            cors_rules: Some(cors_configuration.cors_rules),
-        }))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_get_bucket_lifecycle_configuration(
-        &self,
-        req: S3Request<GetBucketLifecycleConfigurationInput>,
-    ) -> S3Result<S3Response<GetBucketLifecycleConfigurationOutput>> {
-        let GetBucketLifecycleConfigurationInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let rules = match metadata_sys::get_lifecycle_config(&bucket).await {
-            Ok((cfg, _)) => cfg.rules,
-            Err(StorageError::ConfigNotFound) => {
-                return Err(s3_error!(NoSuchLifecycleConfiguration));
-            }
-            // An unreadable stored configuration is not an absent one.
-            Err(err) => return Err(ApiError::from(err).into()),
-        };
-
-        Ok(S3Response::new(GetBucketLifecycleConfigurationOutput {
-            rules: Some(rules),
-            ..Default::default()
-        }))
-    }
-
-    pub async fn execute_get_bucket_notification_configuration(
-        &self,
-        req: S3Request<GetBucketNotificationConfigurationInput>,
-    ) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
-        let GetBucketNotificationConfigurationInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let has_notification_config = match metadata_sys::get_notification_config(&bucket).await {
-            Ok(config) => config,
-            // An unreadable config is not "no notifications configured".
-            Err(err) if crate::storage_api::error::is_unreadable_config_error(&err) => {
-                return Err(ApiError::from(err).into());
-            }
-            Err(err) => {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_notification_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket notification configuration"
-                );
-                None
-            }
-        };
-
-        if let Some(NotificationConfiguration {
-            event_bridge_configuration,
-            lambda_function_configurations,
-            queue_configurations,
-            topic_configurations,
-        }) = has_notification_config
-        {
-            Ok(S3Response::new(GetBucketNotificationConfigurationOutput {
-                event_bridge_configuration,
-                lambda_function_configurations,
-                queue_configurations,
-                topic_configurations,
-            }))
-        } else {
-            Ok(S3Response::new(GetBucketNotificationConfigurationOutput::default()))
-        }
-    }
-
-    pub async fn execute_get_bucket_policy(
-        &self,
-        req: S3Request<GetBucketPolicyInput>,
-    ) -> S3Result<S3Response<GetBucketPolicyOutput>> {
-        let GetBucketPolicyInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let (policy_str, _) = match metadata_sys::get_bucket_policy_raw(&bucket).await {
-            Ok(res) => res,
-            Err(err) => {
-                if StorageError::ConfigNotFound == err {
-                    return Err(s3_error!(NoSuchBucketPolicy));
-                }
-                return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
-            }
-        };
-
-        Ok(S3Response::new(GetBucketPolicyOutput {
-            policy: Some(policy_str),
-        }))
-    }
-
-    pub async fn execute_get_bucket_policy_status(
-        &self,
-        req: S3Request<GetBucketPolicyStatusInput>,
-    ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
-        let GetBucketPolicyStatusInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let remote_addr = req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0));
-        let client_info = req.extensions.get::<ClientInfo>();
-        let conditions = get_condition_values_with_client_info(
-            &req.headers,
-            &rustfs_credentials::Credentials::default(),
-            None,
-            None,
-            remote_addr,
-            client_info,
-        );
-
-        let read_allowed = PolicySys::try_is_allowed(&BucketPolicyArgs {
-            bucket: &bucket,
-            action: Action::S3Action(S3Action::ListBucketAction),
-            is_owner: false,
-            account: "",
-            groups: &None,
-            conditions: &conditions,
-            object: "",
-        })
-        .await
-        .map_err(ApiError::from)?;
-
-        let write_allowed = PolicySys::try_is_allowed(&BucketPolicyArgs {
-            bucket: &bucket,
-            action: Action::S3Action(S3Action::PutObjectAction),
-            is_owner: false,
-            account: "",
-            groups: &None,
-            conditions: &conditions,
-            object: "",
-        })
-        .await
-        .map_err(ApiError::from)?;
-
-        let mut is_public = read_allowed || write_allowed;
-        let ignore_public_acls = match metadata_sys::get_public_access_block_config(&bucket).await {
-            Ok((config, _)) => config.ignore_public_acls.unwrap_or(false),
-            Err(_) => false,
-        };
-
-        let _ = ignore_public_acls;
-
-        let policy_public = match metadata_sys::get_bucket_policy(&bucket).await {
-            Ok((cfg, _)) => cfg.statements.iter().any(|statement| {
-                matches!(statement.effect, Effect::Allow)
-                    && statement.principal.is_match("*")
-                    && statement.conditions.is_empty()
-                    && statement.actions.is_match(&Action::S3Action(S3Action::ListBucketAction))
-            }),
-            Err(err) => {
-                if err == StorageError::ConfigNotFound {
-                    false
-                } else {
-                    return Err(ApiError::from(err).into());
-                }
-            }
-        };
-
-        if policy_public {
-            is_public = true;
-        }
-
-        let output = GetBucketPolicyStatusOutput {
-            policy_status: Some(PolicyStatus {
-                is_public: Some(is_public),
-            }),
-        };
-
-        Ok(S3Response::new(output))
-    }
-
-    pub async fn execute_get_bucket_replication(
-        &self,
-        req: S3Request<GetBucketReplicationInput>,
-    ) -> S3Result<S3Response<GetBucketReplicationOutput>> {
-        let GetBucketReplicationInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let replication_configuration = match metadata_sys::get_replication_config(&bucket).await {
-            Ok((cfg, _created)) => cfg,
-            Err(StorageError::ConfigNotFound) => {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::ReplicationConfigurationNotFoundError,
-                    "replication not found".to_string(),
-                ));
-            }
-            Err(err) => {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_replication_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket replication configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        Ok(S3Response::new(GetBucketReplicationOutput {
-            replication_configuration: Some(replication_configuration),
-        }))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_get_bucket_tagging(
-        &self,
-        req: S3Request<GetBucketTaggingInput>,
-    ) -> S3Result<S3Response<GetBucketTaggingOutput>> {
-        let GetBucketTaggingInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let Tagging { tag_set } = match metadata_sys::get_tagging_config(&bucket).await {
-            Ok((tags, _)) => tags,
-            Err(err) => {
-                if err == StorageError::ConfigNotFound {
-                    return Err(S3Error::with_message(S3ErrorCode::NoSuchTagSet, "The TagSet does not exist".to_string()));
-                }
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_tagging_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket tagging configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        Ok(S3Response::new(GetBucketTaggingOutput { tag_set }))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_get_public_access_block(
-        &self,
-        req: S3Request<GetPublicAccessBlockInput>,
-    ) -> S3Result<S3Response<GetPublicAccessBlockOutput>> {
-        let GetPublicAccessBlockInput { bucket, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let config = match metadata_sys::get_public_access_block_config(&bucket).await {
-            Ok((config, _)) => config,
-            Err(err) => {
-                if err == StorageError::ConfigNotFound {
-                    return Err(S3Error::with_message(
-                        S3ErrorCode::Custom("NoSuchPublicAccessBlockConfiguration".into()),
-                        "Public access block configuration does not exist".to_string(),
-                    ));
-                }
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        Ok(S3Response::new(GetPublicAccessBlockOutput {
-            public_access_block_configuration: Some(config),
-        }))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_get_bucket_versioning(
-        &self,
-        req: S3Request<GetBucketVersioningInput>,
-    ) -> S3Result<S3Response<GetBucketVersioningOutput>> {
-        let GetBucketVersioningInput { bucket, .. } = req.input;
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let VersioningConfiguration { status, .. } = BucketVersioningSys::get(&bucket).await.map_err(ApiError::from)?;
-
-        Ok(S3Response::new(GetBucketVersioningOutput {
-            status,
-            ..Default::default()
-        }))
-    }
-
-    pub async fn execute_put_bucket_encryption(
-        &self,
-        req: S3Request<PutBucketEncryptionInput>,
-    ) -> S3Result<S3Response<PutBucketEncryptionOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketEncryptionInput {
-            bucket,
-            mut server_side_encryption_configuration,
-            ..
-        } = req.input;
-
-        validate_bucket_encryption_configuration(&server_side_encryption_configuration)?;
-
-        // When SSE-KMS is set without a specific key ID, populate the default
-        // KMS key so that GetBucketEncryption responses include it. Clients like
-        // mc rely on the presence of KMSMasterKeyID to distinguish SSE-KMS from
-        // SSE-S3 in their display logic.
-        if let Some(rule) = server_side_encryption_configuration.rules.first_mut()
-            && let Some(ref mut by_default) = rule.apply_server_side_encryption_by_default
-            && by_default.sse_algorithm.as_str() == ServerSideEncryption::AWS_KMS
-            && by_default.kms_master_key_id.as_deref().is_none_or(str::is_empty)
-        {
-            let service = current_encryption_service()
-                .await
-                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "KMS service not initialized".to_string()))?;
-            let default_key = service
-                .get_default_key_id()
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "KMS default key not configured".to_string()))?;
-            by_default.kms_master_key_id = Some(default_key.clone());
-        }
-
-        info!("sse_config {:?}", &server_side_encryption_configuration);
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let data = serialize_config(&server_side_encryption_configuration)?;
-        update_bucket_config_for_incarnation(&bucket, BUCKET_SSECONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket encryption", request_context, false).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "sse-config");
-        item.sse_config = Some(
-            serialize_config(&server_side_encryption_configuration)
-                .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-        );
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket encryption hook failed");
-        }
-        Ok(S3Response::new(PutBucketEncryptionOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_put_bucket_lifecycle_configuration(
-        &self,
-        req: S3Request<PutBucketLifecycleConfigurationInput>,
-    ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketLifecycleConfigurationInput {
-            bucket,
-            lifecycle_configuration,
-            ..
-        } = req.input;
-
-        let Some(mut input_cfg) = lifecycle_configuration else { return Err(s3_error!(InvalidArgument)) };
-        assign_lifecycle_rule_ids(&mut input_cfg.rules);
-        if let Err(err) = validate_lifecycle_rule_status(&input_cfg.rules) {
-            return Err(S3Error::with_message(S3ErrorCode::MalformedXML, format!("Malformed XML: {err}")));
-        }
-
-        let rcfg = match metadata_sys::get_object_lock_config(&bucket).await {
-            Ok((cfg, _)) => cfg,
-            Err(StorageError::ConfigNotFound) => ObjectLockConfiguration::default(),
-            Err(err) => {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_object_lock_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket object lock configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        if let Err(err) = validate_lifecycle_config(&input_cfg, &rcfg).await {
-            return Err(lifecycle_validation_error(&err));
-        }
-
-        if let Err(err) = validate_transition_tier(&input_cfg).await {
-            return Err(s3_error!(InvalidArgument, "{err}"));
-        }
-
-        // Stamp the expiry axis only when the expiry subset can have changed
-        // (MinIO: HasExpiry() || expiryRuleRemoved). Site-replication peers
-        // judge lc-config staleness on this axis; a transition-only edit that
-        // advanced it would let this site's stale expiry subset shadow — and
-        // roll back — a newer peer expiry edit fleet-wide.
-        let previous_expiry_updated_at = match metadata_sys::get_lifecycle_config(&bucket).await {
-            Ok((previous, _)) => {
-                if lifecycle_rules_have_expiry(&input_cfg) || lifecycle_rules_have_expiry(&previous) {
-                    Some(Timestamp::from(time::OffsetDateTime::now_utc()))
-                } else {
-                    previous.expiry_updated_at
-                }
-            }
-            // No previous config (or unreadable): stamping is the
-            // conservative pre-existing behavior.
-            Err(_) => lifecycle_rules_have_expiry(&input_cfg).then(|| Timestamp::from(time::OffsetDateTime::now_utc())),
-        };
-        input_cfg.expiry_updated_at = previous_expiry_updated_at;
-        let data = serialize_config(&input_cfg)?;
-        update_bucket_config_for_incarnation(&bucket, BUCKET_LIFECYCLE_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket lifecycle", request_context, true).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "lc-config");
-        item.expiry_lc_config =
-            Some(serialize_config(&input_cfg).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
-        // The item travels with the expiry axis, not the wall clock: a site
-        // whose expiry knowledge is old (or absent — UNIX_EPOCH) must not
-        // out-rank newer peer expiry state at the receivers.
-        item.expiry_updated_at = input_cfg
-            .expiry_updated_at
-            .clone()
-            .map(time::OffsetDateTime::from)
-            .or(Some(time::OffsetDateTime::UNIX_EPOCH));
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle hook failed");
-        }
-
-        if lifecycle_has_transition_rules(&input_cfg)
-            && let Some(store) = self.object_store()
-        {
-            let bucket_name = bucket.clone();
-            let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-            spawn_background_with_context(request_context, async move {
-                if let Err(err) = enqueue_transition_for_existing_objects(store, &bucket_name).await {
-                    warn!(bucket = %bucket_name, error = ?err, "failed to enqueue transition for existing objects");
-                }
-            });
-        }
-
-        if lifecycle_has_expiry_rules(&input_cfg)
-            && let Some(store) = self.object_store()
-        {
-            let bucket_name = bucket.clone();
-            let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-            spawn_background_with_context(request_context, async move {
-                if let Err(err) = enqueue_expiry_for_existing_objects(store, &bucket_name).await {
-                    warn!(bucket = %bucket_name, error = ?err, "failed to enqueue expiry for existing objects");
-                }
-            });
-        }
-
-        if lifecycle_has_abort_multipart_rules(&input_cfg)
-            && let Some(store) = self.object_store()
-        {
-            let bucket_name = bucket.clone();
-            let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-            spawn_background_with_context(request_context, async move {
-                let deleted = run_stale_multipart_upload_cleanup_once(store).await;
-                debug!(bucket = %bucket_name, deleted, "completed lifecycle abort multipart cleanup trigger");
-            });
-        }
-
-        Ok(S3Response::new(PutBucketLifecycleConfigurationOutput::default()))
-    }
-
-    pub async fn execute_put_bucket_notification_configuration(
-        &self,
-        req: S3Request<PutBucketNotificationConfigurationInput>,
-    ) -> S3Result<S3Response<PutBucketNotificationConfigurationOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_region = req.region.clone();
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-
-        let PutBucketNotificationConfigurationInput {
-            bucket,
-            notification_configuration,
-            ..
-        } = req.input;
-
-        validate_notification_configuration_filters(&notification_configuration)?;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let region = resolve_notification_region(self.global_region(), request_region);
-        let notify = current_notify_interface_for_context(self.context.as_deref());
-        let event_rules = build_notification_event_rules(&notification_configuration)?;
-
-        // Reject the request before the store write so a failure cannot leave a
-        // persisted configuration that the notify runtime refused to activate.
-        notify
-            .validate_event_specific_rules(&bucket, region.as_str(), &event_rules)
-            .await
-            .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
-
-        let data = serialize_config(&notification_configuration)?;
-        update_bucket_config_for_incarnation(&bucket, BUCKET_NOTIFICATION_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket notification", request_context, false).await;
-
-        notify
-            .clear_bucket_notification_rules(&bucket)
-            .await
-            .map_err(|e| s3_error!(InternalError, "Failed to clear rules: {e}"))?;
-        warn!("notify event rules: {:?}", &event_rules);
-        notify
-            .add_event_specific_rules(&bucket, region.as_str(), &event_rules)
-            .await
-            .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
-
-        Ok(S3Response::new(PutBucketNotificationConfigurationOutput {}))
-    }
-
-    pub async fn execute_put_bucket_policy(
-        &self,
-        req: S3Request<PutBucketPolicyInput>,
-    ) -> S3Result<S3Response<PutBucketPolicyOutput>> {
-        record_s3_op(S3Operation::PutBucketPolicy);
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketPolicyInput { bucket, policy, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let cfg: BucketPolicy =
-            serde_json::from_str(&policy).map_err(|e| s3_error!(InvalidArgument, "parse policy failed {:?}", e))?;
-
-        if let Err(err) = cfg.is_valid() {
-            warn!("put_bucket_policy err input {:?}, {:?}", &policy, err);
-            return Err(s3_error!(MalformedPolicy));
-        }
-
-        let is_public_policy = cfg
-            .statements
-            .iter()
-            .any(|statement| matches!(statement.effect, Effect::Allow) && statement.principal.is_match("*"));
-
-        if is_public_policy {
-            match metadata_sys::get_public_access_block_config(&bucket).await {
-                Ok((config, _)) => {
-                    if config.block_public_policy.unwrap_or(false) {
-                        return Err(s3_error!(AccessDenied, "Access Denied"));
-                    }
-                }
-                Err(err) => {
-                    if err != StorageError::ConfigNotFound {
-                        warn!(
-                            component = LOG_COMPONENT_APP,
-                            subsystem = LOG_SUBSYSTEM_BUCKET,
-                            event = "bucket_public_access_block_load_failed",
-                            bucket = %bucket,
-                            error = ?err,
-                            "Failed to load bucket public access block configuration"
-                        );
-                        return Err(ApiError::from(err).into());
-                    }
-                }
-            }
-        }
-
-        let data = policy.as_bytes().to_vec();
-
-        update_bucket_config_for_incarnation(&bucket, BUCKET_POLICY_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket policy", request_context, false).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "policy");
-        item.policy = Some(serde_json::from_str(&policy).map_err(|e| s3_error!(InvalidArgument, "parse policy failed {:?}", e))?);
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket policy hook failed");
-        }
-
-        Ok(S3Response::new(PutBucketPolicyOutput {}))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_put_bucket_cors(&self, req: S3Request<PutBucketCorsInput>) -> S3Result<S3Response<PutBucketCorsOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketCorsInput {
-            bucket,
-            cors_configuration,
-            ..
-        } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let data = serialize_config(&cors_configuration)?;
-        update_bucket_config_for_incarnation(&bucket, BUCKET_CORS_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket cors", request_context, false).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "cors-config");
-        item.cors =
-            Some(serialize_config(&cors_configuration).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket cors hook failed");
-        }
-
-        Ok(S3Response::new(PutBucketCorsOutput::default()))
-    }
-
-    /// See [`Self::execute_delete_bucket_replication`] for `site_peers` and
-    /// `contract`.
-    pub async fn execute_put_bucket_replication(
-        &self,
-        req: S3Request<PutBucketReplicationInput>,
-        site_peers: HashSet<String>,
-        contract: OperatorRuleContract,
-    ) -> S3Result<S3Response<PutBucketReplicationOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketReplicationInput {
-            bucket,
-            replication_configuration,
-            ..
-        } = req.input;
-        info!(bucket = %bucket, "updating bucket replication config");
-
-        validate_replication_config_capabilities(&replication_configuration)?;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let targets_guard = lock_bucket_targets_metadata(&bucket).await;
-        validate_bucket_replication_update(&bucket, &replication_configuration).await?;
-        let existing_config = match metadata_sys::get_replication_config(&bucket).await {
-            Ok((config, _)) => Some(config),
-            Err(StorageError::ConfigNotFound) => None,
-            Err(err) => return Err(ApiError::from(err).into()),
-        };
-        let replication_configuration =
-            merge_user_replication_config_update(replication_configuration, existing_config, &site_peers, contract);
-        let data = serialize_config(&replication_configuration)?;
-        update_bucket_config_for_incarnation(&bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-        drop(targets_guard);
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket replication", request_context, true).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "replication-config");
-        item.replication_config = Some(
-            serialize_config(&replication_configuration).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-        );
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config hook failed");
-        }
-
-        Ok(S3Response::new(PutBucketReplicationOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_put_public_access_block(
-        &self,
-        req: S3Request<PutPublicAccessBlockInput>,
-    ) -> S3Result<S3Response<PutPublicAccessBlockOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutPublicAccessBlockInput {
-            bucket,
-            public_access_block_configuration,
-            ..
-        } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let data = serialize_config(&public_access_block_configuration)?;
-        update_bucket_config_for_incarnation(&bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put public access block", request_context, false).await;
-
-        Ok(S3Response::new(PutPublicAccessBlockOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_put_bucket_tagging(
-        &self,
-        req: S3Request<PutBucketTaggingInput>,
-    ) -> S3Result<S3Response<PutBucketTaggingOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketTaggingInput { bucket, tagging, .. } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        store
-            .get_bucket_info(&bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        let data = serialize_config(&tagging)?;
-
-        update_bucket_config_for_incarnation(&bucket, BUCKET_TAGGING_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket tagging", request_context, false).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "tags");
-        item.tags = Some(serialize_config(&tagging).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket tagging hook failed");
-        }
-
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            &bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        Ok(S3Response::new(PutBucketTaggingOutput::default()))
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub async fn execute_put_bucket_versioning(
-        &self,
-        req: S3Request<PutBucketVersioningInput>,
-    ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketVersioningInput {
-            bucket,
-            versioning_configuration,
-            ..
-        } = req.input;
-
-        validate_bucket_versioning_update(&bucket, &versioning_configuration).await?;
-
-        let data = serialize_config(&versioning_configuration)?;
-
-        update_bucket_config_for_incarnation(&bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket versioning", request_context, false).await;
-
-        let mut item = sr_bucket_meta_item(bucket.clone(), "version-config");
-        item.versioning = Some(
-            serialize_config(&versioning_configuration).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-        );
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
-        }
-
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            &bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        Ok(S3Response::new(PutBucketVersioningOutput {}))
-    }
-
-    #[instrument(level = "trace", skip(self, req))]
-    pub async fn execute_list_objects_v2(&self, req: S3Request<ListObjectsV2Input>) -> S3Result<S3Response<ListObjectsV2Output>> {
-        self.execute_list_objects_v2_inner(req, true).await
-    }
-
-    async fn execute_list_objects_v2_inner(
-        &self,
-        mut req: S3Request<ListObjectsV2Input>,
-        allow_list_through: bool,
-    ) -> S3Result<S3Response<ListObjectsV2Output>> {
-        let ListObjectsV2Input {
-            bucket,
-            continuation_token,
-            delimiter,
-            encoding_type,
-            fetch_owner,
-            max_keys,
-            prefix,
-            start_after,
-            ..
-        } = req.input.clone();
-
-        let params = parse_list_objects_v2_params(prefix, delimiter, max_keys, continuation_token, start_after)?;
-
-        validate_list_object_unordered_with_delimiter(params.delimiter.as_ref(), req.uri.query())?;
-
-        let store = get_validated_store(&bucket).await?;
-
-        let incl_deleted = get_header(&req.headers, rustfs_utils::http::SUFFIX_INCLUDE_DELETED)
-            .map(|v| v.as_ref() == "true")
-            .unwrap_or_default();
-        let table_list_access = req.extensions.get::<TableDataPlaneListAccess>().cloned();
-
-        // The on-demand migration envelope is decoded whether or not this
-        // bucket still merges: a token handed out under `list_through` must keep
-        // paginating after the policy is turned off (rustfs/backlog#2164).
-        if allow_list_through {
-            prepare_odm_read_generation(&store, &mut req, &bucket).await;
-        }
-        let (merged_token, source_state) = if allow_list_through {
-            let source_state = list_through::list_through_state(&store, &bucket, &req, &params).await?;
-            if table_list_access.is_some() {
-                if source_state.is_some() {
-                    return Err(S3Error::with_message(
-                        S3ErrorCode::ServiceUnavailable,
-                        "protected table listings are unavailable while on-demand migration list-through is active".to_string(),
-                    ));
-                }
-                (None, None)
+            let pagination =
+                parse_list_buckets_pagination(input.prefix, input.continuation_token, input.max_buckets, input.bucket_region)?;
+            let deployment_region = list_buckets_deployment_region(self.global_region());
+            validate_list_buckets_region(pagination.bucket_region.as_deref(), &deployment_region)?;
+            let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
+            let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
+                store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
             } else {
-                (
-                    list_through::decode_list_cursor(params.decoded_continuation_token.as_deref())?,
-                    source_state,
-                )
-            }
-        } else {
-            (None, None)
-        };
-        let (object_infos, degraded) = if let Some(access) = table_list_access.as_ref() {
-            (
-                table_list_isolation::list_objects_v2(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectsV2Request {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        continuation_token: params.decoded_continuation_token.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
-                        start_after: params.start_after_for_query.as_deref(),
-                        incl_deleted,
-                        opaque_cursor_supported: allow_list_through,
-                    },
-                )
-                .await?,
-                false,
-            )
-        } else {
-            match (source_state, merged_token.as_ref()) {
-                (None, Some(token)) if params.max_keys == 0 => {
-                    // No source was consulted, so retain every unconsumed side and
-                    // the original wire format without spending its progress budget.
-                    let is_truncated = !token.local_done || !token.source_done;
-                    (
-                        StorageListObjectsV2Info {
-                            is_truncated,
-                            next_continuation_token: params.decoded_continuation_token.clone().filter(|_| is_truncated),
-                            ..Default::default()
-                        },
-                        false,
-                    )
+                log_list_buckets_iam_implicit_deny(&envelope)?;
+                let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+                let mut had_buckets = false;
+                let mut visible_bucket_infos = Vec::new();
+                for info in bucket_infos {
+                    if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
+                        continue;
+                    }
+                    had_buckets = true;
+                    if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
+                        || iam_authorization
+                            .is_allowed(&info.name, S3Action::GetBucketLocationAction)
+                            .await
+                    {
+                        visible_bucket_infos.push(info);
+                    }
                 }
-                (None, None) => {
-                    let infos = store
-                        .list_objects_v2(
-                            &bucket,
-                            &params.prefix,
-                            params.decoded_continuation_token.clone(),
-                            params.delimiter.clone(),
-                            params.max_keys,
-                            fetch_owner.unwrap_or_default(),
-                            params.start_after_for_query.clone(),
-                            incl_deleted,
-                        )
-                        .await
-                        .map_err(ApiError::from)?;
-                    (infos, false)
+
+                if !had_buckets {
+                    if !iam_authorization.has_bucket_discovery_potential().await {
+                        return Err(ApiError::access_denied().into());
+                    }
+                } else if visible_bucket_infos.is_empty() {
+                    return Err(ApiError::access_denied().into());
                 }
-                (state, token) => {
-                    let outcome = list_through::merged_list_objects_v2(
-                        &store,
-                        state.as_ref(),
-                        &bucket,
-                        &params,
-                        fetch_owner.unwrap_or_default(),
-                        incl_deleted,
-                        token,
-                    )
-                    .await?;
-                    (outcome.info, outcome.degraded)
-                }
-            }
-        };
+                visible_bucket_infos
+            };
 
-        let output = build_list_objects_v2_output(
-            object_infos,
-            fetch_owner.unwrap_or_default(),
-            params.max_keys,
-            bucket,
-            params.prefix,
-            params.delimiter,
-            encoding_type,
-            params.response_continuation_token,
-            params.response_start_after,
-        );
-
-        let mut response = S3Response::new(output);
-        if degraded {
-            mark_on_demand_migration_list_local_only(&mut response.headers);
+            let buckets = bucket_infos
+                .iter()
+                .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
+                .map(|info| {
+                    Ok(gateway_dto::Bucket {
+                        name: dto_values::stored_bucket_name(&info.name)?,
+                        creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
+                        bucket_region: pagination.parameterized.then(|| deployment_region.clone()),
+                        ..Default::default()
+                    })
+                })
+                .collect::<rustfs_s3_types::S3Result<_>>()?;
+            let (buckets, continuation_token, prefix) = if pagination.parameterized {
+                page_list_buckets(buckets, &pagination)
+            } else {
+                (buckets, None, None)
+            };
+            Ok(gateway_dto::ListBucketsOutput {
+                buckets,
+                owner: dto_values::owner(),
+                continuation_token: continuation_token.map(OpaqueString::from),
+                prefix,
+            })
         }
-        Ok(response)
+        .instrument(tracing::debug_span!("execute_list_buckets"))
+        .boxed()
     }
-
-    pub(crate) async fn execute_list_objects_v2m(
-        &self,
-        req: S3Request<ListObjectsV2Input>,
-    ) -> S3Result<S3Response<ListObjectsV2MetadataOutput>> {
-        let input = req.input.clone();
-        let ListObjectsV2Input {
-            bucket,
-            continuation_token,
-            delimiter,
-            encoding_type,
-            fetch_owner,
-            max_keys,
-            prefix,
-            start_after,
-            ..
-        } = input;
-
-        let params = parse_list_objects_v2_params(prefix, delimiter, max_keys, continuation_token, start_after)?;
-
-        validate_list_object_unordered_with_delimiter(params.delimiter.as_ref(), req.uri.query())?;
-
-        let store = get_validated_store(&bucket).await?;
-        let incl_deleted = get_header(&req.headers, rustfs_utils::http::SUFFIX_INCLUDE_DELETED)
-            .map(|value| value.as_ref() == "true")
-            .unwrap_or_default();
-
-        let object_infos = match req.extensions.get::<TableDataPlaneListAccess>() {
-            Some(access) => {
-                table_list_isolation::list_objects_v2(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectsV2Request {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        continuation_token: params.decoded_continuation_token.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
-                        start_after: params.start_after_for_query.as_deref(),
-                        incl_deleted,
-                        opaque_cursor_supported: true,
-                    },
-                )
-                .await?
-            }
-            None => store
-                .list_objects_v2(
-                    &bucket,
-                    &params.prefix,
-                    params.decoded_continuation_token.clone(),
-                    params.delimiter.clone(),
-                    params.max_keys,
-                    fetch_owner.unwrap_or_default(),
-                    params.start_after_for_query.clone(),
-                    incl_deleted,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
-
-        let permissions = collect_list_objects_metadata_permissions(&req, &bucket, &object_infos.objects).await?;
-        let output = build_list_objects_v2_metadata_output(
-            object_infos,
-            &bucket,
-            &params,
-            encoding_type.as_ref(),
-            fetch_owner.unwrap_or_default(),
-            &permissions,
-        );
-
-        Ok(S3Response::new(output))
-    }
-
-    pub async fn execute_list_object_versions(
-        &self,
-        req: S3Request<ListObjectVersionsInput>,
-    ) -> S3Result<S3Response<ListObjectVersionsOutput>> {
-        let table_list_access = req.extensions.get::<TableDataPlaneListAccess>().cloned();
-        let ListObjectVersionsInput {
-            bucket,
-            delimiter,
-            encoding_type,
-            key_marker,
-            version_id_marker,
-            max_keys,
-            prefix,
-            ..
-        } = req.input;
-
-        let params = parse_list_object_versions_params(prefix, delimiter, key_marker, version_id_marker, max_keys)?;
-
-        let store = get_validated_store(&bucket).await?;
-
-        let object_infos = match table_list_access.as_ref() {
-            Some(access) => {
-                table_list_isolation::list_object_versions(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectVersionsRequest {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        key_marker: params.key_marker.as_deref(),
-                        version_id_marker: params.version_id_marker.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
-                    },
-                )
-                .await?
-            }
-            None => store
-                .list_object_versions(
-                    &bucket,
-                    &params.prefix,
-                    params.key_marker.clone(),
-                    params.version_id_marker.clone(),
-                    params.delimiter.clone(),
-                    params.max_keys,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
-
-        let output = build_list_object_versions_output(object_infos, bucket, &params, encoding_type.as_ref());
-
-        Ok(S3Response::new(output))
-    }
-
-    pub(crate) async fn execute_list_object_versions_m(
-        &self,
-        req: S3Request<ListObjectVersionsInput>,
-    ) -> S3Result<S3Response<ListObjectVersionsMetadataOutput>> {
-        let input = req.input.clone();
-        let ListObjectVersionsInput {
-            bucket,
-            delimiter,
-            encoding_type,
-            key_marker,
-            version_id_marker,
-            max_keys,
-            prefix,
-            ..
-        } = input;
-
-        let params = parse_list_object_versions_params(prefix, delimiter, key_marker, version_id_marker, max_keys)?;
-
-        let store = get_validated_store(&bucket).await?;
-        let object_infos = match req.extensions.get::<TableDataPlaneListAccess>() {
-            Some(access) => {
-                table_list_isolation::list_object_versions(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectVersionsRequest {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        key_marker: params.key_marker.as_deref(),
-                        version_id_marker: params.version_id_marker.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
-                    },
-                )
-                .await?
-            }
-            None => store
-                .list_object_versions(
-                    &bucket,
-                    &params.prefix,
-                    params.key_marker.clone(),
-                    params.version_id_marker.clone(),
-                    params.delimiter.clone(),
-                    params.max_keys,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
-
-        let permissions = collect_list_objects_metadata_permissions(&req, &bucket, &object_infos.objects).await?;
-        let output =
-            build_list_object_versions_metadata_output(object_infos, &bucket, &params, encoding_type.as_ref(), &permissions);
-
-        Ok(S3Response::new(output))
-    }
-
-    #[instrument(level = "debug", skip(self, req))]
-    pub async fn execute_list_objects(&self, req: S3Request<ListObjectsInput>) -> S3Result<S3Response<ListObjectsOutput>> {
-        let request_marker = req.input.marker.clone();
-        let protected_table_list = req.extensions.get::<TableDataPlaneListAccess>().is_some();
-        // V1 markers are object keys, so they cannot carry the opaque merged
-        // pagination state used by V2 list-through.
-        let mut v2_resp = self.execute_list_objects_v2_inner(req.map_input(Into::into), false).await?;
-        if protected_table_list {
-            v2_resp.output.next_continuation_token = None;
-        }
-
-        Ok(v2_resp.map_output(|v2| build_list_objects_output(v2, request_marker)))
-    }
-}
-
-/// Refuse a default-encryption configuration the write path could not honour
-/// as written. `bucket_default_write_sse` falls back to AES256 for any
-/// algorithm it does not know, so storing one would make GetBucketEncryption
-/// advertise a scheme no object is encrypted under. s3s parses `SSEAlgorithm`
-/// as an open string, so the schema check has to happen here.
-fn validate_bucket_encryption_configuration(config: &ServerSideEncryptionConfiguration) -> S3Result<()> {
-    if config.rules.is_empty() {
-        return Err(S3Error::with_message(
-            S3ErrorCode::MalformedXML,
-            "ServerSideEncryptionConfiguration must contain at least one Rule".to_string(),
-        ));
-    }
-    for rule in &config.rules {
-        let Some(by_default) = rule.apply_server_side_encryption_by_default.as_ref() else {
-            return Err(S3Error::with_message(
-                S3ErrorCode::MalformedXML,
-                "Rule must contain ApplyServerSideEncryptionByDefault".to_string(),
-            ));
-        };
-        let names_kms_key = by_default.kms_master_key_id.as_deref().is_some_and(|id| !id.is_empty());
-        match by_default.sse_algorithm.as_str() {
-            ServerSideEncryption::AWS_KMS => {}
-            ServerSideEncryption::AES256 if names_kms_key => {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidArgument,
-                    "KMSMasterKeyID can only be specified when SSEAlgorithm is aws:kms".to_string(),
-                ));
-            }
-            ServerSideEncryption::AES256 => {}
-            other => {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::MalformedXML,
-                    format!("SSEAlgorithm {other} is not supported; expected AES256 or aws:kms"),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_bucket_config_mutation_retains_locks_after_caller_cancellation() {
+        use crate::app::object::ManagedEncryption;
+        use crate::app::storage_api::bucket_usecase::helper::run_owned_mutation;
+        use crate::app::storage_api::object_usecase::contract::namespace::NamespaceLocking as _;
+        use crate::app::storage_api::test::{
+            RUSTFS_META_BUCKET,
+            metadata_sys::ConfigWriteLockProbe,
+            set_disk::{PutObjectCommitBarrier, PutObjectCommitPause},
+        };
+
+        let (request, access, store, _reset) =
+            crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let context = request
+            .server_context()
+            .expect("server")
+            .installed_app_context()
+            .expect("context");
+        let usecase = DefaultBucketUsecase::with_context(Some(context.clone()));
+        let identity = access.bucket().clone();
+        let bucket = identity.storage_bucket_id().as_str();
+        let original = managed::get_bucket_metadata(&store, bucket).await.expect("original metadata");
+        let barrier = PutObjectCommitBarrier::install(
+            RUSTFS_META_BUCKET,
+            &original.save_file_path(),
+            PutObjectCommitPause::AfterRenameQuorum,
+        );
+        let policy = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+        let mutation_identity = identity.clone();
+        let mutation_policy = policy.clone();
+        let mutation_usecase = DefaultBucketUsecase::with_context(Some(context.clone()));
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let mut caller = tokio::spawn(async move {
+            run_owned_mutation(async move {
+                let result = mutation_usecase
+                    .mutate_managed_bucket_config(
+                        &mutation_identity,
+                        managed::ManagedBucketConfigMutation::PutPolicy {
+                            policy_json: mutation_policy,
+                        },
+                    )
+                    .await
+                    .map_err(to_internal_error);
+                completed.send(result.is_ok()).expect("storage completion observer");
+                result
+            })
+            .await
+        });
+        tokio::select! {
+            () = barrier.wait_until_paused() => {}
+            result = &mut caller => panic!("owned mutation must reach persistence: {result:?}"),
+        }
+        caller.abort();
+        assert!(caller.await.expect_err("cancel HTTP waiter").is_cancelled());
+        // Prove the owner's lifecycle coverage before another config reader can mask its loss.
+        // Cancel this probe before starting that reader because queued writers take precedence.
+        {
+            let manager = crate::app::storage_api::test::bootstrap_instance_ctx().lock_manager();
+            let manager = manager.as_fast_lock_manager().expect("fixture lock manager");
+            let waiters_before = manager.current_lock_counts().1;
+            let lock = store.new_ns_lock(bucket, "").await.expect("owner lifecycle probe");
+            let acquire = lock.get_write_lock(Duration::from_secs(5));
+            tokio::pin!(acquire);
+            std::future::poll_fn(|cx| match std::future::Future::poll(acquire.as_mut(), cx) {
+                std::task::Poll::Pending => std::task::Poll::Ready(()),
+                std::task::Poll::Ready(result) => panic!("the detached owner must still hold its lifecycle fence: {result:?}"),
+            })
+            .await;
+            assert!(
+                manager.current_lock_counts().1 > waiters_before,
+                "the lifecycle writer entered the actual wait queue"
+            );
+        }
+        let probe = ConfigWriteLockProbe::install(bucket);
+        let tag_identity = identity.clone();
+        let tag_usecase = DefaultBucketUsecase::with_context(Some(context));
+        let mut tag_writer = tokio::spawn(async move {
+            tag_usecase
+                .mutate_managed_bucket_config(
+                    &tag_identity,
+                    managed::ManagedBucketConfigMutation::Tag {
+                        tags: std::collections::BTreeMap::from([("queued".to_owned(), "tag".to_owned())]),
+                    },
+                )
+                .await
+        });
+        tokio::select! {
+            () = probe.wait_until_attempted() => {}
+            result = &mut tag_writer => panic!("metadata writer must remain queued after caller cancellation: {result:?}"),
+        }
+        let lifecycle_lock = store.new_ns_lock(bucket, "").await.expect("lifecycle lock");
+        let (pending, queued) = tokio::sync::oneshot::channel();
+        let (acquired, acquisition) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let lifecycle_writer = tokio::spawn(async move {
+            let acquire = lifecycle_lock.get_write_lock(Duration::from_secs(5));
+            tokio::pin!(acquire);
+            let mut pending = Some(pending);
+            let guard = std::future::poll_fn(|cx| match std::future::Future::poll(acquire.as_mut(), cx) {
+                std::task::Poll::Pending => {
+                    if let Some(pending) = pending.take() {
+                        pending.send(()).expect("record lifecycle wait");
+                    }
+                    std::task::Poll::Pending
+                }
+                ready => ready,
+            })
+            .await
+            .expect("lifecycle writer eventually acquires");
+            acquired.send(()).expect("record lifecycle acquisition");
+            released.await.expect("release lifecycle writer");
+            drop(guard);
+        });
+        tokio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .expect("lifecycle writer reaches Pending")
+            .expect("pending observer");
+        assert!(!tag_writer.is_finished(), "the detached owner retains the metadata transaction");
+        assert!(!lifecycle_writer.is_finished(), "the detached owner retains the lifecycle fence");
+        drop(barrier);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), completion)
+                .await
+                .expect("detached storage completes")
+                .expect("storage completion result")
+        );
+        tokio::time::timeout(Duration::from_secs(5), tag_writer)
+            .await
+            .expect("queued tag writer resumes")
+            .expect("tag task")
+            .expect("tag write");
+        tokio::time::timeout(Duration::from_secs(5), acquisition)
+            .await
+            .expect("lifecycle writer resumes")
+            .expect("acquisition observer");
+        let final_metadata = managed::get_bucket_metadata(&store, bucket)
+            .await
+            .expect("committed metadata");
+        assert_eq!(final_metadata.policy_config_json, policy);
+        assert_eq!(final_metadata.bucket_identity_config_json, original.bucket_identity_config_json);
+        assert_eq!(final_metadata.encryption_config_xml, original.encryption_config_xml);
+        assert_eq!(
+            final_metadata
+                .tagging_config
+                .as_ref()
+                .expect("tag configuration")
+                .tag_set
+                .len(),
+            1
+        );
+        release.send(()).expect("release writer");
+        lifecycle_writer.await.expect("lifecycle writer completes");
+        let guard = tokio::time::timeout(Duration::from_secs(5), usecase.acquire_bucket_handle_guard(&identity))
+            .await
+            .expect("all fences released")
+            .expect("same committed identity");
+        drop(guard);
+    }
+
     use super::*;
-    use http::{Extensions, HeaderMap, Method, Uri};
-    use s3s::dto::ReplicationRuleStatus;
-    use s3s::dto::{
-        BucketVersioningStatus, CORSConfiguration, Destination, ExcludedPrefix, FilterRule, FilterRuleName, LifecycleExpiration,
-        NoncurrentVersionTransition, PublicAccessBlockConfiguration, QueueConfiguration, ReplicationRule, S3KeyFilter,
-        ServerSideEncryptionByDefault, ServerSideEncryptionConfiguration, ServerSideEncryptionRule, Tag, Transition,
-        TransitionStorageClass,
-    };
-    use std::sync::Arc;
+    use crate::app::bucket_usecase::test_support::owned_envelope;
+    use http::Method;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
     use tokio::sync::Notify;
 
-    fn s3_op_total(op: S3Operation) -> u64 {
-        rustfs_io_metrics::s3_op_metrics_snapshot()
-            .into_iter()
-            .find(|snapshot| snapshot.op == op.as_str())
-            .map(|snapshot| snapshot.total)
-            .unwrap_or_default()
+    #[cfg(feature = "diagnostic-read-version-caller")]
+    #[tokio::test]
+    async fn diagnostic_bucket_usecase_task_keeps_entry_and_permits_after_waiter_drop() {
+        use super::diagnostic::{ReadVersionEntrySource, current_read_version_entry_source, with_read_version_entry};
+        use rustfs_io_metrics::s3_http_metrics::{
+            S3HttpRequestGuard, current_s3_http_operation_context, current_s3_http_operation_name, observe_s3_http_operation,
+            with_s3_http_operation_context,
+        };
+
+        let mut request = S3HttpRequestGuard::new("PUT");
+        let operation = request.in_scope(|| {
+            observe_s3_http_operation(S3Operation::CreateBucket);
+            current_s3_http_operation_context().expect("captured bucket operation")
+        });
+        let admission = Arc::new(BucketOperationAdmission::new(1, 1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let mut caller = Box::pin(with_s3_http_operation_context(Some(operation), async {
+            with_read_version_entry(ReadVersionEntrySource::TierConfigReload, async {
+                await_bucket_usecase_on_fresh_task_with_admission(
+                    "test bucket operation",
+                    admission.clone(),
+                    |permit| async move {
+                        entered_tx.send(()).expect("caller is present");
+                        release_rx.await.expect("bucket work may finish");
+                        let observed = with_read_version_entry(ReadVersionEntrySource::ConfigRead, async {
+                            (current_s3_http_operation_name(), current_read_version_entry_source())
+                        })
+                        .await;
+                        drop(permit);
+                        finished_tx.send(observed).expect("completion observer is present");
+                        Ok(())
+                    },
+                )
+                .await
+            })
+            .await
+        }));
+        assert!(futures::poll!(caller.as_mut()).is_pending());
+        entered_rx.await.expect("bucket task entered");
+        drop(caller);
+        drop(request);
+        assert_eq!(current_read_version_entry_source(), None);
+        assert_eq!(admission.active.available_permits(), 0);
+        assert_eq!(admission.in_flight.available_permits(), 1);
+        release_tx.send(()).expect("detached bucket task remains alive");
+        assert_eq!(
+            finished_rx.await.expect("bucket task completes"),
+            (Some("s3:CreateBucket"), Some(ReadVersionEntrySource::TierConfigReload))
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while admission.in_flight.available_permits() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed task releases admission");
+        assert_eq!(admission.active.available_permits(), 1);
+        let internal = await_bucket_usecase_on_fresh_task_with_admission("internal test", admission, |_permit| async {
+            Ok((current_s3_http_operation_name(), current_read_version_entry_source()))
+        })
+        .await
+        .expect("unscoped bucket task completes");
+        assert_eq!(internal, (None, None));
     }
 
-    fn sse_config(rules: Vec<ServerSideEncryptionRule>) -> ServerSideEncryptionConfiguration {
-        ServerSideEncryptionConfiguration { rules }
-    }
+    #[tokio::test]
+    async fn bucket_usecase_task_preserves_http_operation_context() {
+        use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, current_s3_http_operation_name, observe_s3_http_operation};
 
-    fn sse_rule(algorithm: &str, kms_key_id: Option<&str>) -> ServerSideEncryptionRule {
-        ServerSideEncryptionRule {
-            apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                sse_algorithm: ServerSideEncryption::from(algorithm.to_string()),
-                kms_master_key_id: kms_key_id.map(|id| id.to_string()),
-            }),
-            blocked_encryption_types: None,
-            bucket_key_enabled: None,
+        for operation in [S3Operation::CreateBucket, S3Operation::DeleteBucket] {
+            for fail in [false, true] {
+                let mut request = S3HttpRequestGuard::new("PUT");
+                request.in_scope(|| observe_s3_http_operation(operation));
+                let admission = Arc::new(BucketOperationAdmission::new(1, 1));
+                let mut task = Box::pin(await_bucket_usecase_on_fresh_task_with_admission(
+                    "test bucket operation",
+                    admission.clone(),
+                    move |_permit| async move {
+                        assert_eq!(current_s3_http_operation_name(), Some(operation.as_str()));
+                        tokio::task::yield_now().await;
+                        assert_eq!(current_s3_http_operation_name(), Some(operation.as_str()));
+                        if fail {
+                            Err(S3Error::with_message(S3ErrorCode::InternalError, "test failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ));
+                let result = std::future::poll_fn(|cx| request.in_scope(|| task.as_mut().poll(cx))).await;
+                assert_eq!(result.is_err(), fail);
+                assert_eq!(request.in_scope(current_s3_http_operation_name), Some(operation.as_str()));
+                assert_eq!(current_s3_http_operation_name(), None);
+                assert_eq!(admission.active.available_permits(), 1);
+                assert_eq!(admission.in_flight.available_permits(), 2);
+            }
         }
-    }
 
-    /// The stored configuration must be one the write path honours as written:
-    /// only AES256 and aws:kms exist, and a key id belongs to aws:kms alone.
-    #[test]
-    fn put_bucket_encryption_refuses_configurations_the_write_path_cannot_honour() {
-        validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("AES256", None)])).expect("AES256 is valid");
-        validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("aws:kms", Some("bucket-key"))]))
-            .expect("aws:kms with a key is valid");
-        validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("aws:kms", None)]))
-            .expect("aws:kms without a key is valid (the default key is filled in)");
-        validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("AES256", Some(""))]))
-            .expect("an empty key id on AES256 is how some clients spell 'none'");
-
-        let unknown = validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("AES128", None)]))
-            .expect_err("AES128 is not an algorithm this server encrypts with");
-        assert_eq!(*unknown.code(), S3ErrorCode::MalformedXML);
-
-        let misplaced = validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("AES256", Some("bucket-key"))]))
-            .expect_err("a key id only makes sense for aws:kms");
-        assert_eq!(*misplaced.code(), S3ErrorCode::InvalidArgument);
-
-        let empty = validate_bucket_encryption_configuration(&sse_config(Vec::new())).expect_err("no rule, no default");
-        assert_eq!(*empty.code(), S3ErrorCode::MalformedXML);
-
-        let bare_rule = validate_bucket_encryption_configuration(&sse_config(vec![ServerSideEncryptionRule {
-            apply_server_side_encryption_by_default: None,
-            blocked_encryption_types: None,
-            bucket_key_enabled: None,
-        }]))
-        .expect_err("a rule without ApplyServerSideEncryptionByDefault configures nothing");
-        assert_eq!(*bare_rule.code(), S3ErrorCode::MalformedXML);
-
-        // A second rule is checked too, so a malformed one cannot hide behind a valid first rule.
-        let second_bad =
-            validate_bucket_encryption_configuration(&sse_config(vec![sse_rule("AES256", None), sse_rule("garbage", None)]))
-                .expect_err("every rule is validated");
-        assert_eq!(*second_bad.code(), S3ErrorCode::MalformedXML);
+        let internal = await_bucket_usecase_on_fresh_task_with_admission(
+            "internal bucket operation",
+            Arc::new(BucketOperationAdmission::new(1, 1)),
+            |_permit| async { Ok(current_s3_http_operation_name()) },
+        )
+        .await
+        .expect("internal task should complete");
+        assert_eq!(internal, None, "internal work must not inherit a previous request");
     }
 
     #[tokio::test]
@@ -3371,18 +1434,29 @@ mod tests {
         let release_hook_for_task = release_hook.clone();
         let finished_for_task = finished.clone();
         let hook_ran_for_task = hook_ran.clone();
-        let parent = tokio::spawn(await_bucket_usecase_on_fresh_task_with_admission(
+        let parent_task = await_bucket_usecase_on_fresh_task_with_admission(
             "test bucket operation",
             admission.clone(),
             move |mutation_permit| async move {
                 drop(mutation_permit);
                 committed_for_task.notify_one();
                 release_hook_for_task.notified().await;
+                assert_eq!(
+                    rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_name(),
+                    Some("s3:CreateBucket"),
+                    "the detached hook retains attribution after the parent is cancelled"
+                );
                 hook_ran_for_task.store(true, Ordering::SeqCst);
                 finished_for_task.notify_one();
                 Ok(())
             },
-        ));
+        );
+        let parent = tokio::spawn(async move {
+            let mut request = rustfs_io_metrics::s3_http_metrics::S3HttpRequestGuard::new("PUT");
+            request.in_scope(|| rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::CreateBucket));
+            let mut parent_task = Box::pin(parent_task);
+            std::future::poll_fn(|cx| request.in_scope(|| parent_task.as_mut().poll(cx))).await
+        });
         committed_wait.await;
 
         parent.abort();
@@ -3692,109 +1766,6 @@ mod tests {
         }
     }
 
-    fn build_request<T>(input: T, method: Method) -> S3Request<T> {
-        S3Request {
-            input,
-            method,
-            uri: Uri::from_static("/"),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
-    }
-
-    fn build_request_with_req_info<T>(input: T, method: Method, req_info: ReqInfo) -> S3Request<T> {
-        let mut req = build_request(input, method);
-        req.extensions.insert(req_info);
-        req
-    }
-
-    fn usecase_method_source<'a>(source: &'a str, method: &str) -> &'a str {
-        let public_start_marker = format!("pub async fn {method}");
-        let private_start_marker = format!("async fn {method}");
-        let (start, marker_len) = if let Some(start) = source.find(&public_start_marker) {
-            (start, public_start_marker.len())
-        } else {
-            let start = source.find(&private_start_marker).expect("method should exist");
-            (start, private_start_marker.len())
-        };
-        let rest = &source[start + marker_len..];
-        let end = [rest.find("\n    pub async fn "), rest.find("\n    async fn ")]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(rest.len());
-        &rest[..end]
-    }
-
-    #[test]
-    fn bucket_create_and_delete_use_admitted_fresh_tasks() {
-        let source = include_str!("bucket_usecase.rs");
-        for (method, operation, inner_call) in [
-            (
-                "execute_create_bucket",
-                "bucket creation",
-                "execute_create_bucket_inner(req, mutation_permit).await",
-            ),
-            ("execute_delete_bucket", "bucket deletion", "execute_delete_bucket_inner(req).await"),
-        ] {
-            let body = usecase_method_source(source, method);
-            assert!(
-                body.contains(&format!("await_bucket_usecase_on_fresh_task(\"{operation}\"")),
-                "{method} must use bounded detached-task admission"
-            );
-            assert!(body.contains(inner_call), "{method} must run its mutation inside the admitted task");
-        }
-        let create_body = usecase_method_source(source, "execute_create_bucket_inner");
-        assert!(
-            create_body.contains("notify_bucket_metadata_reload_with_context("),
-            "a successful bucket creation must refresh peer metadata caches"
-        );
-    }
-
-    #[test]
-    fn bucket_metadata_config_changes_notify_peer_metadata_reload() {
-        let source = include_str!("bucket_usecase.rs");
-        for (method, operation, scanner_maintenance_change) in [
-            ("execute_delete_bucket_policy", "delete bucket policy", false),
-            ("execute_put_bucket_policy", "put bucket policy", false),
-            ("execute_delete_public_access_block", "delete public access block", false),
-            ("execute_put_public_access_block", "put public access block", false),
-            ("execute_delete_bucket_lifecycle", "delete bucket lifecycle", true),
-            ("execute_put_bucket_lifecycle_configuration", "put bucket lifecycle", true),
-            ("execute_put_bucket_versioning", "put bucket versioning", false),
-            ("execute_delete_bucket_tagging", "delete bucket tagging", false),
-            ("execute_put_bucket_tagging", "put bucket tagging", false),
-            ("execute_delete_bucket_replication", "delete bucket replication", true),
-            ("execute_put_bucket_replication", "put bucket replication", true),
-            ("execute_delete_bucket_cors", "delete bucket cors", false),
-            ("execute_put_bucket_cors", "put bucket cors", false),
-            ("execute_delete_bucket_encryption", "delete bucket encryption", false),
-            ("execute_put_bucket_encryption", "put bucket encryption", false),
-            ("execute_put_bucket_notification_configuration", "put bucket notification", false),
-        ] {
-            let body = usecase_method_source(source, method);
-            assert!(
-                body.contains("notify_bucket_metadata_reload("),
-                "{method} should notify peers to reload cached bucket metadata"
-            );
-            assert!(
-                body.contains(operation),
-                "{method} should identify the bucket metadata operation in reload logs"
-            );
-            let expected_reload = format!(
-                "notify_bucket_metadata_reload(bucket.clone(), \"{operation}\", request_context, {scanner_maintenance_change}).await;"
-            );
-            assert!(
-                body.contains(&expected_reload),
-                "{method} should propagate scanner_maintenance_change={scanner_maintenance_change}"
-            );
-        }
-    }
-
     #[test]
     #[serial_test::serial]
     fn scanner_maintenance_reload_marks_only_scanner_owned_config_changes() {
@@ -3810,1999 +1781,728 @@ mod tests {
         rustfs_scanner::clear_dirty_usage_bucket(BUCKET);
     }
 
-    fn replication_rule_for_target(arn: &str) -> ReplicationRule {
-        ReplicationRule {
-            delete_marker_replication: None,
-            delete_replication: None,
-            destination: Destination {
-                bucket: arn.to_string(),
-                ..Default::default()
-            },
-            existing_object_replication: None,
-            filter: None,
-            id: Some("rule-1".to_string()),
-            prefix: None,
-            priority: Some(1),
-            source_selection_criteria: None,
-            status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
-        }
-    }
-
-    #[test]
-    fn replication_target_arns_use_role_when_present() {
-        let role = "arn:rustfs:replication:us-east-1:source:bucket";
-        let destination = "arn:rustfs:replication:us-east-1:target:bucket";
-        let config = ReplicationConfiguration {
-            role: format!(" {role} "),
-            rules: vec![replication_rule_for_target(destination)],
-        };
-
-        let arns = replication_target_arns(&config);
-
-        assert!(arns.contains(role));
-        assert!(!arns.contains(destination));
-    }
-
-    #[test]
-    fn replication_target_arns_use_rule_destinations_without_role() {
-        let destination = "arn:rustfs:replication:us-east-1:target:bucket";
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_for_target(destination)],
-        };
-
-        let arns = replication_target_arns(&config);
-
-        assert!(arns.contains(destination));
-    }
-
-    fn replication_rule_with_id(arn: &str, id: &str, priority: i32) -> ReplicationRule {
-        let mut rule = replication_rule_for_target(arn);
-        rule.id = Some(id.to_string());
-        rule.priority = Some(priority);
-        rule
-    }
-
-    fn site_peers(deployment_ids: &[&str]) -> HashSet<String> {
-        deployment_ids.iter().map(|id| id.to_string()).collect()
-    }
-
-    #[test]
-    fn put_replication_merge_preserves_site_replication_rules() {
-        let existing = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![
-                replication_rule_with_id("arn:rustfs:replication::peer-dep:bucket", "site-repl-peer-dep", 1),
-                replication_rule_with_id("arn:rustfs:replication:us-east-1:old:bucket", "old-user-rule", 2),
-            ],
-        };
-        let incoming = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![
-                replication_rule_with_id("arn:rustfs:replication:us-east-1:new:bucket", "new-user-rule", 1),
-                replication_rule_with_id("arn:rustfs:replication::forged-dep:bucket", "site-repl-peer-dep", 2),
-                replication_rule_with_id("arn:rustfs:replication::other-dep:bucket", "site-repl-other", 3),
-            ],
-        };
-
-        let merged = merge_user_replication_config_update(
-            incoming,
-            Some(existing),
-            &site_peers(&["peer-dep"]),
-            OperatorRuleContract::Derived,
-        );
-
-        let rules: Vec<_> = merged
-            .rules
-            .iter()
-            .map(|rule| (rule.id.as_deref().unwrap_or_default(), rule.destination.bucket.as_str()))
-            .collect();
-        assert_eq!(
-            rules,
-            vec![
-                ("new-user-rule", "arn:rustfs:replication:us-east-1:new:bucket"),
-                ("site-repl-other", "arn:rustfs:replication::other-dep:bucket"),
-                ("site-repl-peer-dep", "arn:rustfs:replication::peer-dep:bucket"),
-            ],
-            "user rules replaced, the reconciler rule for the current peer kept over the incoming impostor, \
-             a site-repl-* id that names no current peer is ordinary operator state"
-        );
-    }
-
-    // Rule ids do not reserve `site-repl-*`: outside site replication an
-    // owner's `site-repl-user` rule is ordinary state, so PUT stores it
-    // verbatim and DELETE removes it and garbage-collects its target.
-    #[test]
-    fn put_then_delete_replication_without_site_replication_treats_site_repl_id_as_user_rule() {
-        let user_arn = "arn:minio:replication:us-east-1:2f1c-remote:bucket";
-        let incoming = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_with_id(user_arn, "site-repl-user", 1)],
-        };
-
-        let stored = merge_user_replication_config_update(incoming.clone(), None, &HashSet::new(), OperatorRuleContract::Derived);
-        assert_eq!(stored, incoming, "PUT on a non-site-replication bucket is verbatim");
-
-        let (remaining, removable) =
-            split_replication_config_for_user_delete(stored, &HashSet::new(), OperatorRuleContract::Derived);
-        assert!(remaining.is_none(), "DELETE must remove the operator's site-repl-* rule");
-        assert_eq!(removable, HashSet::from([user_arn.to_string()]));
-    }
-
-    // Under site replication only a rule the reconciler would derive — id
-    // `site-repl-<peer>` for a current peer, destination ARN naming the same
-    // peer — is reconciler-owned. Everything else is operator state.
-    #[test]
-    fn delete_replication_split_keeps_only_reconciler_derived_rules() {
-        let peer_arn = "arn:rustfs:replication::peer-dep:bucket";
-        let user_arn = "arn:minio:replication:us-east-1:2f1c-remote:bucket";
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![
-                replication_rule_with_id(user_arn, "site-repl-user", 1),
-                replication_rule_with_id(user_arn, "site-repl-peer-dep", 2),
-                replication_rule_with_id("arn:rustfs:replication::gone-dep:bucket", "site-repl-gone-dep", 3),
-                replication_rule_with_id(peer_arn, "site-repl-peer-dep", 4),
-            ],
-        };
-
-        let (remaining, removable) =
-            split_replication_config_for_user_delete(config, &site_peers(&["peer-dep"]), OperatorRuleContract::Derived);
-
-        let remaining = remaining.expect("the reconciler-derived rule must survive");
-        assert_eq!(remaining.rules.len(), 1);
-        assert_eq!(remaining.rules[0].destination.bucket, peer_arn);
-        assert_eq!(
-            removable,
-            HashSet::from([user_arn.to_string(), "arn:rustfs:replication::gone-dep:bucket".to_string()]),
-            "targets of operator rules and of a removed peer are garbage-collected"
-        );
-    }
-
-    #[test]
-    fn put_replication_merge_returns_incoming_verbatim_without_site_rules() {
-        let existing = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_with_id(
-                "arn:rustfs:replication:us-east-1:old:bucket",
-                "old-user-rule",
-                7,
-            )],
-        };
-        let incoming = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_with_id(
-                "arn:rustfs:replication:us-east-1:new:bucket",
-                "new-user-rule",
-                5,
-            )],
-        };
-
-        let merged = merge_user_replication_config_update(
-            incoming.clone(),
-            Some(existing),
-            &HashSet::new(),
-            OperatorRuleContract::Derived,
-        );
-
-        assert_eq!(merged.role, incoming.role);
-        assert_eq!(merged.rules, incoming.rules, "non-SR buckets keep the verbatim overwrite semantics");
-    }
-
-    #[test]
-    fn delete_replication_split_keeps_site_rules_and_their_targets() {
-        let sr_arn = "arn:rustfs:replication::peer-dep:bucket";
-        let user_arn = "arn:rustfs:replication:us-east-1:user:bucket";
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![
-                replication_rule_with_id(user_arn, "user-rule", 1),
-                replication_rule_with_id(sr_arn, "site-repl-peer-dep", 2),
-            ],
-        };
-
-        let (remaining, removable) =
-            split_replication_config_for_user_delete(config, &site_peers(&["peer-dep"]), OperatorRuleContract::Derived);
-
-        let remaining = remaining.expect("site-replication rules must survive a user delete");
-        let ids: Vec<_> = remaining
-            .rules
-            .iter()
-            .map(|rule| rule.id.as_deref().unwrap_or_default())
-            .collect();
-        assert_eq!(ids, vec!["site-repl-peer-dep"]);
-        assert_eq!(removable, HashSet::from([user_arn.to_string()]));
-    }
-
-    #[test]
-    fn delete_replication_split_protects_targets_shared_with_site_rules() {
-        let sr_arn = "arn:rustfs:replication::peer-dep:bucket";
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![
-                replication_rule_with_id(sr_arn, "user-rule-on-sr-target", 1),
-                replication_rule_with_id(sr_arn, "site-repl-peer-dep", 2),
-            ],
-        };
-
-        let (remaining, removable) =
-            split_replication_config_for_user_delete(config, &site_peers(&["peer-dep"]), OperatorRuleContract::Derived);
-
-        assert!(remaining.is_some());
-        assert!(
-            removable.is_empty(),
-            "a target still referenced by a surviving site-replication rule must not be removed"
-        );
-    }
-
-    #[test]
-    fn delete_replication_split_removes_everything_without_site_rules() {
-        let user_arn = "arn:rustfs:replication:us-east-1:user:bucket";
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_with_id(user_arn, "user-rule", 1)],
-        };
-
-        let (remaining, removable) =
-            split_replication_config_for_user_delete(config, &site_peers(&["peer-dep"]), OperatorRuleContract::Derived);
-
-        assert!(remaining.is_none(), "without site-replication rules the whole config is deleted");
-        assert_eq!(removable, HashSet::from([user_arn.to_string()]));
-    }
-
-    fn replication_targets_with_arn(arns: &[&str]) -> BucketTargets {
-        BucketTargets {
-            targets: arns
-                .iter()
-                .map(|arn| BucketTarget {
-                    arn: (*arn).to_string(),
-                    target_type: BucketTargetType::ReplicationService,
-                    ..Default::default()
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn validate_replication_config_targets_accepts_matching_destination_arns() {
-        let arn = "arn:rustfs:replication:us-east-1:target:bucket";
-        let targets = replication_targets_with_arn(&[arn]);
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_for_target(arn)],
-        };
-
-        validate_replication_config_targets(&targets, &config).expect("matching target should pass validation");
-    }
-
-    #[test]
-    fn validate_replication_config_targets_rejects_stale_destination_arns() {
-        let targets = replication_targets_with_arn(&["arn:rustfs:replication:us-east-1:target:bucket-a"]);
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_for_target(
-                "arn:rustfs:replication:us-east-1:target:bucket-b",
-            )],
-        };
-
-        let err = validate_replication_config_targets(&targets, &config).expect_err("stale target should fail validation");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-    }
-
-    #[test]
-    fn validate_replication_config_targets_accepts_matching_role_arn() {
-        let arn = "arn:rustfs:replication:us-east-1:role-target:bucket";
-        let targets = replication_targets_with_arn(&[arn]);
-        let config = ReplicationConfiguration {
-            role: format!(" {arn} "),
-            rules: vec![replication_rule_for_target("arn:rustfs:replication:us-east-1:ignored:bucket")],
-        };
-
-        validate_replication_config_targets(&targets, &config).expect("matching role ARN should pass validation");
-    }
-
-    #[test]
-    fn validate_replication_config_targets_rejects_role_with_multiple_destinations() {
-        let role = "arn:rustfs:replication:us-east-1:role-target:bucket";
-        let targets = replication_targets_with_arn(&[role]);
-        let config = ReplicationConfiguration {
-            role: role.to_string(),
-            rules: vec![
-                replication_rule_for_target("arn:rustfs:replication:us-east-1:target-a:bucket"),
-                replication_rule_for_target("arn:rustfs:replication:us-east-1:target-b:bucket"),
-            ],
-        };
-
-        let err = validate_replication_config_targets(&targets, &config)
-            .expect_err("role plus multiple destinations should be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-    }
-
-    #[test]
-    fn validate_replication_config_targets_trims_destination_arns() {
-        let arn = "arn:rustfs:replication:us-east-1:target:bucket";
-        let targets = replication_targets_with_arn(&[arn]);
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![replication_rule_for_target(
-                " arn:rustfs:replication:us-east-1:target:bucket ",
-            )],
-        };
-
-        validate_replication_config_targets(&targets, &config).expect("trimmed destination ARN should match configured target");
-    }
-
-    #[test]
-    fn validate_replication_config_targets_ignores_disabled_rules() {
-        let targets = replication_targets_with_arn(&[]);
-        let mut rule = replication_rule_for_target("arn:rustfs:replication:us-east-1:stale:bucket");
-        rule.status = ReplicationRuleStatus::from_static(ReplicationRuleStatus::DISABLED);
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![rule],
-        };
-
-        validate_replication_config_targets(&targets, &config).expect("disabled rules should not require live targets");
-    }
-
-    #[test]
-    fn validate_replication_config_capabilities_names_unsupported_field() {
-        let mut rule = replication_rule_for_target("arn:rustfs:replication:us-east-1:target:bucket");
-        let destination_key_id = "arn:aws:kms:us-east-1:123456789012:key/opaque-key-id";
-        rule.destination.encryption_configuration = Some(s3s::dto::EncryptionConfiguration {
-            replica_kms_key_id: Some(destination_key_id.to_string()),
-        });
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![rule],
-        };
-
-        let err = validate_replication_config_capabilities(&config)
-            .expect_err("destination encryption must be rejected until the execution path supports it");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(
-            err.to_string()
-                .contains("Destination.EncryptionConfiguration is not supported")
-        );
-        assert!(!err.to_string().contains(destination_key_id));
-    }
-
-    #[test]
-    fn validate_replication_config_capabilities_rejects_structural_defects_before_write() {
-        let mut first = replication_rule_for_target("arn:rustfs:replication:us-east-1:target:bucket");
-        first.priority = Some(1);
-        let mut second = replication_rule_for_target("arn:rustfs:replication:us-east-1:target:bucket");
-        second.priority = Some(1);
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![first, second],
-        };
-
-        let err = validate_replication_config_capabilities(&config)
-            .expect_err("duplicate rule priorities must be rejected before persistence");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(err.to_string().contains("Priority must be unique"));
-    }
-
-    #[test]
-    fn validate_replication_config_capabilities_rejects_invalid_status_before_write() {
-        let mut rule = replication_rule_for_target("arn:rustfs:replication:us-east-1:target:bucket");
-        rule.status = ReplicationRuleStatus::from_static("Invalid");
-        let config = ReplicationConfiguration {
-            role: String::new(),
-            rules: vec![rule],
-        };
-
-        let err = validate_replication_config_capabilities(&config)
-            .expect_err("an invalid string-backed replication status must be rejected before persistence");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(err.to_string().contains("Rule.Status has an invalid status"));
-    }
-
-    #[tokio::test]
-    async fn validate_bucket_versioning_update_rejects_invalid_status_before_metadata_lookup() {
-        let config = VersioningConfiguration {
-            status: Some(BucketVersioningStatus::from_static("Invalid")),
-            ..Default::default()
-        };
-
-        let err = validate_bucket_versioning_update("unregistered-test-bucket", &config)
-            .await
-            .expect_err("an invalid string-backed versioning status must be rejected before persistence");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn remove_replication_targets_from_config_targets_only_removes_referenced_replication_targets() {
-        let removed_arn = "arn:rustfs:replication:us-east-1:removed:bucket";
-        let kept_replication_arn = "arn:rustfs:replication:us-east-1:kept:bucket";
-        let kept_ilm_arn = "arn:rustfs:ilm:us-east-1:kept:bucket";
-        let mut targets = BucketTargets {
-            targets: vec![
-                BucketTarget {
-                    arn: removed_arn.to_string(),
-                    target_type: BucketTargetType::ReplicationService,
-                    ..Default::default()
-                },
-                BucketTarget {
-                    arn: kept_replication_arn.to_string(),
-                    target_type: BucketTargetType::ReplicationService,
-                    ..Default::default()
-                },
-                BucketTarget {
-                    arn: kept_ilm_arn.to_string(),
-                    target_type: BucketTargetType::IlmService,
-                    ..Default::default()
-                },
-            ],
-        };
-        let target_arns = HashSet::from([removed_arn.to_string(), kept_ilm_arn.to_string()]);
-
-        let removed = remove_replication_targets_from_config_targets(&mut targets, &target_arns);
-
-        assert_eq!(removed, 1);
-        let remaining_arns = targets
-            .targets
-            .iter()
-            .map(|target| target.arn.as_str())
-            .collect::<HashSet<_>>();
-        assert!(!remaining_arns.contains(removed_arn));
-        assert!(remaining_arns.contains(kept_replication_arn));
-        assert!(remaining_arns.contains(kept_ilm_arn));
-    }
-
-    #[test]
-    fn versioning_configuration_has_object_lock_incompatible_settings_rejects_suspended() {
-        let config = VersioningConfiguration {
-            status: Some(BucketVersioningStatus::from_static(BucketVersioningStatus::SUSPENDED)),
-            ..Default::default()
-        };
-
-        assert!(versioning_configuration_has_object_lock_incompatible_settings(&config));
-    }
-
-    #[test]
-    fn versioning_configuration_has_object_lock_incompatible_settings_rejects_exclude_folders() {
-        let config = VersioningConfiguration {
-            exclude_folders: Some(true),
-            ..Default::default()
-        };
-
-        assert!(versioning_configuration_has_object_lock_incompatible_settings(&config));
-    }
-
-    #[test]
-    fn versioning_configuration_has_object_lock_incompatible_settings_rejects_excluded_prefixes() {
-        let config = VersioningConfiguration {
-            excluded_prefixes: Some(vec![ExcludedPrefix {
-                prefix: Some("archive/".to_string()),
-            }]),
-            ..Default::default()
-        };
-
-        assert!(versioning_configuration_has_object_lock_incompatible_settings(&config));
-    }
-
-    #[test]
-    fn resolve_notification_region_prefers_global_region() {
-        let binding = resolve_notification_region(Some("us-east-1".parse().unwrap()), Some("ap-southeast-1".parse().unwrap()));
-        assert_eq!(binding, "us-east-1");
-    }
-
-    #[test]
-    fn resolve_notification_region_falls_back_to_request_region() {
-        let binding = resolve_notification_region(None, Some("ap-southeast-1".parse().unwrap()));
-        assert_eq!(binding, "ap-southeast-1");
-    }
-
-    #[test]
-    fn resolve_notification_region_defaults_value() {
-        let binding = resolve_notification_region(None, None);
-        assert_eq!(binding, RUSTFS_REGION);
-    }
-
-    #[test]
-    fn create_bucket_exists_response_returns_ok_for_owner() {
-        let response = create_bucket_exists_response(true, RUSTFS_REGION).expect("owner recreate in us-east-1 should succeed");
-        assert_eq!(response.output.location, None);
-    }
-
-    #[test]
-    fn create_bucket_exists_response_returns_bucket_already_exists_for_non_owner() {
-        let err = create_bucket_exists_response(false, RUSTFS_REGION).expect_err("non-owner recreate should fail");
-        assert_eq!(err.code(), &S3ErrorCode::BucketAlreadyExists);
-    }
-
-    #[test]
-    fn create_bucket_exists_response_returns_owned_by_you_outside_us_east_1() {
-        let err = create_bucket_exists_response(true, "eu-west-1").expect_err("owner recreate outside us-east-1 should fail");
-        assert_eq!(err.code(), &S3ErrorCode::BucketAlreadyOwnedByYou);
-    }
-
     #[test]
     fn build_request_with_req_info_preserves_owner_state() {
-        let input = CreateBucketInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-        let req = build_request_with_req_info(
-            input,
-            Method::PUT,
-            ReqInfo {
-                is_owner: true,
-                ..Default::default()
+        let mut extensions = http::Extensions::new();
+        extensions.insert(ReqInfo {
+            is_owner: true,
+            ..Default::default()
+        });
+
+        // Same facts `RequestEnvelope::from_s3s` copies. Credentials, region, and service stay absent.
+        let envelope = RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: Method::PUT,
+                uri: http::Uri::from_static("/"),
+                headers: http::HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
             },
+            extensions,
         );
-
-        assert!(req_info_ref(&req).expect("req info should be present").is_owner);
-    }
-
-    #[tokio::test]
-    async fn execute_create_bucket_returns_internal_error_when_store_uninitialized() {
-        let input = CreateBucketInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = Box::pin(usecase.execute_create_bucket(req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_delete_bucket_returns_internal_error_when_store_uninitialized() {
-        let input = DeleteBucketInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::DELETE);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_delete_bucket(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_delete_bucket_cors_returns_internal_error_when_store_uninitialized() {
-        let input = DeleteBucketCorsInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::DELETE);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_delete_bucket_cors(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_delete_bucket_replication_returns_internal_error_when_store_uninitialized() {
-        let input = DeleteBucketReplicationInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::DELETE);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase
-            .execute_delete_bucket_replication(req, HashSet::new(), OperatorRuleContract::Derived)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_head_bucket_returns_internal_error_when_store_uninitialized() {
-        let input = HeadBucketInput::builder().bucket("test-bucket".to_string()).build().unwrap();
-
-        let req = build_request(input, Method::HEAD);
-        let usecase = DefaultBucketUsecase::without_context();
-        let before = s3_op_total(S3Operation::HeadBucket);
-
-        let err = usecase.execute_head_bucket(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-        assert_eq!(s3_op_total(S3Operation::HeadBucket), before + 1);
-    }
-
-    #[tokio::test]
-    async fn execute_delete_bucket_policy_records_s3_operation_before_store_lookup() {
-        let input = DeleteBucketPolicyInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::DELETE);
-        let usecase = DefaultBucketUsecase::without_context();
-        let before = s3_op_total(S3Operation::DeleteBucketPolicy);
-
-        let err = usecase.execute_delete_bucket_policy(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-        assert_eq!(s3_op_total(S3Operation::DeleteBucketPolicy), before + 1);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_policy_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketPolicyInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_policy(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_location_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketLocationInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_location(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_cors_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketCorsInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_cors(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_delete_public_access_block_returns_internal_error_when_store_uninitialized() {
-        let input = DeletePublicAccessBlockInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::DELETE);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_delete_public_access_block(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_encryption_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketEncryptionInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_encryption(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_replication_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketReplicationInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_replication(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_public_access_block_returns_internal_error_when_store_uninitialized() {
-        let input = GetPublicAccessBlockInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_public_access_block(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_tagging_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketTaggingInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_tagging(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_get_bucket_versioning_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketVersioningInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_get_bucket_versioning(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[test]
-    fn normalize_lifecycle_rules_generate_rule_ids_for_missing_values() {
-        let mut rules = vec![
-            LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
-                    days: Some(30),
-                    ..Default::default()
-                }),
-                abort_incomplete_multipart_upload: None,
-                del_marker_expiration: None,
-                filter: None,
-                id: None,
-                noncurrent_version_expiration: None,
-                noncurrent_version_transitions: None,
-                prefix: None,
-                transitions: None,
-            },
-            LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
-                    days: Some(60),
-                    ..Default::default()
-                }),
-                abort_incomplete_multipart_upload: None,
-                del_marker_expiration: None,
-                filter: None,
-                id: Some("rule-1".to_string()),
-                noncurrent_version_expiration: None,
-                noncurrent_version_transitions: None,
-                prefix: None,
-                transitions: None,
-            },
-            LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
-                    days: Some(90),
-                    ..Default::default()
-                }),
-                abort_incomplete_multipart_upload: None,
-                del_marker_expiration: None,
-                filter: None,
-                id: None,
-                noncurrent_version_expiration: None,
-                noncurrent_version_transitions: None,
-                prefix: None,
-                transitions: None,
-            },
-        ];
-
-        assign_lifecycle_rule_ids(&mut rules);
-
-        assert_eq!(rules[0].id.as_deref(), Some("rule-0"));
-        assert_eq!(rules[1].id.as_deref(), Some("rule-1"));
-        assert_eq!(rules[2].id.as_deref(), Some("rule-2"));
-    }
-
-    #[tokio::test]
-    async fn put_bucket_lifecycle_validation_errors_keep_their_s3_code() {
-        // The PUT path answers a schema-shape violation with MalformedXML and a
-        // rejected value with InvalidArgument. Both categories are produced by
-        // the real validator here, so the mapping cannot drift from it
-        // (backlog#2201).
-        let malformed = validate_lifecycle_config(
-            &BucketLifecycleConfiguration {
-                expiry_updated_at: None,
-                rules: vec![LifecycleRule {
-                    status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                    expiration: Some(LifecycleExpiration {
-                        days: Some(1),
-                        ..Default::default()
-                    }),
-                    abort_incomplete_multipart_upload: None,
-                    del_marker_expiration: None,
-                    filter: Some(s3s::dto::LifecycleRuleFilter {
-                        and: Some(s3s::dto::LifecycleRuleAndOperator {
-                            prefix: Some("logs/".to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    id: Some("one-member-and".to_string()),
-                    noncurrent_version_expiration: None,
-                    noncurrent_version_transitions: None,
-                    prefix: None,
-                    transitions: None,
-                }],
-            },
-            &ObjectLockConfiguration::default(),
-        )
-        .await
-        .expect_err("a Filter And with one predicate is a schema violation");
-        assert_eq!(*lifecycle_validation_error(&malformed).code(), S3ErrorCode::MalformedXML);
-
-        let invalid_value = validate_lifecycle_config(
-            &BucketLifecycleConfiguration {
-                expiry_updated_at: None,
-                rules: vec![LifecycleRule {
-                    status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                    expiration: None,
-                    abort_incomplete_multipart_upload: None,
-                    del_marker_expiration: None,
-                    filter: None,
-                    id: Some("negative-count".to_string()),
-                    noncurrent_version_expiration: Some(s3s::dto::NoncurrentVersionExpiration {
-                        noncurrent_days: Some(30),
-                        newer_noncurrent_versions: Some(-1),
-                    }),
-                    noncurrent_version_transitions: None,
-                    prefix: None,
-                    transitions: None,
-                }],
-            },
-            &ObjectLockConfiguration::default(),
-        )
-        .await
-        .expect_err("a negative retention count is rejected");
-        assert_eq!(*lifecycle_validation_error(&invalid_value).code(), S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_lifecycle_rule_status_rejects_invalid_status() {
-        let rules = vec![LifecycleRule {
-            status: ExpirationStatus::from_static("enabled"),
-            expiration: Some(LifecycleExpiration {
-                days: Some(30),
-                ..Default::default()
-            }),
-            abort_incomplete_multipart_upload: None,
-            del_marker_expiration: None,
-            filter: None,
-            id: None,
-            noncurrent_version_expiration: None,
-            noncurrent_version_transitions: None,
-            prefix: None,
-            transitions: None,
-        }];
-
-        assert_eq!(validate_lifecycle_rule_status(&rules).unwrap_err(), ERR_LIFECYCLE_RULE_STATUS);
-    }
-
-    #[test]
-    fn lifecycle_has_transition_rules_ignores_disabled_rules() {
-        let config = BucketLifecycleConfiguration {
-            expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::DISABLED),
-                expiration: None,
-                abort_incomplete_multipart_upload: None,
-                del_marker_expiration: None,
-                filter: None,
-                id: Some("disabled-transition".to_string()),
-                noncurrent_version_expiration: None,
-                noncurrent_version_transitions: None,
-                prefix: None,
-                transitions: Some(vec![Transition {
-                    days: Some(1),
-                    date: None,
-                    storage_class: Some(TransitionStorageClass::from_static("WARM")),
-                }]),
-            }],
-        };
-
-        assert!(!lifecycle_has_transition_rules(&config));
-    }
-
-    #[test]
-    fn lifecycle_has_transition_rules_accepts_enabled_noncurrent_transitions() {
-        let config = BucketLifecycleConfiguration {
-            expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: None,
-                abort_incomplete_multipart_upload: None,
-                del_marker_expiration: None,
-                filter: None,
-                id: Some("enabled-noncurrent-transition".to_string()),
-                noncurrent_version_expiration: None,
-                noncurrent_version_transitions: Some(vec![NoncurrentVersionTransition {
-                    noncurrent_days: Some(1),
-                    newer_noncurrent_versions: None,
-                    storage_class: Some(TransitionStorageClass::from_static("WARM")),
-                }]),
-                prefix: None,
-                transitions: None,
-            }],
-        };
-
-        assert!(lifecycle_has_transition_rules(&config));
-    }
-
-    #[test]
-    fn lifecycle_has_abort_multipart_rules_accepts_enabled_abort_rule() {
-        let config = BucketLifecycleConfiguration {
-            expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: None,
-                abort_incomplete_multipart_upload: Some(s3s::dto::AbortIncompleteMultipartUpload {
-                    days_after_initiation: Some(0),
-                }),
-                del_marker_expiration: None,
-                filter: None,
-                id: Some("enabled-abort".to_string()),
-                noncurrent_version_expiration: None,
-                noncurrent_version_transitions: None,
-                prefix: None,
-                transitions: None,
-            }],
-        };
-
-        assert!(lifecycle_has_abort_multipart_rules(&config));
-        assert!(!lifecycle_has_expiry_rules(&config));
+        assert!(envelope.req_info().expect("req info should be present").is_owner);
     }
 
     #[tokio::test]
     async fn execute_list_buckets_returns_internal_error_when_store_uninitialized() {
-        let input = ListBucketsInput::builder().build().unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_buckets(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_list_object_versions_returns_internal_error_when_store_uninitialized() {
-        let input = ListObjectVersionsInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_object_versions(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_list_object_versions_m_returns_internal_error_when_store_uninitialized() {
-        let input = ListObjectVersionsInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_object_versions_m(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[test]
-    fn keyless_object_and_version_listings_do_not_expose_legacy_encrypted_fingerprints() {
-        let legacy_md5 = "fbfcbcc6d2f035411e6268c8b119593e";
-        let mut protected_metadata =
-            HashMap::from([("x-amz-server-side-encryption-customer-algorithm".to_owned(), "AES256".to_owned())]);
-        rustfs_utils::http::metadata_compat::insert_str(
-            &mut protected_metadata,
-            rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
-            "v1".to_owned(),
-        );
-        let objects = vec![
-            ObjectInfo {
-                name: "legacy-encrypted".to_owned(),
-                etag: Some(legacy_md5.to_owned()),
-                user_defined: Arc::new(HashMap::from([(
-                    "x-amz-server-side-encryption-customer-algorithm".to_owned(),
-                    "AES256".to_owned(),
-                )])),
-                ..Default::default()
-            },
-            ObjectInfo {
-                name: "protected-encrypted".to_owned(),
-                etag: Some("0123456789abcdef0123456789abcdef".to_owned()),
-                user_defined: Arc::new(protected_metadata),
-                ..Default::default()
-            },
-            ObjectInfo {
-                name: "plain".to_owned(),
-                etag: Some("9876543210abcdef9876543210abcdef".to_owned()),
-                ..Default::default()
-            },
-        ];
-        let listings = build_list_objects_v2_metadata_output(
-            ListObjectsV2Info {
-                objects: objects.clone(),
-                ..Default::default()
-            },
-            "demo-bucket",
-            &ListObjectsV2Params {
-                prefix: String::new(),
-                max_keys: 1000,
-                delimiter: None,
-                response_start_after: None,
-                start_after_for_query: None,
-                response_continuation_token: None,
-                decoded_continuation_token: None,
-            },
-            None,
-            false,
-            &HashMap::new(),
-        );
-        assert!(listings.contents[0].object.e_tag.is_none());
-        assert!(listings.contents[1].object.e_tag.is_some());
-        assert!(listings.contents[2].object.e_tag.is_some());
-        let xml = String::from_utf8(serialize_config(&listings).expect("serialize objects")).expect("UTF-8 objects");
-        assert!(!xml.contains(legacy_md5));
-
-        let versions = build_list_object_versions_metadata_output(
-            ListObjectVersionsInfo {
-                objects,
-                ..Default::default()
-            },
-            "demo-bucket",
-            &ListObjectVersionsParams {
-                prefix: String::new(),
-                max_keys: 1000,
-                delimiter: None,
-                key_marker: None,
-                version_id_marker: None,
-            },
-            None,
-            &HashMap::new(),
-        );
-        for (index, entry) in versions.entries.iter().enumerate() {
-            let ListObjectVersionMetadataEntry::Version(version, _) = entry else {
-                panic!("expected object version");
-            };
-            assert_eq!(version.e_tag.is_some(), index != 0);
-        }
-        let xml = String::from_utf8(serialize_config(&versions).expect("serialize versions")).expect("UTF-8 versions");
-        assert!(!xml.contains(legacy_md5));
-    }
-
-    #[test]
-    fn build_list_object_versions_metadata_output_maps_metadata_and_preserves_entry_order() {
-        use time::macros::datetime;
-        use uuid::Uuid;
-
-        let object_infos = ListObjectVersionsInfo {
-            is_truncated: true,
-            next_marker: Some("obj-z".to_string()),
-            next_version_idmarker: Some("null".to_string()),
-            prefixes: vec!["logs/".to_string()],
-            objects: vec![
-                ObjectInfo {
-                    bucket: "demo-bucket".to_string(),
-                    name: "obj-a".to_string(),
-                    mod_time: Some(datetime!(2025-01-01 00:00 UTC)),
-                    size: 11,
-                    user_defined: Arc::new(HashMap::from([("project".to_string(), "alpha".to_string())])),
-                    parity_blocks: 2,
-                    data_blocks: 4,
-                    version_id: Some(Uuid::nil()),
-                    user_tags: Arc::new("env=prod".to_string()),
-                    is_latest: true,
-                    etag: Some("0123456789abcdef0123456789abcdef".to_string()),
-                    ..Default::default()
-                },
-                ObjectInfo {
-                    bucket: "demo-bucket".to_string(),
-                    name: "obj-b".to_string(),
-                    mod_time: Some(datetime!(2025-01-02 00:00 UTC)),
-                    delete_marker: true,
-                    user_defined: Arc::new(HashMap::from([("marker".to_string(), "true".to_string())])),
-                    version_id: None,
-                    ..Default::default()
-                },
-            ],
-        };
-
-        let permissions = HashMap::from([
-            (
-                "obj-a".to_string(),
-                ObjectMetadataPermissions {
-                    metadata_allowed: true,
-                    tags_allowed: true,
-                },
-            ),
-            (
-                "obj-b".to_string(),
-                ObjectMetadataPermissions {
-                    metadata_allowed: true,
-                    tags_allowed: false,
-                },
-            ),
-        ]);
-
-        let params = ListObjectVersionsParams {
-            prefix: "pre".to_string(),
-            delimiter: Some("/".to_string()),
-            key_marker: Some("start marker".to_string()),
-            version_id_marker: Some("vid-1".to_string()),
-            max_keys: 1000,
-        };
-        let output = build_list_object_versions_metadata_output(
-            object_infos,
-            "demo-bucket",
-            &params,
-            Some(&EncodingType::from_static(EncodingType::URL)),
-            &permissions,
-        );
-
-        assert_eq!(output.output.name.as_deref(), Some("demo-bucket"));
-        assert_eq!(output.output.prefix.as_deref(), Some("pre"));
-        assert_eq!(output.output.key_marker.as_deref(), Some("start%20marker"));
-        assert_eq!(output.output.next_key_marker.as_deref(), Some("obj-z"));
-        assert_eq!(output.output.next_version_id_marker.as_deref(), Some("null"));
-        assert_eq!(output.entries.len(), 2);
-
-        match &output.entries[0] {
-            ListObjectVersionMetadataEntry::Version(version, extension) => {
-                assert_eq!(version.key.as_deref(), Some("obj-a"));
-                // A null version's synthesized nil UUID must surface as the
-                // literal `null`, never as `00000000-…` (issue #6745).
-                assert_eq!(version.version_id.as_deref(), Some("null"));
-                assert_eq!(extension.user_tags.as_deref(), Some("env=prod"));
-                assert_eq!(extension.internal, Some(ObjectInternalInfo { k: 4, m: 2 }));
-                assert_eq!(
-                    extension.user_metadata.clone(),
-                    Some(vec![MetadataEntry {
-                        name: Some("project".to_string()),
-                        value: Some("alpha".to_string()),
-                    }])
-                );
-            }
-            other => panic!("expected version entry, got {other:?}"),
-        }
-
-        match &output.entries[1] {
-            ListObjectVersionMetadataEntry::DeleteMarker(marker, extension) => {
-                assert_eq!(marker.key.as_deref(), Some("obj-b"));
-                assert_eq!(marker.version_id.as_deref(), Some("null"));
-                assert!(extension.user_tags.is_none());
-                assert_eq!(
-                    extension.user_metadata.clone(),
-                    Some(vec![MetadataEntry {
-                        name: Some("marker".to_string()),
-                        value: Some("true".to_string()),
-                    }])
-                );
-            }
-            other => panic!("expected delete marker entry, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn build_list_object_versions_metadata_output_uses_params_and_hides_metadata_without_permissions() {
-        use time::macros::datetime;
-
-        let object_infos = ListObjectVersionsInfo {
-            is_truncated: false,
-            next_marker: Some(String::new()),
-            next_version_idmarker: Some(String::new()),
-            prefixes: vec!["logs and more/".to_string()],
-            objects: vec![ObjectInfo {
-                bucket: "demo-bucket".to_string(),
-                name: "logs and more/object one.txt".to_string(),
-                mod_time: Some(datetime!(2025-01-04 00:00 UTC)),
-                size: 7,
-                user_defined: Arc::new(HashMap::from([("secret".to_string(), "value".to_string())])),
-                user_tags: Arc::new("env=prod".to_string()),
-                parity_blocks: 1,
-                data_blocks: 2,
-                ..Default::default()
-            }],
-        };
-
-        let params = ListObjectVersionsParams {
-            prefix: "logs and more/".to_string(),
-            delimiter: Some(" ".to_string()),
-            key_marker: Some("marker value".to_string()),
-            version_id_marker: None,
-            max_keys: 25,
-        };
-
-        let output = build_list_object_versions_metadata_output(
-            object_infos,
-            "demo-bucket",
-            &params,
-            Some(&EncodingType::from_static(EncodingType::URL)),
-            &HashMap::new(),
-        );
-
-        assert_eq!(output.output.name.as_deref(), Some("demo-bucket"));
-        assert_eq!(output.output.prefix.as_deref(), Some("logs%20and%20more%2F"));
-        assert_eq!(output.output.delimiter.as_deref(), Some("%20"));
-        assert_eq!(output.output.key_marker.as_deref(), Some("marker%20value"));
-        assert_eq!(output.output.version_id_marker.as_deref(), Some(""));
-        assert_eq!(output.output.next_key_marker, None);
-        assert_eq!(output.output.next_version_id_marker, None);
-
-        match &output.entries[0] {
-            ListObjectVersionMetadataEntry::Version(version, extension) => {
-                assert_eq!(version.key.as_deref(), Some("logs%20and%20more%2Fobject%20one.txt"));
-                assert!(extension.user_metadata.is_none());
-                assert!(extension.user_tags.is_none());
-                assert!(extension.internal.is_none());
-            }
-            other => panic!("expected version entry, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn execute_list_objects_returns_internal_error_when_store_uninitialized() {
-        let input = ListObjectsInput::builder().bucket("test-bucket".to_string()).build().unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_objects(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_list_objects_v2m_returns_internal_error_when_store_uninitialized() {
-        let input = ListObjectsV2Input::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_objects_v2m(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[test]
-    fn build_list_objects_v2_metadata_output_maps_metadata_and_key_count() {
-        use time::macros::datetime;
-
-        let object_infos = ListObjectsV2Info {
-            is_truncated: true,
-            next_continuation_token: Some("next-token".to_string()),
-            objects: vec![ObjectInfo {
-                bucket: "demo-bucket".to_string(),
-                name: "logs/obj a.txt".to_string(),
-                mod_time: Some(datetime!(2025-01-03 00:00 UTC)),
-                size: 11,
-                user_defined: Arc::new(HashMap::from([("project".to_string(), "alpha".to_string())])),
-                parity_blocks: 2,
-                data_blocks: 4,
-                user_tags: Arc::new("env=prod".to_string()),
-                etag: Some("0123456789abcdef0123456789abcdef".to_string()),
-                ..Default::default()
-            }],
-            prefixes: vec!["logs/archive/".to_string()],
-            ..Default::default()
-        };
-
-        let permissions = HashMap::from([(
-            "logs/obj a.txt".to_string(),
-            ObjectMetadataPermissions {
-                metadata_allowed: true,
-                tags_allowed: true,
-            },
-        )]);
-
-        let params = ListObjectsV2Params {
-            prefix: "logs/".to_string(),
-            max_keys: 1000,
-            delimiter: Some("/".to_string()),
-            response_start_after: Some("logs/start after".to_string()),
-            start_after_for_query: None,
-            response_continuation_token: Some("start token".to_string()),
-            decoded_continuation_token: None,
-        };
-
-        let output = build_list_objects_v2_metadata_output(
-            object_infos,
-            "demo-bucket",
-            &params,
-            Some(&EncodingType::from_static(EncodingType::URL)),
-            true,
-            &permissions,
-        );
-
-        assert_eq!(output.output.name.as_deref(), Some("demo-bucket"));
-        assert_eq!(output.output.prefix.as_deref(), Some("logs/"));
-        assert_eq!(output.output.continuation_token.as_deref(), Some("start token"));
-        assert_eq!(output.output.start_after.as_deref(), Some("logs/start after"));
-        assert_eq!(output.output.next_continuation_token.as_deref(), Some("bmV4dC10b2tlbg=="));
-        assert_eq!(output.output.key_count, Some(2));
-        assert_eq!(output.contents.len(), 1);
-        assert_eq!(output.output.common_prefixes.as_ref().map(Vec::len), Some(1));
-
-        let entry = output.contents.first().unwrap();
-        assert_eq!(entry.object.key.as_deref(), Some("logs/obj%20a.txt"));
-        assert_eq!(entry.extension.user_tags.as_deref(), Some("env=prod"));
-        assert_eq!(entry.extension.internal, Some(ObjectInternalInfo { k: 4, m: 2 }));
-        assert!(entry.object.owner.is_some());
-        assert_eq!(
-            entry.extension.user_metadata.clone(),
-            Some(vec![MetadataEntry {
-                name: Some("project".to_string()),
-                value: Some("alpha".to_string()),
-            }])
-        );
-
-        let prefix = output.output.common_prefixes.as_ref().unwrap().first().unwrap();
-        assert_eq!(prefix.prefix.as_deref(), Some("logs/archive/"));
-    }
-
-    #[test]
-    fn list_objects_v2_metadata_output_serializes_minio_extension_xml() {
-        use time::macros::datetime;
-
-        let object_infos = ListObjectsV2Info {
-            is_truncated: false,
-            objects: vec![ObjectInfo {
-                bucket: "demo-bucket".to_string(),
-                name: "logs/obj-a.txt".to_string(),
-                mod_time: Some(datetime!(2025-01-03 00:00 UTC)),
-                size: 11,
-                user_defined: Arc::new(HashMap::from([("project".to_string(), "alpha".to_string())])),
-                parity_blocks: 2,
-                data_blocks: 4,
-                user_tags: Arc::new("env=prod&project=alpha".to_string()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let permissions = HashMap::from([(
-            "logs/obj-a.txt".to_string(),
-            ObjectMetadataPermissions {
-                metadata_allowed: true,
-                tags_allowed: true,
-            },
-        )]);
-        let params = ListObjectsV2Params {
-            prefix: "logs/".to_string(),
-            max_keys: 1000,
-            delimiter: None,
-            response_start_after: None,
-            start_after_for_query: None,
-            response_continuation_token: None,
-            decoded_continuation_token: None,
-        };
-
-        let output = build_list_objects_v2_metadata_output(object_infos, "demo-bucket", &params, None, false, &permissions);
-        let xml = String::from_utf8(serialize_config(&output).expect("metadata output should serialize"))
-            .expect("metadata output should be UTF-8");
-
-        assert!(xml.contains("<ListBucketResult"));
-        assert!(xml.contains("<Contents>"));
-        assert!(xml.contains("<UserMetadata><project>alpha</project></UserMetadata>"));
-        assert!(xml.contains("<UserTags>env=prod&amp;project=alpha</UserTags>"));
-        assert!(xml.contains("<Internal><K>4</K><M>2</M></Internal>"));
-        assert!(!xml.contains("<MetadataEntry>"));
-    }
-
-    #[test]
-    fn is_valid_xml_name_rejects_non_name_keys() {
-        // Regression for #2743: keys that are illegal as XML element names.
-        for good in ["project", "_x", "a-b.c", "Content_Type", "ns:key", "键名"] {
-            assert!(is_valid_xml_name(good), "{good:?} should be a valid XML name");
-        }
-        for bad in ["", "bad key", "1abc", "a$b", "a%b", "a#b", "a*b", "a|b", "a\u{1}b", "-lead"] {
-            assert!(!is_valid_xml_name(bad), "{bad:?} should be rejected as an XML name");
-        }
-    }
-
-    #[test]
-    fn sanitize_xml_text_strips_illegal_control_chars() {
-        // Regression for #2743: XML 1.0 forbids C0 controls other than tab/newline/CR.
-        assert_eq!(sanitize_xml_text("clean value").as_ref(), "clean value");
-        assert_eq!(sanitize_xml_text("keep\ttab\nnl\rcr").as_ref(), "keep\ttab\nnl\rcr");
-        assert_eq!(sanitize_xml_text("bad\u{1}\u{7}\u{1b}chars").as_ref(), "badchars");
-    }
-
-    #[test]
-    fn list_objects_v2_metadata_output_survives_poison_metadata_key() {
-        // Regression for #2743: a single object carrying an XML-unsafe user-metadata key
-        // (space in the key) or an illegal control char in the value must not corrupt the
-        // whole listing document. The offending key is dropped; well-formed siblings remain.
-        use time::macros::datetime;
-
-        let object_infos = ListObjectsV2Info {
-            is_truncated: false,
-            objects: vec![ObjectInfo {
-                bucket: "demo-bucket".to_string(),
-                name: "logs/obj-a.txt".to_string(),
-                mod_time: Some(datetime!(2025-01-03 00:00 UTC)),
-                size: 11,
-                user_defined: Arc::new(HashMap::from([
-                    ("project".to_string(), "alpha".to_string()),
-                    ("bad key".to_string(), "should-be-dropped".to_string()),
-                    ("note".to_string(), "line1\u{1}line2".to_string()),
-                ])),
-                parity_blocks: 2,
-                data_blocks: 4,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let permissions = HashMap::from([(
-            "logs/obj-a.txt".to_string(),
-            ObjectMetadataPermissions {
-                metadata_allowed: true,
-                tags_allowed: true,
-            },
-        )]);
-        let params = ListObjectsV2Params {
-            prefix: "logs/".to_string(),
-            max_keys: 1000,
-            delimiter: None,
-            response_start_after: None,
-            start_after_for_query: None,
-            response_continuation_token: None,
-            decoded_continuation_token: None,
-        };
-
-        let output = build_list_objects_v2_metadata_output(object_infos, "demo-bucket", &params, None, false, &permissions);
-        let xml = String::from_utf8(serialize_config(&output).expect("metadata output should serialize"))
-            .expect("metadata output should be UTF-8");
-
-        // Good sibling metadata survives.
-        assert!(xml.contains("<project>alpha</project>"), "well-formed key must remain: {xml}");
-        // The XML-unsafe key is dropped entirely (never emitted as a malformed tag).
-        assert!(!xml.contains("bad key"), "poison key must not appear: {xml}");
-        // The control char is stripped from the value.
-        assert!(xml.contains("<note>line1line2</note>"), "control char must be stripped: {xml}");
-        assert!(!xml.contains('\u{1}'), "no raw control chars in output");
-        // The document is well-formed and re-parses cleanly.
-        let mut reader = quick_xml::Reader::from_str(&xml);
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Eof) => break,
-                Ok(_) => {}
-                Err(err) => panic!("serialized listing must be well-formed XML, got {err} in {xml}"),
-            }
-        }
-    }
-
-    #[test]
-    fn build_list_objects_v2_metadata_output_uses_params_and_hides_owner_without_fetch_owner() {
-        use time::macros::datetime;
-
-        let object_infos = ListObjectsV2Info {
-            is_truncated: false,
-            next_continuation_token: None,
-            objects: vec![ObjectInfo {
-                bucket: "demo-bucket".to_string(),
-                name: "logs and more/object one.txt".to_string(),
-                mod_time: Some(datetime!(2025-01-05 00:00 UTC)),
-                size: 13,
-                user_defined: Arc::new(HashMap::from([("secret".to_string(), "value".to_string())])),
-                user_tags: Arc::new("env=prod".to_string()),
-                parity_blocks: 1,
-                data_blocks: 2,
-                ..Default::default()
-            }],
-            prefixes: vec!["logs and more/archive/".to_string()],
-            ..Default::default()
-        };
-
-        let params = ListObjectsV2Params {
-            prefix: "logs and more/".to_string(),
-            max_keys: 25,
-            delimiter: Some("/".to_string()),
-            response_start_after: Some("logs and more/start after".to_string()),
-            start_after_for_query: Some("decoded start after".to_string()),
-            response_continuation_token: Some("opaque token".to_string()),
-            decoded_continuation_token: Some("decoded token".to_string()),
-        };
-
-        let output = build_list_objects_v2_metadata_output(
-            object_infos,
-            "demo-bucket",
-            &params,
-            Some(&EncodingType::from_static(EncodingType::URL)),
-            false,
-            &HashMap::new(),
-        );
-
-        assert_eq!(output.output.name.as_deref(), Some("demo-bucket"));
-        assert_eq!(output.output.prefix.as_deref(), Some("logs and more/"));
-        assert_eq!(output.output.delimiter.as_deref(), Some("/"));
-        assert_eq!(output.output.continuation_token.as_deref(), Some("opaque token"));
-        assert_eq!(output.output.start_after.as_deref(), Some("logs and more/start after"));
-        assert_eq!(output.output.key_count, Some(2));
-        assert_eq!(output.output.encoding_type.as_ref().map(EncodingType::as_str), Some(EncodingType::URL));
-
-        let entry = output.contents.first().unwrap();
-        assert_eq!(entry.object.key.as_deref(), Some("logs%20and%20more/object%20one.txt"));
-        assert!(entry.object.owner.is_none());
-        assert!(entry.extension.user_metadata.is_none());
-        assert!(entry.extension.user_tags.is_none());
-        assert!(entry.extension.internal.is_none());
-
-        let prefix = output.output.common_prefixes.as_ref().unwrap().first().unwrap();
-        assert_eq!(prefix.prefix.as_deref(), Some("logs%20and%20more/archive/"));
-    }
-
-    #[tokio::test]
-    async fn execute_put_bucket_lifecycle_configuration_rejects_missing_configuration() {
-        let input = PutBucketLifecycleConfigurationInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_put_bucket_lifecycle_configuration(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_rejects_invalid_filter_name() {
-        let raw_name = "unsupported".repeat(100);
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![FilterRule {
-                            name: Some(FilterRuleName::from(raw_name.clone())),
-                            value: Some("uploads/".to_string()),
-                        }]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        let err = validate_notification_configuration_filters(&cfg).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        let msg = err.message().unwrap_or_default();
-        assert!(msg.contains("len="), "error message should include summarized length");
-        assert!(!msg.contains(&raw_name), "error message should not echo full raw filter name");
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_accepts_case_insensitive_filter_names() {
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![
-                            FilterRule {
-                                name: Some(FilterRuleName::from("Prefix".to_string())),
-                                value: Some("uploads/".to_string()),
-                            },
-                            FilterRule {
-                                name: Some(FilterRuleName::from("Suffix".to_string())),
-                                value: Some(".csv".to_string()),
-                            },
-                        ]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        validate_notification_configuration_filters(&cfg).expect("capitalized filter names should be accepted");
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_rejects_duplicate_prefix_rules() {
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![
-                            FilterRule {
-                                name: Some(FilterRuleName::from_static(FilterRuleName::PREFIX)),
-                                value: Some("uploads/".to_string()),
-                            },
-                            FilterRule {
-                                name: Some(FilterRuleName::from_static(FilterRuleName::PREFIX)),
-                                value: Some("images/".to_string()),
-                            },
-                        ]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        let err = validate_notification_configuration_filters(&cfg).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_rejects_invalid_filter_value() {
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![FilterRule {
-                            name: Some(FilterRuleName::from_static(FilterRuleName::SUFFIX)),
-                            value: Some("../secret".to_string()),
-                        }]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        let err = validate_notification_configuration_filters(&cfg).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        let msg = err.message().unwrap_or_default();
-        assert!(msg.contains("len="), "error message should include summarized length");
-        assert!(!msg.contains("../secret"), "error message should not echo full raw filter value");
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_rejects_missing_filter_name() {
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![FilterRule {
-                            name: None,
-                            value: Some("uploads/".to_string()),
-                        }]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        let err = validate_notification_configuration_filters(&cfg).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_rejects_missing_filter_value() {
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![FilterRule {
-                            name: Some(FilterRuleName::from_static(FilterRuleName::PREFIX)),
-                            value: None,
-                        }]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        let err = validate_notification_configuration_filters(&cfg).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_notification_configuration_filters_rejects_duplicate_suffix_rules() {
-        let cfg = NotificationConfiguration {
-            queue_configurations: Some(vec![QueueConfiguration {
-                id: Some("q1".to_string()),
-                queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                events: vec!["s3:ObjectCreated:*".to_string().into()],
-                filter: Some(NotificationConfigurationFilter {
-                    key: Some(S3KeyFilter {
-                        filter_rules: Some(vec![
-                            FilterRule {
-                                name: Some(FilterRuleName::from_static(FilterRuleName::SUFFIX)),
-                                value: Some(".csv".to_string()),
-                            },
-                            FilterRule {
-                                name: Some(FilterRuleName::from_static(FilterRuleName::SUFFIX)),
-                                value: Some(".log".to_string()),
-                            },
-                        ]),
-                    }),
-                }),
-            }]),
-            ..Default::default()
-        };
-
-        let err = validate_notification_configuration_filters(&cfg).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn execute_put_bucket_policy_returns_internal_error_when_store_uninitialized() {
-        let input = PutBucketPolicyInput::builder()
-            .bucket("test-bucket".to_string())
-            .policy("{}".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-        let before = s3_op_total(S3Operation::PutBucketPolicy);
-
-        let err = usecase.execute_put_bucket_policy(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-        assert_eq!(s3_op_total(S3Operation::PutBucketPolicy), before + 1);
-    }
-
-    #[tokio::test]
-    async fn execute_put_bucket_notification_configuration_rejects_invalid_filter_before_store_lookup() {
-        let input = PutBucketNotificationConfigurationInput::builder()
-            .bucket("test-bucket".to_string())
-            .notification_configuration(NotificationConfiguration {
-                queue_configurations: Some(vec![QueueConfiguration {
-                    id: Some("q1".to_string()),
-                    queue_arn: "arn:rustfs:sqs:us-east-1:1:webhook".to_string(),
-                    events: vec!["s3:ObjectCreated:*".to_string().into()],
-                    filter: Some(NotificationConfigurationFilter {
-                        key: Some(S3KeyFilter {
-                            filter_rules: Some(vec![FilterRule {
-                                name: Some(FilterRuleName::from("unsupported".to_string())),
-                                value: Some("uploads/".to_string()),
-                            }]),
-                        }),
-                    }),
-                }]),
-                ..Default::default()
-            })
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_put_bucket_notification_configuration(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn execute_put_bucket_cors_returns_internal_error_when_store_uninitialized() {
-        let input = PutBucketCorsInput::builder()
-            .bucket("test-bucket".to_string())
-            .cors_configuration(CORSConfiguration::default())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_put_bucket_cors(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[tokio::test]
-    async fn execute_put_bucket_replication_returns_internal_error_when_store_uninitialized() {
-        // The config must clear the structural/capability validators so the
-        // request actually reaches the store lookup this test pins.
-        let input = PutBucketReplicationInput::builder()
-            .bucket("test-bucket".to_string())
-            .replication_configuration(ReplicationConfiguration {
-                role: "arn:aws:iam::123456789012:role/test".to_string(),
-                rules: vec![replication_rule_for_target("arn:rustfs:replication:us-east-1:target:bucket")],
-            })
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
         let usecase = DefaultBucketUsecase::without_context();
 
         let err = usecase
-            .execute_put_bucket_replication(req, HashSet::new(), OperatorRuleContract::Derived)
+            .execute_list_buckets(owned_envelope(Method::GET), gateway_dto::ListBucketsInput::default())
             .await
             .unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
+    }
+
+    fn listed_bucket(name: &str) -> gateway_dto::Bucket {
+        gateway_dto::Bucket {
+            name: rustfs_gateway_types::BucketName::new(name).expect("valid bucket name"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_buckets_pagination_rejects_out_of_range_max_buckets() {
+        for value in [0, -1, LIST_BUCKETS_MAX + 1] {
+            let error = parse_list_buckets_pagination(None, None, Some(value), None).expect_err("invalid max-buckets");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn list_buckets_pagination_decodes_and_validates_the_continuation_token() {
+        let token = encode_list_objects_v2_continuation_token("bucket-b");
+        let params = parse_list_buckets_pagination(None, Some(OpaqueString::from(token)), None, None).expect("valid token");
+        assert!(params.parameterized);
+        assert_eq!(params.start_after.as_deref(), Some("bucket-b"));
+
+        let empty =
+            parse_list_buckets_pagination(None, Some(OpaqueString::from("")), None, None).expect("empty token is ignored");
+        assert!(!empty.parameterized);
+        assert_eq!(empty.start_after, None);
+
+        let error =
+            parse_list_buckets_pagination(None, Some(OpaqueString::from("not-base64")), None, None).expect_err("invalid token");
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn list_buckets_region_filter_is_parameterized_and_validates_the_endpoint_region() {
+        let params =
+            parse_list_buckets_pagination(None, None, None, Some(RUSTFS_REGION.to_owned())).expect("valid region filter");
+        assert!(params.parameterized);
+        assert_eq!(params.bucket_region.as_deref(), Some(RUSTFS_REGION));
+
+        let unfiltered = parse_list_buckets_pagination(None, None, None, None).expect("no region filter");
+        assert!(!unfiltered.parameterized);
+
+        assert!(validate_list_buckets_region(None, RUSTFS_REGION).is_ok());
+        assert!(validate_list_buckets_region(Some(RUSTFS_REGION), RUSTFS_REGION).is_ok());
+        let upper = RUSTFS_REGION.to_ascii_uppercase();
+        assert!(validate_list_buckets_region(Some(upper.as_str()), RUSTFS_REGION).is_ok());
+
+        let wrong = validate_list_buckets_region(Some("eu-west-1"), RUSTFS_REGION).expect_err("wrong endpoint region");
+        assert_eq!(wrong.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        let invalid = validate_list_buckets_region(Some("not a region"), RUSTFS_REGION).expect_err("invalid region");
+        assert_eq!(invalid.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn list_buckets_pagination_sorts_prefixes_pages_and_emits_the_next_token() {
+        let buckets = vec![
+            listed_bucket("delta"),
+            listed_bucket("alpha"),
+            listed_bucket("beta"),
+            listed_bucket("alpine"),
+        ];
+        let params = ListBucketsPagination {
+            prefix: Some("al".into()),
+            max_buckets: 1,
+            start_after: None,
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, prefix) = page_list_buckets(buckets, &params);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpha"]);
+        assert_eq!(prefix.as_deref(), Some("al"));
+        assert_eq!(token, Some(encode_list_objects_v2_continuation_token("alpha")));
+
+        let next = ListBucketsPagination {
+            prefix: Some("al".into()),
+            max_buckets: 1,
+            start_after: Some("alpha".into()),
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, _) = page_list_buckets(vec![listed_bucket("alpine"), listed_bucket("alpha")], &next);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpine"]);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn list_buckets_pagination_omits_the_token_when_the_page_is_exact() {
+        let params = ListBucketsPagination {
+            prefix: None,
+            max_buckets: 2,
+            start_after: None,
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, _) = page_list_buckets(vec![listed_bucket("bravo"), listed_bucket("alpha")], &params);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "bravo"]);
+        assert!(token.is_none());
+    }
+
+    struct LegacyDiskBucketGuard {
+        disk_paths: Vec<std::path::PathBuf>,
+        bucket: String,
+    }
+
+    impl Drop for LegacyDiskBucketGuard {
+        fn drop(&mut self) {
+            for disk_path in &self.disk_paths {
+                let _ = std::fs::remove_dir_all(disk_path.join(&self.bucket));
+            }
+        }
+    }
+
+    async fn seed_legacy_general_rustfs_v_bucket() -> LegacyDiskBucketGuard {
+        let (disk_paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
+        let bucket = format!("rustfs-v-legacy-{}", uuid::Uuid::new_v4());
+        assert!(!managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket));
+        for disk_path in &disk_paths {
+            tokio::fs::create_dir_all(disk_path.join(&bucket))
+                .await
+                .expect("seed pre-existing non-canonical rustfs-v-* directory");
+        }
+        LegacyDiskBucketGuard { disk_paths, bucket }
     }
 
     #[tokio::test]
-    async fn execute_put_bucket_replication_rejects_unsupported_fields_before_store_or_metadata_write() {
-        let mut rule = replication_rule_for_target("arn:rustfs:replication:us-east-1:target:bucket");
-        rule.destination.account = Some("123456789012".to_string());
-        let input = PutBucketReplicationInput::builder()
-            .bucket("test-bucket".to_string())
-            .replication_configuration(ReplicationConfiguration {
-                role: String::new(),
-                rules: vec![rule],
-            })
-            .build()
-            .unwrap();
-
-        let err = DefaultBucketUsecase::without_context()
-            .execute_put_bucket_replication(build_request(input, Method::PUT), HashSet::new(), OperatorRuleContract::Derived)
+    #[serial_test::serial]
+    async fn execute_list_buckets_hides_managed_storage_from_owner() {
+        crate::app::gating_test_env::shared_gating_ambient().await;
+        let (request, access, store, _reset) = crate::app::object::managed_request_fixture().await;
+        let server = request.server_context().expect("server context").clone();
+        let context = server.installed_app_context().expect("installed context");
+        let general = format!("general-list-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&general, &MakeBucketOptions::default())
             .await
-            .expect_err("unsupported fields must be rejected before store access");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert_eq!(
-            err.message(),
-            Some("replication field Destination.Account is not supported by this RustFS version")
+            .expect("ordinary bucket");
+        let legacy = seed_legacy_general_rustfs_v_bucket().await;
+        let mut extensions = http::Extensions::new();
+        extensions.insert(ReqInfo {
+            cred: Some(rustfs_credentials::Credentials {
+                access_key: "managed-list-owner".into(),
+                ..Default::default()
+            }),
+            is_owner: true,
+            ..Default::default()
+        });
+        extensions.insert(server);
+        let request = RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: Method::GET,
+                uri: http::Uri::from_static("/"),
+                headers: http::HeaderMap::new(),
+                credentials: Some(
+                    crate::app::RequestCredentials::new("managed-list-owner".into(), "managed-list-test-secret".into(), None)
+                        .expect("nonempty test secret"),
+                ),
+                region: None,
+                service: None,
+            },
+            extensions,
+        );
+        let output = DefaultBucketUsecase::with_context(Some(context))
+            .execute_list_buckets(request, gateway_dto::ListBucketsInput::default())
+            .await
+            .expect("owner bucket listing");
+        assert!(output.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            output.buckets.iter().any(|bucket| bucket.name.as_str() == legacy.bucket),
+            "pre-existing non-canonical rustfs-v-* general bucket must remain visible in ListBuckets"
+        );
+        assert!(
+            output
+                .buckets
+                .iter()
+                .all(|bucket| bucket.name.as_str() != access.bucket().storage_bucket_id().as_str())
         );
     }
 
     #[tokio::test]
-    async fn execute_put_bucket_encryption_returns_internal_error_when_store_uninitialized() {
-        // A well-formed rule, so the request reaches the store lookup instead
-        // of being refused by configuration validation first.
-        let input = PutBucketEncryptionInput::builder()
-            .bucket("test-bucket".to_string())
-            .server_side_encryption_configuration(sse_config(vec![sse_rule("AES256", None)]))
-            .build()
-            .unwrap();
+    #[serial_test::serial]
+    async fn execute_list_buckets_validates_bucket_region_against_the_endpoint() {
+        crate::app::gating_test_env::shared_gating_ambient().await;
+        let (request, _access, store, _reset) = crate::app::object::managed_request_fixture().await;
+        let server = request.server_context().expect("server context").clone();
+        let context = server.installed_app_context().expect("installed context");
+        let general = format!("general-region-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&general, &MakeBucketOptions::default())
+            .await
+            .expect("ordinary bucket");
 
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
+        let envelope = || {
+            let mut extensions = http::Extensions::new();
+            extensions.insert(ReqInfo {
+                cred: Some(rustfs_credentials::Credentials {
+                    access_key: "managed-list-owner".into(),
+                    ..Default::default()
+                }),
+                is_owner: true,
+                ..Default::default()
+            });
+            extensions.insert(server.clone());
+            RequestEnvelope::from_parts(
+                crate::app::RequestHead {
+                    method: Method::GET,
+                    uri: http::Uri::from_static("/"),
+                    headers: http::HeaderMap::new(),
+                    credentials: Some(
+                        crate::app::RequestCredentials::new("managed-list-owner".into(), "managed-list-test-secret".into(), None)
+                            .expect("nonempty test secret"),
+                    ),
+                    region: None,
+                    service: None,
+                },
+                extensions,
+            )
+        };
 
-        let err = usecase.execute_put_bucket_encryption(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        let usecase = DefaultBucketUsecase::with_context(Some(context));
+        let deployment_region = usecase
+            .global_region()
+            .map_or_else(|| RUSTFS_REGION.to_owned(), |region| region.to_string());
+        let matching = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(deployment_region.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("matching region listing");
+        assert!(matching.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(matching.continuation_token.is_none());
+        assert!(matching.prefix.is_none());
+        assert!(
+            matching
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some(deployment_region.as_str())),
+            "a parameterized listing carries the deployment region on every bucket"
+        );
+
+        let unpaginated = usecase
+            .execute_list_buckets(envelope(), gateway_dto::ListBucketsInput::default())
+            .await
+            .expect("unparameterized listing");
+        assert!(unpaginated.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            unpaginated.buckets.iter().all(|bucket| bucket.bucket_region.is_none()),
+            "an unparameterized listing omits the per-bucket region"
+        );
+
+        let upper = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(deployment_region.to_ascii_uppercase()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("uppercase endpoint region listing");
+        assert!(upper.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            upper
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some(deployment_region.as_str())),
+            "the canonical deployment region is reported for an uppercase request"
+        );
+
+        let wrong = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(format!("not-{deployment_region}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a different endpoint region is rejected");
+        assert_eq!(wrong.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn vector_storage_id_uses_versioned_length_prefixed_identity() {
+        let account = AccountNamespaceId::empty();
+        let public_name = BucketPublicName::try_new("my-vectors".into()).expect("public name");
+        let id = vector_storage_bucket_id(&account, "us-east-1", &public_name).expect("storage identity");
+        assert_eq!(id.as_str(), "rustfs-v-5116163f2a2e3c469d61cc3623014d1bf542342a26548465");
+        assert_eq!(id.as_str().len(), 57);
+        assert_ne!(id, vector_storage_bucket_id(&account, "us-west-2", &public_name).expect("other region"));
     }
 
     #[tokio::test]
-    async fn execute_put_bucket_tagging_returns_internal_error_when_store_uninitialized() {
-        let input = PutBucketTaggingInput::builder()
-            .bucket("test-bucket".to_string())
-            .tagging(Tagging {
-                tag_set: vec![Tag {
-                    key: Some("env".to_string()),
-                    value: Some("prod".to_string()),
-                }],
-            })
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_put_bucket_tagging(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+    #[serial_test::serial]
+    async fn managed_bucket_resolver_checks_instance_region_kind_and_identity() {
+        let (request, access, store, _reset) = crate::app::object::managed_request_fixture().await;
+        let context = request
+            .server_context()
+            .expect("server")
+            .installed_app_context()
+            .expect("context");
+        let usecase = DefaultBucketUsecase::with_context(Some(context));
+        let identity = access.bucket();
+        let account = AccountNamespaceId::empty();
+        let resolved = usecase
+            .resolve_bucket_handle(BucketKind::Vector, &account, identity.region(), identity.public_name())
+            .await
+            .expect("real committed binding");
+        assert_eq!(&resolved, identity);
+        assert!(matches!(
+            usecase
+                .resolve_bucket_handle(BucketKind::Vector, &account, "another-region", identity.public_name())
+                .await,
+            Err(BucketResolveError::IdentityMismatch)
+        ));
+        let internal_name = BucketPublicName::try_new(identity.storage_bucket_id().as_str().into()).expect("internal name");
+        assert!(matches!(
+            usecase
+                .resolve_bucket_handle(BucketKind::General, &account, identity.region(), &internal_name)
+                .await,
+            Err(BucketResolveError::KindMismatch)
+        ));
+        for name in ["Abc", "abc.def", "-abc", "abc-", "ab"] {
+            let name = BucketPublicName::try_new(name.into()).expect("basic name syntax");
+            assert!(matches!(
+                usecase
+                    .resolve_bucket_handle(BucketKind::Vector, &account, identity.region(), &name)
+                    .await,
+                Err(BucketResolveError::InvalidIdentity(BucketIdentityError::InvalidPublicName))
+            ));
+        }
+        let missing = BucketPublicName::try_new(format!("absent-{}", uuid::Uuid::new_v4().simple())).expect("missing name");
+        assert!(matches!(
+            usecase
+                .resolve_bucket_handle(BucketKind::Vector, &account, identity.region(), &missing)
+                .await,
+            Err(BucketResolveError::MissingIdentity)
+        ));
+        let general = BucketPublicName::try_new(format!("legacy-{}", uuid::Uuid::new_v4().simple())).expect("general name");
+        store
+            .make_bucket(general.as_str(), &MakeBucketOptions::default())
+            .await
+            .expect("ordinary bucket");
+        assert_eq!(
+            usecase
+                .resolve_bucket_handle(BucketKind::General, &account, identity.region(), &general)
+                .await
+                .expect("ordinary identity")
+                .kind(),
+            BucketKind::General
+        );
+        assert!(matches!(
+            DefaultBucketUsecase::without_context().validate_bucket_handle(identity).await,
+            Err(BucketResolveError::CapabilityUnavailable)
+        ));
     }
 
     #[tokio::test]
-    async fn execute_put_public_access_block_returns_internal_error_when_store_uninitialized() {
-        let input = PutPublicAccessBlockInput::builder()
-            .bucket("test-bucket".to_string())
-            .public_access_block_configuration(PublicAccessBlockConfiguration::default())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_put_public_access_block(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+    #[serial_test::serial]
+    async fn managed_bucket_create_retries_exact_identity_and_rejects_conflicts() {
+        use crate::app::storage_api::managed::BucketIncarnation;
+        let (request, access, store, _reset) = crate::app::object::managed_request_fixture().await;
+        let context = request
+            .server_context()
+            .expect("server")
+            .installed_app_context()
+            .expect("context");
+        let usecase = DefaultBucketUsecase::with_context(Some(context));
+        let metadata = managed::get_bucket_metadata(&store, access.bucket().storage_bucket_id().as_str())
+            .await
+            .expect("SSE configuration");
+        let name = BucketPublicName::try_new(format!("created-{}", uuid::Uuid::new_v4().simple())).expect("name");
+        let account = AccountNamespaceId::empty();
+        let storage_id = vector_storage_bucket_id(&account, access.bucket().region(), &name).expect("storage name");
+        let identity = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account,
+            access.bucket().region().into(),
+            name,
+            storage_id,
+            BucketIncarnation::try_new(uuid::Uuid::new_v4()).expect("incarnation"),
+        )
+        .expect("identity");
+        for _ in 0..2 {
+            assert_eq!(
+                usecase
+                    .create_managed_bucket(identity.clone(), metadata.encryption_config_xml.clone(), Vec::new())
+                    .await
+                    .expect("exact creation retry"),
+                identity
+            );
+        }
+        let conflicting = BucketHandle::try_from_parts(
+            identity.kind(),
+            identity.account_namespace_id().clone(),
+            identity.region().into(),
+            identity.public_name().clone(),
+            identity.storage_bucket_id().clone(),
+            BucketIncarnation::try_new(uuid::Uuid::new_v4()).expect("different incarnation"),
+        )
+        .expect("conflicting identity");
+        assert!(matches!(
+            usecase.acquire_bucket_handle_guard(&conflicting).await,
+            Err(BucketResolveError::Storage(StorageError::BucketNotFound(_)))
+        ));
+        assert!(matches!(
+            usecase
+                .create_managed_bucket(conflicting, metadata.encryption_config_xml.clone(), Vec::new())
+                .await,
+            Err(BucketResolveError::Storage(StorageError::PreconditionFailed))
+        ));
+        assert!(
+            usecase
+                .create_managed_bucket(identity.clone(), Vec::new(), Vec::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            usecase
+                .resolve_bucket_handle(
+                    identity.kind(),
+                    identity.account_namespace_id(),
+                    identity.region(),
+                    identity.public_name()
+                )
+                .await
+                .expect("original survives"),
+            identity
+        );
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_bucket_read_returns_exact_configuration_snapshot() {
+        use crate::app::object::ManagedEncryption;
+        for encryption in [ManagedEncryption::Unencrypted, ManagedEncryption::Aes256] {
+            let (request, access, store, _reset) =
+                crate::app::object::managed_request_fixture_with_encryption(encryption.clone()).await;
+            let usecase = DefaultBucketUsecase::with_context(request.server_context().unwrap().installed_app_context());
+            let identity = access.bucket();
+            let mut stored = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str())
+                .await
+                .unwrap()
+                .as_ref()
+                .clone();
+            stored.policy_config_json = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+            stored.tagging_config_xml =
+                b"<Tagging><TagSet><Tag><Key>purpose</Key><Value>vectors</Value></Tag></TagSet></Tagging>".to_vec();
+            stored.save_with_store(store.clone()).await.unwrap();
+            let guard = usecase.acquire_bucket_handle_guard(identity).await.unwrap();
+            let snapshot = usecase
+                .read_managed_bucket_metadata(identity, &guard)
+                .await
+                .expect("exact managed snapshot");
+            assert_eq!(
+                snapshot
+                    .bucket_handle(identity.account_namespace_id(), identity.region())
+                    .unwrap(),
+                *identity
+            );
+            assert_eq!(snapshot.created, stored.created);
+            assert_eq!(snapshot.policy_config_json, stored.policy_config_json);
+            assert!(snapshot.policy_config.is_some());
+            assert_eq!(snapshot.tagging_config_xml, stored.tagging_config_xml);
+            let tags = snapshot.tagging_config.as_ref().expect("parsed tags");
+            assert_eq!(tags.tag_set.len(), 1);
+            assert_eq!(tags.tag_set[0].key.as_deref(), Some("purpose"));
+            assert_eq!(tags.tag_set[0].value.as_deref(), Some("vectors"));
+            assert_eq!(snapshot.encryption_config_xml, stored.encryption_config_xml);
+            assert_eq!(snapshot.sse_config.is_some(), encryption == ManagedEncryption::Aes256);
+            assert!(!guard.is_lock_lost());
+        }
     }
 
     #[tokio::test]
-    async fn execute_list_objects_v2_rejects_negative_max_keys() {
-        let input = ListObjectsV2Input::builder()
-            .bucket("test-bucket".to_string())
-            .max_keys(Some(-1))
-            .build()
+    #[serial_test::serial]
+    async fn managed_bucket_read_rejects_stale_identity_and_foreign_store_guard() {
+        use crate::app::object::ManagedEncryption;
+        use crate::app::storage_api::managed::BucketIncarnation;
+        let (request, access, store, _reset) =
+            crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let context = request.server_context().unwrap().installed_app_context().unwrap();
+        let usecase = DefaultBucketUsecase::with_context(Some(context.clone()));
+        let identity = access.bucket();
+        let guard = usecase.acquire_bucket_handle_guard(identity).await.unwrap();
+        let stale = BucketHandle::try_from_parts(
+            identity.kind(),
+            identity.account_namespace_id().clone(),
+            identity.region().to_owned(),
+            identity.public_name().clone(),
+            identity.storage_bucket_id().clone(),
+            BucketIncarnation::try_new(uuid::Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            usecase.read_managed_bucket_metadata(&stale, &guard).await,
+            Err(BucketResolveError::Storage(_))
+        ));
+        let (_directory, _paths, other_store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        let other_context = Arc::new(AppContext::new(other_store.clone(), context.iam(), context.kms()));
+        let other_usecase = DefaultBucketUsecase::with_context(Some(other_context));
+        let tags = b"<Tagging><TagSet><Tag><Key>instance</Key><Value>other</Value></Tag></TagSet></Tagging>".to_vec();
+        other_usecase
+            .create_managed_bucket(identity.clone(), Vec::new(), tags.clone())
+            .await
             .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_objects_v2(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        assert!(matches!(
+            other_usecase.read_managed_bucket_metadata(identity, &guard).await,
+            Err(BucketResolveError::Storage(_))
+        ));
+        let other_guard = other_usecase.acquire_bucket_handle_guard(identity).await.unwrap();
+        let other = other_usecase
+            .read_managed_bucket_metadata(identity, &other_guard)
+            .await
+            .expect("own instance guard");
+        assert_eq!(other.tagging_config_xml, tags);
+        let original = usecase.read_managed_bucket_metadata(identity, &guard).await.unwrap();
+        assert!(original.tagging_config_xml.is_empty());
+        let listed = other_usecase
+            .list_managed_buckets(identity.account_namespace_id(), identity.region())
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(&listed[0].0, identity);
+        assert_eq!(listed[0].1.tagging_config_xml, tags);
+        assert!(
+            managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str())
+                .await
+                .unwrap()
+                .tagging_config_xml
+                .is_empty()
+        );
     }
 
     #[tokio::test]
-    async fn execute_list_objects_v2_rejects_invalid_continuation_token_before_store_lookup() {
-        let input = ListObjectsV2Input::builder()
-            .bucket("test-bucket".to_string())
-            .continuation_token(Some("%%%".to_string()))
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_objects_v2(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), Some("Invalid continuation token"));
+    #[serial_test::serial]
+    async fn managed_bucket_read_reuses_guard_with_waiting_bucket_delete() {
+        use crate::app::object::ManagedEncryption;
+        let (request, access, store, _reset) =
+            crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let usecase = DefaultBucketUsecase::with_context(request.server_context().unwrap().installed_app_context());
+        let identity = access.bucket();
+        let guard = usecase.acquire_bucket_handle_guard(identity).await.unwrap();
+        let lock_counts = || {
+            crate::app::storage_api::test::bootstrap_instance_ctx()
+                .lock_manager()
+                .as_fast_lock_manager()
+                .expect("fixture lock manager")
+                .current_lock_counts()
+        };
+        let before = lock_counts().1;
+        let bucket = identity.storage_bucket_id().as_str().to_owned();
+        let writer = tokio::spawn(async move { store.delete_bucket(&bucket, &DeleteBucketOptions::default()).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock_counts().1 <= before {
+                assert!(!writer.is_finished(), "bucket writer must reach the lock queue");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bucket writer queues");
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), usecase.read_managed_bucket_metadata(identity, &guard))
+            .await
+            .expect("metadata read reuses the admitted lifecycle guard")
+            .expect("guarded metadata");
+        assert_eq!(
+            snapshot
+                .bucket_handle(identity.account_namespace_id(), identity.region())
+                .unwrap(),
+            *identity
+        );
+        assert!(!writer.is_finished());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("empty bucket deletion finishes");
     }
 
     #[tokio::test]
-    async fn execute_list_objects_v2m_rejects_negative_max_keys() {
-        let input = ListObjectsV2Input::builder()
-            .bucket("test-bucket".to_string())
-            .max_keys(Some(-1))
-            .build()
+    #[serial_test::serial]
+    async fn managed_bucket_list_returns_only_validated_vector_snapshots() {
+        use crate::app::object::ManagedEncryption;
+        use crate::app::storage_api::managed::BucketIncarnation;
+        let (request, access, store, _reset) =
+            crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let usecase = DefaultBucketUsecase::with_context(request.server_context().unwrap().installed_app_context());
+        let first = access.bucket();
+        let public_name = BucketPublicName::try_new(format!("aaa-vector-{}", uuid::Uuid::new_v4().simple())).unwrap();
+        let second = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            first.account_namespace_id().clone(),
+            first.region().to_owned(),
+            public_name.clone(),
+            vector_storage_bucket_id(first.account_namespace_id(), first.region(), &public_name).unwrap(),
+            BucketIncarnation::try_new(uuid::Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+        usecase
+            .create_managed_bucket(second.clone(), Vec::new(), Vec::new())
+            .await
             .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_objects_v2m(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        let general = format!("general-{}", uuid::Uuid::new_v4().simple());
+        store.make_bucket(&general, &MakeBucketOptions::default()).await.unwrap();
+        let legacy = seed_legacy_general_rustfs_v_bucket().await;
+        let listed = usecase
+            .list_managed_buckets(first.account_namespace_id(), first.region())
+            .await
+            .expect("managed listing");
+        assert!(listed.iter().any(|(identity, _)| identity == first));
+        assert!(listed.iter().any(|(identity, _)| identity == &second));
+        assert!(
+            listed
+                .windows(2)
+                .all(|pair| pair[0].0.public_name().as_str() < pair[1].0.public_name().as_str())
+        );
+        for (identity, snapshot) in &listed {
+            assert_eq!(identity.kind(), BucketKind::Vector);
+            assert_ne!(identity.storage_bucket_id().as_str(), general);
+            assert_ne!(identity.storage_bucket_id().as_str(), legacy.bucket);
+            snapshot.validate_bucket_handle(identity).unwrap();
+            assert_eq!(snapshot.name, identity.storage_bucket_id().as_str());
+        }
+        assert!(matches!(
+            usecase
+                .list_managed_buckets(first.account_namespace_id(), "another-region")
+                .await,
+            Err(BucketResolveError::IdentityMismatch)
+        ));
+        assert!(matches!(
+            DefaultBucketUsecase::without_context()
+                .list_managed_buckets(first.account_namespace_id(), first.region())
+                .await,
+            Err(BucketResolveError::CapabilityUnavailable)
+        ));
     }
 
     #[tokio::test]
-    async fn execute_list_objects_v2m_rejects_invalid_continuation_token_before_store_lookup() {
-        let input = ListObjectsV2Input::builder()
-            .bucket("test-bucket".to_string())
-            .continuation_token(Some("%%%".to_string()))
-            .build()
+    #[serial_test::serial]
+    async fn managed_bucket_read_and_list_reject_unreadable_metadata() {
+        use crate::app::object::ManagedEncryption;
+        let (request, access, store, _reset) =
+            crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let usecase = DefaultBucketUsecase::with_context(request.server_context().unwrap().installed_app_context());
+        let identity = access.bucket();
+        let guard = usecase.acquire_bucket_handle_guard(identity).await.unwrap();
+        let original = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str())
+            .await
             .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_objects_v2m(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), Some("Invalid continuation token"));
-    }
-
-    #[tokio::test]
-    async fn execute_list_object_versions_rejects_negative_max_keys_before_store_lookup() {
-        let input = ListObjectVersionsInput::builder()
-            .bucket("test-bucket".to_string())
-            .max_keys(Some(-1))
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_object_versions(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn execute_list_object_versions_m_rejects_negative_max_keys_before_store_lookup() {
-        let input = ListObjectVersionsInput::builder()
-            .bucket("test-bucket".to_string())
-            .max_keys(Some(-1))
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultBucketUsecase::without_context();
-
-        let err = usecase.execute_list_object_versions_m(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        for config in ["policy", "policy-version", "encryption", "tags", "binding"] {
+            let mut corrupt = original.as_ref().clone();
+            match config {
+                "policy" => corrupt.policy_config_json = b"broken policy".to_vec(),
+                "policy-version" => corrupt.policy_config_json = br#"{"Version":"invalid","Statement":[]}"#.to_vec(),
+                "encryption" => corrupt.encryption_config_xml = b"<broken>".to_vec(),
+                "tags" => corrupt.tagging_config_xml = b"<broken>".to_vec(),
+                "binding" => {
+                    let mut record: serde_json::Value = serde_json::from_slice(&corrupt.bucket_identity_config_json).unwrap();
+                    record["binding"]["public_name"] = serde_json::json!("another-vector-name");
+                    corrupt.bucket_identity_config_json = serde_json::to_vec(&record).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            corrupt
+                .save_with_store(store.clone())
+                .await
+                .expect("persist exact corrupt bytes");
+            let read = usecase.read_managed_bucket_metadata(identity, &guard).await;
+            let listed = usecase
+                .list_managed_buckets(identity.account_namespace_id(), identity.region())
+                .await;
+            let mut restored = original.as_ref().clone();
+            restored.save_with_store(store.clone()).await.unwrap();
+            assert!(
+                matches!(read, Err(BucketResolveError::Storage(_))),
+                "{config}: unreadable metadata must fail"
+            );
+            assert!(
+                matches!(listed, Err(BucketResolveError::Storage(_) | BucketResolveError::IdentityMismatch)),
+                "{config}: listing must preserve the error"
+            );
+        }
+        usecase
+            .read_managed_bucket_metadata(identity, &guard)
+            .await
+            .expect("restored metadata is readable");
     }
 }

@@ -28,7 +28,7 @@ use crate::types::{
     MAX_PENDING_DELETION_WINDOW_DAYS, MIN_PENDING_DELETION_WINDOW_DAYS, OperationContext, RewrapDataKeyRequest,
     RewrapDataKeyResponse, RotationDueReason,
 };
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -214,6 +214,9 @@ impl KmsManager {
     }
 
     async fn create_key_inner(&self, request: CreateKeyRequest) -> Result<CreateKeyResponse> {
+        if request.key_name.as_deref() == Some(crate::probe::PROBE_KEY_ID) {
+            return Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"));
+        }
         // A blank name is neither "generate one" (that is `None`) nor a usable
         // id: the Local backend would write a key file with an empty stem and
         // the Vault backends would address their mount root, each failing with
@@ -332,7 +335,7 @@ impl KmsManager {
         let mut result = self.backend.list_keys(request).await;
         if let Ok(response) = result.as_mut() {
             let rotates = self.backend.capabilities().rotate;
-            let now = Zoned::now();
+            let now = ZonedDateTime::now();
             for key in &mut response.keys {
                 self.apply_rotation_readiness(key, rotates, &now);
             }
@@ -348,7 +351,7 @@ impl KmsManager {
     /// about what "overdue" means, and so a backend that cannot rotate is never
     /// the one deciding whether it should. Nothing consults the verdict before
     /// encrypting or decrypting: a key reported as due keeps serving traffic.
-    fn apply_rotation_readiness(&self, key: &mut KeyInfo, backend_rotates: bool, now: &Zoned) {
+    fn apply_rotation_readiness(&self, key: &mut KeyInfo, backend_rotates: bool, now: &ZonedDateTime) {
         if !backend_rotates {
             // Reported, not silently omitted: an operator chasing an overdue key
             // needs to know the answer is "this backend cannot rotate at all",
@@ -438,6 +441,9 @@ impl KmsManager {
     /// any backend sees the request. The backends repeat the window bound as a
     /// defensive assertion for callers that hold a backend handle directly.
     async fn delete_key_inner(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse> {
+        if request.key_id == crate::probe::PROBE_KEY_ID {
+            return Err(KmsError::invalid_operation("the KMS probe key cannot be deleted through key management"));
+        }
         self.check_deletion_request(&request)?;
         if request.force_immediate.unwrap_or(false) {
             self.refuse_referenced_immediate_deletion(&request.key_id).await?;
@@ -460,6 +466,8 @@ impl KmsManager {
     /// opt-in and a per-request confirmation that echoes the key id; without
     /// either, the request is refused rather than downgraded to a scheduled
     /// deletion, so a caller never believes a key is gone when it is not.
+    /// The backend adds the last condition under its own synchronization: the
+    /// key must already be pending deletion.
     fn check_deletion_request(&self, request: &DeleteKeyRequest) -> Result<()> {
         if !request.force_immediate.unwrap_or(false) {
             let days = request.pending_window_in_days.unwrap_or(DEFAULT_PENDING_DELETION_WINDOW_DAYS);
@@ -487,7 +495,7 @@ impl KmsManager {
 
         warn!(
             key_id = %request.key_id,
-            "immediate KMS key deletion accepted; key material is destroyed without a waiting window and cannot be recovered"
+            "immediate KMS key deletion authorized; a key pending deletion is destroyed without waiting out its window and cannot be recovered"
         );
         Ok(())
     }
@@ -591,7 +599,11 @@ impl KmsManager {
     /// Disable a key on behalf of `context`'s principal
     pub async fn disable_key_with_context(&self, key_id: &str, context: &OperationContext) -> Result<()> {
         let started = Instant::now();
-        let result = self.backend.disable_key(key_id).await;
+        let result = if key_id == crate::probe::PROBE_KEY_ID {
+            Err(KmsError::invalid_operation("the KMS probe key cannot be disabled through key management"))
+        } else {
+            self.backend.disable_key(key_id).await
+        };
         if result.is_ok() {
             self.invalidate_cached_metadata(key_id).await;
         }
@@ -658,6 +670,11 @@ impl KmsManager {
         self.backend.capabilities()
     }
 
+    /// See [`KmsBackend::reads_bare_data_key_ciphertext`].
+    pub fn reads_bare_data_key_ciphertext(&self) -> bool {
+        self.backend.reads_bare_data_key_ciphertext()
+    }
+
     /// Direct handle to the configured backend, bypassing the metadata cache.
     /// Used by background maintenance that must observe fresh state.
     pub(crate) fn backend(&self) -> Arc<dyn KmsBackend> {
@@ -682,7 +699,7 @@ mod tests {
     use crate::error::KmsError;
     use crate::types::{KeyMetadata, KeySpec, KeyState, KeyStatus, KeyUsage};
     use async_trait::async_trait;
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -747,7 +764,7 @@ mod tests {
                 key_state: KeyState::Enabled,
                 key_usage: KeyUsage::EncryptDecrypt,
                 description: None,
-                creation_date: Zoned::now(),
+                creation_date: ZonedDateTime::now(),
                 deletion_date: None,
                 origin: "RUSTFS_KMS".to_string(),
                 key_manager: "RUSTFS".to_string(),
@@ -1458,6 +1475,7 @@ mod tests {
         let temp_dir = tempdir().expect("Failed to create temp dir");
         let manager = deletion_manager(&temp_dir, true).await;
         let key_id = create_named_key(&manager, "confirmed-force-delete").await;
+        schedule_deletion(&manager, &key_id).await;
 
         manager
             .delete_key(DeleteKeyRequest {
@@ -1474,6 +1492,43 @@ mod tests {
             .await
             .expect_err("an immediately deleted key must be gone");
         assert!(matches!(error, KmsError::KeyNotFound { .. }), "expected KeyNotFound, got {error:?}");
+    }
+
+    async fn schedule_deletion(manager: &KmsManager, key_id: &str) {
+        manager
+            .delete_key(DeleteKeyRequest {
+                key_id: key_id.to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("scheduling the deletion must succeed");
+    }
+
+    /// Destruction always passes through the cancellable pending state: a
+    /// fully authorized immediate deletion of a key that was never scheduled
+    /// is refused, and leaves the key exactly as it was.
+    #[tokio::test]
+    async fn immediate_deletion_of_a_key_that_was_never_scheduled_is_refused() {
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let manager = deletion_manager(&temp_dir, true).await;
+        let key_id = create_named_key(&manager, "unscheduled-force-delete").await;
+        let probe = data_key_probe(&manager, &key_id).await;
+
+        let error = manager
+            .delete_key(DeleteKeyRequest {
+                key_id: key_id.clone(),
+                force_immediate: Some(true),
+                confirm_key_id: Some(key_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("a key that is not pending deletion must not be destroyed in one request");
+        assert!(
+            matches!(&error, KmsError::InvalidOperation { message } if message.contains("not pending deletion")),
+            "got {error:?}"
+        );
+
+        assert_key_material_intact(&manager, &key_id, &probe).await;
     }
 
     /// Reference checker whose answer is fixed, standing in for the server's
@@ -1614,6 +1669,7 @@ mod tests {
             .await
             .with_deletion_reference_checker(Some(Arc::new(StaticReferences(Vec::new()))));
         let key_id = create_named_key(&manager, "unreferenced-confirmed-force-delete").await;
+        schedule_deletion(&manager, &key_id).await;
 
         manager
             .delete_key(DeleteKeyRequest {
@@ -1754,7 +1810,7 @@ mod tests {
         manager
     }
 
-    fn aged_key(rotated_at: Option<Zoned>, created_at: Zoned) -> KeyInfo {
+    fn aged_key(rotated_at: Option<ZonedDateTime>, created_at: ZonedDateTime) -> KeyInfo {
         KeyInfo {
             key_id: "key-a".to_string(),
             description: None,
@@ -1777,7 +1833,7 @@ mod tests {
     /// a backend that cannot rotate is never told to rotate.
     #[test]
     fn rotation_readiness_reports_but_never_asks_the_impossible() {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let long_ago = &now - jiff::Span::new().days(400);
         let recently = &now - jiff::Span::new().hours(1);
         let day = Duration::from_secs(86_400);
@@ -1831,13 +1887,13 @@ mod tests {
     /// independently of the age policy and reported under its own reason.
     #[test]
     fn rotation_readiness_reports_an_exhausted_wrap_budget() {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let recently = &now - jiff::Span::new().hours(1);
         let long_ago = &now - jiff::Span::new().days(400);
         let day = Duration::from_secs(86_400);
         let budget = 2_000_000;
 
-        let with_wraps = |manager: &KmsManager, wraps: Option<u64>, rotated_at: Option<Zoned>| {
+        let with_wraps = |manager: &KmsManager, wraps: Option<u64>, rotated_at: Option<ZonedDateTime>| {
             let mut key = aged_key(rotated_at, recently.clone());
             key.wrap_budget_reserved = wraps;
             manager.apply_rotation_readiness(&mut key, true, &now);

@@ -21,6 +21,9 @@ data:
   {{- if .region }}
   RUSTFS_REGION: {{ .region | quote }}
   {{- end }}
+  {{- if .target_store_dir }}
+  RUSTFS_TARGET_STORE_DIR: {{ .target_store_dir | quote }}
+  {{- end }}
   {{- if .domains }}
   RUSTFS_SERVER_DOMAINS: {{ include "rustfs.serverDomains" $ | quote }}
   {{- end }}
@@ -118,6 +121,9 @@ data:
     {{- if ne (toString .cache_save_timeout_secs) "" }}
   RUSTFS_SCANNER_CACHE_SAVE_TIMEOUT_SECS: {{ .cache_save_timeout_secs | quote }}
     {{- end }}
+    {{- if ne (toString .recovery_backoff_cap_secs) "" }}
+  RUSTFS_SCANNER_RECOVERY_BACKOFF_CAP_SECS: {{ .recovery_backoff_cap_secs | quote }}
+    {{- end }}
     {{- if ne (toString .max_concurrent_set_scans) "" }}
   RUSTFS_SCANNER_MAX_CONCURRENT_SET_SCANS: {{ .max_concurrent_set_scans | quote }}
     {{- end }}
@@ -126,6 +132,12 @@ data:
     {{- end }}
     {{- if ne (toString .walkers_per_disk) "" }}
   RUSTFS_SCANNER_WALKERS_PER_DISK: {{ .walkers_per_disk | quote }}
+    {{- end }}
+    {{- if ne (toString .disk_io_budget_iops) "" }}
+  RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS: {{ .disk_io_budget_iops | quote }}
+    {{- end }}
+    {{- if ne (toString .disk_io_budget_bytes_per_sec) "" }}
+  RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC: {{ .disk_io_budget_bytes_per_sec | quote }}
     {{- end }}
     {{- if ne (toString .yield_every_n_objects) "" }}
   RUSTFS_SCANNER_YIELD_EVERY_N_OBJECTS: {{ .yield_every_n_objects | quote }}

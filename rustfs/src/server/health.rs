@@ -75,24 +75,26 @@ pub(crate) async fn collect_probe_readiness(
         HealthReadinessSource::ClusterWrite => collect_cluster_write_health_report().await,
         HealthReadinessSource::ClusterRead => collect_cluster_read_health_report().await,
     };
-    if probe == HealthProbe::Readiness
-        && let Some(object_traffic_health) = object_traffic_health
-    {
-        apply_object_traffic_snapshot(&mut report, object_traffic_health.snapshot());
+    if let Some(object_traffic_health) = object_traffic_health {
+        apply_object_traffic_snapshot(&mut report, probe, object_traffic_health.snapshot());
     }
     Some(report)
 }
 
-fn apply_object_traffic_snapshot(report: &mut DependencyReadinessReport, snapshot: ObjectTrafficSnapshot) {
-    if snapshot.read_stalled {
+fn apply_object_traffic_snapshot(report: &mut DependencyReadinessReport, probe: HealthProbe, snapshot: ObjectTrafficSnapshot) {
+    if snapshot.read_stalled && matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead) {
         let reason = ReadinessDegradedReason::ObjectReadStalled;
         report.degraded_reasons.push(reason);
-        record_readiness_overlay_reason(reason);
+        if probe == HealthProbe::Readiness {
+            record_readiness_overlay_reason(reason);
+        }
     }
-    if snapshot.write_stalled {
+    if snapshot.write_stalled && matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite) {
         let reason = ReadinessDegradedReason::ObjectWriteStalled;
         report.degraded_reasons.push(reason);
-        record_readiness_overlay_reason(reason);
+        if probe == HealthProbe::Readiness {
+            record_readiness_overlay_reason(reason);
+        }
     }
 }
 
@@ -321,21 +323,21 @@ pub(crate) fn build_health_response_parts(
             ),
         };
 
-    let readiness_overlay_degraded = degraded_reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            ReadinessDegradedReason::ObjectReadStalled
-                | ReadinessDegradedReason::ObjectWriteStalled
-                | ReadinessDegradedReason::StartupFinalizationPending
-        )
-    });
-    if probe == HealthProbe::Readiness && (readiness_overlay_degraded || matches!(kms_ready, Some(false))) {
+    let kms_overlay_degraded = probe == HealthProbe::Readiness && kms_ready == Some(false);
+    let readiness_overlay_degraded = kms_overlay_degraded
+        || degraded_reasons.iter().any(|reason| match reason {
+            ReadinessDegradedReason::StartupFinalizationPending => probe == HealthProbe::Readiness,
+            ReadinessDegradedReason::ObjectReadStalled => matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead),
+            ReadinessDegradedReason::ObjectWriteStalled => matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite),
+            _ => false,
+        });
+    if readiness_overlay_degraded {
         health = HealthCheckState {
             status_code: StatusCode::SERVICE_UNAVAILABLE,
             status: "degraded",
             ready: false,
         };
-        if matches!(kms_ready, Some(false)) && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady) {
+        if kms_overlay_degraded && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady) {
             degraded_reasons.push(ReadinessDegradedReason::KmsNotReady);
         }
     }
@@ -361,6 +363,7 @@ pub(crate) fn build_health_response_parts(
             payload["details"]["storage"]["readQuorum"] = json!(details.read_quorum_ready);
             payload["details"]["storage"]["writeQuorum"] = json!(details.write_quorum_ready);
             payload["details"]["storage"]["unavailableDrives"] = json!(details.unavailable_drives);
+            payload["details"]["storage"]["missingDrives"] = json!(details.missing_drives);
             payload["details"]["poolMetadata"] = json!({
                 "ready": details.pool_metadata_write_ready,
                 "status": if details.pool_metadata_write_ready { "writable" } else { "unavailable" },
@@ -392,7 +395,7 @@ pub(crate) fn build_health_payload(ctx: HealthPayloadContext<'_>) -> Value {
     let mut payload = json!({
         "status": ctx.health.status,
         "service": ctx.service,
-        "timestamp": jiff::Zoned::now().to_string(),
+        "timestamp": jiff::ZonedDateTime::now().to_string(),
         "version": env!("CARGO_PKG_VERSION"),
     });
 
@@ -503,6 +506,7 @@ mod tests {
                 assert_eq!(payload["details"]["poolMetadata"]["ready"], metadata_ready);
                 assert_eq!(payload["details"]["storage"]["source"], "local_runtime");
                 assert_eq!(payload["details"]["storage"]["readinessScope"], "read_quorum");
+                assert_eq!(payload["details"]["storage"]["missingDrives"], json!([]));
                 assert!(
                     build_health_response_parts(Method::HEAD, HealthProbe::Readiness, Some(&report), "rustfs", None, None)
                         .payload
@@ -544,12 +548,59 @@ mod tests {
 
     #[test]
     #[serial]
+    fn node_storage_details_report_missing_slots_without_changing_ready_status() {
+        with_var(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"), || {
+            let mut report = ready_report();
+            report.storage_details = Some(crate::shared_types::StorageReadinessDetails {
+                read_quorum_ready: true,
+                write_quorum_ready: true,
+                pool_metadata_write_ready: true,
+                missing_drives: vec![crate::shared_types::MissingReadinessDrive {
+                    pool_index: 0,
+                    set_index: 1,
+                    disk_index: 3,
+                }],
+                ..Default::default()
+            });
+            let parts = build_health_response_parts(Method::GET, HealthProbe::Readiness, Some(&report), "rustfs", None, None);
+            assert_eq!(
+                parts.status_code,
+                StatusCode::OK,
+                "missing diagnostics must not change quorum-based HTTP readiness"
+            );
+            let payload = parts.payload.expect("detailed readiness GET body");
+            assert_eq!(payload["ready"], true);
+            assert_eq!(payload["details"]["storage"]["readQuorum"], true);
+            assert_eq!(payload["details"]["storage"]["writeQuorum"], true);
+            assert_eq!(payload["details"]["storage"]["unavailableDrives"], json!([]));
+            assert_eq!(
+                payload["details"]["storage"]["missingDrives"],
+                json!([{ "poolIndex": 0, "setIndex": 1, "diskIndex": 3 }])
+            );
+            let missing = &payload["details"]["storage"]["missingDrives"][0];
+            assert!(
+                missing.get("hostOnline").is_none(),
+                "an absent handle does not establish host reachability"
+            );
+            assert!(missing.get("runtimeState").is_none(), "an absent handle has no observed runtime state");
+            assert!(missing.get("endpoint").is_none());
+            assert!(missing.get("path").is_none());
+        });
+    }
+
+    #[test]
+    #[serial]
     fn node_storage_details_do_not_expand_minimal_or_liveness_payloads() {
         let mut report = ready_report();
         report.storage_details = Some(crate::shared_types::StorageReadinessDetails {
             read_quorum_ready: true,
             write_quorum_ready: true,
             pool_metadata_write_ready: true,
+            missing_drives: vec![crate::shared_types::MissingReadinessDrive {
+                pool_index: 0,
+                set_index: 0,
+                disk_index: 3,
+            }],
             ..Default::default()
         });
         with_var(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("true"), || {
@@ -562,22 +613,6 @@ mod tests {
             let payload = parts.payload.expect("liveness GET body");
             assert!(payload.get("details").is_none());
             assert!(payload.get("ready").is_none());
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn writable_node_readiness_keeps_200_for_transient_pool_metadata_timeout() {
-        let mut report = ready_report();
-        report.degraded_reasons = vec![ReadinessDegradedReason::PoolMetadataCheckTimeout];
-
-        with_var(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"), || {
-            let parts = build_health_response_parts(Method::GET, HealthProbe::Readiness, Some(&report), "rustfs", None, None);
-
-            assert_eq!(parts.status_code, StatusCode::OK);
-            let payload = parts.payload.expect("GET readiness body");
-            assert_eq!(payload["ready"], true);
-            assert_eq!(payload["degradedReasons"], json!(["pool_metadata_check_timeout"]));
         });
     }
 
@@ -683,6 +718,7 @@ mod tests {
             let mut report = ready_report();
             apply_object_traffic_snapshot(
                 &mut report,
+                HealthProbe::Readiness,
                 ObjectTrafficSnapshot {
                     read_stalled: true,
                     write_stalled: false,

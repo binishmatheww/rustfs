@@ -12,35 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::authenticate_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
-use crate::admin::runtime_sources::{current_action_credentials, object_store_from_req};
-use crate::admin::service::caller_identity::oidc_profile_fields;
+use crate::admin::auth::{
+    action_credentials_from_envelope, authenticate_envelope_credentials_with_context, ready_iam_handle_from_envelope,
+};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::runtime_sources::object_store_from_envelope;
+use crate::admin::service::caller_identity::{OidcProfileFields, oidc_profile_fields};
 use crate::admin::storage_api::bucket::versioning_sys::BucketVersioningSys;
 use crate::admin::storage_api::contract::admin::StorageAdminApi;
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
-use crate::admin::storage_api::data_usage::{apply_bucket_usage_memory_overlay, load_admin_data_usage_from_backend_cached};
+use crate::admin::storage_api::data_usage::{
+    load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
+    verified_account_bucket_usage,
+};
 use crate::admin::storage_api::metadata_sys;
-use crate::auth::get_condition_values;
-use crate::server::{ADMIN_PREFIX, RemoteAddr};
+use crate::auth::get_condition_values_with_client_info;
+use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use matchit::Params;
-use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
+use rustfs_data_usage::{BucketScanStage, BucketUsageInfo, BucketUsageValueState};
+use rustfs_gateway_types::dto::Status;
+use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
+use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_policy::policy::BucketPolicy;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use rustfs_policy::policy::{Args, action::Action, action::S3Action};
-use s3s::dto::{ObjectLockConfiguration, ObjectLockEnabled, ReplicationConfiguration, ReplicationRuleStatus};
-use s3s::header::CONTENT_TYPE;
-use s3s::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const DATA_USAGE_LOAD_ERROR_MESSAGE: &str = "failed to load data usage";
 
-fn map_data_usage_result<E>(result: Result<DataUsageInfo, E>) -> S3Result<DataUsageInfo> {
-    result.map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, DATA_USAGE_LOAD_ERROR_MESSAGE))
+fn data_usage_load_error<E>(_: E) -> S3Error {
+    S3Error::with_message(S3ErrorCode::InternalError, DATA_USAGE_LOAD_ERROR_MESSAGE)
+}
+
+pub(super) fn requests_usage_snapshot(uri: &http::Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "view" && value == "snapshot")
+    })
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -57,10 +72,8 @@ pub struct AccountInfoHandler {}
 struct AccountInfoResponse {
     #[serde(flatten)]
     account: rustfs_madmin::AccountInfo,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<String>,
+    #[serde(flatten)]
+    profile: OidcProfileFields,
 }
 
 pub fn register_account_info_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
@@ -86,68 +99,118 @@ fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAcce
 
     bucket_info.size = Some(usage.size);
     bucket_info.objects = Some(usage.objects_count);
+    bucket_info.usage_value_state = usage.usage_value_state.map(|state| {
+        match state {
+            BucketUsageValueState::Certified => "certified",
+            BucketUsageValueState::Carried => "carried",
+            BucketUsageValueState::Observed => "observed",
+            BucketUsageValueState::Unknown => "unknown",
+        }
+        .to_owned()
+    });
+    bucket_info.usage_updated_at = usage.usage_certification.and_then(|certificate| {
+        u64::try_from(
+            certificate
+                .certified_at
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+        .ok()
+    });
     bucket_info.object_sizes_histogram = Some(usage.object_size_histogram.clone());
     bucket_info.object_versions_histogram = Some(usage.object_versions_histogram.clone());
+}
+
+fn bucket_scan_progress_response(progress: rustfs_data_usage::BucketScanProgress) -> rustfs_madmin::BucketScanProgress {
+    let stage = match progress.stage {
+        BucketScanStage::Enumerating => "enumerating",
+        BucketScanStage::Scanning => "scanning",
+        BucketScanStage::AwaitingSources => "awaiting_sources",
+        BucketScanStage::Completed => "completed",
+    };
+    rustfs_madmin::BucketScanProgress {
+        stage: stage.to_owned(),
+        updated_at: progress.updated_at,
+        objects: progress.objects,
+        size: progress.size,
+        sources_observed: progress.sources_observed,
+        sources_total: progress.sources_total,
+        partial: Some(progress.partial),
+        converged: Some(progress.converged),
+        blocker: progress.blocker,
+    }
 }
 
 fn object_lock_config_enabled(config: &ObjectLockConfiguration) -> bool {
     config
         .object_lock_enabled
         .as_ref()
-        .is_some_and(|enabled| enabled.as_str() == ObjectLockEnabled::ENABLED)
+        .is_some_and(|enabled| enabled == "Enabled")
 }
 
-fn replication_config_enabled(config: &ReplicationConfiguration) -> bool {
+fn replication_config_enabled(config: &PersistedReplicationConfiguration) -> bool {
     config
         .rules
         .iter()
-        .any(|rule| rule.status.as_str() == ReplicationRuleStatus::ENABLED)
+        .any(|rule| rule.status.as_str() == Status::ENABLED.as_str())
 }
 
-async fn bucket_locking_enabled(bucket: &str) -> bool {
-    metadata_sys::get_object_lock_config(bucket)
-        .await
-        .ok()
-        .is_some_and(|(config, _)| object_lock_config_enabled(&config))
+fn bucket_locking_enabled(bucket: &str) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        metadata_sys::get_object_lock_config(bucket)
+            .await
+            .ok()
+            .is_some_and(|(config, _)| object_lock_config_enabled(&config))
+    })
 }
 
-async fn bucket_replication_enabled(bucket: &str) -> bool {
-    metadata_sys::get_replication_config(bucket)
-        .await
-        .ok()
-        .is_some_and(|(config, _)| replication_config_enabled(&config))
+fn bucket_replication_enabled(bucket: &str) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        metadata_sys::get_replication_config(bucket)
+            .await
+            .ok()
+            .is_some_and(|(config, _)| replication_config_enabled(&config))
+    })
 }
 
-async fn bucket_quota_limit(bucket: &str) -> Option<u64> {
-    metadata_sys::get_quota_config(bucket)
-        .await
-        .ok()
-        .and_then(|(config, _)| config.get_quota_limit())
+fn bucket_quota_limit(bucket: &str) -> BoxFuture<'_, Option<u64>> {
+    Box::pin(async move {
+        metadata_sys::get_quota_config(bucket)
+            .await
+            .ok()
+            .and_then(|(config, _)| config.get_quota_limit())
+    })
 }
 
 #[async_trait::async_trait]
 impl Operation for AccountInfoHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(store) = object_store_from_req(&req) else {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
-        let Some(input_cred) = req.credentials else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         };
 
-        let (cred, owner) = authenticate_request(&req.headers, &req.uri, &input_cred).await?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
 
-        let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
-            return Err(s3_error!(InvalidRequest, "iam not init"));
-        };
+        let iam_store = ready_iam_handle_from_envelope(Some(req.envelope())).map_err(|err| {
+            if err.code() == &S3ErrorCode::ServiceUnavailable {
+                err
+            } else {
+                s3_error!(InvalidRequest, "iam not init")
+            }
+        })?;
 
         let default_claims = HashMap::new();
         let claims = cred.claims.as_ref().unwrap_or(&default_claims);
 
         let cred_clone = cred.clone();
-        let remote_addr = req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0));
-        let conditions = get_condition_values(&req.headers, &cred_clone, None, None, remote_addr);
+        let remote_addr = req.policy_source_addr();
+        let conditions =
+            get_condition_values_with_client_info(req.headers(), &cred_clone, None, None, remote_addr, req.client_info());
         let cred_clone = Arc::new(cred_clone);
         let conditions = Arc::new(conditions);
 
@@ -213,7 +276,7 @@ impl Operation for AccountInfoHandler {
             cred.access_key.clone()
         };
 
-        let Some(admin_cred) = current_action_credentials() else {
+        let Some(admin_cred) = action_credentials_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
                 "action credentials are not initialized".to_string(),
@@ -253,7 +316,7 @@ impl Operation for AccountInfoHandler {
         let policy_str = serde_json::to_string(&effective_policy)
             .map_err(|_e| S3Error::with_message(S3ErrorCode::InternalError, "parse policy failed"))?;
 
-        let (username, email) = oidc_profile_fields(&cred);
+        let profile = oidc_profile_fields(&cred);
         let mut account_info = rustfs_madmin::AccountInfo {
             account_name,
             server: StorageAdminApi::backend_info(store.as_ref()).await,
@@ -270,19 +333,13 @@ impl Operation for AccountInfoHandler {
             .await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
-        // Serve the last persisted scanner snapshot plus an authoritative
-        // single-process overlay. Distributed nodes must not promote their
-        // process-local absolute counters to cluster-wide bucket totals.
-        // This path never triggers a live full-version listing
-        // (rustfs/backlog#1306); freshness is owned by the scanner.
-        let mut data_usage_info = map_data_usage_result(load_admin_data_usage_from_backend_cached(store.clone()).await)?;
-        apply_bucket_usage_memory_overlay(&mut data_usage_info).await;
-        account_info.usage_snapshot_converged = data_usage_info.usage_snapshot_converged;
-
         for bucket in buckets.iter() {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
             let (rd, wr) = is_allow(bucket.name.clone()).await;
             if rd || wr {
-                let mut bucket_info = rustfs_madmin::BucketAccessInfo {
+                let bucket_info = rustfs_madmin::BucketAccessInfo {
                     name: bucket.name.clone(),
                     details: Some(rustfs_madmin::BucketDetails {
                         versioning: BucketVersioningSys::enabled(bucket.name.as_str()).await,
@@ -295,49 +352,79 @@ impl Operation for AccountInfoHandler {
                     access: rustfs_madmin::AccountAccess { read: rd, write: wr },
                     ..Default::default()
                 };
-                apply_usage_to_bucket_access_info(&mut bucket_info, data_usage_info.buckets_usage.get(&bucket.name));
                 account_info.buckets.push(bucket_info);
             }
         }
 
+        let visible_buckets = account_info
+            .buckets
+            .iter()
+            .map(|bucket| bucket.name.clone())
+            .collect::<Vec<_>>();
+        let snapshot_view = requests_usage_snapshot(req.uri());
+        let (converged, measured, mut progress) = if snapshot_view {
+            let view = load_admin_usage_snapshot(store, &visible_buckets)
+                .await
+                .map_err(data_usage_load_error)?;
+            (view.usage.usage_snapshot_converged, view.usage.buckets_usage, view.initial_scan_progress)
+        } else {
+            let usage = load_admin_data_usage_with_memory_overlay(store.clone())
+                .await
+                .map_err(data_usage_load_error)?;
+            let progress = load_bucket_scan_progress_for_admin(store.clone(), &visible_buckets, &usage).await;
+            let measured = verified_account_bucket_usage(store, usage.buckets_usage, visible_buckets).await;
+            (usage.usage_snapshot_converged, measured, progress)
+        };
+        account_info.usage_snapshot_converged = converged;
+        for bucket in &mut account_info.buckets {
+            apply_usage_to_bucket_access_info(bucket, measured.get(&bucket.name));
+            bucket.scan_progress = progress.remove(&bucket.name).map(bucket_scan_progress_response);
+            bucket.initial_scan = snapshot_view.then_some(bucket.scan_progress.is_some());
+        }
+
         let data = serde_json::to_vec(&AccountInfoResponse {
             account: account_info,
-            username,
-            email,
+            profile,
         })
         .map_err(|_e| S3Error::with_message(S3ErrorCode::InternalError, "parse accountInfo failed"))?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustfs_gateway_types::persistence::{PersistedReplicationDestination, PersistedReplicationRule};
     use rustfs_madmin::BackendInfo;
     use rustfs_policy::policy::BucketPolicy;
-    use s3s::dto::{Destination, ReplicationRule};
 
     #[test]
     fn accountinfo_response_adds_optional_oidc_display_fields() {
         let mut response = AccountInfoResponse {
             account: rustfs_madmin::AccountInfo::default(),
-            username: Some("oidc-user".to_string()),
-            email: Some("oidc-user@example.test".to_string()),
+            profile: OidcProfileFields {
+                username: Some("oidc-user".to_string()),
+                email: Some("oidc-user@example.test".to_string()),
+                display_name: Some("OIDC User".to_string()),
+                picture: Some("https://idp.example.test/oidc-user.png".to_string()),
+            },
         };
 
         let value = serde_json::to_value(&response).expect("serialize accountinfo response");
         assert_eq!(value["username"], "oidc-user");
         assert_eq!(value["email"], "oidc-user@example.test");
+        assert_eq!(value["display_name"], "OIDC User");
+        assert_eq!(value["picture"], "https://idp.example.test/oidc-user.png");
 
-        response.username = None;
-        response.email = None;
+        response.profile = OidcProfileFields::default();
         let legacy_shape = serde_json::to_value(&response).expect("serialize accountinfo response without OIDC fields");
-        assert!(!legacy_shape.as_object().unwrap().contains_key("username"));
-        assert!(!legacy_shape.as_object().unwrap().contains_key("email"));
+        for key in ["username", "email", "display_name", "picture"] {
+            assert!(!legacy_shape.as_object().unwrap().contains_key(key), "{key} must be omitted");
+        }
     }
 
     #[test]
@@ -413,8 +500,108 @@ mod tests {
     }
 
     #[test]
+    fn accountinfo_partial_progress_never_fills_total_usage_fields() {
+        let mut bucket_info = rustfs_madmin::BucketAccessInfo {
+            name: "scanning".into(),
+            scan_progress: Some(bucket_scan_progress_response(rustfs_data_usage::BucketScanProgress {
+                stage: rustfs_data_usage::BucketScanStage::Scanning,
+                updated_at: 1000,
+                objects: Some(7),
+                size: Some(71),
+                sources_observed: 1,
+                sources_total: 2,
+                partial: true,
+                converged: false,
+                blocker: Some("runtime_budget".to_owned()),
+            })),
+            ..Default::default()
+        };
+        apply_usage_to_bucket_access_info(&mut bucket_info, None);
+        let value = serde_json::to_value(&bucket_info).expect("serialize partial-only bucket");
+        assert!(value.get("objects").is_none());
+        assert!(value.get("size").is_none());
+        assert_eq!(value["scan_progress"]["objects"], 7);
+        assert_eq!(value["scan_progress"]["size"], 71);
+        let mut usage = BucketUsageInfo {
+            size: 900,
+            objects_count: 90,
+            ..Default::default()
+        };
+        usage.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 2,
+            certified_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(500),
+        });
+        apply_usage_to_bucket_access_info(&mut bucket_info, Some(&usage));
+        assert_eq!((bucket_info.objects, bucket_info.size), (Some(90), Some(900)));
+        assert_eq!(bucket_info.usage_updated_at, Some(500));
+        assert_eq!(bucket_info.scan_progress.expect("separate partial view").objects, Some(7));
+    }
+
+    #[test]
+    fn accountinfo_selects_only_the_explicit_snapshot_view() {
+        for (query, expected) in [
+            ("", false),
+            ("?view=other", false),
+            ("?snapshot=true", false),
+            ("?other=view%3Dsnapshot", false),
+            ("?view=snapshot", true),
+            ("?client=console&view=%73napshot", true),
+        ] {
+            let uri = format!("/rustfs/admin/v3/accountinfo{query}").parse().expect("test URI");
+            assert_eq!(requests_usage_snapshot(&uri), expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn accountinfo_scan_progress_projection_preserves_wire_contract() {
+        for (stage, objects, size, sources_observed) in [
+            (BucketScanStage::Enumerating, None, None, 2),
+            (BucketScanStage::Scanning, Some(7), Some(71), 2),
+            (BucketScanStage::AwaitingSources, Some(0), Some(0), 1),
+            (BucketScanStage::Completed, Some(7), Some(71), 2),
+        ] {
+            let progress = rustfs_data_usage::BucketScanProgress {
+                stage,
+                updated_at: 1000,
+                objects,
+                size,
+                sources_observed,
+                sources_total: 2,
+                partial: stage != BucketScanStage::Completed,
+                converged: stage == BucketScanStage::Completed,
+                blocker: (stage != BucketScanStage::Completed).then(|| "runtime_budget".to_owned()),
+            };
+            let expected = serde_json::to_value(&progress).expect("domain progress wire contract");
+            let response = bucket_scan_progress_response(progress);
+            assert_eq!(serde_json::to_value(response).expect("SDK progress response"), expected);
+        }
+    }
+
+    #[test]
+    fn accountinfo_usage_provenance_projection_preserves_wire_contract() {
+        for state in [
+            BucketUsageValueState::Certified,
+            BucketUsageValueState::Carried,
+            BucketUsageValueState::Observed,
+            BucketUsageValueState::Unknown,
+        ] {
+            let usage = BucketUsageInfo {
+                usage_value_state: Some(state),
+                ..Default::default()
+            };
+            let mut bucket = rustfs_madmin::BucketAccessInfo::default();
+            apply_usage_to_bucket_access_info(&mut bucket, Some(&usage));
+            assert_eq!(
+                serde_json::to_value(bucket).expect("SDK usage provenance")["usage_value_state"],
+                serde_json::to_value(state).expect("domain provenance wire contract")
+            );
+        }
+    }
+
+    #[test]
     fn accountinfo_data_usage_error_message_is_generic() {
-        let err = map_data_usage_result::<&str>(Err("sensitive disk path")).expect_err("load failure must reach the response");
+        let err = data_usage_load_error("sensitive disk path");
 
         assert_eq!(err.code(), &S3ErrorCode::InternalError);
         assert_eq!(err.message(), Some("failed to load data usage"));
@@ -423,7 +610,7 @@ mod tests {
     #[test]
     fn accountinfo_bucket_details_marks_object_lock_enabled() {
         let enabled = ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             ..Default::default()
         };
         let disabled = ObjectLockConfiguration::default();
@@ -434,20 +621,20 @@ mod tests {
 
     #[test]
     fn accountinfo_bucket_details_marks_replication_enabled_rules() {
-        let enabled = replication_config_with_status(ReplicationRuleStatus::ENABLED);
-        let disabled = replication_config_with_status(ReplicationRuleStatus::DISABLED);
+        let enabled = replication_config_with_status(Status::ENABLED.as_str());
+        let disabled = replication_config_with_status(Status::DISABLED.as_str());
 
         assert!(replication_config_enabled(&enabled));
         assert!(!replication_config_enabled(&disabled));
     }
 
-    fn replication_config_with_status(status: &'static str) -> ReplicationConfiguration {
-        ReplicationConfiguration {
+    fn replication_config_with_status(status: &str) -> PersistedReplicationConfiguration {
+        PersistedReplicationConfiguration {
             role: "arn:aws:iam::123456789012:role/replication".to_string(),
-            rules: vec![ReplicationRule {
+            rules: vec![PersistedReplicationRule {
                 delete_marker_replication: None,
                 delete_replication: None,
-                destination: Destination {
+                destination: PersistedReplicationDestination {
                     bucket: "arn:aws:s3:::target".to_string(),
                     ..Default::default()
                 },
@@ -457,7 +644,7 @@ mod tests {
                 prefix: None,
                 priority: None,
                 source_selection_criteria: None,
-                status: ReplicationRuleStatus::from_static(status),
+                status: status.to_owned(),
             }],
         }
     }

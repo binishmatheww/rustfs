@@ -14,9 +14,17 @@
 
 //! CopyObject path.
 
+use super::copy_input::{CopyObjectWriteInput, CopyObjectWriteOutput};
 use super::*;
+use crate::app::RequestEnvelope;
+use crate::app::storage_api::object_usecase::access::CopySourceObject;
+use futures::FutureExt;
+use rustfs_gateway_types::CopySourceValue;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
+use rustfs_utils::path::fold_object_name_path_separators;
+use tracing::Instrument;
 
-use crate::auth::{VerifiedPresignedRequest, reject_presigned_put_max_content_length_for_other_operation};
+use crate::auth::reject_presigned_put_max_content_length_for_other_operation;
 use crate::error::ServerSideSourceReadError;
 
 struct CopySourceReadStream<R> {
@@ -96,84 +104,272 @@ fn copy_namespace_lock_error(bucket: &str, object: &str, mode: &'static str, err
     }
 }
 
-async fn acquire_self_copy_namespace_lock<S>(
-    store: &S,
-    bucket: &str,
-    object: &str,
-) -> S3Result<crate::app::storage_api::object_usecase::WriteCommitGuard>
-where
-    S: NamespaceLocking<Error = EcstoreError, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + ?Sized,
-{
-    let object = encode_dir_object(object);
-    let lock = store.new_ns_lock(bucket, &object).await.map_err(ApiError::from)?;
-    crate::app::storage_api::object_usecase::WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
-        .await
-        .map_err(|err| ApiError::from(copy_namespace_lock_error(bucket, &object, "write", err)).into())
+/// Object name the namespace lock of a copy endpoint is keyed by: the disk
+/// identity of the stored name. On Windows that folds spellings
+/// `path_join_buf` keeps apart (`a\b\` vs `a/b`), so a copy that is not a
+/// same-object copy can still have its source read guard and destination
+/// write lock on one lock, and must take the self-copy lock to not wait on
+/// itself.
+fn copy_namespace_lock_object(key: &str, backslash_is_separator: bool) -> String {
+    fold_object_name_path_separators(&encode_dir_object(key), backslash_is_separator).into_owned()
 }
 
-pub(crate) async fn acquire_copy_bucket_lifecycle_lock<S>(store: &S, bucket: &str) -> S3Result<NamespaceLockGuard>
+fn acquire_self_copy_namespace_lock<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    object: &'a str,
+) -> futures::future::BoxFuture<'a, S3Result<crate::app::storage_api::object_usecase::WriteCommitGuard>>
 where
-    S: NamespaceLocking<Error = EcstoreError, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + ?Sized,
+    S: NamespaceLocking<Error = EcstoreError, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + Sync + ?Sized,
 {
-    let lock = store
-        .new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
-        .await
-        .map_err(ApiError::from)?;
-    lock.get_read_lock(get_lock_acquire_timeout()).await.map_err(|err| {
-        ApiError::from(copy_namespace_lock_error(
-            bucket,
-            BUCKET_LIFECYCLE_LOCK_OBJECT,
-            "bucket_lifecycle_read",
-            err,
-        ))
-        .into()
-    })
+    async move {
+        let object = encode_dir_object(object);
+        let lock = store.new_ns_lock(bucket, &object).await.map_err(ApiError::from)?;
+        crate::app::storage_api::object_usecase::WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(|err| ApiError::from(copy_namespace_lock_error(bucket, &object, "write", err)).into())
+    }
+    .boxed()
 }
 
-pub(crate) async fn acquire_copy_bucket_lifecycle_locks<S>(
-    store: &S,
-    source_bucket: &str,
-    destination_bucket: &str,
-) -> S3Result<(NamespaceLockGuard, Option<NamespaceLockGuard>)>
-where
-    S: NamespaceLocking<Error = EcstoreError, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + ?Sized,
-{
-    if source_bucket == destination_bucket {
-        return Ok((acquire_copy_bucket_lifecycle_lock(store, source_bucket).await?, None));
+#[inline(never)]
+/// CopyObject copies a whole object: S3 refuses a range rather than ignore it.
+/// A part of an object is copied with UploadPartCopy.
+fn reject_copy_object_range(headers: &HeaderMap) -> S3Result<()> {
+    if headers.contains_key(http::header::RANGE) {
+        return Err(s3_error!(InvalidArgument, "RANGE is not supported in Copy!"));
     }
+    if headers.contains_key("x-amz-copy-source-range") {
+        return Err(s3_error!(InvalidArgument, "Illegal copy header"));
+    }
+    Ok(())
+}
 
-    if source_bucket < destination_bucket {
-        let source_guard = acquire_copy_bucket_lifecycle_lock(store, source_bucket).await?;
-        let destination_guard = acquire_copy_bucket_lifecycle_lock(store, destination_bucket).await?;
-        Ok((source_guard, Some(destination_guard)))
-    } else {
-        let destination_guard = acquire_copy_bucket_lifecycle_lock(store, destination_bucket).await?;
-        let source_guard = acquire_copy_bucket_lifecycle_lock(store, source_bucket).await?;
-        Ok((source_guard, Some(destination_guard)))
+fn apply_hoisted_copy_headers(input: &mut CopyObjectWriteInput, headers: &HeaderMap) -> S3Result<()> {
+    if input.server_side_encryption.is_none() {
+        input.server_side_encryption = extract_server_side_encryption_from_headers(headers)?;
     }
+    if input.ssekms_key_id.is_none() {
+        input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
+    }
+    if input.metadata_directive.is_none() {
+        input.metadata_directive = super::shared::optional_header_string(headers, "x-amz-metadata-directive")?;
+    }
+    if input.tagging.is_none() {
+        input.tagging = super::shared::optional_header_string(headers, "x-amz-tagging")?;
+    }
+    if input.tagging_directive.is_none() {
+        input.tagging_directive = super::shared::optional_header_string(headers, "x-amz-tagging-directive")?;
+    }
+    input.copy_source_if_match =
+        CopySourceCondition::with_header(input.copy_source_if_match.take(), headers, "x-amz-copy-source-if-match")?;
+    input.copy_source_if_none_match =
+        CopySourceCondition::with_header(input.copy_source_if_none_match.take(), headers, "x-amz-copy-source-if-none-match")?;
+    input.copy_source_dates.merge_headers(headers)?;
+    if input.website_redirect_location.is_none() {
+        input.website_redirect_location = super::shared::optional_header_string(headers, "x-amz-website-redirect-location")?;
+    }
+    if input.storage_class.is_none() {
+        input.storage_class = super::shared::optional_header_string(headers, "x-amz-storage-class")?;
+    }
+    if input.object_lock_legal_hold_status.is_none() {
+        input.object_lock_legal_hold_status = super::shared::optional_header_string(headers, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)?;
+    }
+    if input.object_lock_mode.is_none() {
+        input.object_lock_mode = super::shared::optional_header_string(headers, AMZ_OBJECT_LOCK_MODE_LOWER)?;
+    }
+    if input.object_lock_retain_until_date.is_none() {
+        input.object_lock_retain_until_date = super::shared::optional_object_lock_retain_until_from_headers(headers)?;
+    }
+    if input.checksum_algorithm.is_none() {
+        input.checksum_algorithm = match super::shared::optional_header_string(headers, "x-amz-checksum-algorithm")? {
+            Some(value) => Some(value),
+            None => super::shared::optional_header_string(headers, "x-amz-sdk-checksum-algorithm")?,
+        };
+    }
+    Ok(())
+}
+
+struct CopySourceOpenParams<'a> {
+    store: &'a Arc<ECStore>,
+    src_bucket: &'a str,
+    src_key: &'a str,
+    requested_src_version_id: Option<&'a str>,
+    src_get_opts: &'a ObjectOptions,
+    src_headers: HeaderMap,
+    replacement_tags: Option<String>,
+    copy_source_if_match: Option<&'a super::copy_input::CopySourceCondition>,
+    copy_source_if_none_match: Option<&'a super::copy_input::CopySourceCondition>,
+    copy_source_dates: &'a super::copy_input::CopySourceDates,
+    copy_principal: Option<&'a SseKmsPrincipal>,
+}
+
+type BoxedFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+type OpenedCopySource = (GetObjectReader, tokio_util::sync::DropGuard, String);
+
+#[inline(never)]
+fn make_boxed_future<'a, Fut, T>(make: impl FnOnce() -> Fut) -> BoxedFuture<'a, T>
+where
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
+#[inline(never)]
+fn open_copy_source<'a>(
+    envelope: &'a mut RequestEnvelope,
+    params: CopySourceOpenParams<'a>,
+) -> BoxedFuture<'a, S3Result<OpenedCopySource>> {
+    async move {
+        let CopySourceOpenParams {
+            store,
+            src_bucket,
+            src_key,
+            requested_src_version_id,
+            src_get_opts,
+            src_headers,
+            replacement_tags,
+            copy_source_if_match,
+            copy_source_if_none_match,
+            copy_source_dates,
+            copy_principal,
+        } = params;
+
+        let prepared_source =
+            make_boxed_future(|| store.prepare_get_object_reader(src_bucket, src_key, None, src_headers, src_get_opts))
+                .await
+                .map_err(map_get_object_reader_error)?;
+
+        let effective_tags = {
+            let prepared_info = prepared_source.object_info();
+            if prepared_info.delete_marker {
+                let error = if src_get_opts.version_id.is_none() {
+                    StorageError::ObjectNotFound(src_bucket.to_owned(), src_key.to_owned())
+                } else {
+                    StorageError::MethodNotAllowed
+                };
+                return Err(map_get_object_reader_error(error).into());
+            }
+
+            let copies_tags = replacement_tags.is_none();
+            let effective_tags = replacement_tags.unwrap_or_else(|| (*prepared_info.user_tags).clone());
+            make_boxed_future(|| {
+                crate::app::storage_api::object_usecase::access::authorize_copy_object_tags(
+                    envelope,
+                    CopySourceObject {
+                        bucket: src_bucket,
+                        key: src_key,
+                        version_id: requested_src_version_id,
+                    },
+                    copies_tags,
+                    &prepared_info.user_tags,
+                    &effective_tags,
+                )
+            })
+            .await?;
+
+            // A copy reads the source plaintext, so it needs the source key's decrypt permission
+            // before opening the source reader (which resolves/unwraps the DEK inside ecstore
+            // without a request principal). Matching UploadPartCopy and SelectObjectContent, run
+            // this against the prepared metadata snapshot before `into_reader_for_copy`.
+            make_boxed_future(|| authorize_sse_kms_object_read(copy_principal, &prepared_info.user_defined)).await?;
+
+            // Compare the same ETag that HEAD returned, after authorizing the source key.
+            let response_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
+                make_boxed_future(|| {
+                    crate::storage::sse::read_response_etag(
+                        src_bucket,
+                        src_key,
+                        &prepared_info.user_defined,
+                        prepared_info.etag.as_deref(),
+                    )
+                })
+                .await
+            } else {
+                None
+            };
+            if !copy_source_dates.permits_copy(
+                copy_source_if_match,
+                copy_source_if_none_match,
+                response_etag.as_deref().or(prepared_info.etag.as_deref()),
+                prepared_info.mod_time,
+            ) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+            effective_tags
+        };
+
+        let (gr, source_cancellation_guard) = open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
+        Ok((gr, source_cancellation_guard, effective_tags))
+    }
+    .boxed()
+}
+
+type CopyReader = (GetObjectReader, tokio_util::sync::DropGuard);
+
+/// Open the source on a fresh task so the deep EC reader does not share the
+/// request's polling stack. Dropping the request also cancels a pending open.
+pub(crate) fn open_prepared_copy_reader<F>(make: impl FnOnce() -> F) -> BoxedFuture<'static, S3Result<CopyReader>>
+where
+    F: std::future::Future<Output = Result<CopyReader, StorageError>> + Send + 'static,
+{
+    let handle = spawn_traced_join(make_boxed_future(make));
+    async move {
+        let reader = tokio_util::task::AbortOnDropHandle::new(handle)
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("copy source reader task failed: {err}")))?
+            .map_err(map_get_object_reader_error)?;
+        Ok(reader)
+    }
+    .boxed()
 }
 
 impl DefaultObjectUsecase {
-    pub fn execute_copy_object(
+    pub(crate) fn execute_copy_object_owned(
         &self,
-        req: S3Request<CopyObjectInput>,
-    ) -> impl std::future::Future<Output = S3Result<S3Response<CopyObjectOutput>>> + Send + '_ {
-        Box::pin(self.execute_copy_object_inner(req))
+        envelope: RequestEnvelope,
+        input: CopyObjectWriteInput,
+    ) -> impl std::future::Future<Output = S3Result<CopyObjectWriteOutput>> + Send + Unpin + '_ {
+        Box::pin(
+            futures::future::lazy(move |_| {
+                self.execute_copy_object_body_boxed(envelope, input)
+                    .instrument(tracing::debug_span!("execute_copy_object"))
+            })
+            .flatten(),
+        )
     }
 
-    #[instrument(name = "execute_copy_object", level = "debug", skip(self, req))]
-    async fn execute_copy_object_inner(&self, req: S3Request<CopyObjectInput>) -> S3Result<S3Response<CopyObjectOutput>> {
+    // Construct the large business future outside its caller's polling frame.
+    #[inline(never)]
+    fn execute_copy_object_body_boxed(
+        &self,
+        envelope: RequestEnvelope,
+        input: CopyObjectWriteInput,
+    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        self.execute_copy_object_body(envelope, input)
+    }
+    #[inline(never)]
+    fn execute_copy_object_body(
+        &self,
+        mut envelope: RequestEnvelope,
+        mut input: CopyObjectWriteInput,
+    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        async move {
         reject_presigned_put_max_content_length_for_other_operation(
-            &req.headers,
-            req.uri.query(),
-            req.extensions.get::<VerifiedPresignedRequest>().is_some(),
+            envelope.headers(),
+            envelope.uri().query(),
+            envelope.verified_presigned().is_some(),
         )?;
+        reject_non_wildcard_write_if_none_match(input.specific_if_none_match, envelope.headers())?;
+        reject_copy_object_range(envelope.headers())?;
+        apply_hoisted_copy_headers(&mut input, envelope.headers())?;
         if let Some(context) = &self.context {
             let _ = context.object_store();
         }
 
-        let mut helper = OperationHelper::new(&req, EventName::ObjectCreatedCopy, S3Operation::CopyObject);
-        let CopyObjectInput {
+        let mut helper =
+            OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectCreatedCopy, S3Operation::CopyObject);
+        let CopyObjectWriteInput {
             copy_source,
             bucket,
             key,
@@ -192,6 +388,7 @@ impl DefaultObjectUsecase {
             tagging_directive,
             copy_source_if_match,
             copy_source_if_none_match,
+            copy_source_dates,
             cache_control,
             content_disposition,
             content_encoding,
@@ -205,28 +402,27 @@ impl DefaultObjectUsecase {
             storage_class,
             checksum_algorithm,
             ..
-        } = req.input.clone();
+        } = input;
         let requested_checksum_type = checksum_algorithm
             .as_ref()
             .map(|algorithm| rustfs_rio::ChecksumType::from_string(algorithm.as_str()));
         if requested_checksum_type.is_some_and(|checksum_type| !checksum_type.is_set()) {
             return Err(s3_error!(InvalidArgument, "Unsupported checksum algorithm"));
         }
-        let (src_bucket, src_key, version_id) = match copy_source {
-            CopySource::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
-            CopySource::Outpost { .. } => return Err(s3_error!(NotImplemented)),
-            CopySource::Bucket {
-                ref bucket,
-                ref key,
-                version_id,
-            } => (bucket.to_string(), key.to_string(), version_id.map(|v| v.to_string())),
+        let Some(CopySourceValue::Bucket {
+            bucket: src_bucket,
+            key: src_key,
+            version_id: requested_src_version_id,
+        }) = copy_source
+        else {
+            return Err(s3_error!(NotImplemented));
         };
 
         // Normalize the copy-source version id like GET/HEAD do: trim, treat "null" as the
         // nil UUID, and reject malformed ids up front (issue #4238).
-        let version_id = match version_id {
-            Some(v) => {
-                let trimmed = v.trim();
+        let version_id = match requested_src_version_id.as_deref() {
+            Some(version) => {
+                let trimmed = version.trim();
                 if trimmed.eq_ignore_ascii_case("null") {
                     Some(Uuid::nil().to_string())
                 } else if Uuid::parse_str(trimmed).is_ok() {
@@ -243,9 +439,9 @@ impl DefaultObjectUsecase {
         {
             return Err(s3_error!(InvalidStorageClass));
         }
-        let ssekms_context = extract_ssekms_context_from_headers(&req.headers)?;
+        let ssekms_context = extract_ssekms_context_from_headers(envelope.headers())?;
         validate_sse_headers_for_write(
-            requested_sse.as_ref(),
+            requested_sse.as_deref(),
             requested_kms_key_id.as_ref(),
             ssekms_context.as_ref(),
             sse_customer_algorithm.as_ref(),
@@ -257,11 +453,12 @@ impl DefaultObjectUsecase {
 
         // Validate both source and destination keys
         validate_object_key(&src_key, "COPY (source)")?;
-        validate_object_key(&key, "COPY (dest)")?;
+        validate_new_object_key(&key, "COPY (dest)")?;
+        reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
         validate_table_catalog_object_mutation(&bucket, &key).await?;
-        let replaces_metadata = match metadata_directive.as_ref().map(|directive| directive.as_str()) {
-            None | Some(MetadataDirective::COPY) => false,
-            Some(MetadataDirective::REPLACE) => true,
+        let replaces_metadata = match metadata_directive.as_deref() {
+            None | Some("COPY") => false,
+            Some("REPLACE") => true,
             Some(_) => {
                 return Err(S3Error::with_message(
                     S3ErrorCode::InvalidArgument,
@@ -274,6 +471,12 @@ impl DefaultObjectUsecase {
             validate_archive_content_encoding(&key, content_type.as_deref(), content_encoding.as_deref())?;
             let mut replacement_metadata = metadata.unwrap_or_default();
             namespace_reserved_user_metadata(&mut replacement_metadata);
+            // s3s parsed `input.metadata` before the query hoist ran, so a
+            // hoisted `x-amz-meta-*` is only visible on the headers now.
+            super::super::storage_api::object_usecase::options::extract_metadata_from_mime(
+                envelope.headers(),
+                &mut replacement_metadata,
+            );
             apply_standard_object_metadata(
                 &mut replacement_metadata,
                 cache_control.as_deref(),
@@ -295,11 +498,11 @@ impl DefaultObjectUsecase {
         // where none of these apply (issue #4238).
         let replacement_tags = crate::app::storage_api::object_usecase::s3_api::tagging::resolve_copy_object_tags(
             tagging.as_deref(),
-            tagging_directive.as_ref(),
+            tagging_directive.as_deref(),
         )?;
 
         if !replaces_metadata
-            && tagging_directive.as_ref().map(TaggingDirective::as_str) != Some(TaggingDirective::REPLACE)
+            && tagging_directive.as_deref() != Some("REPLACE")
             && storage_class.is_none()
             && version_id.is_none()
             && src_bucket == bucket
@@ -314,9 +517,13 @@ impl DefaultObjectUsecase {
 
         // warn!("copy_object {}/{}, to {}/{}", &src_bucket, &src_key, &bucket, &key);
 
-        let mut src_opts = copy_src_opts(&src_bucket, &src_key, &req.headers).map_err(ApiError::from)?;
+        let src_versioned_enabled = BucketVersioningSys::prefix_enabled(&src_bucket, &src_key).await;
+        let src_version_suspended = BucketVersioningSys::prefix_suspended(&src_bucket, &src_key).await;
+        let mut src_opts = copy_src_opts(&src_bucket, &src_key, envelope.headers()).map_err(ApiError::from)?;
 
         src_opts.version_id = version_id.clone();
+        src_opts.versioned = src_versioned_enabled;
+        src_opts.version_suspended = src_version_suspended;
 
         let mut src_get_opts = ObjectOptions {
             version_id: src_opts.version_id.clone(),
@@ -324,22 +531,27 @@ impl DefaultObjectUsecase {
             version_suspended: src_opts.version_suspended,
             ..Default::default()
         };
-        apply_copy_source_bucket_generation_guard(&req, &src_bucket, &mut src_get_opts)?;
+        apply_copy_source_bucket_generation_guard(&envelope, &src_bucket, &mut src_get_opts)?;
 
         let mut dst_opts = copy_dst_opts_with_replication_authorization(
             &bucket,
             &key,
             dest_version_id.clone(),
-            &req.headers,
+            envelope.headers(),
             HashMap::new(),
-            replication_request_authorized(&req),
+            replication_request_authorized(&envelope),
         )
+        .boxed()
         .await
         .map_err(ApiError::from)?;
-        apply_bucket_generation_guard(&req, &bucket, &mut dst_opts)?;
+        apply_bucket_generation_guard(&envelope, &bucket, &mut dst_opts)?;
 
         let cp_src_dst_same = path_join_buf(&[&src_bucket, &src_key]) == path_join_buf(&[&bucket, &key]);
-        let expected_current_version_id = expected_current_version_id(&req.headers)?;
+        let backslash_is_separator = cfg!(target_os = "windows");
+        let dst_lock_object = copy_namespace_lock_object(&key, backslash_is_separator);
+        let self_copy_lock = cp_src_dst_same
+            || (src_bucket == bucket && copy_namespace_lock_object(&src_key, backslash_is_separator) == dst_lock_object);
+        let expected_current_version_id = expected_current_version_id(envelope.headers())?;
         if expected_current_version_id.is_some()
             && (!cp_src_dst_same || version_id.is_none() || dest_version_id.is_some() || !dst_opts.versioned)
         {
@@ -352,29 +564,21 @@ impl DefaultObjectUsecase {
         let Some(store) = self.object_store() else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
-        let (source_bucket_lifecycle_guard, destination_bucket_lifecycle_guard_storage) =
-            acquire_copy_bucket_lifecycle_locks(store.as_ref(), &src_bucket, &bucket).await?;
-        let current_source_incarnation_id = store
-            .bucket_incarnation_id_from_disk(&src_bucket)
+        let (
+            source_bucket_lifecycle_guard,
+            current_source_incarnation_id,
+            destination_bucket_lifecycle_guard_storage,
+            current_destination_incarnation_id,
+        ) = store
+            .acquire_copy_bucket_incarnation_fences(
+                &src_bucket,
+                src_get_opts.expected_bucket_incarnation_id,
+                &bucket,
+                dst_opts.expected_bucket_incarnation_id,
+            )
+            .boxed()
             .await
             .map_err(ApiError::from)?;
-        if src_get_opts
-            .expected_bucket_incarnation_id
-            .is_some_and(|expected| expected != current_source_incarnation_id)
-        {
-            return Err(ApiError::from(StorageError::BucketNotFound(src_bucket.clone())).into());
-        }
-        let current_destination_incarnation_id = if src_bucket == bucket {
-            current_source_incarnation_id
-        } else {
-            store.bucket_incarnation_id_from_disk(&bucket).await.map_err(ApiError::from)?
-        };
-        if dst_opts
-            .expected_bucket_incarnation_id
-            .is_some_and(|expected| expected != current_destination_incarnation_id)
-        {
-            return Err(ApiError::from(StorageError::BucketNotFound(bucket.clone())).into());
-        }
         let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
             .as_ref()
             .unwrap_or(&source_bucket_lifecycle_guard);
@@ -391,30 +595,29 @@ impl DefaultObjectUsecase {
         src_get_opts.expected_bucket_incarnation_id = Some(current_source_incarnation_id);
         dst_opts.expected_bucket_incarnation_id = Some(current_destination_incarnation_id);
         if src_bucket != bucket {
-            dst_opts.add_bucket_lifecycle_lock_guard(&source_bucket_lifecycle_guard);
+            source_bucket_lifecycle_guard.attach_to_object_options(&mut dst_opts);
         }
-        dst_opts.add_bucket_lifecycle_lock_guard(destination_bucket_lifecycle_guard);
+        destination_bucket_lifecycle_guard.attach_to_object_options(&mut dst_opts);
 
         // Bucket metadata uses the bucket name as its namespace-lock key. Load
         // every copy-time bucket snapshot before a same-object key can collide
         // with that key (for example, copying `bucket/bucket` onto itself).
-        let bucket_sse_config = load_bucket_default_sse_config(&bucket).await?;
-        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket).await?;
-        if cp_src_dst_same && key == bucket {
-            dst_opts.object_lock_config_snapshot =
-                Some(store.object_lock_config_snapshot(&bucket).await.map_err(ApiError::from)?);
+        let bucket_sse_config = load_bucket_default_sse_config(&bucket).boxed().await?;
+        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket).boxed().await?;
+        if self_copy_lock && dst_lock_object == bucket {
+            dst_opts.object_lock_config_snapshot = Some(
+                store
+                    .object_lock_config_snapshot(&bucket)
+                    .boxed()
+                    .await
+                    .map_err(ApiError::from)?,
+            );
         }
-        let mut current_opts: ObjectOptions = internal_object_info_lookup_opts(
-            get_opts(&bucket, &key, dest_version_id.clone(), None, &req.headers)
-                .await
-                .map_err(ApiError::from)?,
-        );
-
         // Hold the self-copy namespace write lock before opening the source reader, including
         // expected-current historical copies. With lock optimization disabled, the source
         // stream retains its read guard until EOF; taking the write lock later in ECStore
         // would self-deadlock before the copy can consume that stream.
-        let _self_copy_lock_guard = if cp_src_dst_same {
+        let _self_copy_lock_guard = if self_copy_lock {
             let guard = acquire_self_copy_namespace_lock(store.as_ref(), &bucket, &key).await?;
             src_opts.no_lock = true;
             src_get_opts.no_lock = true;
@@ -429,28 +632,43 @@ impl DefaultObjectUsecase {
         }
         dst_opts.expected_current_version_id = expected_current_version_id.clone();
 
-        if _self_copy_lock_guard.is_some() {
-            current_opts.no_lock = true;
-        }
-        let previous_current_sizes = match store.get_object_info(&bucket, &key, &current_opts).await {
-            Ok(existing_obj_info) => {
-                validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &dst_opts)?;
-                if let Some(expected) = expected_current_version_id.as_deref()
-                    && existing_obj_info.version_id.unwrap_or_default().to_string() != expected
-                {
-                    return Err(s3_error!(PreconditionFailed));
-                }
-                Some((existing_obj_info.size.max(0) as u64, quota_object_size(&existing_obj_info)))
+        let copy_prelookup_required = self_copy_lock
+            || expected_current_version_id.is_some()
+            || dest_version_id.is_some()
+            || (!super::shared::put_like_write_creates_new_version(&dst_opts)
+                && object_lock_checks_required_for_state(&object_lock_config_state));
+        let previous_current_sizes: Option<Option<(u64, Result<u64, StorageError>)>> = if copy_prelookup_required {
+            let mut current_opts: ObjectOptions = internal_object_info_lookup_opts(
+                get_opts(&bucket, &key, dest_version_id.clone(), None, envelope.headers())
+                    .boxed()
+                    .await
+                    .map_err(ApiError::from)?,
+            );
+            if _self_copy_lock_guard.is_some() {
+                current_opts.no_lock = true;
             }
-            Err(err) => {
-                if expected_current_version_id.is_some() {
-                    return Err(s3_error!(PreconditionFailed));
+            Some(match make_boxed_future(|| store.get_object_info(&bucket, &key, &current_opts)).await {
+                Ok(existing_obj_info) => {
+                    validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &dst_opts)?;
+                    if let Some(expected) = expected_current_version_id.as_deref()
+                        && existing_obj_info.version_id.unwrap_or_default().to_string() != expected
+                    {
+                        return Err(s3_error!(PreconditionFailed));
+                    }
+                    Some((existing_obj_info.size.max(0) as u64, quota_object_size(&existing_obj_info)))
                 }
-                if !is_err_object_not_found(&err) && !is_err_version_not_found(&err) {
-                    return Err(ApiError::from(err).into());
+                Err(err) => {
+                    if expected_current_version_id.is_some() {
+                        return Err(s3_error!(PreconditionFailed));
+                    }
+                    if !is_err_object_not_found(&err) && !is_err_version_not_found(&err) {
+                        return Err(ApiError::from(err).into());
+                    }
+                    None
                 }
-                None
-            }
+            })
+        } else {
+            None
         };
 
         let (mut effective_sse, mut effective_kms_key_id) = resolve_bucket_default_sse(
@@ -466,7 +684,7 @@ impl DefaultObjectUsecase {
             copy_source_sse_customer_key_md5.as_ref(),
         );
 
-        let copy_principal = SseKmsPrincipal::from_request(&req);
+        let copy_principal = SseKmsPrincipal::from_request(&envelope);
 
         if source_bucket_lifecycle_guard.is_lock_lost() {
             return Err(ApiError::from(StorageError::NamespaceLockQuorumUnavailable {
@@ -479,25 +697,25 @@ impl DefaultObjectUsecase {
             .into());
         }
 
-        let (gr, source_cancellation) = store
-            .get_object_reader_for_copy(&src_bucket, &src_key, None, h, &src_get_opts)
-            .await
-            .map_err(map_get_object_reader_error)?;
+        let (gr, _source_cancellation_guard, effective_tags) = open_copy_source(
+            &mut envelope,
+            CopySourceOpenParams {
+                store: &store,
+                src_bucket: &src_bucket,
+                src_key: &src_key,
+                requested_src_version_id: requested_src_version_id.as_deref(),
+                src_get_opts: &src_get_opts,
+                src_headers: h,
+                replacement_tags,
+                copy_source_if_match: copy_source_if_match.as_ref(),
+                copy_source_if_none_match: copy_source_if_none_match.as_ref(),
+                copy_source_dates: &copy_source_dates,
+                copy_principal: copy_principal.as_ref(),
+            },
+        )
+        .await?;
 
-        // The commit owner is intentionally detached so SetDisk can finish
-        // its rename/cleanup and post-commit publication if the HTTP caller
-        // goes away.  Keep a request-owned guard for the source producer:
-        // cancellation drops the source read promptly, while the detached
-        // commit task retains the guards it needs to complete safely.
-        let _source_cancellation_guard = source_cancellation.clone().drop_guard();
-
-        let mut src_info = gr.object_info.clone();
-
-        // A copy reads the source plaintext, so it needs the source key's decrypt permission
-        // as well as the destination key's generate permission below. The source read resolves
-        // its material inside the object layer, which has no request identity, so the check
-        // happens here.
-        authorize_sse_kms_object_read(copy_principal.as_ref(), &src_info.user_defined).await?;
+        let mut src_info = gr.object_info;
 
         // Capture the version actually read from the source before src_info is mutated/consumed
         // below. This is the exact source version copied (issue #4976): the response must echo it
@@ -514,30 +732,6 @@ impl DefaultObjectUsecase {
                 .into_iter()
                 .find_map(|(k, v)| rustfs_rio::Checksum::new_from_string(&k, &v))
         });
-
-        // Validate copy source conditions
-        if let Some(if_match) = copy_source_if_match {
-            if let Some(ref etag) = src_info.etag {
-                if let Some(strong_etag) = if_match.into_etag() {
-                    if ETag::Strong(etag.clone()) != strong_etag {
-                        return Err(s3_error!(PreconditionFailed));
-                    }
-                } else {
-                    // Weak ETag or Any (*) in If-Match should fail per RFC 9110
-                    return Err(s3_error!(PreconditionFailed));
-                }
-            } else {
-                return Err(s3_error!(PreconditionFailed));
-            }
-        }
-
-        if let Some(if_none_match) = copy_source_if_none_match
-            && let Some(ref etag) = src_info.etag
-            && let Some(strong_etag) = if_none_match.into_etag()
-            && ETag::Strong(etag.clone()) == strong_etag
-        {
-            return Err(s3_error!(PreconditionFailed));
-        }
 
         // A same-name copy is normally serviced as a metadata-only update: the store layer
         // rewrites xl.meta in place and leaves the data blocks alone. That shortcut is only sound
@@ -567,25 +761,33 @@ impl DefaultObjectUsecase {
         // has no such rewrap primitive today; adding one is backlog#1637, and it would enter here
         // as an explicit exception rather than by relaxing this guard.
         let copy_changes_encryption = src_info.is_encrypted() || effective_sse.is_some() || has_explicit_ssec;
-        if cp_src_dst_same && src_info.transitioned_object.tier.is_empty() && !copy_changes_encryption {
+        // The in-place metadata-only shortcut rewrites the version the source read resolved.
+        // When the destination is not versioned (versioning suspended, or a key under
+        // ExcludedPrefixes / ExcludeFolders), writes must create or replace the `null` version
+        // rather than mutating a preserved non-nil UUID version in place; leave
+        // `metadata_only = false` so the store layer writes a new `null` version through
+        // `put_object`, matching PutObject.
+        let same_explicit_version = src_opts.version_id.is_some() && src_opts.version_id == dst_opts.version_id;
+        let rewrites_preserved_version =
+            !dst_opts.versioned && !same_explicit_version && src_info.version_id.is_some_and(|version_id| !version_id.is_nil());
+        if cp_src_dst_same
+            && src_info.transitioned_object.tier.is_empty()
+            && !copy_changes_encryption
+            && !rewrites_preserved_version
+        {
             src_info.metadata_only = true;
         }
 
         // Extract user_defined from Arc for mutation; it will be re-wrapped after all edits.
         let mut user_defined = (*src_info.user_defined).clone();
-        let effective_tags = replacement_tags.unwrap_or_else(|| (*src_info.user_tags).clone());
         if !replaces_metadata {
-            let source_expires = src_info.expires.map(Timestamp::from);
-            insert_expires_metadata(&mut user_defined, source_expires.as_ref())?;
+            insert_expires_metadata(&mut user_defined, src_info.expires.as_ref())?;
         }
 
         strip_managed_encryption_metadata(&mut user_defined);
         remove_str(&mut user_defined, SUFFIX_PLAINTEXT_CHECKSUM);
 
-        let destination_storage_class = storage_class
-            .as_ref()
-            .map(StorageClass::as_str)
-            .unwrap_or(storageclass::STANDARD);
+        let destination_storage_class = storage_class.as_deref().unwrap_or(storageclass::STANDARD);
         src_info.storage_class = Some(destination_storage_class.to_string());
 
         let actual_size = src_info.get_actual_size().map_err(ApiError::from)?;
@@ -594,7 +796,7 @@ impl DefaultObjectUsecase {
 
         let mut compress_metadata = HashMap::new();
 
-        let should_compress = is_disk_compressible(&req.headers, &key) && actual_size > MIN_DISK_COMPRESSIBLE_SIZE as i64;
+        let should_compress = is_disk_compressible(envelope.headers(), &key) && actual_size > MIN_DISK_COMPRESSIBLE_SIZE as i64;
 
         if should_compress {
             insert_str(
@@ -623,7 +825,7 @@ impl DefaultObjectUsecase {
             user_defined = replacement_metadata;
             src_info.content_type = effective_content_type;
             src_info.content_encoding = content_encoding.as_deref().and_then(normalize_content_encoding_for_storage);
-            src_info.expires = expires_timestamp.map(OffsetDateTime::from);
+            src_info.expires = expires_timestamp;
         } else if metadata_directive.is_some() || website_redirect_location.is_some() {
             user_defined.retain(|key, _| !key.eq_ignore_ascii_case(AMZ_WEBSITE_REDIRECT_LOCATION));
             if let Some(website_redirect_location) = website_redirect_location {
@@ -644,7 +846,7 @@ impl DefaultObjectUsecase {
 
         let has_explicit_object_lock_retention = object_lock_mode.is_some() || object_lock_retain_until_date.is_some();
         remove_object_lock_metadata_for_copy(&mut user_defined);
-        if let Some(object_lock_metadata) = build_put_like_object_lock_metadata(
+        if let Some(object_lock_metadata) = build_put_like_object_lock_metadata_native(
             &bucket,
             &object_lock_config_state,
             object_lock_legal_hold_status,
@@ -703,7 +905,7 @@ impl DefaultObjectUsecase {
             principal: copy_principal.as_ref(),
         };
 
-        if let Some(material) = sse_encryption(encryption_request).await? {
+        if let Some(material) = make_boxed_future(|| sse_encryption(encryption_request)).await? {
             effective_sse = Some(material.server_side_encryption.clone());
             effective_kms_key_id = material.response_kms_key_id();
 
@@ -744,18 +946,20 @@ impl DefaultObjectUsecase {
         // `must_replicate_object` itself declines inbound replica writes
         // (replication_request / REPLICA status), so replicas are never
         // re-scheduled outbound.
-        let dsc = must_replicate_object(
-            &bucket,
-            &key,
-            &user_defined,
-            "".to_string(),
-            dst_opts.delete_marker_replication_status(),
-            dst_opts.clone(),
-        )
+        let dsc = make_boxed_future(|| {
+            must_replicate_object(
+                &bucket,
+                &key,
+                &user_defined,
+                "".to_string(),
+                dst_opts.delete_marker_replication_status(),
+                dst_opts.replication_request,
+            )
+        })
         .await;
         if dsc.replicate_any() {
             insert_str(&mut user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut user_defined, SUFFIX_REPLICATION_TIMESTAMP, jiff::Zoned::now().to_string());
+            insert_str(&mut user_defined, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
             insert_str(&mut user_defined, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
         }
 
@@ -767,15 +971,17 @@ impl DefaultObjectUsecase {
                 QuotaOperation::CopyObject,
                 u64::try_from(actual_size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
             )
+            .boxed()
             .await?;
         let quota_enabled = quota_check.as_ref().is_some_and(|result| result.quota_limit.is_some());
         if let Some(quota_check) = quota_check.as_ref() {
             apply_quota_admission(&mut dst_opts, quota_check)?;
         }
-        let previous_current_size = match previous_current_sizes {
-            Some((_, Ok(logical_size))) if quota_enabled => Some(logical_size),
-            Some((_, Err(err))) if quota_enabled => return Err(ApiError::from(err).into()),
-            Some((physical_size, _)) => Some(physical_size),
+        let prelookup_previous_current_size: Option<Option<u64>> = match previous_current_sizes {
+            Some(Some((_, Ok(logical_size)))) if quota_enabled => Some(Some(logical_size)),
+            Some(Some((_, Err(err)))) if quota_enabled => return Err(ApiError::from(err).into()),
+            Some(Some((physical_size, _))) => Some(Some(physical_size)),
+            Some(None) => Some(None),
             None => None,
         };
         if let Some(quota_check) = quota_check.as_ref() {
@@ -787,46 +993,62 @@ impl DefaultObjectUsecase {
         let has_bucket_metadata = self.bucket_metadata_sys().is_some();
         let cache_adapter = self.object_data_cache();
         let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
-        let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&req);
+        let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&envelope);
 
         let copy_commit = spawn_traced_join({
             let store = Arc::clone(&store);
-            let src_bucket = src_bucket.clone();
-            let src_key = src_key.clone();
-            let bucket = bucket.clone();
-            let key = key.clone();
-            let src_opts = src_opts.clone();
-            let dst_opts = dst_opts.clone();
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
-            async move {
+            Box::pin(async move {
                 let _source_bucket_lifecycle_guard = source_bucket_lifecycle_guard;
                 let _destination_bucket_lifecycle_guard_storage = destination_bucket_lifecycle_guard_storage;
                 let _self_copy_lock_guard = _self_copy_lock_guard;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
 
-                let oi = store
-                    .copy_object(&src_bucket, &src_key, &bucket, &key, &mut src_info, &src_opts, &dst_opts)
-                    .await
-                    .map_err(ApiError::from)?;
+                let (oi, backfilled_old_current_size) = make_boxed_future(|| {
+                    store.copy_object_with_old_current_size(
+                        &src_bucket,
+                        &src_key,
+                        &bucket,
+                        &key,
+                        &mut src_info,
+                        &src_opts,
+                        &dst_opts,
+                    )
+                })
+                .await
+                .map_err(ApiError::from)?;
 
                 // Reuse the single pre-commit replication decision (see `dsc` above) so
                 // the persisted pending marker and the schedule always agree, mirroring
                 // the PUT path.
                 if dsc.replicate_any() {
-                    schedule_object_replication(oi.clone(), Arc::clone(&store), dsc).await;
+                    make_boxed_future(|| {
+                        schedule_object_replication(oi.clone(), Arc::clone(&store), dsc, dst_opts.expected_bucket_incarnation_id)
+                    })
+                    .await;
                 }
 
-                maybe_enqueue_transition_immediate(&oi, LcEventSrc::S3CopyObject).await;
+                maybe_enqueue_transition_immediate(
+                    &oi,
+                    LcEventSrc::S3CopyObject,
+                    dst_opts.expected_bucket_incarnation_id,
+                )
+                .boxed()
+                .await;
                 let _ = invalidate_object_data_cache_after_copy_success(&cache_adapter, &bucket, &key).await;
 
-                let dest_versioned = BucketVersioningSys::prefix_enabled(&bucket, &key).await;
+                let dest_versioned = dst_opts.versioned;
                 if has_bucket_metadata {
                     let committed_size = quota_accounting_object_size(&oi, quota_enabled)?;
-                    if dest_versioned {
-                        record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size).await;
-                    } else {
-                        record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                    }
+                    record_committed_usage(
+                        &bucket,
+                        &oi,
+                        prelookup_previous_current_size,
+                        backfilled_old_current_size,
+                        committed_size,
+                        dest_versioned,
+                    )
+                    .await;
                 }
 
                 rustfs_scanner::record_dirty_usage_object_from_producer(
@@ -835,7 +1057,7 @@ impl DefaultObjectUsecase {
                     rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
                 );
                 Ok::<_, S3Error>((oi, dest_versioned))
-            }
+            })
         });
         let (oi, dest_versioned) = copy_commit.await.map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("copy object commit owner task failed: {err}"))
@@ -848,15 +1070,11 @@ impl DefaultObjectUsecase {
         // AWS/MinIO return this whenever the source bucket carries versioning (enabled or
         // suspended); render the null version as "null" like GET/HEAD do. This is the exact source
         // version, kept distinct from the destination version_id above.
-        let src_versioned = BucketVersioningSys::prefix_enabled(&src_bucket, &src_key).await
-            || BucketVersioningSys::prefix_suspended(&src_bucket, &src_key).await;
+        let src_versioned = src_versioned_enabled || src_version_suspended;
         let copy_source_version_id = if src_versioned {
-            src_resolved_version_id.map(|vid| {
-                if vid == Uuid::nil() {
-                    "null".to_string()
-                } else {
-                    vid.to_string()
-                }
+            Some(match src_resolved_version_id {
+                Some(vid) if vid != Uuid::nil() => vid.to_string(),
+                _ => "null".to_string(),
             })
         } else {
             None
@@ -865,12 +1083,12 @@ impl DefaultObjectUsecase {
         // Report the destination object's checksum in the response, decoded the same way GetObject
         // / HeadObject do so the value is identical to a later checksum-mode HEAD/GET (#4996).
         let response_checksums = oi
-            .decrypt_checksums(0, &req.headers)
+            .decrypt_checksums(0, envelope.headers())
             .map(|(pairs, is_multipart)| classify_response_checksums(pairs, is_multipart))
             .unwrap_or_default();
 
         // warn!("copy_object oi {:?}", &oi);
-        let object_info = oi.clone();
+        let event_info = helper.wants_object_info().then(|| oi.clone());
         let mut checksum_md5 = None;
         let mut checksum_sha512 = None;
         let mut checksum_xxhash3 = None;
@@ -886,9 +1104,17 @@ impl DefaultObjectUsecase {
                 _ => {}
             }
         }
-        let copy_object_result = CopyObjectResult {
-            e_tag: oi.etag.as_ref().map(|etag| to_s3s_etag(etag)),
-            last_modified: oi.mod_time.map(Timestamp::from),
+        let output = CopyObjectWriteOutput {
+            e_tag: oi.etag,
+            last_modified: oi.mod_time,
+            copy_source_version_id,
+            version_id: dest_version,
+            // `x-amz-server-side-encryption` names a managed algorithm; an SSE-C
+            // destination answers with its customer-key headers only.
+            server_side_encryption: effective_sse.filter(|_| sse_customer_algorithm.is_none()),
+            ssekms_key_id: effective_kms_key_id,
+            sse_customer_algorithm,
+            sse_customer_key_md5,
             checksum_crc32: response_checksums.crc32,
             checksum_crc32c: response_checksums.crc32c,
             checksum_sha1: response_checksums.sha1,
@@ -902,33 +1128,71 @@ impl DefaultObjectUsecase {
             checksum_type: response_checksums.checksum_type,
         };
 
-        let output = CopyObjectOutput {
-            copy_object_result: Some(copy_object_result),
-            copy_source_version_id,
-            server_side_encryption: effective_sse,
-            ssekms_key_id: effective_kms_key_id,
-            sse_customer_algorithm,
-            sse_customer_key_md5,
-            version_id: dest_version,
-            ..Default::default()
-        };
-
-        let version_id = req.input.version_id.clone().unwrap_or_default();
-        helper = helper.object(object_info).version_id(version_id);
-
-        let result = Ok(S3Response::new(output));
-        let _ = helper.complete(&result);
+        if let Some(object_info) = event_info {
+            helper = helper.object(object_info).version_id(dest_version_id.unwrap_or_default());
+        }
+        let result = Ok(output);
+        let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         result
+        }
+        .boxed()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy_input(bucket: &str, source: &str, destination: &str, source_version: Option<String>) -> CopyObjectWriteInput {
+        CopyObjectWriteInput {
+            bucket: bucket.to_owned(),
+            key: destination.to_owned(),
+            copy_source: Some(CopySourceValue::Bucket {
+                bucket: bucket.to_owned(),
+                key: source.to_owned(),
+                version_id: source_version,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn copy_envelope(headers: HeaderMap) -> crate::app::RequestEnvelope {
+        crate::app::RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: Method::PUT,
+                uri: http::Uri::from_static("/"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            http::Extensions::new(),
+        )
+    }
+
     use http::{HeaderValue, Method};
-    use s3s::dto::{ServerSideEncryptionByDefault, ServerSideEncryptionConfiguration, ServerSideEncryptionRule};
+    use rustfs_gateway_types::persistence::{
+        PersistedBucketEncryptionConfiguration as ServerSideEncryptionConfiguration,
+        PersistedBucketEncryptionRule as ServerSideEncryptionRule, PersistedEncryptionByDefault as ServerSideEncryptionByDefault,
+    };
+    use rustfs_utils::http::headers::{AMZ_ENCRYPTION_AES, AMZ_ENCRYPTION_KMS};
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn copy_namespace_lock_object_folds_backslash_spellings_only_as_separators() {
+        // `a\b\` is not a same-object copy of `a/b` by `path_join_buf` (the
+        // trailing separator survives), yet on Windows both are the xl.meta
+        // of `a/b` and share one namespace lock.
+        assert_eq!(copy_namespace_lock_object("a\\b\\", true), copy_namespace_lock_object("a/b", true));
+        assert_eq!(copy_namespace_lock_object("\\a\\b", true), "a/b");
+        assert_ne!(copy_namespace_lock_object("a\\b\\", false), copy_namespace_lock_object("a/b", false));
+        // Directory objects keep their encoded identity.
+        assert_eq!(copy_namespace_lock_object("a/b/", true), "a/b__XLDIR__");
+        assert_ne!(copy_namespace_lock_object("a/b/", true), copy_namespace_lock_object("a/b", true));
+        assert_eq!(copy_namespace_lock_object("bucket", true), "bucket");
+        assert_eq!(copy_namespace_lock_object("\\bucket", true), "bucket");
+    }
 
     #[test]
     fn local_copy_does_not_inherit_source_replication_generation() {
@@ -973,7 +1237,7 @@ mod tests {
         let config = ServerSideEncryptionConfiguration {
             rules: vec![ServerSideEncryptionRule {
                 apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                    sse_algorithm: ServerSideEncryption::from(String::from("garbage")),
+                    sse_algorithm: "garbage".to_owned(),
                     kms_master_key_id: None,
                 }),
                 blocked_encryption_types: None,
@@ -987,15 +1251,15 @@ mod tests {
             .and_then(|rule| rule.apply_server_side_encryption_by_default.as_ref())
             .map(bucket_default_write_sse);
 
-        assert_eq!(effective_sse.as_ref().map(|sse| sse.as_str()), Some(ServerSideEncryption::AES256));
+        assert_eq!(effective_sse.as_deref(), Some(AMZ_ENCRYPTION_AES));
 
         // Valid algorithms map to themselves, byte-identical to the PUT path.
         for (configured, expected) in [
-            (ServerSideEncryption::AES256, ServerSideEncryption::AES256),
-            (ServerSideEncryption::AWS_KMS, ServerSideEncryption::AWS_KMS),
+            (AMZ_ENCRYPTION_AES, AMZ_ENCRYPTION_AES),
+            (AMZ_ENCRYPTION_KMS, AMZ_ENCRYPTION_KMS),
         ] {
             let sse = ServerSideEncryptionByDefault {
-                sse_algorithm: ServerSideEncryption::from_static(configured),
+                sse_algorithm: configured.to_owned(),
                 kms_master_key_id: None,
             };
             assert_eq!(bucket_default_write_sse(&sse).as_str(), expected);
@@ -1015,78 +1279,108 @@ mod tests {
             .expect_err("short copy source must fail before destination write succeeds");
         let api_error = ApiError::from(err);
 
-        assert_eq!(api_error.code, S3ErrorCode::ServiceUnavailable);
-        assert_ne!(api_error.code, S3ErrorCode::IncompleteBody);
+        assert_eq!(api_error.code, rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        assert_ne!(api_error.code, rustfs_s3_types::S3ErrorCode::IncompleteBody);
     }
 
     #[tokio::test]
     async fn execute_copy_object_rejects_self_copy_without_replace_directive() {
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "test-bucket".into(),
-                key: "test-key".into(),
-                version_id: None,
-            })
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
+        // Same facts `from_legacy` carried. Metadata directive, storage class, SSE, and tagging stay absent.
+        let input = copy_input("test-bucket", "test-key", "test-key", None);
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]
-    async fn execute_copy_object_rejects_invalid_storage_class() {
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "src-bucket".into(),
-                key: "src-key".into(),
-                version_id: None,
-            })
-            .bucket("dst-bucket".to_string())
-            .key("dst-key".to_string())
-            .storage_class(Some(StorageClass::from_static("INVALID")))
-            .build()
-            .unwrap();
+    async fn copy_object_refuses_a_range_before_store_lookup() {
+        for (header, message) in [
+            ("range", "RANGE is not supported in Copy!"),
+            ("x-amz-copy-source-range", "Illegal copy header"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header, HeaderValue::from_static("bytes=0-3"));
+            let usecase = DefaultObjectUsecase::without_context();
+            let error = Box::pin(
+                usecase.execute_copy_object_owned(copy_envelope(headers), copy_input("dst-bucket", "src-key", "dst-key", None)),
+            )
+            .await
+            .expect_err("CopyObject must refuse a range");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{header}");
+            assert_eq!(error.message(), Some(message), "{header}");
+        }
+    }
 
-        let req = build_request(input, Method::PUT);
+    #[tokio::test]
+    async fn copy_object_rejects_reserved_catalog_destination_before_store_lookup() {
+        // Same facts `from_legacy` carried. Metadata directive, storage class, SSE, and tagging stay absent.
+        let input = CopyObjectWriteInput {
+            bucket: format!("missing-{}", Uuid::new_v4()),
+            key: ".rustfs-table/metadata/current.json".to_owned(),
+            copy_source: Some(CopySourceValue::Bucket {
+                bucket: "source-bucket".to_owned(),
+                key: "source-key".to_owned(),
+                version_id: None,
+            }),
+            ..Default::default()
+        };
+        let usecase = DefaultObjectUsecase::without_context();
+        let error = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .expect_err("reserved catalog destination must fail closed without bucket metadata");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message(), Some(crate::table_catalog::RESERVED_CATALOG_OBJECT_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn execute_copy_object_rejects_invalid_storage_class() {
+        // Same facts `from_legacy` carried. Metadata directive, SSE, and tagging stay absent.
+        let input = CopyObjectWriteInput {
+            bucket: "dst-bucket".to_owned(),
+            key: "dst-key".to_owned(),
+            copy_source: Some(CopySourceValue::Bucket {
+                bucket: "src-bucket".to_owned(),
+                key: "src-key".to_owned(),
+                version_id: None,
+            }),
+            storage_class: Some("INVALID".to_owned()),
+            ..Default::default()
+        };
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidStorageClass);
     }
 
     #[tokio::test]
     async fn execute_copy_object_allows_self_copy_with_storage_class_change() {
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "test-bucket".into(),
-                key: "test-key".into(),
-                version_id: None,
-            })
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .storage_class(Some(StorageClass::from_static(storageclass::RRS)))
-            .build()
-            .unwrap();
+        // Same facts the legacy builder carried: only the storage class is set.
+        let input = CopyObjectWriteInput {
+            storage_class: Some(storageclass::RRS.to_owned()),
+            ..copy_input("test-bucket", "test-key", "test-key", None)
+        };
 
-        let req = build_request(input, Method::PUT);
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
         // Self-copy with explicit storage class change must pass the self-copy guard.
-        assert_ne!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_ne!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn execute_self_copy_when_object_name_equals_bucket_observes_lock_order() {
         use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
-        use s3s::access::S3Access as _;
+        use crate::storage_api::server::http::access::access_owned::object_commit::{
+            CopyObjectAuthorization, CopySourceObject, authorize_copy_object,
+        };
 
         let store = crate::app::gating_test_env::shared_gating_ecstore().await;
         if current_app_context().is_none() {
@@ -1096,7 +1390,6 @@ mod tests {
         let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
         let server_ctx = crate::app::runtime_sources::ServerContextSlot::new();
         assert!(server_ctx.install(Arc::clone(&context)));
-        let fs = FS::with_server_ctx(server_ctx);
 
         let bucket = format!("self-copy-lock-order-{}", Uuid::new_v4());
         store
@@ -1127,32 +1420,39 @@ mod tests {
             .await
             .expect("publish self-copy test policy");
 
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: bucket.clone().into(),
-                key: bucket.clone().into(),
+        let input = CopyObjectWriteInput {
+            metadata_directive: Some("REPLACE".to_owned()),
+            metadata: Some(HashMap::from([("lock-order".to_owned(), "verified".to_owned())])),
+            ..copy_input(&bucket, &bucket, &bucket, None)
+        };
+        let mut envelope = copy_envelope(HeaderMap::new());
+        envelope.install_req_info(crate::storage::req_info::ReqInfo::default());
+        let facts = CopyObjectAuthorization {
+            bucket: &bucket,
+            key: &bucket,
+            source: Some(CopySourceObject {
+                bucket: &bucket,
+                key: &bucket,
                 version_id: None,
-            })
-            .bucket(bucket.clone())
-            .key(bucket.clone())
-            .metadata_directive(Some(MetadataDirective::from_static(MetadataDirective::REPLACE)))
-            .metadata(Some(HashMap::from([("lock-order".to_string(), "verified".to_string())])))
-            .build()
-            .expect("self-copy input should build");
-        let mut req = build_request(input, Method::PUT);
-        req.extensions.insert(crate::storage::access::ReqInfo::default());
-        fs.copy_object(&mut req)
+            }),
+            query_version: None,
+            tagging: None,
+            tagging_directive: None,
+            retain_until: None,
+            legal_hold: false,
+            retention: false,
+        };
+        authorize_copy_object(&mut envelope, &server_ctx, facts)
             .await
             .expect("authorize self-copy whose object key equals its bucket");
 
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            DefaultObjectUsecase::with_context(Some(context)).execute_copy_object(req),
-        )
-        .await
-        .expect("lifecycle, authority, and exact object locks must not deadlock")
-        .expect("self-copy whose object key equals its bucket should succeed");
-        assert!(response.output.copy_object_result.is_some());
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(30), usecase.execute_copy_object_owned(envelope, input))
+                .await
+                .expect("lifecycle, authority, and exact object locks must not deadlock")
+                .expect("self-copy whose object key equals its bucket should succeed");
+        assert!(response.e_tag.is_some());
         let info = store
             .get_object_info(&bucket, &bucket, &ObjectOptions::default())
             .await
@@ -1173,50 +1473,42 @@ mod tests {
 
     #[tokio::test]
     async fn execute_copy_object_allows_tiered_self_copy_with_storage_class_change() {
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "test-bucket".into(),
-                key: "test-key".into(),
-                version_id: None,
-            })
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .storage_class(Some(StorageClass::from_static(storageclass::STANDARD)))
-            .metadata_directive(Some(MetadataDirective::from_static(MetadataDirective::REPLACE)))
-            .build()
-            .unwrap();
+        // Same facts the legacy builder carried: STANDARD storage class and REPLACE directive.
+        let input = CopyObjectWriteInput {
+            storage_class: Some(storageclass::STANDARD.to_owned()),
+            metadata_directive: Some("REPLACE".to_owned()),
+            ..copy_input("test-bucket", "test-key", "test-key", None)
+        };
 
-        let req = build_request(input, Method::PUT);
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
         // Tiered self-copy with STANDARD storage class must pass all validation checks.
         // The call fails at store init (no store in unit tests), not at validation.
-        assert_ne!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert_ne!(err.code(), &S3ErrorCode::NotImplemented);
+        assert_ne!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
+        assert_ne!(err.code(), &rustfs_s3_types::S3ErrorCode::NotImplemented);
     }
 
     #[tokio::test]
     async fn execute_copy_object_allows_self_copy_of_historical_version() {
         // Restoring a specific historical version onto the current key (same bucket/key with a
         // source versionId, default COPY directive) must pass the self-copy guard (issue #4238).
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "test-bucket".into(),
-                key: "test-key".into(),
-                version_id: Some("11111111-1111-1111-1111-111111111111".into()),
-            })
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
+        let input = copy_input(
+            "test-bucket",
+            "test-key",
+            "test-key",
+            Some("11111111-1111-1111-1111-111111111111".to_owned()),
+        );
 
-        let req = build_request(input, Method::PUT);
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
         // Must not be rejected by the self-copy guard; it fails later at store init instead.
-        assert_ne!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_ne!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]
@@ -1276,36 +1568,27 @@ mod tests {
         let source_version_id = old.version_id.expect("historical source should have a version id");
         let current_version_id = current.version_id.expect("current destination should have a version id");
 
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: bucket.clone().into(),
-                key: object.to_string().into(),
-                version_id: Some(source_version_id.to_string().into()),
-            })
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .build()
-            .expect("expected-current historical copy input should build");
-        let mut req = build_request(input, Method::PUT);
-        req.headers.insert(
+        let input = copy_input(&bucket, object, object, Some(source_version_id.to_string()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
             RUSTFS_EXPECTED_CURRENT_VERSION_ID,
             HeaderValue::from_str(&current_version_id.to_string()).expect("current version header should be valid"),
         );
+        let envelope = copy_envelope(headers);
         let response = temp_env::async_with_vars(
             [(rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some("false"))],
             tokio::time::timeout(
                 Duration::from_secs(10),
-                DefaultObjectUsecase::with_context(Some(context)).execute_copy_object(req),
+                DefaultObjectUsecase::with_context(Some(context)).execute_copy_object_owned(envelope, input),
             ),
         )
         .await
         .expect("nonbuffered source reader must not deadlock behind the self-copy write lock")
         .expect("expected-current historical self-copy should succeed");
-        assert!(response.output.copy_object_result.is_some());
+        assert!(response.e_tag.is_some());
         let source_version_id_text = source_version_id.to_string();
-        assert_eq!(response.output.copy_source_version_id.as_deref(), Some(source_version_id_text.as_str()));
+        assert_eq!(response.copy_source_version_id.as_deref(), Some(source_version_id_text.as_str()));
         let destination_version_id = response
-            .output
             .version_id
             .clone()
             .expect("versioned self-copy should return its destination version");
@@ -1381,23 +1664,14 @@ mod tests {
             .await
             .expect("copy source should be written");
 
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: bucket.clone().into(),
-                key: source.to_string().into(),
-                version_id: None,
-            })
-            .bucket(bucket.clone())
-            .key(destination.to_string())
-            .build()
-            .expect("directory copy input should build");
+        let input = copy_input(&bucket, source, destination, None);
         let response = DefaultObjectUsecase::with_context(Some(context))
-            .execute_copy_object(build_request(input, Method::PUT))
+            .execute_copy_object_owned(copy_envelope(HeaderMap::new()), input)
             .await
             .expect("copying to a directory marker should succeed");
 
         assert_eq!(
-            response.output.version_id.as_deref(),
+            response.version_id.as_deref(),
             Some(NULL_VERSION_ID),
             "CopyObject must expose the null destination version without leaking the internal nil UUID"
         );
@@ -1414,70 +1688,175 @@ mod tests {
             .expect("directory copy test bucket should be removed");
     }
 
+    // `x-amz-server-side-encryption` names a managed algorithm. A copy to an SSE-C destination
+    // answers with its customer-key headers only, as PutObject does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn copy_object_to_ssec_destination_answers_with_the_customer_key_headers_only() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        if current_app_context().is_none() {
+            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+        }
+        let ambient = current_app_context().expect("SSE-C copy test requires an AppContext");
+        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+        let bucket = format!("copy-ssec-response-{}", Uuid::new_v4());
+        let customer_key_md5 = "SaaDheEjzuynJH8eW6AEpQ==";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("SSE-C copy test bucket should be created");
+        store
+            .put_object(
+                &bucket,
+                "source.bin",
+                &mut PutObjReader::from_vec(b"copy source".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("plaintext copy source should be written");
+
+        let input = CopyObjectWriteInput {
+            sse_customer_algorithm: Some("AES256".to_owned()),
+            sse_customer_key: Some("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_owned()),
+            sse_customer_key_md5: Some(customer_key_md5.to_owned()),
+            ..copy_input(&bucket, "source.bin", "customer-encrypted.bin", None)
+        };
+        let response = DefaultObjectUsecase::with_context(Some(context))
+            .execute_copy_object_owned(copy_envelope(HeaderMap::new()), input)
+            .await
+            .expect("copying to an SSE-C destination should succeed");
+
+        assert_eq!(
+            (
+                response.server_side_encryption.as_deref(),
+                response.ssekms_key_id.as_deref(),
+                response.sse_customer_algorithm.as_deref(),
+                response.sse_customer_key_md5.as_deref(),
+            ),
+            (None, None, Some("AES256"), Some(customer_key_md5))
+        );
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("SSE-C copy test bucket should be removed");
+    }
+
     #[tokio::test]
     async fn execute_copy_object_allows_self_copy_of_null_version() {
         // A "null" source version id is a restore of the null version, not a no-op self-copy.
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "test-bucket".into(),
-                key: "test-key".into(),
-                version_id: Some("null".into()),
-            })
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
+        let input = copy_input("test-bucket", "test-key", "test-key", Some("null".to_owned()));
 
-        let req = build_request(input, Method::PUT);
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
-        assert_ne!(err.code(), &S3ErrorCode::InvalidRequest);
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
+        assert_ne!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]
     async fn execute_copy_object_rejects_malformed_copy_source_version_id() {
         // A malformed (non-null, non-UUID) source version id is rejected up front.
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "src-bucket".into(),
-                key: "src-key".into(),
-                version_id: Some("not-a-uuid".into()),
-            })
-            .bucket("dst-bucket".to_string())
-            .key("dst-key".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
+        // Same facts `from_legacy` carried. Metadata directive, storage class, SSE, and tagging stay absent.
+        let input = CopyObjectWriteInput {
+            bucket: "dst-bucket".to_owned(),
+            key: "dst-key".to_owned(),
+            copy_source: Some(CopySourceValue::Bucket {
+                bucket: "src-bucket".to_owned(),
+                key: "src-key".to_owned(),
+                version_id: Some("not-a-uuid".to_owned()),
+            }),
+            ..Default::default()
+        };
         let usecase = DefaultObjectUsecase::without_context();
-
-        let err = Box::pin(usecase.execute_copy_object(req)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
     }
 
     #[tokio::test]
     async fn execute_copy_object_rejects_expected_version_for_different_destination() {
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: "test-bucket".into(),
-                key: "source-key".into(),
-                version_id: Some(Uuid::new_v4().to_string().into()),
-            })
-            .bucket("test-bucket".to_string())
-            .key("destination-key".to_string())
-            .build()
-            .unwrap();
-        let mut req = build_request(input, Method::PUT);
-        req.headers.insert(
+        let input = copy_input("test-bucket", "source-key", "destination-key", Some(Uuid::new_v4().to_string()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
             RUSTFS_EXPECTED_CURRENT_VERSION_ID,
             HeaderValue::from_str(&Uuid::new_v4().to_string()).unwrap(),
         );
+        let envelope = copy_envelope(headers);
 
-        let err = Box::pin(DefaultObjectUsecase::without_context().execute_copy_object(req))
+        let err = Box::pin(DefaultObjectUsecase::without_context().execute_copy_object_owned(envelope, input))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn metadata_only_copy_escapes_legacy_etags_in_xml() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use http_body_util::BodyExt as _;
+        let (store, context) = real_store_test_context().await;
+        let bucket = format!("copy-legacy-etag-{}", Uuid::new_v4());
+        let key = "owned.txt";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let etag = "</ETag><Injected>victim</Injected><ETag>&amp;";
+        let mut reader = PutObjReader::from_vec(b"legacy object".to_vec());
+        store
+            .put_object(
+                &bucket,
+                key,
+                &mut reader,
+                &ObjectOptions {
+                    preserve_etag: Some(etag.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed legacy ETag directly in storage");
+        let before = store
+            .get_object_info(&bucket, key, &ObjectOptions::default())
+            .await
+            .expect("legacy object");
+        assert_eq!(before.etag.as_deref(), Some(etag));
+        // The use case hands the stored ETag on verbatim; the gateway's encoder escapes it.
+        let slot = crate::app::runtime_sources::ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&context)));
+        let gateway = crate::server::TestGateway::over(&context, slot);
+        let response = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{bucket}/{key}"),
+                vec![
+                    ("x-amz-copy-source", format!("/{bucket}/{key}")),
+                    ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("metadata-only self-copy");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = response.into_body().collect().await.expect("copy result body").to_bytes();
+        let xml = String::from_utf8(body.to_vec()).expect("XML UTF-8");
+        assert!(!xml.contains("<Injected>"), "{xml}");
+        assert!(xml.contains("&lt;Injected&gt;victim&lt;/Injected&gt;"), "{xml}");
+        let stored = store
+            .get_object_info(&bucket, key, &ObjectOptions::default())
+            .await
+            .expect("copied object");
+        assert_eq!(stored.etag.as_deref(), Some(etag), "escaping belongs only to the wire response");
     }
 
     #[tokio::test]
@@ -1500,27 +1879,1009 @@ mod tests {
             .expect("copy source object must be written");
         install_unreadable_bucket_sse_config(&bucket).await;
 
-        let input = CopyObjectInput::builder()
-            .copy_source(CopySource::Bucket {
-                bucket: bucket.clone().into(),
-                key: source.into(),
-                version_id: None,
-            })
-            .bucket(bucket.clone())
-            .key(destination.to_string())
-            .build()
-            .expect("copy input must build");
+        let input = copy_input(&bucket, source, destination, None);
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        let err = Box::pin(usecase.execute_copy_object(build_request(input, Method::PUT)))
+        let err = Box::pin(usecase.execute_copy_object_owned(copy_envelope(HeaderMap::new()), input))
             .await
             .expect_err("an unreadable bucket encryption configuration must refuse the copy");
 
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
         let lookup_err = store
             .get_object_info(&bucket, destination, &ObjectOptions::default())
             .await
             .expect_err("a refused copy must not leave a destination object behind");
         assert!(is_err_object_not_found(&lookup_err), "{lookup_err}");
+    }
+
+    async fn read_store_object_bytes(store: &ECStore, bucket: &str, key: &str, opts: &ObjectOptions) -> Vec<u8> {
+        let mut reader = store
+            .get_object_reader(bucket, key, None, HeaderMap::new(), opts)
+            .await
+            .expect("object reader should open");
+        let mut bytes = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut bytes)
+            .await
+            .expect("object body should be readable");
+        bytes
+    }
+
+    async fn publish_bucket_versioning_xml(store: &ECStore, bucket: &str, xml: &[u8]) {
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::app::storage_api::test::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+                xml.to_vec(),
+            )
+            .await
+            .expect("update bucket versioning config");
+        let metadata = store.get_bucket_metadata(bucket).await.expect("reload bucket metadata");
+        crate::app::storage_api::test::set_bucket_metadata(bucket.to_owned(), (*metadata).clone())
+            .await
+            .expect("publish updated bucket versioning metadata");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn execute_copy_object_suspended_self_copy_preserves_pre_suspension_uuid_version() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let (store, context) = real_store_test_context().await;
+        let slot = crate::app::runtime_sources::ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&context)));
+        let gateway = crate::server::TestGateway::over(&context, slot);
+
+        let bucket = format!("copy-suspended-self-{}", Uuid::new_v4());
+        let original_mod_time = OffsetDateTime::now_utc() - time::Duration::seconds(300);
+
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioned copy test bucket");
+
+        let seed_key = |key: &'static str, payload: Vec<u8>| {
+            let store = Arc::clone(&store);
+            let bucket = bucket.clone();
+            async move {
+                store
+                    .put_object(
+                        &bucket,
+                        key,
+                        &mut PutObjReader::from_vec(payload),
+                        &ObjectOptions {
+                            versioned: true,
+                            mod_time: Some(original_mod_time),
+                            user_defined: HashMap::from([
+                                ("content-type".to_owned(), "text/plain".to_owned()),
+                                ("author".to_owned(), "alice".to_owned()),
+                                (AMZ_OBJECT_TAGGING.to_owned(), "class=secret".to_owned()),
+                            ]),
+                            write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("seed enabled-era UUID version")
+            }
+        };
+
+        let meta_payload = b"metadata replace body".to_vec();
+        let tag_payload = b"tag replace body".to_vec();
+        let sc_payload = b"storage class body".to_vec();
+
+        let meta_seeded = seed_key("meta-replace.txt", meta_payload.clone()).await;
+        let tag_seeded = seed_key("tag-replace.txt", tag_payload.clone()).await;
+        let sc_seeded = seed_key("storage-class.txt", sc_payload.clone()).await;
+
+        let meta_vid = meta_seeded.version_id.expect("meta-replace seed must have UUID");
+        let tag_vid = tag_seeded.version_id.expect("tag-replace seed must have UUID");
+        let sc_vid = sc_seeded.version_id.expect("storage-class seed must have UUID");
+        assert!(!meta_vid.is_nil() && !tag_vid.is_nil() && !sc_vid.is_nil());
+
+        // Suspend versioning: every existing UUID version must now stay immutable on writes.
+        publish_bucket_versioning_xml(
+            &store,
+            &bucket,
+            b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+        )
+        .await;
+        assert!(!BucketVersioningSys::prefix_enabled(&bucket, "meta-replace.txt").await);
+        assert!(BucketVersioningSys::prefix_suspended(&bucket, "meta-replace.txt").await);
+
+        // 1. Metadata-replace self-copy must create a new `null` version and leave the UUID intact.
+        let meta_resp = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{bucket}/meta-replace.txt"),
+                vec![
+                    ("x-amz-copy-source", format!("/{bucket}/meta-replace.txt")),
+                    ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                    ("content-type", "text/html".to_owned()),
+                    ("x-amz-meta-author", "mallory".to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("metadata-replace self-copy HTTP response");
+        assert_eq!(meta_resp.status(), http::StatusCode::OK);
+        assert!(
+            meta_resp.headers().get("x-amz-version-id").is_none(),
+            "suspended destination returns no x-amz-version-id"
+        );
+        assert_eq!(
+            meta_resp
+                .headers()
+                .get("x-amz-copy-source-version-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(meta_vid.to_string().as_str())
+        );
+
+        let meta_versions = Arc::clone(&store)
+            .list_object_versions(&bucket, "meta-replace.txt", None, None, None, 10)
+            .await
+            .expect("list meta-replace versions");
+        assert_eq!(meta_versions.objects.len(), 2, "must contain both null and preserved UUID");
+        assert!(
+            meta_versions
+                .objects
+                .iter()
+                .any(|o| o.is_latest && o.version_id.is_none_or(|v| v.is_nil()))
+        );
+        assert!(
+            meta_versions
+                .objects
+                .iter()
+                .any(|o| !o.is_latest && o.version_id == Some(meta_vid))
+        );
+
+        let meta_preserved = store
+            .get_object_info(
+                &bucket,
+                "meta-replace.txt",
+                &ObjectOptions {
+                    version_id: Some(meta_vid.to_string()),
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("preserved meta-replace UUID version must remain readable");
+        assert_eq!(meta_preserved.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(visible_user_metadata(&meta_preserved.user_defined, "author").as_deref(), Some("alice"));
+        assert_eq!(meta_preserved.user_tags.as_str(), "class=secret");
+        assert_eq!(meta_preserved.mod_time, Some(original_mod_time));
+        assert_eq!(meta_preserved.data_dir, meta_seeded.data_dir);
+
+        let meta_current = store
+            .get_object_info(&bucket, "meta-replace.txt", &ObjectOptions::default())
+            .await
+            .expect("current null version should be readable");
+        assert!(meta_current.version_id.is_none_or(|v| v.is_nil()));
+        assert_ne!(meta_current.data_dir, meta_seeded.data_dir);
+        assert_eq!(meta_current.content_type.as_deref(), Some("text/html"));
+        assert_eq!(visible_user_metadata(&meta_current.user_defined, "author").as_deref(), Some("mallory"));
+        assert_eq!(meta_current.user_tags.as_str(), "class=secret");
+        assert!(meta_current.mod_time > Some(original_mod_time));
+        assert_eq!(
+            read_store_object_bytes(&store, &bucket, "meta-replace.txt", &ObjectOptions::default()).await,
+            meta_payload
+        );
+
+        // Once the current version is already `null`, a subsequent self-copy updates `null`
+        // in place (keeping `null`'s data_dir) while the preserved UUID stays unchanged.
+        let null_data_dir = meta_current.data_dir;
+        let meta_resp_2 = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{bucket}/meta-replace.txt"),
+                vec![
+                    ("x-amz-copy-source", format!("/{bucket}/meta-replace.txt")),
+                    ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                    ("content-type", "application/json".to_owned()),
+                    ("x-amz-meta-author", "null-v2".to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("second self-copy on existing null version");
+        assert_eq!(meta_resp_2.status(), http::StatusCode::OK);
+        assert_eq!(
+            meta_resp_2
+                .headers()
+                .get("x-amz-copy-source-version-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(NULL_VERSION_ID)
+        );
+        let meta_current_2 = store
+            .get_object_info(&bucket, "meta-replace.txt", &ObjectOptions::default())
+            .await
+            .expect("updated null version should be readable");
+        assert_eq!(meta_current_2.data_dir, null_data_dir, "null-to-null self-copy remains zero-copy");
+        assert_eq!(meta_current_2.content_type.as_deref(), Some("application/json"));
+        assert_eq!(visible_user_metadata(&meta_current_2.user_defined, "author").as_deref(), Some("null-v2"));
+
+        // 2. Tag-replace-only self-copy (no MetadataDirective) must preserve UUID tags & metadata.
+        let tag_resp = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{bucket}/tag-replace.txt"),
+                vec![
+                    ("x-amz-copy-source", format!("/{bucket}/tag-replace.txt")),
+                    ("x-amz-tagging-directive", "REPLACE".to_owned()),
+                    ("x-amz-tagging", "class=public".to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("tag-replace-only self-copy on suspended bucket");
+        assert_eq!(tag_resp.status(), http::StatusCode::OK);
+        assert!(tag_resp.headers().get("x-amz-version-id").is_none());
+        assert_eq!(
+            tag_resp
+                .headers()
+                .get("x-amz-copy-source-version-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(tag_vid.to_string().as_str())
+        );
+
+        let tag_versions = Arc::clone(&store)
+            .list_object_versions(&bucket, "tag-replace.txt", None, None, None, 10)
+            .await
+            .expect("list tag-replace versions");
+        assert_eq!(tag_versions.objects.len(), 2);
+
+        let tag_preserved = store
+            .get_object_info(
+                &bucket,
+                "tag-replace.txt",
+                &ObjectOptions {
+                    version_id: Some(tag_vid.to_string()),
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("preserved tag-replace UUID version must remain readable");
+        assert_eq!(tag_preserved.user_tags.as_str(), "class=secret");
+        assert_eq!(tag_preserved.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(visible_user_metadata(&tag_preserved.user_defined, "author").as_deref(), Some("alice"));
+        assert_eq!(tag_preserved.mod_time, Some(original_mod_time));
+        assert_eq!(tag_preserved.data_dir, tag_seeded.data_dir);
+
+        let tag_current = store
+            .get_object_info(&bucket, "tag-replace.txt", &ObjectOptions::default())
+            .await
+            .expect("current null version for tag-replace should be readable");
+        assert!(tag_current.version_id.is_none_or(|v| v.is_nil()));
+        assert_eq!(tag_current.user_tags.as_str(), "class=public");
+        assert_eq!(tag_current.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(visible_user_metadata(&tag_current.user_defined, "author").as_deref(), Some("alice"));
+        assert!(tag_current.mod_time > Some(original_mod_time));
+        assert_eq!(
+            read_store_object_bytes(&store, &bucket, "tag-replace.txt", &ObjectOptions::default()).await,
+            tag_payload
+        );
+
+        // 3. Storage-class-only self-copy must preserve UUID LastModified & storage class.
+        let sc_resp = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{bucket}/storage-class.txt"),
+                vec![
+                    ("x-amz-copy-source", format!("/{bucket}/storage-class.txt")),
+                    ("x-amz-storage-class", storageclass::RRS.to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("storage-class-only self-copy on suspended bucket");
+        assert_eq!(sc_resp.status(), http::StatusCode::OK);
+        assert!(sc_resp.headers().get("x-amz-version-id").is_none());
+        assert_eq!(
+            sc_resp
+                .headers()
+                .get("x-amz-copy-source-version-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(sc_vid.to_string().as_str())
+        );
+
+        let sc_versions = Arc::clone(&store)
+            .list_object_versions(&bucket, "storage-class.txt", None, None, None, 10)
+            .await
+            .expect("list storage-class versions");
+        assert_eq!(sc_versions.objects.len(), 2);
+
+        let sc_preserved = store
+            .get_object_info(
+                &bucket,
+                "storage-class.txt",
+                &ObjectOptions {
+                    version_id: Some(sc_vid.to_string()),
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("preserved storage-class UUID version must remain readable");
+        assert_eq!(sc_preserved.storage_class.as_deref(), Some(storageclass::STANDARD));
+        assert_eq!(sc_preserved.mod_time, Some(original_mod_time));
+        assert_eq!(sc_preserved.data_dir, sc_seeded.data_dir);
+        assert_eq!(sc_preserved.user_tags.as_str(), "class=secret");
+
+        let sc_current = store
+            .get_object_info(&bucket, "storage-class.txt", &ObjectOptions::default())
+            .await
+            .expect("current null version for storage-class should be readable");
+        assert!(sc_current.version_id.is_none_or(|v| v.is_nil()));
+        assert_eq!(sc_current.storage_class.as_deref(), Some(storageclass::RRS));
+        assert_eq!(sc_current.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(visible_user_metadata(&sc_current.user_defined, "author").as_deref(), Some("alice"));
+        assert_eq!(sc_current.user_tags.as_str(), "class=secret");
+        assert!(sc_current.mod_time > Some(original_mod_time));
+        assert_eq!(
+            read_store_object_bytes(&store, &bucket, "storage-class.txt", &ObjectOptions::default()).await,
+            sc_payload
+        );
+
+        // 4. Control: normal never-versioned bucket self-copy keeps zero-copy in-place behavior.
+        let unversioned_bucket = format!("copy-unversioned-self-{}", Uuid::new_v4());
+        store
+            .make_bucket(&unversioned_bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create unversioned copy test bucket");
+        let unversioned_payload = b"plain unversioned object".to_vec();
+        let unversioned_seeded = store
+            .put_object(
+                &unversioned_bucket,
+                "plain.txt",
+                &mut PutObjReader::from_vec(unversioned_payload.clone()),
+                &ObjectOptions {
+                    user_defined: HashMap::from([
+                        ("content-type".to_owned(), "text/plain".to_owned()),
+                        ("author".to_owned(), "alice".to_owned()),
+                    ]),
+                    write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed unversioned object");
+
+        let unversioned_resp = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{unversioned_bucket}/plain.txt"),
+                vec![
+                    ("x-amz-copy-source", format!("/{unversioned_bucket}/plain.txt")),
+                    ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                    ("content-type", "text/markdown".to_owned()),
+                    ("x-amz-meta-author", "bob".to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("unversioned metadata-replace self-copy");
+        assert_eq!(unversioned_resp.status(), http::StatusCode::OK);
+        assert!(unversioned_resp.headers().get("x-amz-version-id").is_none());
+        assert!(unversioned_resp.headers().get("x-amz-copy-source-version-id").is_none());
+
+        let unversioned_after = store
+            .get_object_info(&unversioned_bucket, "plain.txt", &ObjectOptions::default())
+            .await
+            .expect("read updated unversioned object");
+        assert_eq!(unversioned_after.data_dir, unversioned_seeded.data_dir);
+        assert_eq!(unversioned_after.content_type.as_deref(), Some("text/markdown"));
+        assert_eq!(visible_user_metadata(&unversioned_after.user_defined, "author").as_deref(), Some("bob"));
+        assert_eq!(
+            read_store_object_bytes(&store, &unversioned_bucket, "plain.txt", &ObjectOptions::default()).await,
+            unversioned_payload
+        );
+
+        for b in [&bucket, &unversioned_bucket] {
+            store
+                .delete_bucket(
+                    b,
+                    &DeleteBucketOptions {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("clean up copy test bucket");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn execute_copy_object_excluded_prefix_self_copy_preserves_pre_exclusion_uuid_version() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let (store, context) = real_store_test_context().await;
+        let slot = crate::app::runtime_sources::ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&context)));
+        let gateway = crate::server::TestGateway::over(&context, slot);
+
+        let bucket = format!("copy-excluded-prefix-{}", Uuid::new_v4());
+        let key = "archive/victim.txt";
+        let payload = b"excluded prefix payload".to_vec();
+        let original_mod_time = OffsetDateTime::now_utc() - time::Duration::seconds(300);
+
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioned bucket for excluded-prefix test");
+
+        let seeded = store
+            .put_object(
+                &bucket,
+                key,
+                &mut PutObjReader::from_vec(payload.clone()),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(original_mod_time),
+                    user_defined: HashMap::from([
+                        ("content-type".to_owned(), "text/plain".to_owned()),
+                        ("author".to_owned(), "alice".to_owned()),
+                    ]),
+                    write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed pre-exclusion UUID version");
+        let preserved_vid = seeded.version_id.expect("seeded object must carry a UUID version");
+        assert!(!preserved_vid.is_nil());
+
+        publish_bucket_versioning_xml(
+            &store,
+            &bucket,
+            b"<VersioningConfiguration><ExcludedPrefixes><Prefix>archive/</Prefix></ExcludedPrefixes><Status>Enabled</Status></VersioningConfiguration>",
+        )
+        .await;
+        assert!(!BucketVersioningSys::prefix_enabled(&bucket, key).await);
+        assert!(BucketVersioningSys::prefix_suspended(&bucket, key).await);
+
+        let resp = gateway
+            .signed(
+                Method::PUT,
+                &format!("/{bucket}/{key}"),
+                vec![
+                    ("x-amz-copy-source", format!("/{bucket}/{key}")),
+                    ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                    ("content-type", "text/html".to_owned()),
+                    ("x-amz-meta-author", "mallory".to_owned()),
+                ],
+                Bytes::new(),
+            )
+            .await
+            .expect("metadata-replace self-copy under ExcludedPrefixes");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert!(resp.headers().get("x-amz-version-id").is_none());
+        assert_eq!(
+            resp.headers()
+                .get("x-amz-copy-source-version-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(preserved_vid.to_string().as_str())
+        );
+
+        let versions = Arc::clone(&store)
+            .list_object_versions(&bucket, key, None, None, None, 10)
+            .await
+            .expect("list versions under excluded prefix");
+        assert_eq!(versions.objects.len(), 2, "must list both null and pre-exclusion UUID versions");
+
+        let preserved = store
+            .get_object_info(
+                &bucket,
+                key,
+                &ObjectOptions {
+                    version_id: Some(preserved_vid.to_string()),
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("pre-exclusion UUID version must remain readable");
+        assert_eq!(preserved.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(visible_user_metadata(&preserved.user_defined, "author").as_deref(), Some("alice"));
+        assert_eq!(preserved.mod_time, Some(original_mod_time));
+        assert_eq!(preserved.data_dir, seeded.data_dir);
+
+        let current = store
+            .get_object_info(&bucket, key, &ObjectOptions::default())
+            .await
+            .expect("new null version under excluded prefix should be readable");
+        assert!(current.version_id.is_none_or(|v| v.is_nil()));
+        assert_eq!(current.content_type.as_deref(), Some("text/html"));
+        assert_eq!(visible_user_metadata(&current.user_defined, "author").as_deref(), Some("mallory"));
+        assert!(current.mod_time > Some(original_mod_time));
+        assert_eq!(read_store_object_bytes(&store, &bucket, key, &ObjectOptions::default()).await, payload);
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clean up excluded-prefix test bucket");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn execute_copy_object_owned_future_is_heap_boxed_and_fits_2mib_stack() {
+        std::thread::Builder::new()
+            .name("copy-2mib-stack-regression".to_owned())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build current-thread runtime on 2 MiB stack");
+                runtime.block_on(async {
+                    use crate::app::storage_api::test::contract::bucket::{
+                        BucketOperations as _, DeleteBucketOptions, MakeBucketOptions,
+                    };
+
+                    let (store, context) = real_store_test_context().await;
+                    let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+                    let probe_fut = usecase.execute_copy_object_owned(
+                        copy_envelope(HeaderMap::new()),
+                        copy_input("probe-bucket", "src.txt", "dst.txt", None),
+                    );
+                    assert_eq!(
+                        std::mem::size_of_val(&probe_fut),
+                        std::mem::size_of::<usize>(),
+                        "execute_copy_object_owned must return a single-pointer heap-boxed future"
+                    );
+                    drop(probe_fut);
+
+                    let slot = crate::app::runtime_sources::ServerContextSlot::new();
+                    assert!(slot.install(Arc::clone(&context)));
+                    let gateway = crate::server::TestGateway::over(&context, slot);
+                    let bucket = format!("copy-2mib-stack-{}", Uuid::new_v4());
+                    let key = "self-copy-2mib.txt";
+                    let payload = b"bounded 2 MiB stack self-copy".to_vec();
+
+                    store
+                        .make_bucket(
+                            &bucket,
+                            &MakeBucketOptions {
+                                versioning_enabled: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("create versioned bucket on 2 MiB stack");
+                    let seeded = store
+                        .put_object(
+                            &bucket,
+                            key,
+                            &mut PutObjReader::from_vec(payload.clone()),
+                            &ObjectOptions {
+                                versioned: true,
+                                user_defined: HashMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+                                write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("seed UUID version on 2 MiB stack");
+                    let preserved_vid = seeded.version_id.expect("seeded UUID version");
+                    publish_bucket_versioning_xml(
+                        &store,
+                        &bucket,
+                        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+                    )
+                    .await;
+
+                    let resp = gateway
+                        .signed(
+                            Method::PUT,
+                            &format!("/{bucket}/{key}"),
+                            vec![
+                                ("x-amz-copy-source", format!("/{bucket}/{key}")),
+                                ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                                ("content-type", "application/octet-stream".to_owned()),
+                            ],
+                            Bytes::new(),
+                        )
+                        .await
+                        .expect("materialized self-copy via TestGateway on 2 MiB stack");
+                    assert_eq!(resp.status(), http::StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get("x-amz-copy-source-version-id")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(preserved_vid.to_string().as_str())
+                    );
+                    assert_eq!(read_store_object_bytes(&store, &bucket, key, &ObjectOptions::default()).await, payload);
+
+                    store
+                        .delete_bucket(
+                            &bucket,
+                            &DeleteBucketOptions {
+                                force: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("cleanup 2 MiB stack test bucket");
+                });
+            })
+            .expect("spawn 2 MiB stack regression thread")
+            .join()
+            .expect("2 MiB stack self-copy thread must not overflow");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn copy_object_denies_unauthorized_sse_kms_before_dek_unwrap() {
+        use crate::app::storage_api::test::ReqInfo;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+        use crate::app::storage_api::test::sse::{
+            RecordingKmsKeyAuthorizer, SseDekProvider, SseError, TestAuthorizationHooks, reset_sse_dek_provider,
+            set_sse_dek_provider_for_test,
+        };
+        use rustfs_kms::DataKey;
+        use rustfs_kms::types::ObjectEncryptionContext;
+        use rustfs_policy::policy::action::KmsAction;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ProviderResetGuard;
+        impl Drop for ProviderResetGuard {
+            fn drop(&mut self) {
+                reset_sse_dek_provider();
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum DecryptOutcome {
+            Ok,
+            KeyNotFound,
+            ServiceUnavailable,
+        }
+
+        struct CountingKmsProvider {
+            decrypt_calls: Arc<AtomicUsize>,
+            outcome: Arc<std::sync::Mutex<DecryptOutcome>>,
+            plaintext_dek: [u8; 32],
+        }
+
+        #[async_trait::async_trait]
+        impl SseDekProvider for CountingKmsProvider {
+            async fn generate_sse_dek(
+                &self,
+                context: &ObjectEncryptionContext,
+                kms_key_id: &str,
+            ) -> Result<(DataKey, Vec<u8>), SseError> {
+                let nonce = [0x11u8; 12];
+                let wrapped = serde_json::to_vec(&serde_json::json!({
+                    "key_id": "dek-test-copy",
+                    "master_key_id": kms_key_id,
+                    "key_spec": "AES_256",
+                    "encrypted_key": self.plaintext_dek.to_vec(),
+                    "nonce": nonce.to_vec(),
+                    "encryption_context": context.encryption_context,
+                    "created_at": "2026-01-01T00:00:00Z[UTC]",
+                    "master_key_version": 1,
+                }))
+                .expect("serialize envelope");
+                Ok((
+                    DataKey {
+                        plaintext_key: self.plaintext_dek,
+                        nonce,
+                    },
+                    wrapped,
+                ))
+            }
+
+            async fn decrypt_sse_dek(
+                &self,
+                _encrypted_dek: &[u8],
+                kms_key_id: &str,
+                _context: &ObjectEncryptionContext,
+            ) -> Result<[u8; 32], SseError> {
+                self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
+                let outcome = *self.outcome.lock().expect("outcome lock");
+                match outcome {
+                    DecryptOutcome::Ok => Ok(self.plaintext_dek),
+                    DecryptOutcome::KeyNotFound => Err(SseError::internal(rustfs_kms::KmsError::key_not_found(kms_key_id))),
+                    DecryptOutcome::ServiceUnavailable => Err(SseError::internal(rustfs_kms::KmsUnavailableError)),
+                }
+            }
+        }
+
+        let _reset = ProviderResetGuard;
+        let decrypt_calls = Arc::new(AtomicUsize::new(0));
+        let outcome = Arc::new(std::sync::Mutex::new(DecryptOutcome::Ok));
+        let plaintext_dek = [0x5A; 32];
+        set_sse_dek_provider_for_test(Arc::new(CountingKmsProvider {
+            decrypt_calls: Arc::clone(&decrypt_calls),
+            outcome: Arc::clone(&outcome),
+            plaintext_dek,
+        }));
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        if current_app_context().is_none() {
+            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+        }
+        let ambient = current_app_context().expect("CopyObject KMS test requires an AppContext");
+        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let bucket = format!("copy-kms-preauth-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create KMS copy test bucket");
+
+        let source_key = "secret.bin";
+        let payload = b"top-secret-copy-payload";
+        let allowed_write_authorizer = RecordingKmsKeyAuthorizer::new(true);
+        let write_principal = SseKmsPrincipal::new("writer".to_string(), None, false, HashMap::new(), HashMap::new())
+            .with_test_hooks(Some(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: allowed_write_authorizer,
+            }));
+        let material = sse_encryption(EncryptionRequest {
+            bucket: &bucket,
+            key: source_key,
+            server_side_encryption: Some("aws:kms".to_string()),
+            ssekms_key_id: Some("finance-key".to_string()),
+            ssekms_context: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            content_size: payload.len() as i64,
+            principal: Some(&write_principal),
+        })
+        .await
+        .expect("encrypt test object")
+        .expect("SSE-KMS material");
+        let mut encrypted_meta = encryption_material_to_metadata(&material).expect("encryption metadata");
+        let write_plan = WritePlan::new().with_encryption(material.write_encryption(None));
+        let reader = HashReader::from_stream(
+            std::io::Cursor::new(payload.to_vec()),
+            payload.len() as i64,
+            payload.len() as i64,
+            None,
+            None,
+            false,
+        )
+        .expect("hash reader");
+        let reader = write_plan.apply(reader, payload.len() as i64).expect("apply write plan");
+        let mut src_reader = PutObjReader::new(reader);
+        let src_opts = ObjectOptions {
+            user_defined: encrypted_meta.clone(),
+            ..Default::default()
+        };
+        make_boxed_future(|| store.put_object(&bucket, source_key, &mut src_reader, &src_opts))
+            .await
+            .expect("store encrypted source");
+
+        // Also seed a corrupt-envelope SSE-KMS object to prove denied callers still get 403 with 0 KMS calls.
+        let corrupt_key = "corrupt.bin";
+        encrypted_meta.insert(
+            rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_KEY_HEADER.to_string(),
+            "not-valid-base64-envelope".to_string(),
+        );
+        let mut corrupt_reader = PutObjReader::from_vec(b"ciphertext-stub".to_vec());
+        let corrupt_opts = ObjectOptions {
+            user_defined: encrypted_meta,
+            ..Default::default()
+        };
+        make_boxed_future(|| store.put_object(&bucket, corrupt_key, &mut corrupt_reader, &corrupt_opts))
+            .await
+            .expect("store corrupt SSE-KMS object");
+
+        let envelope_for = |allowed: bool| -> (RequestEnvelope, Arc<RecordingKmsKeyAuthorizer>) {
+            let authorizer = RecordingKmsKeyAuthorizer::new(allowed);
+            let mut extensions = http::Extensions::new();
+            extensions.insert(ReqInfo::default());
+            extensions.insert(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: Arc::clone(&authorizer) as _,
+            });
+            let head = crate::app::RequestHead {
+                method: http::Method::PUT,
+                uri: http::Uri::from_static("/bucket/dst"),
+                headers: HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
+            };
+            (RequestEnvelope::from_parts(head, extensions), authorizer)
+        };
+
+        // 1. Unauthorized caller gets 403 AccessDenied with 0 KMS decrypt calls across healthy, deleted, unavailable, and corrupt states.
+        for (label, src_key, mode) in [
+            ("healthy", source_key, DecryptOutcome::Ok),
+            ("key-deleted", source_key, DecryptOutcome::KeyNotFound),
+            ("kms-unavailable", source_key, DecryptOutcome::ServiceUnavailable),
+            ("corrupt-envelope", corrupt_key, DecryptOutcome::Ok),
+        ] {
+            *outcome.lock().expect("outcome lock") = mode;
+            decrypt_calls.store(0, Ordering::SeqCst);
+            let (envelope, authorizer) = envelope_for(false);
+            let err = usecase
+                .execute_copy_object_owned(envelope, copy_input(&bucket, src_key, "denied-dst.bin", None))
+                .await
+                .expect_err("unauthorized CopyObject must be denied before DEK unwrap");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{label}: unexpected error {err:?}");
+            assert_eq!(
+                decrypt_calls.load(Ordering::SeqCst),
+                0,
+                "{label}: unauthorized CopyObject must never invoke KMS decrypt"
+            );
+            assert_eq!(
+                authorizer.calls(),
+                vec![(KmsAction::DecryptAction, "finance-key".to_string())],
+                "{label}: must authorize kms:Decrypt on source key"
+            );
+        }
+
+        // 2. Authorized caller reaches KMS decrypt and copies decrypted plaintext to destination.
+        *outcome.lock().expect("outcome lock") = DecryptOutcome::Ok;
+        decrypt_calls.store(0, Ordering::SeqCst);
+        let (envelope, authorizer) = envelope_for(true);
+        usecase
+            .execute_copy_object_owned(envelope, copy_input(&bucket, source_key, "allowed-dst.bin", None))
+            .await
+            .expect("authorized CopyObject should succeed");
+        assert_eq!(decrypt_calls.load(Ordering::SeqCst), 1, "authorized copy must unwrap DEK once");
+        assert_eq!(authorizer.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_string())]);
+        assert_eq!(
+            read_store_object_bytes(&store, &bucket, "allowed-dst.bin", &ObjectOptions::default()).await,
+            payload
+        );
+
+        // 3. Authorized caller on deleted KMS key still observes KMS.NotFoundException (proving KMS was reached).
+        *outcome.lock().expect("outcome lock") = DecryptOutcome::KeyNotFound;
+        decrypt_calls.store(0, Ordering::SeqCst);
+        let (envelope, _) = envelope_for(true);
+        let err = usecase
+            .execute_copy_object_owned(envelope, copy_input(&bucket, source_key, "missing-key-dst.bin", None))
+            .await
+            .expect_err("authorized CopyObject against deleted key must fail in KMS");
+        assert_eq!(err.code(), &S3ErrorCode::Custom("KMS.NotFoundException".into()));
+        assert_eq!(decrypt_calls.load(Ordering::SeqCst), 1);
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clean up KMS copy test bucket");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn copy_object_enforces_hoisted_preconditions_and_checksum_algorithm() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let (store, context) = real_store_test_context().await;
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let bucket = format!("copy-hoisted-cond-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+
+        let source_key = "src.txt";
+        let payload = b"hoisted-copy-precondition-body";
+        let mut reader = PutObjReader::from_vec(payload.to_vec());
+        let seed_opts = ObjectOptions::default();
+        let seeded = make_boxed_future(|| store.put_object(&bucket, source_key, &mut reader, &seed_opts))
+            .await
+            .expect("seed source object");
+        let source_etag = seeded.etag.clone().expect("source etag");
+
+        // 1. Hoisted x-amz-copy-source-if-match mismatch fails with 412 PreconditionFailed without creating dst.
+        let mut mismatch_headers = HeaderMap::new();
+        mismatch_headers.insert(
+            "x-amz-copy-source-if-match",
+            HeaderValue::from_static("\"00000000000000000000000000000000\""),
+        );
+        let err = usecase
+            .execute_copy_object_owned(
+                copy_envelope(mismatch_headers),
+                copy_input(&bucket, source_key, "blocked-if-match.txt", None),
+            )
+            .await
+            .expect_err("hoisted if-match mismatch must return 412");
+        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+
+        // 2. Hoisted x-amz-copy-source-if-none-match matching ETag fails with 412.
+        let mut none_match_headers = HeaderMap::new();
+        none_match_headers.insert(
+            "x-amz-copy-source-if-none-match",
+            HeaderValue::from_str(&format!("\"{source_etag}\"")).expect("etag header"),
+        );
+        let err = usecase
+            .execute_copy_object_owned(
+                copy_envelope(none_match_headers),
+                copy_input(&bucket, source_key, "blocked-if-none-match.txt", None),
+            )
+            .await
+            .expect_err("hoisted if-none-match matching ETag must return 412");
+        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+
+        // 3. Hoisted x-amz-copy-source-if-modified-since in the future fails with 412.
+        let mut future_mod_headers = HeaderMap::new();
+        future_mod_headers.insert(
+            "x-amz-copy-source-if-modified-since",
+            HeaderValue::from_static("Wed, 01 Jan 2098 00:00:00 GMT"),
+        );
+        let err = usecase
+            .execute_copy_object_owned(
+                copy_envelope(future_mod_headers),
+                copy_input(&bucket, source_key, "blocked-if-modified.txt", None),
+            )
+            .await
+            .expect_err("hoisted future if-modified-since must return 412");
+        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+
+        // 4. Hoisted x-amz-copy-source-if-unmodified-since in the past fails with 412.
+        let mut past_unmod_headers = HeaderMap::new();
+        past_unmod_headers.insert(
+            "x-amz-copy-source-if-unmodified-since",
+            HeaderValue::from_static("Mon, 01 Jan 2001 00:00:00 GMT"),
+        );
+        let err = usecase
+            .execute_copy_object_owned(
+                copy_envelope(past_unmod_headers),
+                copy_input(&bucket, source_key, "blocked-if-unmodified.txt", None),
+            )
+            .await
+            .expect_err("hoisted past if-unmodified-since must return 412");
+        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+
+        // 5. Hoisted matching x-amz-copy-source-if-match + x-amz-checksum-algorithm succeeds and echoes checksum.
+        let mut matching_headers = HeaderMap::new();
+        matching_headers.insert(
+            "x-amz-copy-source-if-match",
+            HeaderValue::from_str(&format!("\"{source_etag}\"")).expect("etag header"),
+        );
+        matching_headers.insert("x-amz-checksum-algorithm", HeaderValue::from_static("SHA256"));
+        let output = usecase
+            .execute_copy_object_owned(copy_envelope(matching_headers), copy_input(&bucket, source_key, "allowed-dst.txt", None))
+            .await
+            .expect("hoisted matching precondition + checksum algorithm should succeed");
+        let expected_sha256 = {
+            use sha2::{Digest, Sha256};
+            base64_simd::STANDARD.encode_to_string(Sha256::digest(payload))
+        };
+        assert_eq!(output.checksum_sha256.as_deref(), Some(expected_sha256.as_str()));
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clean up hoisted copy precondition bucket");
     }
 }

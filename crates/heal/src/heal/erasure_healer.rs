@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::error::{HealErrorClass, classify_heal_error};
+use crate::heal::outcome::{HealObjectDisposition, HealObjectIdentity, HealObjectKind, HealObjectReceiptExt};
 use crate::heal::{
+    pacing::HealPageRate,
     progress::{HealProgress, add_bytes, increment_counter},
     resume::{
         CheckpointManager, CheckpointObjectOutcome, CheckpointObjectOutcomeRecord, ReplacementTargetIdentity, ResumeManager,
@@ -21,6 +24,7 @@ use crate::heal::{
     storage::{HealStorageAPI, next_heal_listing_token},
     task::{demote_to_debug_when, is_missing_object_dir_heal_result, take_failure_log_sample},
 };
+use crate::sys::{HealClock as _, HealRuntime};
 use crate::{Error, Result};
 use futures::{StreamExt, stream::FuturesUnordered};
 use metrics::{counter, gauge};
@@ -30,11 +34,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::{RwLock, Semaphore};
 use tracing::{debug, error, warn};
 
-use super::{DiskStore, EcstoreError, POOL_META_NAME, RUSTFS_META_BUCKET};
+use super::{DiskStore, POOL_META_NAME, RUSTFS_META_BUCKET};
 
 /// Outcome of classifying an error returned by [`HealStorageAPI::heal_object`].
 enum HealObjectOutcome {
@@ -57,6 +61,8 @@ fn result_object_size_u64(result: &HealResultItem) -> u64 {
 
 const NEW_VERSION_SKIP_GRACE_SECS: u64 = 60;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
+const DEFAULT_REPLACEMENT_PAGE_OBJECT_CONCURRENCY: usize = 2;
+const REPLACEMENT_OBJECT_MAX_RETRIES: u32 = 2;
 
 fn should_skip_new_version(mod_time_unix_nanos: Option<i128>, started_at_secs: u64) -> bool {
     let Some(mod_time_unix_nanos) = mod_time_unix_nanos else {
@@ -68,7 +74,7 @@ fn should_skip_new_version(mod_time_unix_nanos: Option<i128>, started_at_secs: u
 
 struct PageConcurrencyGuard {
     in_flight: Arc<AtomicUsize>,
-    set_label: String,
+    gauge: metrics::Gauge,
 }
 
 struct ErasureSetPassCounters<'a> {
@@ -79,25 +85,17 @@ struct ErasureSetPassCounters<'a> {
 }
 
 impl PageConcurrencyGuard {
-    fn new(in_flight: Arc<AtomicUsize>, set_label: String) -> Self {
+    fn new(in_flight: Arc<AtomicUsize>, gauge: metrics::Gauge) -> Self {
         let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        gauge!(
-            "rustfs_heal_page_concurrency_current",
-            "set" => set_label.clone()
-        )
-        .set(current as f64);
-        Self { in_flight, set_label }
+        gauge.set(current as f64);
+        Self { in_flight, gauge }
     }
 }
 
 impl Drop for PageConcurrencyGuard {
     fn drop(&mut self) {
         let current = self.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
-        gauge!(
-            "rustfs_heal_page_concurrency_current",
-            "set" => self.set_label.clone()
-        )
-        .set(current as f64);
+        self.gauge.set(current as f64);
     }
 }
 
@@ -124,12 +122,14 @@ pub struct ErasureSetHealer {
     replacement_task_id: Option<String>,
     replacement_target_identities: Option<Arc<[ReplacementTargetIdentity]>>,
     replacement_execution: Option<Arc<super::storage::ReplacementExecution>>,
-    mainline_pacer: Option<Arc<super::pacing::MainlinePacer>>,
+    work_parent: Option<super::manager::HealWork>,
+    mainline_pacer: Option<super::pacing::ForegroundPacing>,
+    runtime: HealRuntime,
 }
 
 async fn acquire_page_permit(
     semaphore: Arc<Semaphore>,
-    pacer: Option<&super::pacing::MainlinePacer>,
+    rate: &HealPageRate,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
     let acquire = || async {
@@ -142,18 +142,16 @@ async fn acquire_page_permit(
     let mut paid_pause = false;
     loop {
         let permit = acquire().await?;
-        if let Some(pacer) = pacer {
-            // Keep the real permit on the low-pressure path. Every acquisition
-            // gets a fresh decision, including a waiter that queued a second
-            // time. One completed pause is a bounded minimum-progress grant.
-            match pacer.admission_decision() {
-                super::pacing::PacingDecision::Wait(pressure) if !paid_pause => {
-                    drop(permit);
-                    paid_pause = pacer.wait_after_admission(cancel, pressure).await?;
-                    continue;
-                }
-                _ => {}
+        // Keep the real permit on the low-pressure path. Every acquisition
+        // gets a fresh decision, including a waiter that queued a second
+        // time. One completed pause is a bounded minimum-progress grant.
+        match rate.admission_decision() {
+            super::pacing::PacingDecision::Wait(pressure) if !paid_pause => {
+                drop(permit);
+                paid_pause = rate.wait_after_admission(cancel, pressure).await?;
+                continue;
             }
+            _ => {}
         }
         return Ok(permit);
     }
@@ -162,7 +160,7 @@ async fn acquire_page_permit(
 #[cfg(test)]
 mod mainline_pacing_tests {
     use super::*;
-    use crate::heal::pacing::{MainlinePacer, TestPressure};
+    use crate::heal::pacing::{ForegroundPacing, HealPageRate, TestPressure};
     use rustfs_concurrency::WorkloadClass;
     use std::sync::atomic::Ordering;
     use tokio_util::sync::CancellationToken;
@@ -176,13 +174,15 @@ mod mainline_pacing_tests {
             .await
             .expect("existing object owns capacity");
         let provider = Arc::new(TestPressure::new(WorkloadClass::ForegroundRead, 0));
-        let pacer = Arc::new(MainlinePacer::new(provider.clone(), 80, 80, Duration::from_millis(250)).expect("pacer"));
+        let pacer =
+            ForegroundPacing::new(provider.clone(), 80, 80, Duration::from_millis(250), HealRequestSource::Admin).expect("pacer");
+        let rate = Arc::new(HealPageRate::new(1, Some(pacer)));
         let cancel = CancellationToken::new();
         let waiting = tokio::spawn({
             let semaphore = semaphore.clone();
-            let pacer = pacer.clone();
+            let rate = rate.clone();
             let cancel = cancel.clone();
-            async move { acquire_page_permit(semaphore, Some(&pacer), &cancel).await }
+            async move { acquire_page_permit(semaphore, &rate, &cancel).await }
         });
         tokio::task::yield_now().await;
         provider.active.store(100, Ordering::SeqCst);
@@ -194,12 +194,13 @@ mod mainline_pacing_tests {
         assert_eq!(semaphore.available_permits(), 1);
         let deadline = tokio::time::timeout(
             Duration::from_millis(10),
-            acquire_page_permit(semaphore.clone(), Some(&pacer), &CancellationToken::new()),
+            acquire_page_permit(semaphore.clone(), &rate, &CancellationToken::new()),
         )
         .await;
         assert!(deadline.is_err());
         assert_eq!(semaphore.available_permits(), 1, "deadline must release all permits");
-        let permit = acquire_page_permit(semaphore.clone(), None, &CancellationToken::new())
+        let unpaced = HealPageRate::new(1, None);
+        let permit = acquire_page_permit(semaphore.clone(), &unpaced, &CancellationToken::new())
             .await
             .expect("unpaced admission");
         assert_eq!(semaphore.available_permits(), 0, "disabling pacing cannot disable the hard cap");
@@ -215,10 +216,11 @@ mod mainline_pacing_tests {
             let occupied = semaphore.clone().acquire_owned().await.expect("queue both waiters");
             let provider = Arc::new(TestPressure::new(WorkloadClass::ForegroundRead, 0));
             let pause = Duration::from_millis(250);
-            let pacer = MainlinePacer::new(provider.clone(), 80, 80, pause).expect("pacer");
+            let pacer = ForegroundPacing::new(provider.clone(), 80, 80, pause, HealRequestSource::Admin).expect("pacer");
+            let rate = HealPageRate::new(1, Some(pacer));
             let cancel = CancellationToken::new();
-            let mut first = Box::pin(acquire_page_permit(semaphore.clone(), Some(&pacer), &cancel));
-            let mut second = Box::pin(acquire_page_permit(semaphore.clone(), Some(&pacer), &cancel));
+            let mut first = Box::pin(acquire_page_permit(semaphore.clone(), &rate, &cancel));
+            let mut second = Box::pin(acquire_page_permit(semaphore.clone(), &rate, &cancel));
             assert!(futures::poll!(first.as_mut()).is_pending());
             assert!(futures::poll!(second.as_mut()).is_pending());
             drop(occupied);
@@ -303,78 +305,55 @@ impl ErasureSetHealer {
         }
     }
 
-    fn effective_heal_page_object_concurrency_for_source(source: HealRequestSource, scan_mode: HealScanMode) -> usize {
+    fn effective_heal_page_object_concurrency_for_source(
+        source: HealRequestSource,
+        scan_mode: HealScanMode,
+        replacement: bool,
+    ) -> usize {
         if matches!(source, HealRequestSource::AutoHeal) {
-            1
+            if !replacement || matches!(scan_mode, HealScanMode::Deep) || !Self::page_parallel_enabled() {
+                1
+            } else {
+                rustfs_utils::get_env_usize(
+                    rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY,
+                    DEFAULT_REPLACEMENT_PAGE_OBJECT_CONCURRENCY,
+                )
+                .clamp(1, Semaphore::MAX_PERMITS)
+            }
         } else {
             Self::effective_heal_page_object_concurrency_for_scan_mode(scan_mode)
         }
     }
 
-    /// Classify an error returned by [`HealStorageAPI::heal_object`].
-    ///
-    /// Most heal object failures wrap `Error::Storage(StorageError)`, while
-    /// compatibility markers can also arrive through Disk/Io/task wrappers.
-    fn classify_heal_object_error(err: &Error) -> HealObjectOutcome {
-        if let Error::DanglingDeleteDeferred { retry_not_before } = err {
-            return HealObjectOutcome::DanglingDeleteDeferred {
-                retry_not_before: *retry_not_before,
-            };
-        }
-        if err.is_dangling_delete_grace() {
-            if let Some(retry_not_before) = err
-                .dangling_delete_retry_not_before()
-                .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
-                .and_then(|deadline| deadline.as_secs().checked_add(1))
-            {
-                // Storage reports whole remaining seconds. Round the absolute
-                // deadline up so subsecond grace boundaries cannot hot-loop.
-                return HealObjectOutcome::DanglingDeleteDeferred { retry_not_before };
-            }
-            return HealObjectOutcome::Transient;
-        }
-
-        let Error::Storage(se) = err else {
-            return HealObjectOutcome::Failed;
-        };
-
-        if let EcstoreError::Lock(lock_error) = se
-            && !lock_error.is_fatal()
-        {
-            return HealObjectOutcome::Transient;
-        }
-
-        // Genuine object/version absence: nothing left to heal, treat as handled.
-        if matches!(
-            se,
-            EcstoreError::FileNotFound
-                | EcstoreError::FileVersionNotFound
-                | EcstoreError::ObjectNotFound(_, _)
-                | EcstoreError::VersionNotFound(_, _, _)
-        ) {
-            return HealObjectOutcome::Absent;
-        }
-
-        // Transient infrastructure conditions — skip and retry on a later pass.
-        // NOTE: do NOT use `StorageError::is_not_found()` here: it lumps
-        // `DiskNotFound`/`VolumeNotFound` together with object absence, which is
-        // exactly the conflation that previously let an offline drive be recorded
-        // as "healed/absent" and permanently skipped (backlog#856 / #799 B7).
-        if se.is_quorum_error()
-            || matches!(
-                se,
-                EcstoreError::DiskNotFound
-                    | EcstoreError::VolumeNotFound
-                    | EcstoreError::FaultyDisk
-                    | EcstoreError::FaultyRemoteDisk
-                    | EcstoreError::SlowDown
-                    | EcstoreError::OperationCanceled
+    /// Page fan-out for one whole erasure-set pass (stable across buckets).
+    fn pass_page_concurrency_limit(&self) -> usize {
+        if self.source == HealRequestSource::AutoHeal && self.replacement_task_id.is_some() && self.heal_opts.no_lock {
+            // Versions of the same object must not race without its namespace lock.
+            1
+        } else {
+            Self::effective_heal_page_object_concurrency_for_source(
+                self.source,
+                self.heal_opts.scan_mode,
+                self.replacement_task_id.is_some(),
             )
-        {
-            return HealObjectOutcome::Transient;
         }
+    }
 
-        HealObjectOutcome::Failed
+    /// Map the shared heal error class onto this healer's per-object actions.
+    ///
+    /// `classify_heal_error` is the only classifier; this adapter decides what
+    /// a replacement pass does with each class.
+    fn classify_heal_object_error(err: &Error) -> HealObjectOutcome {
+        match classify_heal_error(err) {
+            HealErrorClass::Absent => HealObjectOutcome::Absent,
+            HealErrorClass::DanglingGrace {
+                retry_not_before: Some(retry_not_before),
+            } => HealObjectOutcome::DanglingDeleteDeferred { retry_not_before },
+            HealErrorClass::DanglingGrace { retry_not_before: None }
+            | HealErrorClass::Transient
+            | HealErrorClass::LockContention => HealObjectOutcome::Transient,
+            HealErrorClass::NoHealRequired | HealErrorClass::Aborted | HealErrorClass::Permanent => HealObjectOutcome::Failed,
+        }
     }
 
     pub fn new(
@@ -399,17 +378,29 @@ impl ErasureSetHealer {
             replacement_task_id: None,
             replacement_target_identities: None,
             replacement_execution: None,
+            work_parent: None,
             mainline_pacer: None,
+            runtime: HealRuntime::default(),
         }
     }
 
-    pub(crate) fn with_mainline_pacer(mut self, pacer: Option<Arc<super::pacing::MainlinePacer>>) -> Self {
+    pub(crate) fn with_mainline_pacer(mut self, pacer: Option<super::pacing::ForegroundPacing>) -> Self {
         self.mainline_pacer = pacer;
+        self
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.runtime = runtime;
         self
     }
 
     pub(crate) fn with_unresolved_delete_recovery(mut self, unresolved: bool) -> Self {
         self.unresolved_delete_recovery = unresolved;
+        self
+    }
+
+    pub(super) fn with_work_parent(mut self, parent: Option<super::manager::HealWork>) -> Self {
+        self.work_parent = parent;
         self
     }
 
@@ -460,7 +451,7 @@ impl ErasureSetHealer {
     }
 
     /// execute erasure set heal with resume
-    #[tracing::instrument(skip(self, buckets), fields(set_disk_id = %set_disk_id, bucket_count = buckets.len()))]
+    #[tracing::instrument(level = "trace", skip(self, buckets), fields(set_disk_id = %set_disk_id, bucket_count = buckets.len()))]
     #[hotpath::measure]
     pub async fn heal_erasure_set(&self, buckets: &[String], set_disk_id: &str) -> Result<()> {
         debug!(
@@ -474,11 +465,15 @@ impl ErasureSetHealer {
             "Erasure set heal started"
         );
 
-        // 1. generate or get task id
-        let task_id = self.get_or_create_task_id(set_disk_id).await?;
-
-        // 2. initialize or resume resume state
-        let (resume_manager, checkpoint_manager) = self.initialize_resume_state(&task_id, set_disk_id, buckets).await?;
+        let (resume_manager, checkpoint_manager, replacement_buckets) = if let Some(task_id) = &self.replacement_task_id {
+            let (resume, checkpoint, current) = self.initialize_replacement_resume_state(task_id, set_disk_id).await?;
+            (resume, checkpoint, Some(current))
+        } else {
+            let task_id = self.get_or_create_task_id(set_disk_id).await?;
+            let (resume, checkpoint) = self.initialize_ordinary_resume_state(&task_id, set_disk_id, buckets).await?;
+            (resume, checkpoint, None)
+        };
+        let buckets = replacement_buckets.as_deref().unwrap_or(buckets);
 
         let admin_buckets = if self.admin_task.is_some() {
             Some(
@@ -489,12 +484,7 @@ impl ErasureSetHealer {
             None
         };
         let buckets = admin_buckets.as_deref().unwrap_or(buckets);
-        if checkpoint_manager
-            .get_checkpoint()
-            .await
-            .admin
-            .is_some_and(|admin| admin.completed)
-        {
+        if checkpoint_manager.admin_completed().await {
             self.initialize_progress(buckets, &resume_manager.get_state().await).await;
             return Ok(());
         }
@@ -504,6 +494,12 @@ impl ErasureSetHealer {
             .execute_heal_with_resume(buckets, set_disk_id, &resume_manager, &checkpoint_manager)
             .await;
 
+        // A cancelled or timed-out pass keeps its control classification: the
+        // namespace check runs only for completed or storage-failed passes so a
+        // concurrent bucket deletion cannot reclassify a stop as a failure.
+        if self.replacement_task_id.is_some() && !matches!(result, Err(Error::TaskCancelled | Error::TaskTimeout)) {
+            resume_manager.verify_replacement_bucket_pass(self.storage.as_ref()).await?;
+        }
         result?;
         self.verify_replacement_identity_fence("completion").await?;
 
@@ -515,14 +511,7 @@ impl ErasureSetHealer {
         }
 
         if self.admin_task.is_some() {
-            let mut admin = checkpoint_manager
-                .get_checkpoint()
-                .await
-                .admin
-                .ok_or_else(|| Error::InvalidCheckpoint("Missing administrator outcome at completion".to_string()))?;
-            admin.completed = true;
-            admin.outcome.finish(None);
-            checkpoint_manager.set_admin(admin).await?;
+            checkpoint_manager.complete_admin().await?;
         } else {
             checkpoint_manager.cleanup().await?;
             resume_manager.cleanup().await?;
@@ -535,21 +524,6 @@ impl ErasureSetHealer {
         if let Some(task) = &self.admin_task {
             return Ok(task.id.clone());
         }
-        if let Some(task_id) = &self.replacement_task_id {
-            let manager = ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?;
-            let state = manager.get_state().await;
-            if !state.completed
-                && state.set_disk_id == set_disk_id
-                && state.replacement_targets.as_slice() == self.target_endpoints.as_ref()
-                && state.replacement_generation.as_deref() == Some(task_id.as_str())
-            {
-                return Ok(task_id.clone());
-            }
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement resume intent does not match task {task_id}"),
-            });
-        }
-
         // check if there are resumable tasks
         let resumable_tasks = ResumeUtils::get_resumable_tasks(&self.disk).await?;
 
@@ -609,25 +583,48 @@ impl ErasureSetHealer {
         Ok(task_id)
     }
 
-    /// initialize or resume resume state
-    async fn initialize_resume_state(
+    async fn initialize_replacement_resume_state(
+        &self,
+        task_id: &str,
+        set_disk_id: &str,
+    ) -> Result<(ResumeManager, CheckpointManager, Vec<String>)> {
+        let resume = ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?;
+        let state = resume.get_state().await;
+        if state.completed
+            || state.set_disk_id != set_disk_id
+            || state.replacement_targets.as_slice() != self.target_endpoints.as_ref()
+            || state.replacement_generation.as_deref() != Some(task_id)
+        {
+            return Err(Error::TaskExecutionFailed {
+                message: format!("Replacement resume intent does not match task {task_id}"),
+            });
+        }
+
+        let checkpoint = match CheckpointManager::load_resumable(&self.disk, task_id).await? {
+            Some(checkpoint) => checkpoint,
+            None => CheckpointManager::new(self.disk.clone(), task_id.to_owned()).await?,
+        };
+        self.restore_interrupted_checkpoint_rewind(&resume, &checkpoint, &state)
+            .await?;
+        let current = resume
+            .prepare_replacement_bucket_pass(self.storage.as_ref(), Some(&checkpoint))
+            .await?;
+        Ok((resume, checkpoint, current))
+    }
+
+    async fn initialize_ordinary_resume_state(
         &self,
         task_id: &str,
         set_disk_id: &str,
         buckets: &[String],
     ) -> Result<(ResumeManager, CheckpointManager)> {
-        if self.replacement_task_id.is_none() && CheckpointManager::is_blocked(&self.disk, task_id).await {
+        if CheckpointManager::is_blocked(&self.disk, task_id).await {
             return Err(Error::TaskExecutionFailed {
                 message: format!("Resume task {task_id} has a blocked checkpoint"),
             });
         }
         // check if resume state exists
-        let has_resume_state = if self.replacement_task_id.is_some() {
-            ResumeManager::has_replacement_intent(&self.disk, task_id).await
-        } else {
-            ResumeManager::has_resume_state(&self.disk, task_id).await
-        };
-        if has_resume_state {
+        if ResumeManager::has_resume_state(&self.disk, task_id).await {
             debug!(
                 target: "rustfs::heal::erasure_healer",
                 event = EVENT_HEAL_ERASURE_RESUME_STATE,
@@ -639,11 +636,7 @@ impl ErasureSetHealer {
                 "Erasure set resume state loading"
             );
 
-            let resume_manager = if self.replacement_task_id.is_some() {
-                ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?
-            } else {
-                ResumeManager::load_from_disk(self.disk.clone(), task_id).await?
-            };
+            let resume_manager = ResumeManager::load_from_disk(self.disk.clone(), task_id).await?;
             let checkpoint_manager = if CheckpointManager::has_checkpoint(&self.disk, task_id).await {
                 CheckpointManager::load_from_disk(self.disk.clone(), task_id).await?
             } else {
@@ -651,39 +644,8 @@ impl ErasureSetHealer {
             };
 
             let state = resume_manager.get_state().await;
-            if state.delete_recovery_rescan_pending
-                && state.completed_buckets.is_empty()
-                && state.resume_cursor.is_none()
-                && state.processed_objects == 0
-                && state.successful_objects == 0
-                && state.failed_objects == 0
-                && state.skipped_objects == 0
-                && state.skipped_new_versions == 0
-                && state.skipped_ilm_expired == 0
-                && state.processed_bytes == 0
-            {
-                // Resume is published before its companion checkpoint reset.
-                // Finish that rewind after a crash before clearing the obligation.
-                checkpoint_manager.reset_after_delete_recovery().await?;
-                resume_manager.set_delete_recovery_rescan_pending(false).await?;
-            }
-            if self.admin_task.is_none()
-                && (state.retry_count > 0 || state.dangling_delete_retry_not_before.is_some())
-                && state.completed_buckets.is_empty()
-                && state.resume_cursor.is_none()
-                && state.processed_objects == 0
-                && state.successful_objects == 0
-                && state.failed_objects == 0
-                && state.skipped_objects == 0
-                && state.skipped_new_versions == 0
-                && state.skipped_ilm_expired == 0
-                && state.processed_bytes == 0
-            {
-                // Retry and grace deferral persist the resume rewind before
-                // resetting the checkpoint. Repair that crash window even when
-                // a grace wait has never spent a failure retry.
-                checkpoint_manager.reset_for_retry().await?;
-            }
+            self.restore_interrupted_checkpoint_rewind(&resume_manager, &checkpoint_manager, &state)
+                .await?;
 
             Ok((resume_manager, checkpoint_manager))
         } else {
@@ -721,6 +683,34 @@ impl ErasureSetHealer {
         }
     }
 
+    async fn restore_interrupted_checkpoint_rewind(
+        &self,
+        resume: &ResumeManager,
+        checkpoint: &CheckpointManager,
+        state: &crate::heal::resume::ResumeState,
+    ) -> Result<()> {
+        let rewound = state.completed_buckets.is_empty()
+            && state.resume_cursor.is_none()
+            && state.processed_objects == 0
+            && state.successful_objects == 0
+            && state.failed_objects == 0
+            && state.skipped_objects == 0
+            && state.skipped_new_versions == 0
+            && state.skipped_ilm_expired == 0
+            && state.processed_bytes == 0;
+        if rewound && state.delete_recovery_rescan_pending {
+            // A crash can leave the resume rewind ahead of the checkpoint.
+            checkpoint.reset_for_full_rescan().await?;
+            resume.set_delete_recovery_rescan_pending(false).await?;
+        } else if rewound
+            && self.admin_task.is_none()
+            && (state.retry_count > 0 || state.dangling_delete_retry_not_before.is_some())
+        {
+            checkpoint.reset_for_retry().await?;
+        }
+        Ok(())
+    }
+
     /// execute heal with resume
     async fn execute_heal_with_resume(
         &self,
@@ -736,14 +726,21 @@ impl ErasureSetHealer {
         let state = resume_manager.get_state().await;
         if self.replacement_task_id.is_some()
             && let Some(retry_not_before) = state.dangling_delete_retry_not_before
-            && retry_not_before > SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+            && retry_not_before > self.runtime.now_unix_secs()
         {
             if !state.can_retry() {
                 return Err(Error::ReplacementRetryBudgetExhausted);
             }
             return Err(Error::DanglingDeleteDeferred { retry_not_before });
         }
-        let checkpoint = checkpoint_manager.get_checkpoint().await;
+        // One rate controller for the whole pass: SlowDown cool-down and page
+        // fan-out persist across buckets instead of resetting at each one.
+        let page_rate = Arc::new(HealPageRate::with_runtime(
+            self.pass_page_concurrency_limit(),
+            self.mainline_pacer.clone(),
+            self.runtime.clone(),
+        ));
+        let (current_bucket_index, current_object_index) = checkpoint_manager.resume_position().await;
 
         debug!(
             target: "rustfs::heal::erasure_healer",
@@ -751,14 +748,17 @@ impl ErasureSetHealer {
             component = LOG_COMPONENT_HEAL,
             subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
             set_disk_id,
-            current_bucket_index = checkpoint.current_bucket_index,
-            current_object_index = checkpoint.current_object_index,
+            current_bucket_index,
+            current_object_index,
             state = "resuming",
             "Erasure set resumed"
         );
 
         // 2. initialize progress
         self.initialize_progress(buckets, &state).await;
+        // Snapshot before any baseline write: set_progress_baseline overwrites
+        // the saved generation, which would hide a real generation mismatch.
+        let checkpoint = checkpoint_manager.progress_snapshot().await;
         let (baseline_known, baseline_count, baseline_size, baseline_generation) = {
             let baseline = self.progress.read().await;
             (
@@ -785,17 +785,7 @@ impl ErasureSetHealer {
         let mut successful_objects = state.successful_objects;
         let mut failed_objects = state.failed_objects;
         let mut skipped_objects = state.skipped_objects;
-        let checkpoint_has_progress = checkpoint.baseline_known
-            || checkpoint.successful_objects > 0
-            || checkpoint.failed_object_count > 0
-            || checkpoint.skipped_object_count > 0
-            || checkpoint.skipped_new_versions > 0
-            || checkpoint.skipped_ilm_expired > 0
-            || checkpoint.processed_bytes > 0
-            || checkpoint.total_objects > 0
-            || checkpoint.total_bytes > 0
-            || checkpoint.baseline_generation.is_some()
-            || checkpoint.counter_unknown;
+        let checkpoint_has_progress = checkpoint.has_progress();
         let checkpoint_generation_mismatch = checkpoint.baseline_known && checkpoint.baseline_generation != baseline_generation;
         let mut restored_counter_unknown = state.counter_unknown || checkpoint.counter_unknown;
         if checkpoint_has_progress {
@@ -879,6 +869,7 @@ impl ErasureSetHealer {
                     resume_manager,
                     checkpoint_manager,
                     state.start_time,
+                    &page_rate,
                 )
                 .await;
 
@@ -992,9 +983,16 @@ impl ErasureSetHealer {
                 // Recheck even resumed buckets: their user-object cursor does not
                 // prove that the replacement holds the internal bucket records.
                 for bucket in buckets {
-                    self.storage
-                        .heal_replacement_bucket_metadata(bucket, &self.heal_opts, targets)
-                        .await?;
+                    if self.replacement_task_id.is_some() {
+                        let expected = resume_manager.replacement_bucket_incarnation(bucket).await?;
+                        self.storage
+                            .heal_replacement_bucket_metadata_at_incarnation(bucket, expected, &self.heal_opts, targets)
+                            .await?;
+                    } else {
+                        self.storage
+                            .heal_replacement_bucket_metadata(bucket, &self.heal_opts, targets)
+                            .await?;
+                    }
                 }
             }
             self.heal_replacement_pool_metadata(
@@ -1016,7 +1014,7 @@ impl ErasureSetHealer {
             // background worker settled and collected its proof before this
             // retry. Aggregate counters only support a whole-set rewind.
             resume_manager.restart_scan_after_delete_recovery().await?;
-            checkpoint_manager.reset_after_delete_recovery().await?;
+            checkpoint_manager.reset_for_full_rescan().await?;
             resume_manager.set_delete_recovery_rescan_pending(false).await?;
             return Err(Error::transient_skip("Delete recovery settled; ordinary coverage must be rescanned"));
         }
@@ -1044,15 +1042,16 @@ impl ErasureSetHealer {
         // never hot-retried in place here.
         if failed_objects > 0 || skipped_objects > 0 || failed_buckets > 0 {
             if self.replacement_task_id.is_some() {
+                resume_manager.verify_replacement_bucket_pass(self.storage.as_ref()).await?;
                 let state = resume_manager.get_state().await;
-                let checkpoint = checkpoint_manager.get_checkpoint().await;
+                let (grace_objects, retry_not_before, counter_unknown) = checkpoint_manager.dangling_delete_grace().await;
                 if state.can_retry()
                     && failed_objects == 0
                     && failed_buckets == 0
                     && skipped_objects > 0
-                    && skipped_objects == checkpoint.dangling_delete_grace_objects
-                    && !checkpoint.counter_unknown
-                    && let Some(retry_not_before) = checkpoint.dangling_delete_retry_not_before
+                    && skipped_objects == grace_objects
+                    && !counter_unknown
+                    && let Some(retry_not_before) = retry_not_before
                 {
                     // Publish the generation's rewind and wait first. If the
                     // checkpoint reset is interrupted, initialization reapplies
@@ -1079,7 +1078,7 @@ impl ErasureSetHealer {
                     // or release its healing markers.
                     checkpoint_manager.reset_for_retry().await?;
                     resume_manager.defer_retry_until_target_ready().await?;
-                    return Err(Error::transient_skip(format!(
+                    return Err(Error::ReplacementTargetNotReady(format!(
                         "Replacement erasure set heal incomplete: {failed_buckets} bucket(s) failed, {failed_objects} object(s) failed, {skipped_objects} object(s) skipped; target readiness deferred retry"
                     )));
                 }
@@ -1192,14 +1191,9 @@ impl ErasureSetHealer {
 
         let object_key = format!("{RUSTFS_META_BUCKET}/{POOL_META_NAME}");
         let checkpoint_key = compose_key(&object_key, None);
-        let checkpoint = checkpoint_manager.get_checkpoint().await;
-        if checkpoint.processed_objects.contains(&checkpoint_key)
-            || checkpoint.failed_objects.contains(&checkpoint_key)
-            || checkpoint.skipped_objects.contains(&checkpoint_key)
-        {
+        if checkpoint_manager.is_object_settled(&checkpoint_key).await {
             return Ok(());
         }
-        drop(checkpoint);
 
         self.verify_replacement_identity_fence("pool metadata").await?;
         resume_manager
@@ -1381,6 +1375,8 @@ impl ErasureSetHealer {
             };
             (
                 HealObjectOutcome {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
                     identity: HealObjectIdentity {
                         kind: HealObjectKind::Metadata,
                         bucket: RUSTFS_META_BUCKET.to_string(),
@@ -1451,7 +1447,7 @@ impl ErasureSetHealer {
 
     /// Heal one bucket's ordinary objects and report unresolved delete recovery separately.
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(self, current_object_index, processed_objects, successful_objects, failed_objects, skipped_objects, resume_manager, checkpoint_manager), fields(bucket = %bucket, bucket_index = bucket_index))]
+    #[tracing::instrument(level = "trace", skip(self, current_object_index, processed_objects, successful_objects, failed_objects, skipped_objects, resume_manager, checkpoint_manager, page_rate), fields(bucket = %bucket, bucket_index = bucket_index))]
     async fn heal_bucket_with_resume(
         &self,
         bucket: &str,
@@ -1465,6 +1461,7 @@ impl ErasureSetHealer {
         resume_manager: &ResumeManager,
         checkpoint_manager: &CheckpointManager,
         started_at_secs: u64,
+        page_rate: &Arc<HealPageRate>,
     ) -> Result<bool> {
         debug!(
             target: "rustfs::heal::erasure_healer",
@@ -1479,7 +1476,11 @@ impl ErasureSetHealer {
             "Erasure set bucket started"
         );
 
-        let incarnation = self.admin_bucket_incarnation(checkpoint_manager, bucket).await?;
+        let incarnation = if self.replacement_task_id.is_some() {
+            Some(resume_manager.replacement_bucket_incarnation(bucket).await?)
+        } else {
+            self.admin_bucket_incarnation(checkpoint_manager, bucket).await?
+        };
         let unresolved_delete_recovery = self.heal_admin_bucket_delete_recovery(bucket, incarnation).await?;
         if unresolved_delete_recovery && !self.heal_opts.dry_run {
             resume_manager.set_delete_recovery_rescan_pending(true).await?;
@@ -1514,9 +1515,9 @@ impl ErasureSetHealer {
         // detects a non-advancing cursor even though next_marker embeds a
         // transient cache id that changes between identical pages.
         let mut previous_page_last: Option<(String, Option<String>)> = None;
-        let page_concurrency_limit =
-            Self::effective_heal_page_object_concurrency_for_source(self.source, self.heal_opts.scan_mode);
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_gauge = gauge!("rustfs_heal_page_concurrency_current", "set" => set_disk_id.to_string());
+        let bucket_name: Arc<str> = Arc::from(bucket);
         // Per-bucket sample caps for per-object warn! lines: a flapping rebuild
         // disk can fail/skip hundreds of thousands of versions in one sweep, so
         // only the first few occurrences warn and the rest demote to debug!.
@@ -1537,9 +1538,7 @@ impl ErasureSetHealer {
         let include_lifecycle_object_info = lifecycle_expiry_context.is_some();
 
         loop {
-            if let Some(pacer) = &self.mainline_pacer {
-                pacer.wait(&self.cancel_token).await?;
-            }
+            page_rate.wait_before_page(&self.cancel_token).await?;
             self.verify_replacement_identity_fence("page scan").await?;
             if let Some(expected) = incarnation {
                 self.storage.validate_bucket_incarnation(bucket, Some(expected)).await?;
@@ -1561,9 +1560,8 @@ impl ErasureSetHealer {
                     .await?
             };
             let page_is_empty = objects.is_empty();
-            let checkpoint = checkpoint_manager.get_checkpoint().await;
             let page_resume_index = *current_object_index;
-            let semaphore = Arc::new(Semaphore::new(page_concurrency_limit));
+            let semaphore = Arc::new(Semaphore::new(page_rate.effective_concurrency()));
             let mut page_tasks = FuturesUnordered::new();
             let mut completed_in_page = 0usize;
 
@@ -1577,10 +1575,7 @@ impl ErasureSetHealer {
 
                 // Per-version dedup identity — the single canonical key.
                 let key = compose_key(&item.name, item.version_id.as_deref());
-                if checkpoint.processed_objects.contains(&key)
-                    || checkpoint.failed_objects.contains(&key)
-                    || checkpoint.skipped_objects.contains(&key)
-                {
+                if checkpoint_manager.is_object_settled(&key).await {
                     continue;
                 }
 
@@ -1721,138 +1716,218 @@ impl ErasureSetHealer {
                     continue;
                 }
 
-                resume_manager
-                    .set_current_item(Some(bucket.to_string()), Some(item.name.clone()))
-                    .await?;
+                // The replacement cursor and outcome ledger persist coverage.
+                // Sample the diagnostic position once per page of admitted work.
+                if self.replacement_task_id.is_none() || page_tasks.is_empty() {
+                    resume_manager
+                        .set_current_item(Some(bucket.to_string()), Some(item.name.clone()))
+                        .await?;
+                }
 
                 let storage = self.storage.clone();
-                let bucket_name = bucket.to_string();
-                let object_name = item.name.clone();
-                let version_id = item.version_id.clone();
+                let bucket_name = bucket_name.clone();
+                let object_name = item.name;
+                let version_id = item.version_id;
                 let dedup_key = key;
                 let cancel_token = self.cancel_token.clone();
                 let in_flight = in_flight.clone();
-                let set_label = set_disk_id.to_string();
+                let in_flight_gauge = in_flight_gauge.clone();
                 let heal_opts = self.heal_opts;
                 let semaphore = semaphore.clone();
                 let target_endpoints = self.target_endpoints.clone();
                 let replacement_commit_evidence_required = self.replacement_task_id.is_some();
-                let mainline_pacer = self.mainline_pacer.clone();
+                let retry_replacement = replacement_commit_evidence_required && self.source == HealRequestSource::AutoHeal;
+                let page_rate = page_rate.clone();
+                let runtime = self.runtime.clone();
 
                 let admin_identity = self.admin_identity(bucket, &object_name, version_id.as_deref(), incarnation);
                 let admin_task_id = self.admin_task.as_ref().map(|task| task.id.clone());
                 let execution = self.replacement_execution.clone();
+                let replacement_object = execution.is_some();
+                let work_parent = execution.as_ref().and(self.work_parent.as_ref()).cloned();
                 let failure_identity = execution
                     .as_ref()
                     .map(|_| (dedup_key.clone(), object_name.clone(), version_id.clone()));
                 let work = async move {
-                    let permit = acquire_page_permit(semaphore, mainline_pacer.as_deref(), &cancel_token).await;
+                    let mut retries = 0;
+                    let mut saw_slow_down = false;
+                    let mut admin_identity = admin_identity;
+                    let mut admin_task_id = admin_task_id;
+                    loop {
+                        let permit = acquire_page_permit(semaphore.clone(), &page_rate, &cancel_token).await;
 
-                    let _permit = match permit {
-                        Ok(permit) => permit,
-                        Err(err) => return (dedup_key, object_name, version_id, (0, Err(err)), None),
-                    };
+                        let permit = match permit {
+                            Ok(permit) => permit,
+                            Err(err) => return (dedup_key, object_name, version_id, (0, Err(err), saw_slow_down), None),
+                        };
 
-                    let _in_flight_guard = PageConcurrencyGuard::new(in_flight, set_label);
+                        let in_flight_guard = PageConcurrencyGuard::new(in_flight.clone(), in_flight_gauge.clone());
 
-                    if let (Some(identity), Some(task_id)) = (admin_identity, admin_task_id) {
-                        let (result, canonical) =
-                            admin::heal_object(storage.as_ref(), &heal_opts, identity, &task_id, &cancel_token).await;
-                        return (dedup_key, object_name, version_id, result, canonical);
-                    }
+                        if let (Some(identity), Some(task_id)) = (admin_identity.take(), admin_task_id.take()) {
+                            let (result, canonical) = admin::heal_object_with_runtime(
+                                storage.as_ref(),
+                                &heal_opts,
+                                identity,
+                                &task_id,
+                                &cancel_token,
+                                &runtime,
+                            )
+                            .await;
+                            let saw_slow_down = saw_slow_down || matches!(&result.1, Err(err) if err.is_slow_down());
+                            return (dedup_key, object_name, version_id, (result.0, result.1, saw_slow_down), canonical);
+                        }
 
-                    // Always go through heal_object. Genuine absence flows through
-                    // heal_object -> FileVersionNotFound/FileNotFound ->
-                    // classify_heal_object_error -> Absent, so gone versions are
-                    // recorded as skipped-ok rather than failed. The delete-marker
-                    // vs data path is chosen internally in ops/heal.rs.
-                    let result = if cancel_token.is_cancelled() {
-                        (0, Err(Error::TaskCancelled))
-                    } else {
-                        match storage
-                            .heal_object(&bucket_name, &object_name, version_id.as_deref(), &heal_opts)
-                            .await
-                        {
-                            Ok((result, None)) if target_outcomes_complete(&result, &target_endpoints) => {
-                                let object_size = result_object_size_u64(&result);
-                                if !replacement_commit_evidence_required {
-                                    (object_size, Ok(true))
-                                } else {
-                                    match storage
-                                        .replacement_targets_have_version(
+                        // Always go through heal_object. Genuine absence flows through
+                        // heal_object -> FileVersionNotFound/FileNotFound ->
+                        // classify_heal_object_error -> Absent, so gone versions are
+                        // recorded as skipped-ok rather than failed. The delete-marker
+                        // vs data path is chosen internally in ops/heal.rs.
+                        let result = if cancel_token.is_cancelled() {
+                            (0, Err(Error::TaskCancelled))
+                        } else {
+                            let result = if replacement_object {
+                                match incarnation {
+                                    Some(expected) => storage
+                                        .heal_replacement_object_at_incarnation(
                                             &bucket_name,
                                             &object_name,
                                             version_id.as_deref(),
+                                            expected,
                                             &heal_opts,
-                                            &target_endpoints,
+                                            &cancel_token,
                                         )
                                         .await
-                                    {
-                                        Ok(true) => (object_size, Ok(true)),
-                                        Ok(false) => (
-                                            object_size,
-                                            Err(Error::transient_skip(format!(
-                                                "Skipped heal for {bucket_name}/{object_name} because replacement target readback did not confirm the committed version"
-                                            ))),
-                                        ),
-                                        Err(err) => (
-                                            object_size,
-                                            Err(Error::transient_skip(format!(
-                                                "Skipped heal for {bucket_name}/{object_name} because replacement target readback failed: {err}"
-                                            ))),
-                                        ),
+                                        .map(|result| (result.item, result.error, result.receipt)),
+                                    None => Err(Error::ReplacementNamespaceChanged),
+                                }
+                            } else {
+                                storage
+                                    .heal_object(&bucket_name, &object_name, version_id.as_deref(), &heal_opts)
+                                    .await
+                                    .map(|(item, error)| (item, error, None))
+                            };
+                            match result {
+                                // A version deleted after the listing is proven absent on every
+                                // drive, so the replacement target has nothing to commit. Settle it
+                                // as absence instead of treating the missing target as an
+                                // uncommitted repair that consumes the rebuild attempts.
+                                Ok((result, None, Some(receipt)))
+                                    if receipt.disposition == HealObjectDisposition::AuthoritativelyAbsent
+                                        && receipt.verified_for(&HealObjectIdentity {
+                                            kind: HealObjectKind::Object,
+                                            bucket: bucket_name.to_string(),
+                                            object: object_name.clone(),
+                                            version_id: version_id.clone(),
+                                            bucket_incarnation_id: incarnation,
+                                            pool_index: heal_opts.pool,
+                                            set_index: heal_opts.set,
+                                        }) =>
+                                {
+                                    (result_object_size_u64(&result), Ok(false))
+                                }
+                                Ok((result, None, _)) if target_outcomes_complete(&result, &target_endpoints) => {
+                                    let object_size = result_object_size_u64(&result);
+                                    if !replacement_commit_evidence_required {
+                                        (object_size, Ok(true))
+                                    } else {
+                                        match storage
+                                            .replacement_targets_have_version(
+                                                &bucket_name,
+                                                &object_name,
+                                                version_id.as_deref(),
+                                                &heal_opts,
+                                                &target_endpoints,
+                                            )
+                                            .await
+                                        {
+                                            Ok(true) => (object_size, Ok(true)),
+                                            Ok(false) => (
+                                                object_size,
+                                                Err(Error::transient_skip(format!(
+                                                    "Skipped heal for {bucket_name}/{object_name} because replacement target readback did not confirm the committed version"
+                                                ))),
+                                            ),
+                                            Err(err) => (
+                                                object_size,
+                                                Err(Error::transient_skip(format!(
+                                                    "Skipped heal for {bucket_name}/{object_name} because replacement target readback failed: {err}"
+                                                ))),
+                                            ),
+                                        }
                                     }
                                 }
-                            }
-                            Ok((result, None)) if !target_endpoints.is_empty() => (
-                                result_object_size_u64(&result),
-                                Err(Error::transient_skip(format!(
-                                    "Skipped heal for {bucket_name}/{object_name} because a replacement target was not committed"
-                                ))),
-                            ),
-                            Ok((result, None)) => (result_object_size_u64(&result), Ok(true)),
-                            Ok((result, Some(err))) if is_missing_object_dir_heal_result(&object_name, &err) => {
-                                (result_object_size_u64(&result), Ok(false))
-                            }
-                            Ok((result, Some(err))) => {
-                                let object_size = result_object_size_u64(&result);
-                                match Self::classify_heal_object_error(&err) {
-                                    HealObjectOutcome::Absent => (object_size, Ok(false)),
+                                Ok((result, None, _)) if !target_endpoints.is_empty() => (
+                                    result_object_size_u64(&result),
+                                    Err(Error::transient_skip(format!(
+                                        "Skipped heal for {bucket_name}/{object_name} because a replacement target was not committed"
+                                    ))),
+                                ),
+                                Ok((result, None, _)) => (result_object_size_u64(&result), Ok(true)),
+                                Ok((result, Some(err), _)) if is_missing_object_dir_heal_result(&object_name, &err) => {
+                                    (result_object_size_u64(&result), Ok(false))
+                                }
+                                Ok((result, Some(err), _)) => {
+                                    let object_size = result_object_size_u64(&result);
+                                    match Self::classify_heal_object_error(&err) {
+                                        HealObjectOutcome::Absent => (object_size, Ok(false)),
+                                        HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
+                                            (object_size, Err(Error::DanglingDeleteDeferred { retry_not_before }))
+                                        }
+                                        HealObjectOutcome::Transient => (
+                                            object_size,
+                                            Err(Error::transient_skip(format!(
+                                                "Skipped heal for {bucket_name}/{object_name} due to transient error: {err}"
+                                            ))),
+                                        ),
+                                        HealObjectOutcome::Failed => (object_size, Err(err)),
+                                    }
+                                }
+                                Err(err) => match Self::classify_heal_object_error(&err) {
+                                    HealObjectOutcome::Absent => (0, Ok(false)),
                                     HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
-                                        (object_size, Err(Error::DanglingDeleteDeferred { retry_not_before }))
+                                        (0, Err(Error::DanglingDeleteDeferred { retry_not_before }))
                                     }
                                     HealObjectOutcome::Transient => (
-                                        object_size,
+                                        0,
                                         Err(Error::transient_skip(format!(
                                             "Skipped heal for {bucket_name}/{object_name} due to transient error: {err}"
                                         ))),
                                     ),
-                                    HealObjectOutcome::Failed => (object_size, Err(err)),
-                                }
+                                    HealObjectOutcome::Failed => (0, Err(err)),
+                                },
                             }
-                            Err(err) => match Self::classify_heal_object_error(&err) {
-                                HealObjectOutcome::Absent => (0, Ok(false)),
-                                HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
-                                    (0, Err(Error::DanglingDeleteDeferred { retry_not_before }))
-                                }
-                                HealObjectOutcome::Transient => (
-                                    0,
-                                    Err(Error::transient_skip(format!(
-                                        "Skipped heal for {bucket_name}/{object_name} due to transient error: {err}"
-                                    ))),
-                                ),
-                                HealObjectOutcome::Failed => (0, Err(err)),
-                            },
-                        }
-                    };
+                        };
 
-                    (dedup_key, object_name, version_id, result, None)
+                        drop(in_flight_guard);
+                        drop(permit);
+                        if matches!(&result.1, Err(err) if err.is_slow_down()) {
+                            saw_slow_down = true;
+                        }
+                        if retry_replacement
+                            && retries < REPLACEMENT_OBJECT_MAX_RETRIES
+                            && matches!(&result.1, Err(Error::TransientSkip { .. }))
+                        {
+                            retries += 1;
+                            tokio::select! {
+                                _ = cancel_token.cancelled() => {
+                                    return (dedup_key, object_name, version_id, (0, Err(Error::TaskCancelled), saw_slow_down), None);
+                                }
+                                _ = runtime.sleep(Duration::from_millis(250 * u64::from(retries))) => {}
+                            }
+                            continue;
+                        }
+                        return (dedup_key, object_name, version_id, (result.0, result.1, saw_slow_down), None);
+                    }
                 };
                 page_tasks.push(async move {
                     if let (Some(execution), Some((key, object, version))) = (execution, failure_identity) {
-                        match execution.run(work).await {
+                        let result = match work_parent {
+                            Some(parent) => execution.run_owned(&parent, work).await,
+                            None => execution.run(work).await,
+                        };
+                        match result {
                             Ok(result) => result,
-                            Err(error) => (key, object, version, (0, Err(error)), None),
+                            Err(error) => (key, object, version, (0, Err(error), false), None),
                         }
                     } else {
                         work.await
@@ -1861,7 +1936,16 @@ impl ErasureSetHealer {
             }
 
             while let Some((key, object, version_id, result, canonical)) = page_tasks.next().await {
-                let (object_size, result) = result;
+                let (object_size, result, saw_slow_down) = result;
+                // Exactly one rate observation per finished object, including
+                // SlowDown that later succeeded on a replacement retry.
+                page_rate.observe_object_outcome(
+                    &match &result {
+                        Ok(_) => Ok(true),
+                        Err(err) => Err(err),
+                    },
+                    saw_slow_down,
+                );
                 let mut telemetry_unknown = false;
                 let checkpoint_outcome = match result {
                     Ok(true) => {
@@ -2107,7 +2191,7 @@ mod tests {
         let mut pending_heal = Box::pin({
             let in_flight = in_flight.clone();
             async move {
-                let _guard = PageConcurrencyGuard::new(in_flight, "pool_0_set_0".to_string());
+                let _guard = PageConcurrencyGuard::new(in_flight, metrics::Gauge::noop());
                 std::future::pending::<()>().await;
             }
         });
@@ -2177,11 +2261,79 @@ mod tests {
                     ErasureSetHealer::effective_heal_page_object_concurrency_for_source(
                         HealRequestSource::AutoHeal,
                         HealScanMode::Normal,
+                        false,
                     ),
                     1
                 );
             },
         );
+    }
+
+    #[test]
+    fn automatic_replacement_uses_a_conservative_default_and_respects_serial_controls() {
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("true")),
+                (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, None),
+            ],
+            || {
+                assert_eq!(
+                    ErasureSetHealer::effective_heal_page_object_concurrency_for_source(
+                        HealRequestSource::AutoHeal,
+                        HealScanMode::Normal,
+                        true,
+                    ),
+                    2
+                );
+                assert_eq!(
+                    ErasureSetHealer::effective_heal_page_object_concurrency_for_source(
+                        HealRequestSource::AutoHeal,
+                        HealScanMode::Deep,
+                        true,
+                    ),
+                    1
+                );
+            },
+        );
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("false")),
+                (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, Some("8")),
+            ],
+            || {
+                assert_eq!(
+                    ErasureSetHealer::effective_heal_page_object_concurrency_for_source(
+                        HealRequestSource::AutoHeal,
+                        HealScanMode::Normal,
+                        true,
+                    ),
+                    1
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn automatic_replacement_concurrency_fits_the_semaphore() {
+        let maximum = usize::MAX.to_string();
+        for (value, expected) in [("0", 1), (maximum.as_str(), tokio::sync::Semaphore::MAX_PERMITS)] {
+            temp_env::with_vars(
+                [
+                    (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("true")),
+                    (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, Some(value)),
+                ],
+                || {
+                    assert_eq!(
+                        ErasureSetHealer::effective_heal_page_object_concurrency_for_source(
+                            HealRequestSource::AutoHeal,
+                            HealScanMode::Normal,
+                            true,
+                        ),
+                        expected
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -2196,6 +2348,7 @@ mod tests {
                     ErasureSetHealer::effective_heal_page_object_concurrency_for_source(
                         HealRequestSource::Admin,
                         HealScanMode::Normal,
+                        false,
                     ),
                     11
                 );
@@ -2207,8 +2360,8 @@ mod tests {
     // classification must not conflate an offline drive (or unmet quorum) with
     // genuine object absence, or transient failures get recorded as "healed" and
     // permanently skipped.
-    use super::{EcstoreError, Error, HealObjectOutcome};
-    use crate::heal::DiskError;
+    use super::{Error, HealObjectOutcome};
+    use crate::heal::{DiskError, EcstoreError};
 
     fn classify(err: EcstoreError) -> HealObjectOutcome {
         ErasureSetHealer::classify_heal_object_error(&Error::Storage(err))
@@ -2302,6 +2455,82 @@ mod tests {
             HealObjectOutcome::Failed
         ));
     }
+
+    // backlog#2900: one classifier for every wrapper. These inputs used to
+    // disagree between the erasure-set healer and the task-level predicates.
+    #[test]
+    fn classify_disk_level_object_absence_as_absent() {
+        assert!(matches!(
+            ErasureSetHealer::classify_heal_object_error(&Error::Disk(DiskError::FileNotFound)),
+            HealObjectOutcome::Absent
+        ));
+        assert!(matches!(
+            ErasureSetHealer::classify_heal_object_error(&Error::Disk(DiskError::FileVersionNotFound)),
+            HealObjectOutcome::Absent
+        ));
+    }
+
+    #[test]
+    fn classify_wrapped_transient_errors_as_transient() {
+        for error in [
+            Error::Storage(EcstoreError::RemoteClientUnavailable("rebuilding client".into())),
+            Error::Storage(EcstoreError::Timeout),
+            Error::Disk(DiskError::DiskNotFound),
+            Error::Disk(DiskError::VolumeNotFound),
+            Error::Disk(DiskError::ErasureReadQuorum),
+            Error::Disk(DiskError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock))),
+            Error::TransientSkip {
+                message: "skipped".into(),
+            },
+            Error::Storage(EcstoreError::Io(std::io::Error::other(
+                "heal rename incomplete: 1 of 2 targets committed",
+            ))),
+        ] {
+            assert!(
+                matches!(ErasureSetHealer::classify_heal_object_error(&error), HealObjectOutcome::Transient),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_partial_not_found_with_lost_quorum_as_transient_not_absent() {
+        // One disk answering NotFound while the others time out surfaces as a
+        // quorum failure from storage; it is never an absence verdict.
+        for error in [
+            Error::Storage(EcstoreError::ErasureReadQuorum),
+            Error::Storage(EcstoreError::InsufficientReadQuorum("bucket".into(), "object".into())),
+            Error::Disk(DiskError::ErasureReadQuorum),
+            Error::Disk(DiskError::Timeout),
+        ] {
+            assert!(
+                matches!(ErasureSetHealer::classify_heal_object_error(&error), HealObjectOutcome::Transient),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_legacy_peer_display_not_found_as_absent() {
+        for message in ["File not found", "File version not found", "Object not found: bucket/object"] {
+            assert!(
+                matches!(
+                    ErasureSetHealer::classify_heal_object_error(&Error::Other(message.into())),
+                    HealObjectOutcome::Absent
+                ),
+                "{message:?}"
+            );
+        }
+        for message in ["file not found", "Disk not found", "Volume not found", "boom"] {
+            assert!(
+                !matches!(
+                    ErasureSetHealer::classify_heal_object_error(&Error::Other(message.into())),
+                    HealObjectOutcome::Absent
+                ),
+                "{message:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2314,6 +2543,7 @@ mod resume_loop_tests {
     use super::{
         ErasureSetHealer, NANOS_PER_SECOND, NEW_VERSION_SKIP_GRACE_SECS, should_skip_new_version, target_outcomes_complete,
     };
+    use crate::heal::pacing::HealPageRate;
     use crate::heal::progress::HealProgress;
     use crate::heal::resume::{
         CheckpointManager, CheckpointObjectOutcome, CheckpointObjectOutcomeRecord, RESUME_CHECKPOINT_FILE,
@@ -2474,6 +2704,7 @@ mod resume_loop_tests {
     struct FakeStorage {
         admin_disk: Mutex<Option<DiskStore>>,
         bucket_discovery_incomplete: AtomicBool,
+        bucket_discovery_error: Mutex<Option<EcstoreError>>,
         bucket_discovery_scopes: Mutex<Vec<Option<crate::heal::storage_api::storage::DiskSetSelector>>>,
         bucket_pages: Mutex<HashMap<String, Page>>,
         incarnations: Mutex<HashMap<String, uuid::Uuid>>,
@@ -2492,8 +2723,11 @@ mod resume_loop_tests {
         lifecycle_expired: Mutex<HashSet<String>>,
         /// every heal_object call recorded as (name, version_id)
         heal_calls: Mutex<Vec<(String, Option<String>)>>,
+        heal_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        heal_started: tokio::sync::Notify,
         list_include_lifecycle_object_info: Mutex<Vec<bool>>,
         replacement_target_identity_sequences: Mutex<VecDeque<Vec<ReplacementTargetIdentity>>>,
+        replacement_targets_unready: AtomicBool,
         pool_metadata_placement: Mutex<Option<ReplacementCommitEvidence>>,
         bucket_metadata_calls: Mutex<Vec<String>>,
         bucket_metadata_failure: AtomicBool,
@@ -2562,6 +2796,9 @@ mod resume_loop_tests {
             if self.bucket_discovery_incomplete.load(Ordering::SeqCst) {
                 return Err(Error::BucketDiscoveryIncomplete);
             }
+            if let Some(error) = self.bucket_discovery_error.lock().expect("discovery failure").clone() {
+                return Err(Error::Storage(error));
+            }
             self.list_buckets().await
         }
 
@@ -2614,6 +2851,8 @@ mod resume_loop_tests {
                 .unwrap_or(Some(HealObjectDisposition::Repaired));
             let receipt = if error.is_none() {
                 disposition.map(|disposition| HealObjectReceipt {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
                     identity: HealObjectIdentity {
                         kind: HealObjectKind::Object,
                         bucket: bucket.to_owned(),
@@ -2675,6 +2914,11 @@ mod resume_loop_tests {
                 .lock()
                 .unwrap()
                 .push((object.to_string(), version_id.map(str::to_string)));
+            self.heal_started.notify_one();
+            let heal_gate = self.heal_gate.lock().unwrap().clone();
+            if let Some(gate) = heal_gate {
+                gate.acquire().await.unwrap().forget();
+            }
             let key = compose_key(object, version_id);
             let outcome = {
                 let mut outcomes = self.outcomes.lock().unwrap();
@@ -2730,6 +2974,16 @@ mod resume_loop_tests {
                 return Err(Error::Storage(EcstoreError::PreconditionFailed));
             }
             Ok(())
+        }
+        async fn heal_replacement_bucket_metadata_at_incarnation(
+            &self,
+            bucket: &str,
+            expected: uuid::Uuid,
+            opts: &HealOpts,
+            targets: &[String],
+        ) -> Result<()> {
+            self.validate_bucket_incarnation(bucket, Some(expected)).await?;
+            self.heal_replacement_bucket_metadata(bucket, opts, targets).await
         }
         async fn replacement_targets_have_version(
             &self,
@@ -2801,6 +3055,15 @@ mod resume_loop_tests {
                 .pop_front()
                 .ok_or_else(|| Error::other("replacement identity sequence exhausted"))
         }
+
+        async fn replacement_targets_ready_for_retry(
+            &self,
+            _set_disk_id: &str,
+            _targets: &[String],
+            _expected_identities: &[ReplacementTargetIdentity],
+        ) -> Result<bool> {
+            Ok(!self.replacement_targets_unready.load(Ordering::SeqCst))
+        }
     }
 
     async fn make_disk(temp: &TempDir) -> DiskStore {
@@ -2838,6 +3101,16 @@ mod resume_loop_tests {
         let temp = TempDir::new().unwrap();
         let disk = make_disk(&temp).await;
         let storage = Arc::new(FakeStorage::default());
+        if !target_endpoints.is_empty() {
+            storage.bucket_pages.lock().expect("replacement inventory").insert(
+                "b".to_string(),
+                Page {
+                    items: Vec::new(),
+                    next: None,
+                    truncated: false,
+                },
+            );
+        }
         let task_id = ResumeUtils::generate_task_id();
         let healer = ErasureSetHealer::new(
             storage.clone(),
@@ -2857,7 +3130,17 @@ mod resume_loop_tests {
         )
         .await
         .unwrap();
-        let checkpoint = CheckpointManager::new(disk, task_id.clone()).await.unwrap();
+        if !healer.target_endpoints.is_empty() {
+            resume
+                .prepare_replacement_bucket_pass(storage.as_ref(), None)
+                .await
+                .expect("replacement fixture identity admission");
+        }
+        let checkpoint = if CheckpointManager::has_checkpoint(&disk, &task_id).await {
+            CheckpointManager::load_from_disk(disk, &task_id).await.unwrap()
+        } else {
+            CheckpointManager::new(disk, task_id.clone()).await.unwrap()
+        };
         Env {
             healer,
             storage,
@@ -2876,6 +3159,7 @@ mod resume_loop_tests {
         let mut successful = 0u64;
         let mut failed = 0u64;
         let mut skipped = 0u64;
+        let page_rate = Arc::new(HealPageRate::new(env.healer.pass_page_concurrency_limit(), None));
         let result = env
             .healer
             .heal_bucket_with_resume(
@@ -2890,9 +3174,64 @@ mod resume_loop_tests {
                 &env.resume,
                 &env.checkpoint,
                 state.start_time,
+                &page_rate,
             )
             .await;
         (processed, successful, failed, skipped, result.map(|_| ()))
+    }
+
+    #[tokio::test]
+    async fn replacement_bucket_pass_rejects_incomplete_inventory_without_reusing_or_clearing_progress() {
+        let env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        env.resume
+            .set_resume_cursor(Some("held-cursor".to_string()))
+            .await
+            .expect("cursor before discovery failure");
+        env.checkpoint
+            .add_processed_object("held-key".to_string())
+            .await
+            .expect("dedup before discovery failure");
+        // Model a page whose dedup identities must survive until cursor
+        // publication. complete_page deliberately prunes that identity set.
+        env.checkpoint
+            .advance_page(0, 7)
+            .await
+            .expect("persist the retained page identities");
+        let before = CheckpointManager::load_from_disk(env.healer.disk.clone(), &env.task_id)
+            .await
+            .expect("durable checkpoint before discovery failure")
+            .get_checkpoint()
+            .await;
+        assert_eq!(before.current_object_index, 7);
+        assert!(before.processed_objects.contains("held-key"));
+        let state = env.resume.get_state().await;
+        env.storage.bucket_discovery_incomplete.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            env.resume.prepare_replacement_bucket_pass(env.storage.as_ref(), None).await,
+            Err(Error::BucketDiscoveryIncomplete)
+        ));
+        assert_eq!(env.resume.get_state().await, state, "partial discovery must never publish a fresh plan");
+        let checkpoint = CheckpointManager::load_from_disk(env.healer.disk.clone(), &env.task_id)
+            .await
+            .expect("durable checkpoint")
+            .get_checkpoint()
+            .await;
+        assert_eq!(checkpoint.current_object_index, 7);
+        assert!(checkpoint.processed_objects.contains("held-key"));
+        env.storage.bucket_discovery_incomplete.store(false, Ordering::SeqCst);
+        *env.storage.bucket_discovery_error.lock().expect("inject quorum failure") =
+            Some(EcstoreError::InsufficientReadQuorum("bucket".to_string(), "inventory".to_string()));
+        assert!(matches!(
+            env.resume.prepare_replacement_bucket_pass(env.storage.as_ref(), None).await,
+            Err(Error::Storage(EcstoreError::InsufficientReadQuorum(..)))
+        ));
+        assert_eq!(env.resume.get_state().await, state, "quorum failure is not an empty namespace");
+        *env.storage.bucket_discovery_error.lock().expect("restore inventory") = None;
+        env.resume
+            .prepare_replacement_bucket_pass(env.storage.as_ref(), None)
+            .await
+            .expect("unchanged complete inventory resumes existing pass");
+        assert_eq!(env.resume.get_state().await.resume_cursor.as_deref(), Some("held-cursor"));
     }
 
     #[tokio::test]
@@ -2957,6 +3296,7 @@ mod resume_loop_tests {
         let mut skipped = 0;
         let started_at = env.resume.get_state().await.start_time;
 
+        let page_rate = Arc::new(HealPageRate::new(healer.pass_page_concurrency_limit(), None));
         let error = healer
             .heal_bucket_with_resume(
                 "b",
@@ -2970,6 +3310,7 @@ mod resume_loop_tests {
                 &env.resume,
                 &env.checkpoint,
                 started_at,
+                &page_rate,
             )
             .await
             .expect_err("a remounted target must not begin a new page scan");
@@ -3008,7 +3349,7 @@ mod resume_loop_tests {
         .with_replacement_targets(vec!["replacement-a".to_string()], Some(ResumeUtils::generate_task_id()));
 
         let error = healer
-            .get_or_create_task_id("pool_0_set_0")
+            .heal_erasure_set(&["b".to_owned()], "pool_0_set_0")
             .await
             .expect_err("a second replacement must not reuse the first replacement cursor");
         assert!(
@@ -3296,6 +3637,85 @@ mod resume_loop_tests {
     }
 
     #[tokio::test]
+    async fn replacement_cancellation_keeps_its_classification_when_the_namespace_changes() {
+        let env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        let replacement_task_id = ResumeUtils::generate_task_id();
+        ResumeManager::new_replacement_intent(
+            env.healer.disk.clone(),
+            replacement_task_id.clone(),
+            "pool_0_set_0".to_string(),
+            vec!["b".to_string()],
+            vec!["replacement-a".to_string()],
+            vec![crate::heal::resume::ReplacementTargetIdentity {
+                endpoint: "replacement-a".to_string(),
+                canonical_path: "/mnt/replacement-a".to_string(),
+                physical_device_ids: vec!["device-a".to_string()],
+                filesystem_identity: "1:2:3".to_string(),
+            }],
+        )
+        .await
+        .expect("replacement intent should persist");
+        env.storage.set_page(
+            None,
+            Page {
+                items: vec![item("retry", None, false)],
+                next: None,
+                truncated: false,
+            },
+        );
+        env.storage.set_outcome("retry", None, HealOutcome::Transient);
+        let healer = ErasureSetHealer::new(
+            env.storage.clone(),
+            Arc::new(RwLock::new(HealProgress::new())),
+            CancellationToken::new(),
+            env.healer.disk.clone(),
+            HealOpts::default(),
+            HealRequestSource::AutoHeal,
+        )
+        .with_replacement_targets(vec!["replacement-a".to_string()], Some(replacement_task_id.clone()));
+        let cancel = healer.cancel_token.clone();
+        let observe = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let notified = env.storage.heal_started.notified();
+                    if !env.storage.calls().is_empty() {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("the replacement object repair must start");
+            // The only bucket is recreated while the operator cancels the pass.
+            env.storage
+                .incarnations
+                .lock()
+                .expect("incarnations")
+                .insert("b".to_string(), uuid::Uuid::from_u128(7));
+            cancel.cancel();
+        };
+
+        let buckets = ["b".to_string()];
+        let (result, ()) = tokio::join!(healer.heal_erasure_set(&buckets, "pool_0_set_0"), observe);
+
+        assert!(
+            matches!(result, Err(Error::TaskCancelled)),
+            "a cancelled pass keeps its control classification: {result:?}"
+        );
+        let manager = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &replacement_task_id)
+            .await
+            .expect("cancelled replacement intent must remain");
+        assert!(
+            matches!(
+                manager.verify_replacement_bucket_pass(env.storage.as_ref()).await,
+                Err(Error::ReplacementNamespaceChanged)
+            ),
+            "the fixture must have changed the recorded bucket identity"
+        );
+        assert!(!manager.get_state().await.completed);
+    }
+
+    #[tokio::test]
     async fn replacement_pool_metadata_readback_failure_schedules_retry() {
         let env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
         let replacement_task_id = ResumeUtils::generate_task_id();
@@ -3568,7 +3988,7 @@ mod resume_loop_tests {
 
         let (_, checkpoint) = env
             .healer
-            .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_string()])
+            .initialize_ordinary_resume_state(&env.task_id, "pool_0_set_0", &["b".to_string()])
             .await
             .expect("resume initialization should repair a stale checkpoint");
         let checkpoint = checkpoint.get_checkpoint().await;
@@ -3861,6 +4281,293 @@ mod resume_loop_tests {
     }
 
     #[tokio::test]
+    async fn auto_replacement_runs_two_object_repairs_within_the_configured_limit() {
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("true")),
+                (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, Some("2")),
+            ],
+            async {
+                let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+                env.healer.source = HealRequestSource::AutoHeal;
+                env.healer = env
+                    .healer
+                    .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()));
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                *env.storage.heal_gate.lock().unwrap() = Some(gate.clone());
+                let objects = ["a", "b", "c"];
+                for name in objects {
+                    env.storage
+                        .set_result(name, None, replacement_target_ok_result("replacement-a", name));
+                }
+                env.storage.set_page(
+                    None,
+                    Page {
+                        items: objects.into_iter().map(|name| item(name, None, false)).collect(),
+                        next: None,
+                        truncated: false,
+                    },
+                );
+
+                let observe = async {
+                    let two_started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let notified = env.storage.heal_started.notified();
+                            if env.storage.calls().len() >= 2 {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .is_ok();
+                    let started = env.storage.calls().len();
+                    let current_item = env.resume.get_state().await.current_object;
+                    gate.add_permits(objects.len());
+                    assert_eq!(current_item.as_deref(), Some("a"), "diagnostic position samples the page once");
+                    assert!(two_started, "automatic replacement should start two repairs before either finishes");
+                    assert_eq!(started, 2, "configured concurrency must bound in-flight repairs");
+                };
+                let ((processed, successful, failed, skipped, result), ()) = tokio::join!(run(&env), observe);
+                result.expect("all replacement objects must be verified");
+                assert_eq!((processed, successful, failed, skipped), (3, 3, 0, 0));
+                assert_eq!(env.storage.calls().len(), 3);
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_without_object_locks_stays_serial() {
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("true")),
+                (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, Some("2")),
+            ],
+            async {
+                let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+                env.healer.source = HealRequestSource::AutoHeal;
+                env.healer.heal_opts.no_lock = true;
+                env.healer = env
+                    .healer
+                    .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()));
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                *env.storage.heal_gate.lock().unwrap() = Some(gate.clone());
+                for version in ["v1", "v2"] {
+                    env.storage
+                        .set_result("object", Some(version), replacement_target_ok_result("replacement-a", "object"));
+                }
+                env.storage.set_page(
+                    None,
+                    Page {
+                        items: vec![item("object", Some("v1"), false), item("object", Some("v2"), false)],
+                        next: None,
+                        truncated: false,
+                    },
+                );
+                let observe = async {
+                    let first_started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        loop {
+                            let notified = env.storage.heal_started.notified();
+                            if !env.storage.calls().is_empty() {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .is_ok();
+                    let two_started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let notified = env.storage.heal_started.notified();
+                            if env.storage.calls().len() >= 2 {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .is_ok();
+                    gate.add_permits(2);
+                    assert!(first_started, "the first object repair must start");
+                    assert!(!two_started, "unlocked object repairs must not overlap");
+                };
+                let ((processed, successful, failed, skipped, result), ()) = tokio::join!(run(&env), observe);
+                result.expect("the serial replacement must finish");
+                assert_eq!((processed, successful, failed, skipped), (2, 2, 0, 0));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_retries_a_transient_object_before_rewinding_the_scan() {
+        let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        env.healer.source = HealRequestSource::AutoHeal;
+        env.healer = env
+            .healer
+            .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()));
+        env.storage.set_page(
+            None,
+            Page {
+                items: vec![item("object", Some("version"), false)],
+                next: None,
+                truncated: false,
+            },
+        );
+        env.storage
+            .set_outcome("object", Some("version"), HealOutcome::RpcCancelled(1));
+        env.storage
+            .set_result("object", Some("version"), replacement_target_ok_result("replacement-a", "object"));
+
+        let (processed, successful, failed, skipped, result) = run(&env).await;
+        result.expect("the transient repair should succeed during the current pass");
+        assert_eq!((processed, successful, failed, skipped), (1, 1, 0, 0));
+        assert_eq!(env.storage.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_releases_capacity_during_a_bounded_retry() {
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("true")),
+                (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, Some("1")),
+            ],
+            async {
+                let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+                env.healer.source = HealRequestSource::AutoHeal;
+                env.healer = env
+                    .healer
+                    .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()));
+                env.storage.set_page(
+                    None,
+                    Page {
+                        items: vec![item("retry", None, false), item("ready", None, false)],
+                        next: None,
+                        truncated: false,
+                    },
+                );
+                env.storage.set_outcome("retry", None, HealOutcome::Transient);
+                env.storage
+                    .set_result("ready", None, replacement_target_ok_result("replacement-a", "ready"));
+
+                let (processed, successful, failed, skipped, result) = run(&env).await;
+                result.expect("a failed object is retained as a transient skip");
+                assert_eq!((processed, successful, failed, skipped), (2, 1, 0, 1));
+                let calls = env.storage.calls();
+                let retries: Vec<_> = calls.iter().enumerate().filter(|(_, call)| call.0 == "retry").collect();
+                let ready = calls.iter().position(|call| call.0 == "ready").expect("ready object ran");
+                assert_eq!(retries.len(), 3, "only two retries are allowed");
+                assert!(ready < retries[1].0, "the backoff must release the only page permit");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_cancellation_interrupts_object_retry() {
+        let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        env.healer.source = HealRequestSource::AutoHeal;
+        env.healer = env
+            .healer
+            .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()));
+        env.storage.set_page(
+            None,
+            Page {
+                items: vec![item("retry", None, false)],
+                next: None,
+                truncated: false,
+            },
+        );
+        env.storage.set_outcome("retry", None, HealOutcome::Transient);
+        let cancel = env.healer.cancel_token.clone();
+        let observe = async {
+            let started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let notified = env.storage.heal_started.notified();
+                    if !env.storage.calls().is_empty() {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+            cancel.cancel();
+            started.expect("replacement object retry must start");
+        };
+
+        let ((_, successful, _, _, result), ()) = tokio::join!(run(&env), observe);
+        assert!(matches!(result, Err(Error::TaskCancelled)));
+        assert_eq!(successful, 0);
+        assert_eq!(env.storage.calls().len(), 1);
+        assert!(env.checkpoint.get_checkpoint().await.processed_objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_cancel_retains_workers_until_inflight_repairs_settle() {
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_HEAL_PAGE_PARALLEL_ENABLE, Some("true")),
+                (rustfs_config::ENV_HEAL_PAGE_OBJECT_CONCURRENCY, Some("2")),
+            ],
+            async {
+                let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+                env.healer.source = HealRequestSource::AutoHeal;
+                let execution = crate::heal::storage::ReplacementExecution::for_test(Vec::new(), Vec::new());
+                env.healer = env
+                    .healer
+                    .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()))
+                    .with_replacement_execution(Some(execution.clone()));
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                *env.storage.heal_gate.lock().unwrap() = Some(gate.clone());
+                for name in ["a", "b", "c"] {
+                    env.storage
+                        .set_result(name, None, replacement_target_ok_result("replacement-a", name));
+                }
+                env.storage.set_page(
+                    None,
+                    Page {
+                        items: ["a", "b", "c"].into_iter().map(|name| item(name, None, false)).collect(),
+                        next: None,
+                        truncated: false,
+                    },
+                );
+                let cancel = env.healer.cancel_token.clone();
+                let observe = async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        loop {
+                            let notified = env.storage.heal_started.notified();
+                            if env.storage.calls().len() >= 2 {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .expect("two repairs must start");
+                    cancel.cancel();
+                };
+
+                let ((_, successful, _, _, result), ()) = tokio::join!(run(&env), observe);
+                assert!(matches!(result, Err(Error::TaskCancelled)));
+                assert_eq!(successful, 0);
+                assert_eq!(env.storage.calls().len(), 2, "queued work must not start after cancellation");
+                assert!(env.checkpoint.get_checkpoint().await.processed_objects.is_empty());
+                assert!(Arc::strong_count(&execution) >= 4, "in-flight workers must retain execution ownership");
+                gate.add_permits(2);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while Arc::strong_count(&execution) > 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("workers must release execution ownership after their storage work settles");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_resume_after_version_deleted_midheal_no_skip() {
         let env = make_env().await;
         // Simulate a resumed pass: (a,v1) was already processed last time, and
@@ -4046,7 +4753,7 @@ mod resume_loop_tests {
 
         let (resume, checkpoint) = env
             .healer
-            .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
+            .initialize_ordinary_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
             .await
             .expect("restart must finish the interrupted checkpoint rewind");
         assert!(!resume.get_state().await.delete_recovery_rescan_pending);
@@ -4108,6 +4815,157 @@ mod resume_loop_tests {
             checkpoint.skipped_objects.is_empty(),
             "the skipped set must be cleared so the retry re-heals the version"
         );
+    }
+
+    #[tokio::test]
+    async fn replacement_target_readiness_deferral_keeps_its_error_type() {
+        let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        env.healer = env
+            .healer
+            .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()));
+        env.storage.replacement_targets_unready.store(true, Ordering::SeqCst);
+        env.storage.set_page(
+            None,
+            Page {
+                items: vec![item("object", Some("v1"), false)],
+                next: None,
+                truncated: false,
+            },
+        );
+        env.storage.set_outcome("object", Some("v1"), HealOutcome::Transient);
+
+        let error = env
+            .healer
+            .execute_heal_with_resume(&["b".to_string()], "pool_0_set_0", &env.resume, &env.checkpoint)
+            .await
+            .expect_err("an unavailable replacement target must defer the pass");
+
+        assert!(matches!(error, Error::ReplacementTargetNotReady(_)), "unexpected error: {error}");
+        let state = env.resume.get_state().await;
+        assert!(state.replacement_retry_waiting_for_target);
+        assert_eq!(state.retry_count, 0, "readiness deferral must preserve the retry budget");
+        assert!(!state.completed);
+        assert!(env.checkpoint.get_checkpoint().await.skipped_objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_settles_a_version_deleted_after_listing() {
+        let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        env.healer.source = HealRequestSource::AutoHeal;
+        let execution = crate::heal::storage::ReplacementExecution::for_test(Vec::new(), Vec::new());
+        env.healer = env
+            .healer
+            .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()))
+            .with_replacement_execution(Some(execution));
+
+        // The heal listing reports the null slot of an unversioned object as the nil UUID.
+        let version = uuid::Uuid::nil().to_string();
+        env.storage.set_page(
+            None,
+            Page {
+                items: vec![item("deleted-after-listing", Some(&version), false)],
+                next: None,
+                truncated: false,
+            },
+        );
+        // What `ECStore::heal_object_at_incarnation` returns once the object is gone
+        // from every drive: no error, an absence proof, and no drive reported "ok".
+        env.storage.set_result(
+            "deleted-after-listing",
+            Some(&version),
+            HealResultItem {
+                object: "deleted-after-listing".to_string(),
+                after: Infos {
+                    drives: vec![HealDriveInfo {
+                        endpoint: "replacement-a".to_string(),
+                        state: "missing".to_string(),
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            },
+        );
+        env.storage.receipts.lock().expect("receipt fixture").insert(
+            compose_key("deleted-after-listing", Some(&version)),
+            Some(crate::heal::outcome::HealObjectDisposition::AuthoritativelyAbsent),
+        );
+
+        let (processed, successful, failed, skipped, result) = run(&env).await;
+        result.expect("a version that no longer exists leaves nothing to rebuild");
+        assert_eq!(
+            (processed, successful, failed, skipped),
+            (1, 1, 0, 0),
+            "a proven-absent version must settle instead of being skipped as an uncommitted target"
+        );
+        assert_eq!(env.storage.calls().len(), 1, "absence must not be retried");
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_rejects_unverified_absence_receipts() {
+        use crate::heal::outcome::HealObjectDisposition;
+
+        let absent = Some(HealObjectDisposition::AuthoritativelyAbsent);
+        for (case, disposition, mismatch) in [
+            ("missing receipt", None, None),
+            ("non-absent disposition", Some(HealObjectDisposition::Repaired), None),
+            ("mismatched bucket", absent.clone(), Some("bucket")),
+            ("mismatched object", absent.clone(), Some("object")),
+            ("mismatched version", absent.clone(), Some("version")),
+            ("mismatched incarnation", absent.clone(), Some("incarnation")),
+            ("mismatched pool", absent.clone(), Some("pool")),
+            ("mismatched set", absent, Some("set")),
+        ] {
+            let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+            env.healer.source = HealRequestSource::AutoHeal;
+            env.healer = env
+                .healer
+                .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()))
+                .with_replacement_execution(Some(crate::heal::storage::ReplacementExecution::for_test(Vec::new(), Vec::new())));
+
+            let object = "deleted-after-listing";
+            let version = uuid::Uuid::nil().to_string();
+            env.storage.set_page(
+                None,
+                Page {
+                    items: vec![item(object, Some(&version), false)],
+                    next: None,
+                    truncated: false,
+                },
+            );
+            env.storage.set_result(
+                object,
+                Some(&version),
+                HealResultItem {
+                    object: object.to_string(),
+                    after: Infos {
+                        drives: vec![HealDriveInfo {
+                            endpoint: "replacement-a".to_string(),
+                            state: "missing".to_string(),
+                            ..Default::default()
+                        }],
+                    },
+                    ..Default::default()
+                },
+            );
+            env.storage
+                .receipts
+                .lock()
+                .expect("receipt fixture lock")
+                .insert(compose_key(object, Some(&version)), disposition);
+            *env.storage.receipt_mismatch.lock().expect("receipt mismatch fixture lock") = mismatch;
+
+            let (processed, successful, failed, skipped, result) = run(&env).await;
+            result.expect("the test page should finish");
+            assert_eq!(
+                (processed, successful, failed, skipped),
+                (1, 0, 0, 1),
+                "{case} must not settle an uncommitted replacement target"
+            );
+            assert!(
+                env.storage.calls().len() > 1,
+                "{case} should retry as a transient skip instead of settling on the first attempt"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4243,7 +5101,11 @@ mod resume_loop_tests {
         assert!(!state.completed, "readback errors must leave the replacement task incomplete");
         assert_eq!(state.retry_count, 1, "readback errors must arm the bounded retry path");
         assert!(env.checkpoint.get_checkpoint().await.processed_objects.is_empty());
-        assert_eq!(env.storage.calls(), vec![("object".to_string(), Some("dm-v1".to_string()))]);
+        assert_eq!(
+            env.storage.calls(),
+            vec![("object".to_string(), Some("dm-v1".to_string())); 3],
+            "unverified readback must exhaust only the bounded object retries"
+        );
     }
 
     #[tokio::test]

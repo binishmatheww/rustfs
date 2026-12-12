@@ -194,6 +194,7 @@ pub enum WalkVersionsSortOrder {
 /// the reusable null version ID in versioning-suspended buckets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectToDeleteIdentity {
+    /// Body revision observed before queuing. Older callers may supply the current physical data directory.
     pub data_dir: Option<Uuid>,
     pub mod_time: Option<OffsetDateTime>,
     pub delete_marker: bool,
@@ -323,6 +324,8 @@ pub struct DeletedObject {
     /// an idempotent success and reports `found` regardless.
     pub source_missing: bool,
     pub delete_marker_version_id: Option<Uuid>,
+    /// Logical key of the committed request slot when this slot shares its marker creation.
+    pub coalesced_delete_marker_key: Option<String>,
     pub object_name: String,
     pub version_id: Option<Uuid>,
     pub delete_marker_mtime: Option<OffsetDateTime>,
@@ -442,6 +445,18 @@ pub trait ObjectOperations: Send + Sync + fmt::Debug {
         object: &str,
         opts: &Self::ObjectOptions,
     ) -> Result<Self::ObjectInfo, Self::Error>;
+    /// Metadata lookup that also returns an explicitly addressed delete
+    /// marker instead of rejecting the version read. A single erasure set
+    /// already answers `get_object_info` that way; multi-pool stores override
+    /// this because their `get_object_info` rejects marker version reads.
+    async fn get_object_info_for_delete(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &Self::ObjectOptions,
+    ) -> Result<Self::ObjectInfo, Self::Error> {
+        self.get_object_info(bucket, object, opts).await
+    }
     async fn verify_object_integrity(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<(), Self::Error>;
     async fn copy_object(
         &self,
@@ -545,6 +560,74 @@ pub trait ListOperations: Send + Sync + fmt::Debug {
     ) -> Result<Self::ListObjectVersionsInfo, Self::Error>;
 
     async fn walk(
+        self: Arc<Self>,
+        rx: Self::WalkCancellation,
+        bucket: &str,
+        prefix: &str,
+        result: Self::WalkResultSender,
+        opts: Self::WalkOptions,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Quorum-backed enumeration for decisions that require proving object absence.
+///
+/// Consumers must drain the result stream and await successful completion before
+/// trusting the scan. An error or cancellation can follow partial results and
+/// leaves absence unproven. Callers coordinate concurrent mutations separately;
+/// this capability does not provide a snapshot or retain a mutation lock.
+#[async_trait::async_trait]
+pub trait AuthoritativeListOperations: ListOperations {
+    /// A bounded, authoritative page of an unversioned internal namespace.
+    /// Unlike ordinary S3 listing, uncertainty or a versioned/deleted entry is
+    /// an error. A nontruncated result proves EOF; truncated results resume at
+    /// their last returned key. This does not weaken full-walk absence checks.
+    /// Cancellation drops the scan workers and publishes no persistent cursor.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid page size, unreadable metadata, insufficient
+    /// read quorum, or a producer cut that has no safe continuation key.
+    async fn list_unversioned_objects_authoritative(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        marker: Option<String>,
+        max_keys: i32,
+    ) -> Result<Self::ListObjectVersionsInfo, Self::Error>;
+
+    /// Enumerate an exact dotted leaf below identifier-like directory components
+    /// containing ASCII letters, digits, `_` or `-`. Noncandidate object metadata
+    /// is outside the scan. Namespace components may occur at any depth; reserved
+    /// words do not identify a subtree that can be skipped.
+    ///
+    /// Returned keys retain the quorum, unversioned, EOF and cancellation
+    /// guarantees of `list_unversioned_objects_authoritative`. Older peers may
+    /// perform extra I/O; the coordinator must filter their extra rows before
+    /// resolving metadata. Callers fence concurrent mutations separately.
+    ///
+    /// # Errors
+    /// Rejects an invalid directory prefix/leaf, invalid page size, uncertain
+    /// matching metadata, versioned entries or insufficient read quorum. Backends
+    /// without this capability return Unsupported; ordinary listing is not a fallback.
+    async fn list_identifier_tree_leaves_authoritative(
+        self: Arc<Self>,
+        _bucket: &str,
+        _prefix: &str,
+        _leaf: &str,
+        _marker: Option<String>,
+        _max_keys: i32,
+    ) -> Result<Self::ListObjectVersionsInfo, Self::Error>
+    where
+        Self::Error: From<std::io::Error>,
+    {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "authoritative identifier-tree listing is not supported").into())
+    }
+
+    /// Resolves every set at its version read quorum, including reserved prefixes.
+    ///
+    /// # Errors
+    /// Returns an error when a set cannot establish quorum, metadata cannot be
+    /// resolved, or enumeration is interrupted. Retry starts a new scan.
+    async fn walk_authoritative(
         self: Arc<Self>,
         rx: Self::WalkCancellation,
         bucket: &str,
@@ -742,10 +825,11 @@ impl HTTPRangeSpec {
         })
     }
 
-    pub fn get_offset_length(&self, res_size: i64) -> Result<(usize, i64), HTTPRangeError> {
-        let len = self.get_length(res_size)?;
+    fn resolve_i64(&self, res_size: i64) -> Result<(i64, i64), HTTPRangeError> {
+        if res_size <= 0 {
+            return Err(HTTPRangeError::InvalidRangeSpec("The requested range is not satisfiable".to_string()));
+        }
 
-        let mut start = self.start;
         if self.is_suffix_length {
             let suffix_len = if self.start < 0 {
                 self.start
@@ -754,61 +838,48 @@ impl HTTPRangeSpec {
             } else {
                 self.start
             };
-            start = res_size - suffix_len;
-            if start < 0 {
-                start = 0;
+            if suffix_len == 0 {
+                return Err(HTTPRangeError::InvalidRangeSpec("The requested range is not satisfiable".to_string()));
             }
-        }
-        let offset = usize::try_from(start)
-            .map_err(|_| HTTPRangeError::InvalidRangeSpec("range value invalid: start offset overflow".to_string()))?;
-        Ok((offset, len))
-    }
-
-    pub fn get_length(&self, res_size: i64) -> Result<i64, HTTPRangeError> {
-        if res_size < 0 {
-            return Err(HTTPRangeError::InvalidRangeSpec("The requested range is not satisfiable".to_string()));
+            let len = suffix_len.min(res_size);
+            let start = res_size - len;
+            return Ok((start, len));
         }
 
-        if self.is_suffix_length {
-            let specified_len = if self.start < 0 {
-                self.start
-                    .checked_neg()
-                    .ok_or_else(|| HTTPRangeError::InvalidRangeSpec("range value invalid: suffix length overflow".to_string()))?
-            } else {
-                self.start
-            };
-            let mut range_length = specified_len;
-
-            if specified_len > res_size {
-                range_length = res_size;
-            }
-
-            return Ok(range_length);
+        if self.start < 0 || self.end < -1 || (self.end > -1 && self.start > self.end) {
+            return Err(HTTPRangeError::InvalidRangeSpec(format!(
+                "range value invalid: start={}, end={}, expected start >= 0, end >= -1, and start <= end",
+                self.start, self.end
+            )));
         }
 
         if self.start >= res_size {
             return Err(HTTPRangeError::InvalidRangeSpec("The requested range is not satisfiable".to_string()));
         }
 
-        if self.end > -1 {
-            let mut end = self.end;
-            if res_size <= end {
-                end = res_size - 1;
-            }
+        let len = if self.end == -1 {
+            res_size
+                .checked_sub(self.start)
+                .ok_or_else(|| HTTPRangeError::InvalidRangeSpec("range value invalid: length overflow".to_string()))?
+        } else {
+            let end = self.end.min(res_size - 1);
+            end.checked_sub(self.start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| HTTPRangeError::InvalidRangeSpec("range value invalid: length overflow".to_string()))?
+        };
 
-            let range_length = end - self.start + 1;
-            return Ok(range_length);
-        }
+        Ok((self.start, len))
+    }
 
-        if self.end == -1 {
-            let range_length = res_size - self.start;
-            return Ok(range_length);
-        }
+    pub fn get_offset_length(&self, res_size: i64) -> Result<(usize, i64), HTTPRangeError> {
+        let (start, len) = self.resolve_i64(res_size)?;
+        let offset = usize::try_from(start)
+            .map_err(|_| HTTPRangeError::InvalidRangeSpec("range value invalid: start offset overflow".to_string()))?;
+        Ok((offset, len))
+    }
 
-        Err(HTTPRangeError::InvalidRangeSpec(format!(
-            "range value invalid: start={}, end={}, expected start <= end and end >= -1",
-            self.start, self.end
-        )))
+    pub fn get_length(&self, res_size: i64) -> Result<i64, HTTPRangeError> {
+        Ok(self.resolve_i64(res_size)?.1)
     }
 }
 
@@ -1231,5 +1302,93 @@ mod tests {
         assert_eq!(spec.end, 44);
         assert!(HTTPRangeSpec::from_part_sizes(100, 0, [10]).is_none());
         assert!(HTTPRangeSpec::from_part_sizes(100, 2, [10]).is_none());
+    }
+
+    #[test]
+    fn http_range_spec_rejects_empty_resource_zero_suffix_inverted_and_overflow_ranges() {
+        // BUG-1A: suffix range on 0-byte object must be rejected (416 InvalidRange), never Ok(0)
+        for start in [-1, -35, 1, 35, 0] {
+            let spec = HTTPRangeSpec {
+                is_suffix_length: true,
+                start,
+                end: -1,
+            };
+            assert!(spec.get_length(0).is_err(), "suffix start={start} on 0B must err");
+            assert!(spec.get_offset_length(0).is_err(), "suffix start={start} on 0B must err");
+        }
+
+        // Zero-length suffix on non-empty object is unsatisfiable per RFC 9110 §14.1.2
+        let zero_suffix = HTTPRangeSpec {
+            is_suffix_length: true,
+            start: 0,
+            end: -1,
+        };
+        assert!(zero_suffix.get_length(20).is_err());
+        assert!(zero_suffix.get_offset_length(20).is_err());
+
+        // Suffix overflow on i64::MIN
+        let min_suffix = HTTPRangeSpec {
+            is_suffix_length: true,
+            start: i64::MIN,
+            end: -1,
+        };
+        assert!(min_suffix.get_length(20).is_err());
+        assert!(min_suffix.get_offset_length(20).is_err());
+
+        // Positive and negative suffix ranges on non-empty objects remain supported
+        for start in [5, -5] {
+            let spec = HTTPRangeSpec {
+                is_suffix_length: true,
+                start,
+                end: -1,
+            };
+            assert_eq!(spec.get_length(20).unwrap(), 5);
+            assert_eq!(spec.get_offset_length(20).unwrap(), (15, 5));
+        }
+        for start in [50, -50] {
+            let spec = HTTPRangeSpec {
+                is_suffix_length: true,
+                start,
+                end: -1,
+            };
+            assert_eq!(spec.get_length(20).unwrap(), 20);
+            assert_eq!(spec.get_offset_length(20).unwrap(), (0, 20));
+        }
+
+        // BUG-1B: negative start, invalid end < -1, inverted start > end, and i64::MIN overflow
+        let invalid_cases = [
+            (i64::MIN, 158, 0),
+            (i64::MIN + 1, -1, 1),
+            (-183, 15, 0),
+            (-5, 10, 20),
+            (84, 37, 85),
+            (1, 0, 151),
+            (0, -2, 20),
+            (5, i64::MIN, 20),
+        ];
+        for (start, end, res_size) in invalid_cases {
+            let spec = HTTPRangeSpec {
+                is_suffix_length: false,
+                start,
+                end,
+            };
+            assert!(
+                spec.get_length(res_size).is_err(),
+                "start={start} end={end} res_size={res_size} must fail get_length"
+            );
+            assert!(
+                spec.get_offset_length(res_size).is_err(),
+                "start={start} end={end} res_size={res_size} must fail get_offset_length"
+            );
+        }
+
+        // Extreme valid i64::MAX bounds must not overflow
+        let full_max = HTTPRangeSpec {
+            is_suffix_length: false,
+            start: 0,
+            end: i64::MAX,
+        };
+        assert_eq!(full_max.get_length(i64::MAX).unwrap(), i64::MAX);
+        assert_eq!(full_max.get_offset_length(i64::MAX).unwrap(), (0, i64::MAX));
     }
 }

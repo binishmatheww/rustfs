@@ -14,7 +14,8 @@
 
 //! Proxy validator for verifying proxy chains and extracting client information.
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
+use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,7 +50,7 @@ impl ClientInfo {
     /// Creates a `ClientInfo` for a direct connection without any proxies.
     pub fn direct(addr: SocketAddr) -> Self {
         Self {
-            real_ip: addr.ip(),
+            real_ip: addr.ip().to_canonical(),
             forwarded_host: None,
             forwarded_proto: None,
             is_from_trusted_proxy: false,
@@ -71,11 +72,11 @@ impl ClientInfo {
         warnings: Vec<String>,
     ) -> Self {
         Self {
-            real_ip,
+            real_ip: real_ip.to_canonical(),
             forwarded_host,
             forwarded_proto,
             is_from_trusted_proxy: true,
-            proxy_ip: Some(proxy_ip),
+            proxy_ip: Some(proxy_ip.to_canonical()),
             proxy_hops,
             validation_mode,
             warnings,
@@ -123,7 +124,7 @@ impl ProxyValidator {
 
     /// Validates an incoming request and extracts client information.
     pub fn validate_request(&self, peer_addr: Option<SocketAddr>, headers: &HeaderMap) -> Result<ClientInfo, ProxyError> {
-        let start_time = Instant::now();
+        let start_time = self.metrics.as_ref().map(|_| Instant::now());
 
         // Record the start of the validation attempt.
         self.record_metric_start();
@@ -132,8 +133,9 @@ impl ProxyValidator {
         let result = self.validate_request_internal(peer_addr, headers);
 
         // Record the result and duration.
-        let duration = start_time.elapsed();
-        self.record_metric_result(&result, duration);
+        if let Some(start_time) = start_time {
+            self.record_metric_result(&result, start_time.elapsed());
+        }
 
         result
     }
@@ -152,7 +154,7 @@ impl ProxyValidator {
             return Ok(ClientInfo::direct(SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 0)));
         };
 
-        let peer_ip = peer_addr.ip();
+        let peer_ip = peer_addr.ip().to_canonical();
         if peer_ip.is_unspecified() {
             debug!(
                 event = "proxy_validation.evaluate",
@@ -249,14 +251,48 @@ impl ProxyValidator {
 
     /// Validates a request that originated from a trusted proxy.
     fn validate_trusted_proxy_request(&self, proxy_addr: &SocketAddr, headers: &HeaderMap) -> Result<ClientInfo, ProxyError> {
-        let proxy_ip = proxy_addr.ip();
+        let proxy_ip = proxy_addr.ip().to_canonical();
 
-        // Prefer RFC 7239 "Forwarded" header if enabled, otherwise fallback to legacy headers.
-        let client_info = if self.config.enable_rfc7239 {
-            self.try_parse_rfc7239_headers(headers, proxy_ip)
-                .unwrap_or_else(|| self.parse_legacy_headers(headers))
+        // Select one header family explicitly. A client-provided alternative
+        // must never override the family appended by the trusted proxy.
+        let selected = if self.config.enable_rfc7239 {
+            "forwarded"
         } else {
-            self.parse_legacy_headers(headers)
+            "x-forwarded-for"
+        };
+        let mut selected_headers = headers.get_all(selected).iter();
+        let Some(first_header) = selected_headers.next() else {
+            if headers.contains_key("forwarded") || headers.contains_key("x-forwarded-for") || headers.contains_key("x-real-ip") {
+                return Err(ProxyError::HeaderParseError("configured forwarding header is missing".to_string()));
+            }
+            return Ok(ClientInfo::direct(*proxy_addr));
+        };
+        let first_str = first_header
+            .to_str()
+            .map_err(|_| ProxyError::HeaderParseError("forwarding header is not text".to_string()))?;
+        let value: Cow<'_, str> = if let Some(second_header) = selected_headers.next() {
+            let second_str = second_header
+                .to_str()
+                .map_err(|_| ProxyError::HeaderParseError("forwarding header is not text".to_string()))?;
+            let mut combined = String::with_capacity(first_str.len() + 1 + second_str.len());
+            combined.push_str(first_str);
+            combined.push(',');
+            combined.push_str(second_str);
+            for header in selected_headers {
+                let next_str = header
+                    .to_str()
+                    .map_err(|_| ProxyError::HeaderParseError("forwarding header is not text".to_string()))?;
+                combined.push(',');
+                combined.push_str(next_str);
+            }
+            Cow::Owned(combined)
+        } else {
+            Cow::Borrowed(first_str)
+        };
+        let client_info = if self.config.enable_rfc7239 {
+            Self::parse_forwarded_header(&value)?
+        } else {
+            self.parse_legacy_headers(headers, &value)?
         };
 
         // Analyze the integrity and continuity of the proxy chain.
@@ -299,37 +335,29 @@ impl ProxyValidator {
         ))
     }
 
-    /// Attempts to parse the RFC 7239 "Forwarded" header.
-    fn try_parse_rfc7239_headers(&self, headers: &HeaderMap, proxy_ip: IpAddr) -> Option<ParsedHeaders> {
-        headers
-            .get("forwarded")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| Self::parse_forwarded_header(s, proxy_ip))
-    }
-
-    /// Parses legacy proxy headers (X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto).
-    fn parse_legacy_headers(&self, headers: &HeaderMap) -> ParsedHeaders {
-        let forwarded_host = headers
-            .get("x-forwarded-host")
-            .and_then(|h| h.to_str().ok())
-            .map(String::from);
-
-        let forwarded_proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|h| h.to_str().ok())
-            .map(String::from);
-
-        let proxy_chain = headers
-            .get("x-forwarded-for")
-            .and_then(|h| h.to_str().ok())
-            .map(Self::parse_x_forwarded_for)
-            .unwrap_or_default();
-
-        ParsedHeaders {
+    /// Parses only the configured legacy header family, including repeated lines.
+    fn parse_legacy_headers(&self, headers: &HeaderMap, value: &str) -> Result<ParsedHeaders, ProxyError> {
+        let last_value = |name| {
+            headers
+                .get_all(name)
+                .iter()
+                .next_back()?
+                .to_str()
+                .ok()?
+                .rsplit(',')
+                .next()
+                .map(str::trim)
+                .map(String::from)
+        };
+        let proxy_chain = value
+            .split(',')
+            .map(|token| Self::parse_forwarded_node(token.trim()).ok_or_else(|| ProxyError::invalid_xff("invalid address")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ParsedHeaders {
             proxy_chain,
-            forwarded_host,
-            forwarded_proto,
-        }
+            forwarded_host: last_value("x-forwarded-host"),
+            forwarded_proto: last_value("x-forwarded-proto"),
+        })
     }
 
     /// Parses the RFC 7239 "Forwarded" header value.
@@ -344,51 +372,42 @@ impl ProxyValidator {
     /// which is appended by the directly connected trusted proxy — mirroring
     /// how the legacy path reads proxy-set `X-Forwarded-Host`/`Proto` headers.
     /// Values injected by the client in earlier elements are ignored.
-    fn parse_forwarded_header(header_value: &str, proxy_ip: IpAddr) -> Option<ParsedHeaders> {
-        let elements: Vec<&str> = header_value
-            .split(',')
-            .map(|element| element.trim())
-            .filter(|element| !element.is_empty())
-            .collect();
+    fn parse_forwarded_header(header_value: &str) -> Result<ParsedHeaders, ProxyError> {
+        let mut elements = header_value.split(',').map(str::trim).peekable();
 
         let mut proxy_chain = Vec::new();
         let mut forwarded_host = None;
         let mut forwarded_proto = None;
 
-        let last_index = elements.len().saturating_sub(1);
-        for (index, element) in elements.iter().enumerate() {
-            let is_last = index == last_index;
+        while let Some(element) = elements.next() {
+            let is_last = elements.peek().is_none();
+            let mut client_ip = None;
             for part in element.split(';') {
                 let part = part.trim();
                 if let Some((key, value)) = part.split_once('=') {
-                    let key = key.trim().to_lowercase();
+                    let key = key.trim();
                     let value = value.trim().trim_matches('"');
 
-                    match key.as_str() {
-                        "for" => {
-                            if let Some(ip) = Self::parse_forwarded_node(value) {
-                                proxy_chain.push(ip);
-                            }
+                    if key.eq_ignore_ascii_case("for") {
+                        if client_ip.is_some() {
+                            return Err(ProxyError::invalid_forwarded("duplicate for parameter"));
                         }
+                        client_ip = Some(
+                            Self::parse_forwarded_node(value)
+                                .ok_or_else(|| ProxyError::invalid_forwarded("invalid for address"))?,
+                        );
+                    } else if is_last && key.eq_ignore_ascii_case("host") {
                         // Only honor host/proto from the trusted proxy-appended node.
-                        "host" if is_last => {
-                            forwarded_host = Some(value.to_string());
-                        }
-                        "proto" if is_last => {
-                            forwarded_proto = Some(value.to_string());
-                        }
-                        _ => {}
+                        forwarded_host = Some(value.to_string());
+                    } else if is_last && key.eq_ignore_ascii_case("proto") {
+                        forwarded_proto = Some(value.to_string());
                     }
                 }
             }
+            proxy_chain.push(client_ip.ok_or_else(|| ProxyError::invalid_forwarded("missing for address"))?);
         }
 
-        // Fallback to the proxy IP if no client IP was found in the header.
-        if proxy_chain.is_empty() {
-            proxy_chain.push(proxy_ip);
-        }
-
-        Some(ParsedHeaders {
+        Ok(ParsedHeaders {
             proxy_chain,
             forwarded_host,
             forwarded_proto,
@@ -417,18 +436,18 @@ impl ProxyValidator {
             return None;
         }
 
-        let ip_str = if let Some(rest) = token.strip_prefix('[') {
+        if let Some(rest) = token.strip_prefix('[') {
             // Bracketed IPv6, optionally followed by ":port".
-            rest.split(']').next()?
-        } else if token.parse::<IpAddr>().is_ok() {
-            // Bare address (IPv4 or IPv6) with no port; parse the whole token.
-            token
-        } else {
-            // Not a bare address: strip a trailing ":port" (IPv4 host:port).
-            token.rsplit_once(':').map(|(host, _)| host).unwrap_or(token)
-        };
-
-        ip_str.parse::<IpAddr>().ok()
+            let ip_str = rest.split(']').next()?;
+            return ip_str.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+        }
+        if let Ok(ip) = token.parse::<IpAddr>() {
+            // Bare address (IPv4 or IPv6) with no port; parse the whole token once.
+            return Some(ip.to_canonical());
+        }
+        // Not a bare address: strip a trailing ":port" (IPv4 host:port).
+        let (host, _) = token.rsplit_once(':')?;
+        host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
     }
 
     /// Records the start of a validation attempt in metrics.

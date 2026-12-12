@@ -1067,20 +1067,8 @@ impl KmsConfig {
             config.default_key_id = Some(key_id);
         }
 
-        // Timeout
-        if let Some(timeout_str) = get_env_opt_str("RUSTFS_KMS_TIMEOUT_SECS") {
-            let timeout_secs = timeout_str
-                .parse::<u64>()
-                .map_err(|_| KmsError::configuration_error("Invalid timeout value"))?;
-            config.timeout = Duration::from_secs(timeout_secs);
-        }
-
-        // Retry attempts
-        if let Some(retries_str) = get_env_opt_str("RUSTFS_KMS_RETRY_ATTEMPTS") {
-            config.retry_attempts = retries_str
-                .parse()
-                .map_err(|_| KmsError::configuration_error("Invalid retry attempts value"))?;
-        }
+        // Timeout and retry attempts
+        (config.timeout, config.retry_attempts) = operation_limits_from_env()?;
 
         // Enable cache
         config.enable_cache = get_env_bool("RUSTFS_KMS_ENABLE_CACHE", config.enable_cache);
@@ -1171,6 +1159,34 @@ impl KmsConfig {
 /// default, and one place to look it up.
 pub fn allow_immediate_deletion_from_env() -> bool {
     get_env_bool(ENV_KMS_ALLOW_IMMEDIATE_DELETION, false)
+}
+
+/// Read the per-operation timeout (`RUSTFS_KMS_TIMEOUT_SECS`) and retry count
+/// (`RUSTFS_KMS_RETRY_ATTEMPTS`) from the environment, falling back to the
+/// [`KmsConfig`] defaults when unset.
+///
+/// Callers that assemble a [`KmsConfig`] field by field use this so they honor
+/// the same variables as [`KmsConfig::from_env`].
+pub fn operation_limits_from_env() -> Result<(Duration, u32)> {
+    let defaults = KmsConfig::default();
+
+    let timeout = match get_env_opt_str("RUSTFS_KMS_TIMEOUT_SECS") {
+        Some(timeout_str) => Duration::from_secs(
+            timeout_str
+                .parse::<u64>()
+                .map_err(|_| KmsError::configuration_error("Invalid timeout value"))?,
+        ),
+        None => defaults.timeout,
+    };
+
+    let retry_attempts = match get_env_opt_str("RUSTFS_KMS_RETRY_ATTEMPTS") {
+        Some(retries_str) => retries_str
+            .parse()
+            .map_err(|_| KmsError::configuration_error("Invalid retry attempts value"))?,
+        None => defaults.retry_attempts,
+    };
+
+    Ok((timeout, retry_attempts))
 }
 
 impl crate::persisted_observability::UnknownFieldSummary {
@@ -1608,10 +1624,14 @@ mod tests {
         assert!(config.validate().is_err());
         assert!(config.with_insecure_development_defaults().validate().is_ok());
 
+        #[cfg(windows)]
+        let production_key_dir = PathBuf::from(r"C:\rustfs\kms");
+        #[cfg(not(windows))]
+        let production_key_dir = PathBuf::from("/var/lib/rustfs/kms");
         let production_config = KmsConfig {
             backend: KmsBackend::Local,
             backend_config: BackendConfig::Local(LocalConfig {
-                key_dir: PathBuf::from("/var/lib/rustfs/kms"),
+                key_dir: production_key_dir,
                 master_key: Some("production-master-key".to_string()),
                 file_permissions: Some(0o600),
             }),

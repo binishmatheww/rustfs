@@ -9,12 +9,14 @@ use rustfs_storage_api as storage_contracts;
 #[cfg(feature = "test-util")]
 pub(crate) mod metadata_lock {
     pub(crate) use super::storage_contracts::{
-        BucketOperations, CompletePart, MakeBucketOptions, MultipartOperations, NamespaceLocking, ObjectIO, ObjectOperations,
+        BucketOperations, CompletePart, DeleteBucketOptions, MakeBucketOptions, MultipartOperations, NamespaceLocking, ObjectIO,
+        ObjectOperations,
     };
     pub(crate) use super::{Error, ObjectOptions, PutObjReader};
     pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
         init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks,
     };
+    pub(crate) use rustfs_ecstore::api::rio::HashReader;
     pub(crate) use rustfs_ecstore::api::set_disk::test_util::{PutObjectCommitBarrier, PutObjectCommitPause};
 }
 
@@ -66,6 +68,15 @@ pub(crate) mod cleanup_isolation {
     pub(crate) use rustfs_ecstore::api::disk::{DeleteOptions, DiskError};
 }
 
+#[cfg(all(feature = "test-util", unix))]
+pub(crate) mod inline_heal_staging {
+    pub(crate) use super::{DiskAPI, DiskOption, Endpoint, new_disk};
+    pub(crate) use rustfs_ecstore::api::disk::{
+        DeleteOptions, DiskError, LocalPublicationPause, LocalPublicationStage, ReadOptions, local_durability_modes,
+        set_local_dir_fsync_failure, set_local_rename_data_fail_after_metadata_commit,
+    };
+}
+
 #[cfg(all(feature = "test-util", target_os = "linux"))]
 pub(crate) mod fd_relative {
     pub(crate) use super::{DiskAPI, DiskOption, DiskStore, Endpoint, new_disk};
@@ -81,5 +92,32 @@ pub(crate) mod pinned_erasure_fixtures {
         layout::{EndpointServerPools, Endpoints, PoolEndpoints},
         runtime::InstanceContext,
         storage::init_local_disks_with_instance_ctx,
+    };
+}
+
+pub(crate) mod bucket_config_codec {
+    pub(crate) use rustfs_ecstore::api::bucket::utils::{BucketConfigXml, deserialize, serialize};
+}
+
+pub(crate) mod local_drive_retirement {
+    pub(crate) use super::{DiskAPI, DiskOption, Endpoint, new_disk};
+    pub(crate) use rustfs_ecstore::api::disk::Disk;
+}
+
+#[cfg(feature = "dst")]
+pub(crate) mod dst_production_ecstore {
+    pub(crate) use super::storage_contracts::{
+        BucketOperations, CompletePart, DeletedObject, HealOperations, MakeBucketOptions, MultipartOperations, ObjectIO,
+        ObjectOperations, ObjectToDelete,
+    };
+    pub(crate) use super::{DiskAPI, Error, ObjectOptions, PutObjReader, STORAGE_FORMAT_FILE};
+    pub(crate) use rustfs_ecstore::api::{
+        disk::ReadOptions,
+        dst::{
+            CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CrashPoint, CrashSemantics, DiskIo as SimDiskIoTrait, DstSimSetFixture,
+            HealOpts, HealScanMode, RngSource, SimRng, dst_object_options, load_format_erasure, make_dst_sim_set_disks,
+        },
+        error::{Result as EcstoreResult, is_err_object_not_found, is_err_version_not_found},
+        object::BLOCK_SIZE_V2,
     };
 }

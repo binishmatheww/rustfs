@@ -36,16 +36,23 @@ impl HealManager {
         let displaced_terminals = self.displaced_terminals.clone();
         let mrf_repair_notice_targets = self.mrf_repair_notice_targets.clone();
         let storage = self.storage.clone();
+        let admission = storage.background_node_admission();
         let replacement_recovery_anchors = self.replacement_recovery_anchors.clone();
-        let replacement_recovery_blocked_sets = self.replacement_recovery_blocked_sets.clone();
+        let blocks = self.replacement_recovery_blocks.clone();
         let cancel_token = self.cancel_token.clone();
         let notify = self.notify.clone();
+        let runtime = self.runtime.clone();
         let mut duration = {
             let config = config.read().await;
             config.heal_interval
         };
         if duration < Duration::from_secs(10) {
             duration = Duration::from_secs(10);
+        }
+        let total_drives = storage.total_cluster_drives();
+        let large_cluster = total_drives >= 256;
+        if large_cluster {
+            duration = duration.max(Duration::from_secs(60));
         }
         info!(
             target: "rustfs::heal::manager",
@@ -57,14 +64,19 @@ impl HealManager {
             "Heal auto disk scanner started"
         );
 
-        tokio::spawn(async move {
-            let mut interval = interval(duration);
-            let block_recovery_set = |set_disk_id: &str| {
-                replacement_recovery_blocked_sets
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(set_disk_id.to_string());
-            };
+        self.workers.spawn_fixed(1, move |_parent| async move {
+            if large_cluster {
+                // Defer and stagger the first large-cluster auto-scan pass so
+                // hundreds of nodes do not flood remote disks with replacement-intent
+                // RPCs simultaneously during cold boot.
+                let jitter_ms = (uuid::Uuid::new_v4().as_u128() as u64) % (duration.as_millis() as u64);
+                let initial_delay = Duration::from_secs(30) + Duration::from_millis(jitter_ms);
+                tokio::select! {
+                    _ = cancel_token.cancelled() => return,
+                    _ = runtime.sleep(initial_delay) => {}
+                }
+            }
+            let mut interval = runtime.interval(duration);
 
             loop {
                 let mut candidate_count = 0usize;
@@ -94,6 +106,10 @@ impl HealManager {
                         let mut conflicted_recovery_tasks = HashSet::<String>::new();
                         let mut conflicted_recovery_sets = HashSet::<String>::new();
                         let mut deferred_recovery_sets = HashSet::<String>::new();
+                        // This tick lacks local evidence for these sets/endpoints;
+                        // later inventory must not turn the deferral into absence.
+                        let mut metadata_deferred_sets = HashSet::<String>::new();
+                        let mut metadata_deferred_endpoints = HashSet::<String>::new();
                         let mut deferred_replacement_endpoints = HashSet::<String>::new();
                         let local_disks = {
                             let local_disk_map = local_disk_map_read().await;
@@ -106,80 +122,25 @@ impl HealManager {
                         }
                         // Formatting removes a target from blank-disk discovery, but its
                         // unfinished intent may still live on a remote survivor.
-                        let mut recovery_sets = local_disks
+                        let recovery_sets = local_disks
                             .iter()
                             .filter_map(|disk| {
                                 let endpoint = disk.endpoint();
                                 crate::heal::utils::format_set_disk_id_from_i32(endpoint.pool_idx, endpoint.set_idx)
                             })
                             .collect::<HashSet<_>>();
-                        let blocked_sets = replacement_recovery_blocked_sets
-                            .lock()
-                            .expect("replacement recovery blocked set lock poisoned")
-                            .clone();
-                        let mut retry_recovery_disks = Vec::new();
-                        if !blocked_sets.is_empty() {
-                            let mut retry_succeeded = HashSet::new();
-                            let mut retry_failed = HashSet::new();
-                            for set_disk_id in blocked_sets {
-                                recovery_sets.remove(&set_disk_id);
-                                let disks = match storage.replacement_intent_disks(&set_disk_id).await {
-                                    Ok(disks) => disks,
-                                    Err(error) => {
-                                        retry_failed.insert(set_disk_id.clone());
-                                        conflicted_recovery_sets.insert(set_disk_id.clone());
-                                        warn!(
-                                            target: "rustfs::heal::manager",
-                                            event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
-                                            component = LOG_COMPONENT_HEAL,
-                                            subsystem = LOG_SUBSYSTEM_DISK_SCANNER,
-                                            set_disk_id,
-                                            error = %error,
-                                            "Replacement recovery disk retry failed"
-                                        );
-                                        continue;
-                                    }
-                                };
-                                let mut valid = true;
-                                for disk in &disks {
-                                    if let Err(error) = Self::validate_replacement_recovery_records(disk).await {
-                                        valid = false;
-                                        warn!(
-                                            target: "rustfs::heal::manager",
-                                            event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
-                                            component = LOG_COMPONENT_HEAL,
-                                            subsystem = LOG_SUBSYSTEM_DISK_SCANNER,
-                                            set_disk_id,
-                                            endpoint = %disk.endpoint(),
-                                            error = %error,
-                                            "Replacement recovery retry failed"
-                                        );
-                                    }
-                                }
-                                if valid {
-                                    retry_succeeded.insert(set_disk_id);
-                                    retry_recovery_disks.extend(disks);
-                                } else {
-                                    retry_failed.insert(set_disk_id.clone());
-                                    conflicted_recovery_sets.insert(set_disk_id);
-                                }
-                            }
-                            let mut blocked = replacement_recovery_blocked_sets
-                                .lock()
-                                .expect("replacement recovery blocked set lock poisoned");
-                            unblock_replacement_recovery_sets_after_validation(&mut blocked, retry_succeeded, &retry_failed);
-                        }
                         for disk in &local_disks {
                             let endpoint = disk.endpoint();
                             let runtime_state = disk.runtime_state();
                             let set_disk_id =
                                 crate::heal::utils::format_set_disk_id_from_i32(endpoint.pool_idx, endpoint.set_idx);
-                            if set_disk_id.as_ref().is_some_and(|set_disk_id| {
-                                replacement_recovery_blocked_sets
-                                    .lock()
-                                    .expect("replacement recovery blocked set lock poisoned")
-                                    .contains(set_disk_id)
-                            }) {
+                            // A blocked generation that still reserves this
+                            // set's slots defers fresh admission for the set;
+                            // discovery below keeps re-evaluating that record.
+                            if set_disk_id
+                                .as_ref()
+                                .is_some_and(|set_disk_id| blocks.set_has_reserving_block(set_disk_id))
+                            {
                                 skipped_invalid_count += 1;
                                 debug!(
                                     target: "rustfs::heal::manager",
@@ -189,13 +150,37 @@ impl HealManager {
                                     endpoint = %endpoint,
                                     set_disk_id = set_disk_id.as_deref().unwrap_or_default(),
                                     disk_state = "replacement_recovery_blocked",
-                                    "Heal auto-scan replacement deferred because durable recovery is blocked"
+                                    "Heal auto-scan replacement deferred because a durable generation is blocked"
                                 );
                                 continue;
                             }
 
-                            // detect unformatted disk via get_disk_id()
-                            match disk.get_disk_id().await {
+                            // Preserve backend format results separately from admission deferral.
+                            let probe = run_local_metadata(
+                                disk, admission.as_ref(), &cancel_token, disk.get_disk_id(),
+                            ).await;
+                            // Native capability projection can defer after the outer plan was acquired.
+                            let resource_deferred = admission.is_some()
+                                && matches!(&probe, Ok(Err(DiskError::Io(error))) if error.kind() == std::io::ErrorKind::WouldBlock);
+                            let disk_id = match probe {
+                                Ok(result) if !resource_deferred => result,
+                                _ => {
+                                    if cancel_token.is_cancelled() {
+                                        return;
+                                    }
+                                    metadata_deferred_endpoints.insert(endpoint.to_string());
+                                    if let Some(set) = &set_disk_id {
+                                        metadata_deferred_sets.insert(set.clone());
+                                        deferred_recovery_sets.insert(set.clone());
+                                    }
+                                    skipped_invalid_count += 1;
+                                    continue;
+                                }
+                            };
+                            if admission.is_some() && cancel_token.is_cancelled() {
+                                return;
+                            }
+                            match disk_id {
                                 Err(DiskError::UnformattedDisk) => {
                                     if !super::super::replacement_readiness::auto_replacement_target_ready(disk, &local_disks)
                                         .await
@@ -263,10 +248,19 @@ impl HealManager {
 
                         let mut recovery_disks = BTreeMap::new();
                         extend_replacement_recovery_disks(&mut recovery_disks, local_disks.iter().cloned());
-                        extend_replacement_recovery_disks(&mut recovery_disks, retry_recovery_disks);
                         for set_disk_id in &recovery_sets {
-                            match storage.replacement_intent_disks(set_disk_id).await {
+                            if metadata_deferred_sets.contains(set_disk_id) {
+                                continue;
+                            }
+                            match storage.replacement_intent_disks(set_disk_id, Some(&cancel_token)).await {
                                 Ok(disks) => extend_replacement_recovery_disks(&mut recovery_disks, disks),
+                                Err(Error::TransientSkip { .. }) => {
+                                    if cancel_token.is_cancelled() {
+                                        return;
+                                    }
+                                    metadata_deferred_sets.insert(set_disk_id.clone());
+                                    deferred_recovery_sets.insert(set_disk_id.clone());
+                                }
                                 Err(error) => {
                                     conflicted_recovery_sets.insert(set_disk_id.clone());
                                     warn!(
@@ -292,6 +286,11 @@ impl HealManager {
                             let endpoint = disk.endpoint();
                             let disk_set_disk_id =
                                 crate::heal::utils::format_set_disk_id_from_i32(endpoint.pool_idx, endpoint.set_idx);
+                            if metadata_deferred_endpoints.contains(anchor)
+                                || disk_set_disk_id.as_ref().is_some_and(|set| metadata_deferred_sets.contains(set))
+                            {
+                                continue;
+                            }
                             let replacement_task_ids = match ResumeUtils::get_replacement_intent_tasks(disk).await {
                                 Ok(task_ids) => task_ids,
                                 Err(error) => {
@@ -332,9 +331,13 @@ impl HealManager {
                                 let resume_manager = match ResumeManager::load_replacement_intent(disk.clone(), &task_id).await {
                                     Ok(resume_manager) => resume_manager,
                                     Err(error) => {
-                                        if let Some(set_disk_id) = &disk_set_disk_id {
-                                            conflicted_recovery_sets.insert(set_disk_id.clone());
-                                        }
+                                        conflicted_recovery_tasks.insert(task_id.clone());
+                                        blocks.block(
+                                            &task_id,
+                                            disk_set_disk_id.as_deref().unwrap_or_default(),
+                                            format!("durable intent could not be loaded: {error}"),
+                                            true,
+                                        );
                                         warn!(
                                             target: "rustfs::heal::manager",
                                             event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -349,15 +352,19 @@ impl HealManager {
                                     }
                                 };
                                 let state = resume_manager.get_state().await;
+                                let reserves_targets = replacement_reserves_targets_on(&state, &local_disks).await;
                                 if disk_set_disk_id.as_deref().is_some_and(|disk_set| disk_set != state.set_disk_id) {
                                     let disk_set = disk_set_disk_id.as_deref().unwrap_or_default();
                                     conflicted_recovery_tasks.insert(task_id.clone());
-                                    conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                    conflicted_recovery_sets.insert(disk_set.to_string());
-                                    block_recovery_set(&state.set_disk_id);
-                                    if !disk_set.is_empty() {
-                                        block_recovery_set(disk_set);
-                                    }
+                                    blocks.block(
+                                        &task_id,
+                                        &state.set_disk_id,
+                                        format!(
+                                            "durable intent binds to {} but was found on a disk of {disk_set}",
+                                            state.set_disk_id
+                                        ),
+                                        reserves_targets,
+                                    );
                                     warn!(
                                         target: "rustfs::heal::manager",
                                         event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -383,7 +390,6 @@ impl HealManager {
                                     continue;
                                 }
                                 let mut selected = durable_recovery_candidates.remove(&task_id);
-                                let previous_set = selected.as_ref().map(|candidate| candidate.state.set_disk_id.clone());
                                 let candidate_set = state.set_disk_id.clone();
                                 let candidate = match ReplacementRecoveryCandidate::new(
                                     state,
@@ -393,14 +399,7 @@ impl HealManager {
                                     Ok(candidate) => candidate,
                                     Err(error) => {
                                         conflicted_recovery_tasks.insert(task_id.clone());
-                                        conflicted_recovery_sets.insert(candidate_set.clone());
-                                        if let Some(previous_set) = &previous_set {
-                                            conflicted_recovery_sets.insert(previous_set.clone());
-                                        }
-                                        block_recovery_set(&candidate_set);
-                                        if let Some(previous_set) = &previous_set {
-                                            block_recovery_set(previous_set);
-                                        }
+                                        blocks.block(&task_id, &candidate_set, error.to_string(), reserves_targets);
                                         warn!(
                                             target: "rustfs::heal::manager",
                                             event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -414,17 +413,9 @@ impl HealManager {
                                         continue;
                                     }
                                 };
-                                let task_set = candidate.state.set_disk_id.clone();
                                 if let Err(error) = merge_replacement_recovery_candidate(&mut selected, candidate) {
                                     conflicted_recovery_tasks.insert(task_id.clone());
-                                    conflicted_recovery_sets.insert(task_set.clone());
-                                    if let Some(previous_set) = &previous_set {
-                                        conflicted_recovery_sets.insert(previous_set.clone());
-                                    }
-                                    block_recovery_set(&task_set);
-                                    if let Some(previous_set) = &previous_set {
-                                        block_recovery_set(previous_set);
-                                    }
+                                    blocks.block(&task_id, &candidate_set, error.to_string(), reserves_targets);
                                     warn!(
                                         target: "rustfs::heal::manager",
                                         event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -456,6 +447,12 @@ impl HealManager {
                             {
                                 continue;
                             }
+                            // Every copy merged cleanly: an earlier block for
+                            // this generation no longer applies. Later
+                            // failures re-block it.
+                            blocks.unblock(&task_id);
+                            let candidate_set = candidate.state.set_disk_id.clone();
+                            let reserves_targets = replacement_reserves_targets_on(&candidate.state, &local_disks).await;
                             let Some(anchor_disk) = recovery_disks.get(&candidate.anchor).cloned() else {
                                 deferred_recovery_sets.insert(candidate.state.set_disk_id.clone());
                                 continue;
@@ -463,8 +460,7 @@ impl HealManager {
                             let resume_manager = match ResumeManager::load_replacement_intent(anchor_disk, &task_id).await {
                                 Ok(resume_manager) => resume_manager,
                                 Err(error) => {
-                                    conflicted_recovery_sets.insert(candidate.state.set_disk_id.clone());
-                                    block_recovery_set(&candidate.state.set_disk_id);
+                                    blocks.block(&task_id, &candidate_set, error.to_string(), reserves_targets);
                                     warn!(
                                         target: "rustfs::heal::manager",
                                         event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -496,15 +492,21 @@ impl HealManager {
                                         // compatibility transient-skip marker
                                         // remains bounded; do not turn it into
                                         // a fresh retry.
-                                        if durable_replacement_reserves_targets(&state) {
-                                            conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                            block_recovery_set(&state.set_disk_id);
+                                        if reserves_targets {
+                                            blocks.block(
+                                                &task_id,
+                                                &candidate_set,
+                                                state
+                                                    .error_message
+                                                    .clone()
+                                                    .unwrap_or_else(|| "replacement retry budget exhausted".to_string()),
+                                                true,
+                                            );
                                         }
                                         continue;
                                     }
                                     Err(error) => {
-                                        conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                        block_recovery_set(&state.set_disk_id);
+                                        blocks.block(&task_id, &candidate_set, error.to_string(), reserves_targets);
                                         warn!(
                                             target: "rustfs::heal::manager",
                                             event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -519,9 +521,16 @@ impl HealManager {
                                 }
                             }
                             if !durable_replacement_recovery_is_due(&state, &task_id) {
-                                if durable_replacement_reserves_targets(&state) {
-                                    conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                    block_recovery_set(&state.set_disk_id);
+                                if reserves_targets {
+                                    blocks.block(
+                                        &task_id,
+                                        &candidate_set,
+                                        state
+                                            .error_message
+                                            .clone()
+                                            .unwrap_or_else(|| "durable generation reserves its targets but cannot run".to_string()),
+                                        true,
+                                    );
                                 }
                                 continue;
                             }
@@ -532,8 +541,7 @@ impl HealManager {
                                     continue;
                                 }
                                 Err(error) => {
-                                    conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                    block_recovery_set(&state.set_disk_id);
+                                    blocks.block(&task_id, &candidate_set, error.to_string(), reserves_targets);
                                     warn!(
                                         target: "rustfs::heal::manager",
                                         event = EVENT_HEAL_AUTO_SCAN_ENQUEUE,
@@ -552,24 +560,23 @@ impl HealManager {
                                 .filter_map(|target| local_endpoints.get(target).cloned())
                                 .collect::<Vec<_>>();
                             if targets.len() != state.replacement_targets.len() {
-                                deferred_recovery_sets.insert(state.set_disk_id.clone());
+                                deferred_recovery_sets.insert(state.set_disk_id);
                                 continue;
                             }
-                            let Some(first_target) = targets.first() else {
-                                conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                block_recovery_set(&state.set_disk_id);
-                                continue;
-                            };
                             // A pending handoff may resolve the predecessor to
                             // its durable successor.  Queue the resolved owner,
                             // not the stale filename that initiated replay.
                             let resolved_task_id = state.task_id.clone();
+                            blocks.unblock(&resolved_task_id);
+                            let Some(first_target) = targets.first() else {
+                                blocks.block(&resolved_task_id, &candidate_set, "resolved generation has no local target", true);
+                                continue;
+                            };
                             let Some(set_disk_id) = crate::heal::utils::format_set_disk_id_from_i32(
                                 first_target.pool_idx,
                                 first_target.set_idx,
                             ) else {
-                                conflicted_recovery_sets.insert(state.set_disk_id.clone());
-                                block_recovery_set(&state.set_disk_id);
+                                blocks.block(&resolved_task_id, &candidate_set, "resolved target has no erasure-set slot", true);
                                 continue;
                             };
                             if state.set_disk_id != set_disk_id
@@ -579,8 +586,12 @@ impl HealManager {
                                         != Some(set_disk_id.as_str())
                                 })
                             {
-                                block_recovery_set(&set_disk_id);
-                                conflicted_recovery_sets.insert(set_disk_id);
+                                blocks.block(
+                                    &resolved_task_id,
+                                    &candidate_set,
+                                    "resolved targets belong to a different erasure set than the generation",
+                                    true,
+                                );
                                 continue;
                             }
                             let resume_endpoint = candidate.anchor;
@@ -589,7 +600,12 @@ impl HealManager {
                                     if existing_task_id != &resolved_task_id
                                         || existing_targets != &targets
                                         || existing_buckets != &state.replacement_buckets => {
-                                    block_recovery_set(&set_disk_id);
+                                    // Two active generations resolved for one
+                                    // set: block each on its own and leave the
+                                    // set alone for this pass.
+                                    let reason = "multiple active generations resolved for the same set";
+                                    blocks.block(existing_task_id, &set_disk_id, reason, true);
+                                    blocks.block(&resolved_task_id, &set_disk_id, reason, true);
                                     conflicted_recovery_sets.insert(set_disk_id);
                                 }
                                 Some(_) => {}
@@ -650,11 +666,11 @@ impl HealManager {
                         // Admit one set task with every ready replacement target. Queue deduplication is
                         // set-scoped, so admitting endpoints independently would silently drop later targets.
                         for (set_disk_id, endpoints) in endpoints {
-                            if replacement_recovery_blocked_sets
-                                .lock()
-                                .expect("replacement recovery blocked set lock poisoned")
-                                .contains(&set_disk_id)
-                            {
+                            // A resolved durable generation replays within its
+                            // own target scope and is not held back by another
+                            // blocked generation of the set. Only fresh
+                            // admission waits for a blocked reservation.
+                            if !durable_recoveries.contains_key(&set_disk_id) && blocks.set_has_reserving_block(&set_disk_id) {
                                 skipped_invalid_count += 1;
                                 debug!(
                                     target: "rustfs::heal::manager",
@@ -663,7 +679,7 @@ impl HealManager {
                                     subsystem = LOG_SUBSYSTEM_DISK_SCANNER,
                                     set_disk_id,
                                     result = "replacement_recovery_blocked",
-                                    "Heal auto-scan replacement admission deferred because durable recovery is blocked"
+                                    "Heal auto-scan replacement admission deferred because a durable generation is blocked"
                                 );
                                 continue;
                             }
@@ -727,6 +743,7 @@ impl HealManager {
                                 HealPriority::Low,
                             );
                             let recovery_anchor = recovery.as_ref().map(|(_, _, _, anchor)| anchor.clone());
+                            let recovered_replacement = recovery.is_some();
                             if let Some((task_id, _, _, _)) = recovery {
                                 req.id = task_id;
                             }
@@ -736,14 +753,14 @@ impl HealManager {
                             let endpoint_count = req.heal_endpoints.len();
                             let config = config.read().await;
                             let mut queue = heal_queue.lock().await;
-                            let admission_decision = Self::admit_request_to_queue(&mut queue, req, &config, "auto_scan");
+                            let admission_decision =
+                                Self::admit_request_to_queue(&mut queue, req, &config, "auto_scan", recovered_replacement);
                             let admission = admission_decision.result;
                             let should_notify =
                                 matches!(admission, HealAdmissionResult::Accepted) && config.event_driven_scheduler_enable;
-                            let displaced_terminal = admission_decision
-                                .displaced_request
-                                .as_ref()
-                                .map(|request| record_displaced_terminal(&displaced_terminals, request));
+                            let displaced_terminal = admission_decision.displaced_request.as_ref().map(|request| {
+                                record_displaced_terminal_at(&displaced_terminals, request, runtime.now_system())
+                            });
                             if matches!(admission, HealAdmissionResult::Accepted)
                                 && let Some(anchor) = recovery_anchor
                             {
@@ -757,11 +774,12 @@ impl HealManager {
                             if let (Some(displaced_task_id), Some(displaced_terminal)) =
                                 (admission_decision.displaced_task_id().map(ToOwned::to_owned), displaced_terminal)
                             {
-                                remove_displaced_task_aliases(
+                                remove_displaced_task_aliases_at(
                                     &task_aliases,
                                     &displaced_terminals,
                                     &displaced_task_id,
                                     &displaced_terminal,
+                                    runtime.now_system(),
                                 )
                                 .await;
                                 if let Some(targets) = lock_mrf_repair_notice_targets(&mrf_repair_notice_targets).remove(&displaced_task_id) {
@@ -838,7 +856,7 @@ impl HealManager {
                     }
                 }
             }
-        });
+        })?;
         Ok(())
     }
 }

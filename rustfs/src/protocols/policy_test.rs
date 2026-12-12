@@ -17,6 +17,7 @@
 use crate::runtime_sources::{AppContext, IamInterface, KmsInterface, ServerContextSlot};
 use crate::storage_api::protocols::client::{BucketOperations, ListObjectsV2Input, MakeBucketOptions};
 use rustfs_credentials::Credentials;
+use rustfs_gateway_types::BucketName;
 use rustfs_iam::{
     store::{
         Store, UserType,
@@ -53,7 +54,7 @@ fn decode_policy(value: serde_json::Value) -> Result<rustfs_policy::policy::Poli
     serde_json::from_str(&value.to_string())
 }
 
-async fn protocol_test_context(root: Credentials) -> (tempfile::TempDir, Arc<AppContext>, Arc<IamSys<ObjectStore>>) {
+pub(super) async fn protocol_test_context(root: Credentials) -> (tempfile::TempDir, Arc<AppContext>, Arc<IamSys<ObjectStore>>) {
     let (temp, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
     ObjectStore::new(store.clone())
         .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
@@ -186,7 +187,7 @@ fn protocol_policy_denials_and_request_conditions() {
             .expect("load user")
             .0
             .expect("user exists");
-        let allow = json!({"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket"],
+        let allow = json!({"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket","s3:DeleteBucket","s3:DeleteBucket","s3:AbortMultipartUpload"],
         "Resource":[format!("arn:aws:s3:::{bucket}"),format!("arn:aws:s3:::{bucket}/*")]});
         iam.set_policy(
             "protocol-policy",
@@ -214,13 +215,33 @@ fn protocol_policy_denials_and_request_conditions() {
             })
             .collect();
         for session in &sessions {
-            backend
-                .authorize_operation(session, &S3Action::GetObject, bucket, Some("secret.txt"))
-                .await
-                .expect("IAM allow works");
+            for action in [
+                S3Action::GetObject,
+                S3Action::CreateMultipartUpload,
+                S3Action::CompleteMultipartUpload,
+                S3Action::AbortMultipartUpload,
+            ] {
+                let result = backend
+                    .authorize_operation(session, &action, bucket, Some("secret.txt"))
+                    .await;
+                if session.protocol == Protocol::WebDav && action != S3Action::GetObject {
+                    assert!(
+                        matches!(result, Err(AuthorizationError::AccessDenied)),
+                        "WebDAV does not expose multipart operations"
+                    );
+                } else {
+                    result.expect("IAM allow works");
+                }
+            }
+            for action in [S3Action::HeadBucket, S3Action::DeleteBucket] {
+                backend
+                    .authorize_operation(session, &action, bucket, None)
+                    .await
+                    .expect("IAM bucket allow works");
+            }
         }
         let bucket_policy = json!({"Version":"2012-10-17","Statement":[{
-            "Effect":"Deny","Principal":{"AWS":"*"},"Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket"],
+            "Effect":"Deny","Principal":{"AWS":"*"},"Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket","s3:DeleteBucket","s3:DeleteBucket","s3:AbortMultipartUpload"],
             "Resource":[format!("arn:aws:s3:::{bucket}"),format!("arn:aws:s3:::{bucket}/*")],
             "Condition":{"StringLike":{"aws:username":"*"}}
         }]});
@@ -230,10 +251,9 @@ fn protocol_policy_denials_and_request_conditions() {
             .expect("save bucket deny");
         for session in &sessions {
             let list_input = ListObjectsV2Input::builder()
-                .bucket(bucket.to_owned())
-                .prefix(Some("secret/".into()))
-                .build()
-                .expect("list input");
+                .bucket(BucketName::new(bucket.to_owned()).expect("valid bucket name"))
+                .prefix("secret/".into())
+                .build();
             assert!(
                 matches!(
                     backend.authorize_list_objects(session, &list_input).await,
@@ -246,9 +266,13 @@ fn protocol_policy_denials_and_request_conditions() {
                 S3Action::HeadObject,
                 S3Action::PutObject,
                 S3Action::DeleteObject,
+                S3Action::CreateMultipartUpload,
+                S3Action::CompleteMultipartUpload,
+                S3Action::AbortMultipartUpload,
                 S3Action::HeadBucket,
+                S3Action::DeleteBucket,
             ] {
-                let object = if matches!(action, S3Action::HeadBucket) {
+                let object = if matches!(action, S3Action::HeadBucket | S3Action::DeleteBucket) {
                     None
                 } else {
                     Some("secret.txt")
@@ -288,13 +312,18 @@ fn protocol_policy_denials_and_request_conditions() {
             )
             .await
             .expect("clear bucket policy");
+        for action in [S3Action::HeadBucket, S3Action::DeleteBucket] {
+            backend
+                .authorize_operation(&root_session, &action, bucket, None)
+                .await
+                .expect("root bucket access after clearing deny");
+        }
         let list_input = ListObjectsV2Input::builder()
-            .bucket(bucket.to_owned())
-            .prefix(Some("private /+&=照片/".into()))
-            .delimiter(Some("/".into()))
-            .max_keys(Some(2))
-            .build()
-            .expect("conditioned listing input");
+            .bucket(BucketName::new(bucket.to_owned()).expect("valid bucket name"))
+            .prefix("private /+&=照片/".into())
+            .delimiter("/".into())
+            .max_keys(2)
+            .build();
         // Request condition values must come from the same DTO as execution,
         // including percent-encoded prefixes, explicit empty strings and zero.
         for (key, operator, value, input) in [
@@ -532,6 +561,23 @@ fn protocol_policy_denials_and_request_conditions() {
                 let response = reply(&mut read).await;
                 assert!(response.starts_with(status), "unexpected FTP response: {response}");
             }
+            let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback probe listener");
+            let probe_port = probe_listener.local_addr().expect("probe addr").port();
+            let port_cmd = format!("PORT 127,0,0,1,{},{}\r\n", probe_port >> 8, probe_port & 0xff);
+            write.write_all(port_cmd.as_bytes()).await.expect("send PORT");
+            let response = reply(&mut read).await;
+            assert!(
+                response.starts_with("502"),
+                "PORT must be refused with 502 in passive-only mode: {response}"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(150), probe_listener.accept())
+                    .await
+                    .is_err(),
+                "rejected PORT must not connect to the requested address"
+            );
             write
                 .write_all(format!("SIZE /{bucket}/secret.txt\r\n").as_bytes())
                 .await
@@ -559,5 +605,358 @@ fn protocol_policy_denials_and_request_conditions() {
             shutdown.send(()).expect("stop FTP server");
             server_task.await.expect("FTP server task").expect("FTP server shutdown");
         }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn protocol_object_creation_operation_preserves_multipart_staging() {
+    crate::app::gating_test_env::run_large_stack_test("protocol-object-creation", || async {
+        let root = Credentials {
+            access_key: "creation-policy-root".into(),
+            secret_key: "creation-policy-root-secret".into(),
+            status: "on".into(),
+            ..Default::default()
+        };
+        let (_temp, context, iam) = protocol_test_context(root).await;
+        let store = context.object_store();
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(context));
+        let backend = crate::init::protocol_storage_client_for_server(slot);
+        let bucket = "protocol-object-creation";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        iam.create_user(
+            "creation-writer",
+            &rustfs_madmin::AddOrUpdateUserReq {
+                secret_key: "creation-writer-secret".into(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create protocol writer");
+        let identity = iam
+            .check_key("creation-writer")
+            .await
+            .expect("load writer")
+            .0
+            .expect("writer exists");
+        let sessions: Vec<_> = [Protocol::Ftps, Protocol::Sftp]
+            .into_iter()
+            .map(|protocol| {
+                SessionContext::new(
+                    ProtocolPrincipal::new(Arc::new(identity.clone())),
+                    protocol,
+                    "127.0.0.1".parse().expect("loopback"),
+                )
+            })
+            .collect();
+        let resource = format!("arn:aws:s3:::{bucket}/*");
+        let allow = json!({"Effect":"Allow", "Action":"s3:PutObject", "Resource": resource});
+        iam.set_policy(
+            "creation-policy",
+            decode_policy(json!({"Version":"2012-10-17","Statement":[allow.clone()]})).expect("parse initial allow"),
+        )
+        .await
+        .expect("save initial allow");
+        iam.policy_db_set("creation-writer", UserType::Reg, false, "creation-policy")
+            .await
+            .expect("attach writer policy");
+        for source in ["IAM", "bucket"] {
+            for denied_creation in [false, true] {
+                let deny = json!({"Effect":"Deny", "Action":"s3:PutObject", "Resource": resource,
+                    "Condition":{"Bool":{"s3:ObjectCreationOperation":denied_creation.to_string()}}});
+                let mut statements = vec![allow.clone()];
+                let mut bucket_statements = Vec::new();
+                if source == "IAM" {
+                    statements.push(deny);
+                } else {
+                    let mut deny = deny;
+                    deny["Principal"] = json!("*");
+                    bucket_statements.push(deny);
+                }
+                iam.set_policy(
+                    "creation-policy",
+                    decode_policy(json!({"Version":"2012-10-17","Statement":statements})).expect("parse IAM policy"),
+                )
+                .await
+                .expect("save IAM policy");
+                store
+                    .update_bucket_metadata_config(
+                        bucket,
+                        "policy.json",
+                        serde_json::to_vec(&json!({"Version":"2012-10-17","Statement":bucket_statements}))
+                            .expect("encode bucket policy"),
+                    )
+                    .await
+                    .expect("save bucket policy");
+                for session in &sessions {
+                    for (action, creates_object) in [
+                        (S3Action::CreateMultipartUpload, false),
+                        (S3Action::UploadPart, false),
+                        (S3Action::CompleteMultipartUpload, true),
+                        (S3Action::PutObject, true),
+                        (S3Action::CopyObject, true),
+                    ] {
+                        if session.protocol == Protocol::Ftps && action == S3Action::CopyObject {
+                            continue;
+                        }
+                        let result = backend.authorize_operation(session, &action, bucket, Some("key")).await;
+                        if creates_object == denied_creation {
+                            assert!(
+                                matches!(result, Err(AuthorizationError::AccessDenied)),
+                                "{source} deny={denied_creation}, {:?}, {action:?}: {result:?}",
+                                session.protocol
+                            );
+                        } else {
+                            result.unwrap_or_else(|error| {
+                                panic!(
+                                    "{source} deny={denied_creation}, {:?}, {action:?} should allow: {error}",
+                                    session.protocol
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(any(feature = "webdav", feature = "sftp"))]
+#[test]
+#[serial_test::serial]
+fn protocol_session_bucket_listing_revalidates_the_session_key() {
+    use crate::storage_api::protocols::client::S3ErrorCode;
+
+    crate::app::gating_test_env::run_large_stack_test("protocol-session-bucket-listing", || async {
+        let root = Credentials {
+            access_key: "listing-policy-root".into(),
+            secret_key: "listing-policy-root-secret".into(),
+            status: "on".into(),
+            ..Default::default()
+        };
+        let foreign_root = Credentials {
+            access_key: "listing-foreign-root".into(),
+            secret_key: "listing-foreign-secret".into(),
+            status: "on".into(),
+            ..Default::default()
+        };
+        let (_foreign_temp, foreign_context, _foreign_iam) = protocol_test_context(foreign_root).await;
+        crate::runtime_sources::publish_test_app_context(foreign_context);
+        let (_temp, context, iam) = protocol_test_context(root).await;
+        let store = context.object_store();
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(context));
+        let backend = crate::init::protocol_storage_client_for_server(slot);
+        for bucket in ["listing-visible", "listing-hidden"] {
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+        }
+        iam.create_user(
+            "listing-parent",
+            &rustfs_madmin::AddOrUpdateUserReq {
+                secret_key: "listing-parent-secret".into(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create parent user");
+        let mut allow = json!({
+            "Effect":"Allow", "Action":["s3:ListBucket","s3:GetBucketLocation"],
+            "Resource":"arn:aws:s3:::listing-visible",
+            "Condition":{
+                "IpAddress":{"aws:SourceIp":"127.0.0.0/8"},
+                "Bool":{"aws:SecureTransport":"true"},
+                "StringEquals":{"aws:UserAgent":"sftp-listing-test"}
+            }
+        });
+        iam.set_policy(
+            "listing-policy",
+            decode_policy(json!({"Version":"2012-10-17","Statement":[allow.clone()]})).expect("parse listing policy"),
+        )
+        .await
+        .expect("save listing policy");
+        iam.policy_db_set("listing-parent", UserType::Reg, false, "listing-policy")
+            .await
+            .expect("attach listing policy");
+        iam.new_service_account(
+            "listing-parent",
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                access_key: "listing-service-account".into(),
+                secret_key: "listing-service-account-secret".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create service account");
+        let identity = iam
+            .check_key("listing-service-account")
+            .await
+            .expect("load service account")
+            .0
+            .expect("service account exists");
+        // The identity is captured once, at login, like a protocol session does.
+        let mut session = SessionContext::new(
+            ProtocolPrincipal::new(Arc::new(identity)),
+            Protocol::Sftp,
+            "127.0.0.1".parse().expect("loopback"),
+        );
+        session
+            .request_headers
+            .insert("user-agent", "sftp-listing-test".parse().expect("user agent"));
+        let list = || backend.list_buckets_for_session(&session, &session.request_headers, session.secure_transport);
+
+        let count = || {
+            rustfs_io_metrics::s3_op_metrics_snapshot()
+                .into_iter()
+                .find(|row| row.op == rustfs_s3_ops::S3Operation::ListBuckets.as_str())
+                .map_or(0, |row| row.total)
+        };
+        let before = count();
+        let visible: Vec<_> = list()
+            .await
+            .expect("bucket-scoped listing")
+            .buckets
+            .into_iter()
+            .map(|b| b.name.as_str().to_owned())
+            .collect();
+        assert_eq!(visible, ["listing-visible"], "listing is filtered to buckets the principal may list");
+        assert_eq!(count() - before, 1, "an accepted session listing is counted once");
+
+        let mut insecure = session.clone();
+        insecure.secure_transport = false;
+        let mut foreign_ip = session.clone();
+        foreign_ip.source_ip = "192.0.2.10".parse().expect("documentation address");
+        let mut missing_header = session.clone();
+        missing_header.request_headers.remove("user-agent");
+        for denied_session in [insecure, foreign_ip, missing_header] {
+            let result = backend
+                .list_buckets_for_session(&denied_session, &denied_session.request_headers, denied_session.secure_transport)
+                .await;
+            assert!(
+                matches!(&result, Err(e) if *e.code() == S3ErrorCode::AccessDenied),
+                "bucket discovery must enforce the session's request conditions: {result:?}"
+            );
+        }
+
+        allow["Resource"] = json!(["arn:aws:s3:::listing-visible", "arn:aws:s3:::listing-hidden"]);
+        iam.set_policy(
+            "listing-policy",
+            decode_policy(json!({"Version":"2012-10-17","Statement":[allow]})).expect("parse parent policy"),
+        )
+        .await
+        .expect("allow the parent to list both buckets");
+        for bucket in ["listing-visible", "listing-hidden"] {
+            let session_policy = decode_policy(json!({
+                "Version":"2012-10-17",
+                "Statement":[{
+                    "Effect":"Allow", "Action":["s3:ListBucket","s3:GetBucketLocation"],
+                    "Resource":format!("arn:aws:s3:::{bucket}")
+                }]
+            }))
+            .expect("parse service-account policy");
+            iam.update_service_account(
+                "listing-service-account",
+                rustfs_iam::sys::UpdateServiceAccountOpts {
+                    session_policy: Some(session_policy),
+                    secret_key: None,
+                    name: None,
+                    description: None,
+                    expiration: None,
+                    status: None,
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                },
+            )
+            .await
+            .expect("update the service-account policy after login");
+            let visible: Vec<_> = list()
+                .await
+                .expect("listing with the refreshed session policy")
+                .buckets
+                .into_iter()
+                .map(|b| b.name.as_str().to_owned())
+                .collect();
+            assert_eq!(visible, [bucket], "listing must use the current service-account claims");
+        }
+
+        iam.update_service_account(
+            "listing-service-account",
+            rustfs_iam::sys::UpdateServiceAccountOpts {
+                session_policy: None,
+                secret_key: None,
+                name: None,
+                description: None,
+                expiration: None,
+                status: Some("off".into()),
+                parent_user: None,
+                allow_site_replicator_account: false,
+            },
+        )
+        .await
+        .expect("disable service account");
+
+        let before = count();
+        let after_disable = list().await;
+        assert!(
+            matches!(&after_disable, Err(e) if *e.code() == S3ErrorCode::AccessDenied),
+            "a key disabled after login must stop listing buckets: {after_disable:?}"
+        );
+
+        assert_eq!(count() - before, 0, "session-key refusal precedes operation dispatch");
+
+        #[cfg(feature = "webdav")]
+        {
+            let mut webdav_session = session.clone();
+            webdav_session.protocol = Protocol::WebDav;
+            let capacity = backend
+                .session_capacity_view(&webdav_session, &webdav_session.request_headers, webdav_session.secure_transport)
+                .await;
+            assert!(
+                matches!(&capacity, Err(e) if *e.code() == S3ErrorCode::AccessDenied),
+                "quota discovery must revalidate the session key before reading capacity: {capacity:?}"
+            );
+        }
+    });
+}
+
+#[cfg(feature = "webdav")]
+#[test]
+#[serial_test::serial]
+fn protocol_capacity_view_uses_server_context_for_empty_listing() {
+    crate::app::gating_test_env::run_large_stack_test("protocol-capacity-listing-context", || async {
+        let root = Credentials {
+            access_key: "capacity-listing-root".into(),
+            secret_key: "capacity-listing-root-secret".into(),
+            status: "on".into(),
+            ..Default::default()
+        };
+        let (_temp, context, _iam) = protocol_test_context(root.clone()).await;
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(context));
+        let backend = crate::init::protocol_storage_client_for_server(slot);
+        let session = SessionContext::new(
+            ProtocolPrincipal::new(Arc::new(rustfs_policy::auth::UserIdentity {
+                credentials: root,
+                ..Default::default()
+            })),
+            Protocol::WebDav,
+            "127.0.0.1".parse().expect("loopback"),
+        );
+
+        let capacity = backend
+            .session_capacity_view(&session, &session.request_headers, session.secure_transport)
+            .await
+            .expect("capacity discovery uses the server's IAM context")
+            .expect("capacity view is supported");
+        assert!(capacity.buckets.is_empty(), "a server with no user buckets has an empty capacity view");
     });
 }

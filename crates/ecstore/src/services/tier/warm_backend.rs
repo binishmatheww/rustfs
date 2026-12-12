@@ -25,6 +25,7 @@ use crate::services::tier::{
     tier_handlers::{ERR_TIER_BUCKET_NOT_FOUND, ERR_TIER_INVALID_CREDENTIALS, ERR_TIER_NOT_FOUND, ERR_TIER_PERM_ERR},
     warm_backend_aliyun::WarmBackendAliyun,
     warm_backend_azure::WarmBackendAzure,
+    warm_backend_azure_blob::{AzureBlobError, WarmBackendAzureBlob},
     warm_backend_huaweicloud::WarmBackendHuaweicloud,
     warm_backend_minio::WarmBackendMinIO,
     warm_backend_r2::WarmBackendR2,
@@ -34,9 +35,12 @@ use crate::services::tier::{
     warm_backend_wasabi::WarmBackendWasabi,
 };
 use bytes::Bytes;
+use futures::FutureExt as _;
 use http::StatusCode;
 use rustfs_filemeta::metadata_keys;
+use rustfs_gateway_types::dto::{ObjectLockLegalHoldStatus, ObjectLockMode, ReplicationStatus};
 use rustfs_s3_client::credentials::{Credentials, SignatureType, Static, Value};
+use rustfs_s3_client::remote_error_code::RemoteErrorCode;
 use rustfs_s3_client::transition_api::{BucketLookupType, Options, TransitionClient, TransitionClientTimeouts, TransitionCore};
 use rustfs_s3_client::{
     admin_handler_utils::AdminError,
@@ -45,13 +49,9 @@ use rustfs_s3_client::{
     transition_api::{ReadCloser, ReaderImpl},
 };
 use rustfs_scanner_metrics::metrics::{TierRequestOperation, TierRequestOutcome, global_metrics};
-use rustfs_utils::egress::validate_outbound_url;
+use rustfs_utils::egress::OutboundPolicy;
 use rustfs_utils::http::headers::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE, EXPIRES, HeaderExt as _,
-};
-use s3s::{
-    S3ErrorCode,
-    dto::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode, ReplicationStatus},
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -193,12 +193,15 @@ pub trait WarmBackend {
             .await
         {
             Ok(_) => Ok(TransitionCandidateProbe::VersionedPresent(remote_version_id.to_string())),
-            Err(err) if matches!(to_error_response(&err).code, S3ErrorCode::InvalidRange) => {
+            Err(err) if matches!(to_error_response(&err).code, RemoteErrorCode::INVALID_RANGE) => {
                 Ok(TransitionCandidateProbe::VersionedPresent(remote_version_id.to_string()))
             }
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
-                    || matches!(to_error_response(&err).code, S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion) =>
+                    || matches!(
+                        to_error_response(&err).code,
+                        RemoteErrorCode::NO_SUCH_KEY | RemoteErrorCode::NO_SUCH_VERSION
+                    ) =>
             {
                 Ok(TransitionCandidateProbe::Missing)
             }
@@ -218,9 +221,9 @@ pub fn build_transition_put_options(storage_class: String, mut metadata: HashMap
     let mut opts = PutObjectOptions {
         storage_class,
         send_content_md5: true,
-        legalhold: ObjectLockLegalHoldStatus::from_static(""),
+        legalhold: ObjectLockLegalHoldStatus::custom(""),
         internal: AdvancedPutOptions {
-            replication_status: ReplicationStatus::from_static(""),
+            replication_status: ReplicationStatus::custom(""),
             ..Default::default()
         },
         ..Default::default()
@@ -251,7 +254,7 @@ pub fn build_transition_put_options(storage_class: String, mut metadata: HashMap
     }
 
     if let Some(mode) = metadata.lookup(metadata_keys::OBJECT_LOCK_MODE) {
-        opts.mode = ObjectLockRetentionMode::from(mode.to_ascii_uppercase());
+        opts.mode = ObjectLockMode::custom(mode.to_ascii_uppercase());
     }
 
     if let Some(retain_until_date) = metadata
@@ -262,7 +265,7 @@ pub fn build_transition_put_options(storage_class: String, mut metadata: HashMap
     }
 
     if let Some(legalhold) = metadata.lookup(metadata_keys::OBJECT_LOCK_LEGAL_HOLD) {
-        opts.legalhold = ObjectLockLegalHoldStatus::from(legalhold.to_ascii_uppercase());
+        opts.legalhold = ObjectLockLegalHoldStatus::custom(legalhold.to_ascii_uppercase());
     }
 
     // Promoted keys are read above through `lookup`, which accepts more than
@@ -307,12 +310,48 @@ pub fn build_transition_put_options(storage_class: String, mut metadata: HashMap
     opts
 }
 
+/// Outbound address policy enforced at both URL validation and connection-time DNS resolution
+/// for S3-compatible warm backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TierEndpointPolicy {
+    /// Cloud object stores: public destinations only unless explicitly allowlisted via
+    /// `RUSTFS_OUTBOUND_ALLOW_ORIGINS`.
+    PublicOnly,
+    /// Self-hosted S3-compatible tiers (MinIO, S3): public and non-metadata RFC1918/ULA
+    /// private destinations allowed; loopback, link-local, metadata, and special-use blocked.
+    AllowPrivate,
+    /// RustFS tier: private destinations allowed plus debug-only env-gated loopback for tests.
+    AllowPrivateAndDebugLoopback { allow_loopback: bool },
+}
+
+impl TierEndpointPolicy {
+    pub(crate) fn build_resolver(
+        self,
+        url: &url::Url,
+        virtual_bucket: Option<&str>,
+    ) -> Result<rustfs_utils::egress::OutboundDnsResolver, rustfs_utils::egress::OutboundPolicyError> {
+        match self {
+            Self::PublicOnly => {
+                let policy = OutboundPolicy::from_env_cached()?;
+                match virtual_bucket {
+                    Some(bucket) => policy.resolver_for_virtual_bucket(url, bucket),
+                    None => policy.resolver_for(url),
+                }
+            }
+            Self::AllowPrivate => OutboundPolicy::default().resolver_for_allow_private(url),
+            Self::AllowPrivateAndDebugLoopback { allow_loopback } => {
+                OutboundPolicy::default().resolver_for_storage_endpoint(url, true, allow_loopback)
+            }
+        }
+    }
+}
+
 /// Connection parameters every S3-compatible warm backend provider supplies.
 ///
-/// The Aliyun, Azure, Huaweicloud, Tencent, MinIO, R2, and RustFS backends all
+/// The Aliyun, legacy Azure, Huaweicloud, Tencent, MinIO, R2, and RustFS backends all
 /// wrap [`WarmBackendS3`] around a statically-credentialed [`TransitionClient`]
 /// built from exactly these values. `bucket_lookup` is a parameter rather than a
-/// constant because the providers split into two families: Aliyun, Azure,
+/// constant because the providers split into two families: Aliyun, legacy Azure,
 /// Huaweicloud, and Tencent pin [`BucketLookupType::BucketLookupDNS`], while
 /// MinIO, R2, and RustFS leave it at [`BucketLookupType::BucketLookupAuto`].
 pub(crate) struct S3CompatibleWarmBackendParams<'a> {
@@ -326,13 +365,23 @@ pub(crate) struct S3CompatibleWarmBackendParams<'a> {
     /// Tag handed to [`TransitionClient::new`] so per-provider client behavior
     /// and metrics stay attributable.
     pub provider_tag: &'a str,
-    /// SSRF guard run against the parsed endpoint once it's known to have a
-    /// host. Almost every provider passes [`rustfs_utils::egress::validate_outbound_url`]
-    /// unchanged; RustFS passes its own wrapper that adds a debug-only,
-    /// env-gated loopback exception for its e2e tier tests (see
-    /// rustfs/rustfs#6773) — the shared constructor stays the single call
-    /// site either way, so no provider can silently end up unvalidated.
-    pub validate_endpoint: fn(&url::Url) -> Result<(), rustfs_utils::egress::OutboundUrlError>,
+    /// Connection-time DNS and URL SSRF policy for this tier provider.
+    pub endpoint_policy: TierEndpointPolicy,
+}
+
+/// A bucket can become a host prefix or the first path segment. Keep legacy
+/// uppercase and underscore names, but never permit URL syntax in that field.
+pub(crate) fn validate_tier_bucket(bucket: &str) -> std::io::Result<()> {
+    if bucket.is_empty() {
+        return Err(std::io::Error::other("no bucket name was provided"));
+    }
+    if bucket
+        .split('.')
+        .any(|label| label.is_empty() || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    {
+        return Err(std::io::Error::other("invalid tier bucket name"));
+    }
+    Ok(())
 }
 
 /// Return the authority format accepted by `TransitionClient::new` while
@@ -342,6 +391,9 @@ pub(crate) fn endpoint_authority(url: &url::Url) -> Result<String, std::io::Erro
     let host = url
         .host_str()
         .ok_or_else(|| std::io::Error::other("Invalid endpoint URL: missing host"))?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(std::io::Error::other("tier endpoint must use HTTP or HTTPS"));
+    }
     let port = url.port().unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
     if host.starts_with('[') && host.ends_with(']') {
         Ok(format!("{host}:{port}"))
@@ -385,9 +437,7 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         return Err(std::io::Error::other("both access and secret keys are required"));
     }
 
-    if params.bucket.is_empty() {
-        return Err(std::io::Error::other("no bucket name was provided"));
-    }
+    validate_tier_bucket(params.bucket)?;
 
     let u = match url::Url::parse(params.endpoint) {
         Ok(u) => u,
@@ -404,6 +454,13 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         ..Default::default()
     }));
     let timeouts = transition_client_timeouts_from_env();
+    let endpoint = endpoint_authority(&u)?;
+    // Run the SSRF guard after the host-presence check so a host-less endpoint
+    // keeps this constructor's stable error text.
+    let dns_resolver = params
+        .endpoint_policy
+        .build_resolver(&u, (params.bucket_lookup == BucketLookupType::BucketLookupDNS).then_some(params.bucket))
+        .map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
     let opts = Options {
         creds,
         secure: u.scheme() == "https",
@@ -412,11 +469,7 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         bucket_lookup: params.bucket_lookup,
         ..Default::default()
     };
-    let endpoint = endpoint_authority(&u)?;
-    // Run the SSRF guard after the host-presence check so a host-less endpoint
-    // keeps this constructor's stable error text.
-    (params.validate_endpoint)(&u).map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
-    let client = TransitionClient::new_with_timeouts(&endpoint, opts, params.provider_tag, timeouts).await?;
+    let client = TransitionClient::new_with_dns_resolver(&endpoint, opts, params.provider_tag, timeouts, dns_resolver).await?;
 
     let client = Arc::new(client);
     let core = TransitionCore(Arc::clone(&client));
@@ -427,6 +480,19 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         prefix: params.prefix.strip_suffix("/").unwrap_or(params.prefix).to_owned(),
         storage_class: "".to_string(),
     })
+}
+
+#[cfg(test)]
+pub(super) async fn fixture_transition_client(
+    endpoint: &str,
+    options: Options,
+    provider: &str,
+) -> std::io::Result<TransitionClient<rustfs_s3_client::transition_api::TierConnector>> {
+    let url = url::Url::parse(&format!("http://{endpoint}")).unwrap();
+    let resolver = OutboundPolicy::default()
+        .resolver_for_storage_endpoint(&url, true, true)
+        .unwrap();
+    TransitionClient::new_with_dns_resolver(endpoint, options, provider, TransitionClientTimeouts::default(), resolver).await
 }
 
 /// Round the multipart part size up to a whole multiple of `min_part_size` that
@@ -675,13 +741,16 @@ fn probe_cleanup_incomplete_error() -> AdminError {
 }
 
 fn is_remote_tier_auth_rejection(err: &std::io::Error) -> bool {
+    if AzureBlobError::from_io(err).is_some() && err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
     let Some(response) = err.get_ref().and_then(|err| err.downcast_ref::<ErrorResponse>()) else {
         return false;
     };
     matches!(response.status_code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
         || matches!(
             response.code,
-            S3ErrorCode::AccessDenied | S3ErrorCode::InvalidAccessKeyId | S3ErrorCode::SignatureDoesNotMatch
+            RemoteErrorCode::ACCESS_DENIED | RemoteErrorCode::INVALID_ACCESS_KEY_ID | RemoteErrorCode::SIGNATURE_DOES_NOT_MATCH
         )
 }
 
@@ -690,106 +759,129 @@ async fn check_warm_backend_with_deadlines(
     deadline: tokio::time::Instant,
     cleanup_deadline: tokio::time::Instant,
 ) -> Result<(), AdminError> {
-    let w = w.ok_or_else(|| ERR_TIER_NOT_FOUND.clone())?;
-    let probe_object = format!("rustfs-tier-probe-{}", uuid::Uuid::new_v4());
-    let timeout_error = || {
-        let mut err = ERR_TIER_BACKEND_IN_USE.clone();
-        err.message = "Timed out validating the remote tier mutation".to_string();
-        err
-    };
-    tokio::time::timeout_at(deadline, w.validate())
-        .await
-        .map_err(|_| timeout_error())?
-        .map_err(|_| ERR_TIER_INVALID_CONFIG.clone())?;
-    let put_result =
-        tokio::time::timeout_at(deadline, w.put(&probe_object, ReaderImpl::Body(Bytes::from_static(b"RustFS")), 6)).await;
-    let remote_version_id = match put_result {
-        Ok(Ok(remote_version_id)) => remote_version_id,
-        Ok(Err(err)) if is_remote_tier_auth_rejection(&err) => {
-            return Err(ERR_TIER_INVALID_CREDENTIALS.clone());
-        }
-        Ok(Err(_)) => {
-            return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
-                Ok(()) => ERR_TIER_PERM_ERR.clone(),
-                Err(_) => probe_cleanup_incomplete_error(),
-            });
-        }
-        Err(_) => {
-            let err = timeout_error();
-            return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
-                Ok(()) => err,
-                Err(_) => probe_cleanup_incomplete_error(),
-            });
-        }
-    };
+    async move {
+        let w = w.ok_or_else(|| ERR_TIER_NOT_FOUND.clone())?;
+        let probe_object = format!("rustfs-tier-probe-{}", uuid::Uuid::new_v4());
+        let timeout_error = || {
+            let mut err = ERR_TIER_BACKEND_IN_USE.clone();
+            err.message = "Timed out validating the remote tier mutation".to_string();
+            err
+        };
+        tokio::time::timeout_at(deadline, w.validate())
+            .await
+            .map_err(|_| timeout_error())?
+            .map_err(|_| ERR_TIER_INVALID_CONFIG.clone())?;
+        let put_result =
+            tokio::time::timeout_at(deadline, w.put(&probe_object, ReaderImpl::Body(Bytes::from_static(b"RustFS")), 6)).await;
+        let remote_version_id = match put_result {
+            Ok(Ok(remote_version_id)) => remote_version_id,
+            Ok(Err(err)) if is_remote_tier_auth_rejection(&err) => {
+                return Err(ERR_TIER_INVALID_CREDENTIALS.clone());
+            }
+            Ok(Err(err)) => {
+                if let Some(rejection) = AzureBlobError::from_io(&err).filter(|error| error.rejects_write()) {
+                    let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+                    admin_err.message = rejection.to_string();
+                    return Err(admin_err);
+                }
+                return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
+                    Ok(()) => {
+                        let mut admin_err = ERR_TIER_PERM_ERR.clone();
+                        if let Some(original) = AzureBlobError::from_io(&err) {
+                            admin_err.message = original.to_string();
+                        }
+                        admin_err
+                    }
+                    Err(_) => {
+                        let mut admin_err = probe_cleanup_incomplete_error();
+                        if let Some(original) = AzureBlobError::from_io(&err) {
+                            admin_err.message.push_str(&format!(": {original}"));
+                        }
+                        admin_err
+                    }
+                });
+            }
+            Err(_) => {
+                let err = timeout_error();
+                return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
+                    Ok(()) => err,
+                    Err(_) => probe_cleanup_incomplete_error(),
+                });
+            }
+        };
 
-    // S3-family backends do not replay a failed request before returning `Ok`,
-    // while GCS discovers every matching generation. The authoritative probe
-    // below therefore closes the acknowledged-PUT path; only an error or
-    // timeout needs the longer visibility reconciliation above.
-    let authoritative_candidate = match tokio::time::timeout_at(deadline, w.probe_transition_candidate(&probe_object)).await {
-        Ok(Ok(candidate)) => candidate,
-        Ok(Err(_)) | Err(_) => {
+        // S3-family backends do not replay a failed request before returning `Ok`,
+        // while GCS discovers every matching generation. The authoritative probe
+        // below therefore closes the acknowledged-PUT path; only an error or
+        // timeout needs the longer visibility reconciliation above.
+        let authoritative_candidate = match tokio::time::timeout_at(deadline, w.probe_transition_candidate(&probe_object)).await {
+            Ok(Ok(candidate)) => candidate,
+            Ok(Err(_)) | Err(_) => {
+                return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
+                    Ok(()) => ERR_TIER_INVALID_CONFIG.clone(),
+                    Err(_) => probe_cleanup_incomplete_error(),
+                });
+            }
+        };
+        let response_version_is_valid = w.validate_remote_version_id(&remote_version_id).is_ok();
+        let response_matches_candidate = match &authoritative_candidate {
+            TransitionCandidateProbe::UnversionedPresent => remote_version_id.is_empty(),
+            TransitionCandidateProbe::VersionedPresent(candidate_version) => candidate_version == &remote_version_id,
+            TransitionCandidateProbe::Missing | TransitionCandidateProbe::Ambiguous | TransitionCandidateProbe::Unsupported => {
+                false
+            }
+        };
+        if !response_version_is_valid || !response_matches_candidate {
             return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
                 Ok(()) => ERR_TIER_INVALID_CONFIG.clone(),
                 Err(_) => probe_cleanup_incomplete_error(),
             });
         }
-    };
-    let response_version_is_valid = w.validate_remote_version_id(&remote_version_id).is_ok();
-    let response_matches_candidate = match &authoritative_candidate {
-        TransitionCandidateProbe::UnversionedPresent => remote_version_id.is_empty(),
-        TransitionCandidateProbe::VersionedPresent(candidate_version) => candidate_version == &remote_version_id,
-        TransitionCandidateProbe::Missing | TransitionCandidateProbe::Ambiguous | TransitionCandidateProbe::Unsupported => false,
-    };
-    if !response_version_is_valid || !response_matches_candidate {
-        return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
-            Ok(()) => ERR_TIER_INVALID_CONFIG.clone(),
-            Err(_) => probe_cleanup_incomplete_error(),
-        });
-    }
 
-    let read_result = tokio::time::timeout_at(deadline, async {
-        let mut reader = w
-            .get(
-                &probe_object,
-                &remote_version_id,
-                WarmBackendGetOpts {
-                    start_offset: 0,
-                    length: 7,
-                },
-            )
-            .await
-            .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
-        let mut body = Vec::new();
-        reader
-            .take(7)
-            .read_to_end(&mut body)
-            .await
-            .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
-        if body != b"RustFS" {
-            return Err(ERR_TIER_PERM_ERR.clone());
+        let read_result = tokio::time::timeout_at(deadline, async {
+            let mut reader = w
+                .get(
+                    &probe_object,
+                    &remote_version_id,
+                    WarmBackendGetOpts {
+                        start_offset: 0,
+                        length: 7,
+                    },
+                )
+                .await
+                .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
+            let mut body = Vec::new();
+            reader
+                .take(7)
+                .read_to_end(&mut body)
+                .await
+                .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
+            if body != b"RustFS" {
+                return Err(ERR_TIER_PERM_ERR.clone());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| timeout_error())
+        .and_then(|result| result);
+        let cleanup_result = tokio::time::timeout_at(cleanup_deadline, async {
+            if !remove_discovered_probe_candidate(w, &probe_object, authoritative_candidate).await? {
+                return Err(std::io::Error::other("remote tier probe disappeared before cleanup"));
+            }
+            match w.probe_transition_candidate(&probe_object).await? {
+                TransitionCandidateProbe::Missing => Ok(()),
+                _ => Err(std::io::Error::other("remote tier probe remained after cleanup")),
+            }
+        })
+        .await;
+        if !matches!(cleanup_result, Ok(Ok(()))) {
+            return Err(probe_cleanup_incomplete_error());
         }
+        read_result?;
         Ok(())
-    })
-    .await
-    .map_err(|_| timeout_error())
-    .and_then(|result| result);
-    let cleanup_result = tokio::time::timeout_at(cleanup_deadline, async {
-        if !remove_discovered_probe_candidate(w, &probe_object, authoritative_candidate).await? {
-            return Err(std::io::Error::other("remote tier probe disappeared before cleanup"));
-        }
-        match w.probe_transition_candidate(&probe_object).await? {
-            TransitionCandidateProbe::Missing => Ok(()),
-            _ => Err(std::io::Error::other("remote tier probe remained after cleanup")),
-        }
-    })
-    .await;
-    if !matches!(cleanup_result, Ok(Ok(()))) {
-        return Err(probe_cleanup_incomplete_error());
     }
-    read_result?;
-    Ok(())
+    .boxed()
+    .await
 }
 
 /// Validate a backend using a caller-owned deadline while retaining a bounded
@@ -809,33 +901,13 @@ pub async fn check_warm_backend(w: Option<&WarmBackendImpl>) -> Result<(), Admin
 }
 
 pub async fn new_warm_backend(tier: &TierConfig, probe: bool) -> Result<WarmBackendImpl, AdminError> {
-    let mut d: Option<WarmBackendImpl> = None;
-    match tier.tier_type {
-        TierType::S3 => {
-            if let Some(s3_config) = tier.s3.as_ref() {
-                let dd = WarmBackendS3::new(s3_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
-                d = Some(Box::new(dd.expect("Failed to create S3 backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "S3 tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
-            }
-        }
-        TierType::Wasabi => {
-            if let Some(wasabi_config) = tier.wasabi.as_ref() {
-                match WarmBackendWasabi::new(wasabi_config, &tier.name).await {
-                    Ok(backend) => d = Some(Box::new(backend)),
-                    Err(err) => {
+    async move {
+        let mut d: Option<WarmBackendImpl> = None;
+        match tier.tier_type {
+            TierType::S3 => {
+                if let Some(s3_config) = tier.s3.as_ref() {
+                    let dd = WarmBackendS3::new(s3_config, &tier.name).await;
+                    if let Err(err) = dd {
                         warn!("{}", err);
                         return Err(AdminError {
                             code: "XRustFSAdminTierInvalidConfig".to_string(),
@@ -843,246 +915,284 @@ pub async fn new_warm_backend(tier: &TierConfig, probe: bool) -> Result<WarmBack
                             status_code: StatusCode::BAD_REQUEST,
                         });
                     }
-                }
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "Wasabi tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
-            }
-        }
-        TierType::RustFS => {
-            if let Some(rustfs_config) = tier.rustfs.as_ref() {
-                let dd = WarmBackendRustFS::new(rustfs_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+                    d = Some(Box::new(dd.expect("Failed to create S3 backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "S3 tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create RustFS backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "RustFS tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
             }
-        }
-        TierType::MinIO => {
-            if let Some(minio_config) = tier.minio.as_ref() {
-                let dd = WarmBackendMinIO::new(minio_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            TierType::Wasabi => {
+                if let Some(wasabi_config) = tier.wasabi.as_ref() {
+                    match WarmBackendWasabi::new(wasabi_config, &tier.name).await {
+                        Ok(backend) => d = Some(Box::new(backend)),
+                        Err(err) => {
+                            warn!("{}", err);
+                            return Err(AdminError {
+                                code: "XRustFSAdminTierInvalidConfig".to_string(),
+                                message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                                status_code: StatusCode::BAD_REQUEST,
+                            });
+                        }
+                    }
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "Wasabi tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create MinIO backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "MinIO tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
             }
-        }
-        TierType::Aliyun => {
-            if let Some(aliyun_config) = tier.aliyun.as_ref() {
-                let dd = WarmBackendAliyun::new(aliyun_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            TierType::RustFS => {
+                if let Some(rustfs_config) = tier.rustfs.as_ref() {
+                    let dd = WarmBackendRustFS::new(rustfs_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create RustFS backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "RustFS tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create Aliyun backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "Aliyun tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
             }
-        }
-        TierType::Tencent => {
-            if let Some(tencent_config) = tier.tencent.as_ref() {
-                let dd = WarmBackendTencent::new(tencent_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            TierType::MinIO => {
+                if let Some(minio_config) = tier.minio.as_ref() {
+                    let dd = WarmBackendMinIO::new(minio_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create MinIO backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "MinIO tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create Tencent backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "Tencent tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
             }
-        }
-        TierType::Huaweicloud => {
-            if let Some(huaweicloud_config) = tier.huaweicloud.as_ref() {
-                let dd = WarmBackendHuaweicloud::new(huaweicloud_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            TierType::Aliyun => {
+                if let Some(aliyun_config) = tier.aliyun.as_ref() {
+                    let dd = WarmBackendAliyun::new(aliyun_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create Aliyun backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "Aliyun tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create Huaweicloud backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "Huaweicloud tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
             }
-        }
-        TierType::Azure => {
-            if let Some(azure_config) = tier.azure.as_ref() {
-                let dd = WarmBackendAzure::new(azure_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            TierType::Tencent => {
+                if let Some(tencent_config) = tier.tencent.as_ref() {
+                    let dd = WarmBackendTencent::new(tencent_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create Tencent backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "Tencent tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create Azure backend")));
-            } else {
-                return Err(AdminError {
+            }
+            TierType::Huaweicloud => {
+                if let Some(huaweicloud_config) = tier.huaweicloud.as_ref() {
+                    let dd = WarmBackendHuaweicloud::new(huaweicloud_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create Huaweicloud backend")));
+                } else {
+                    return Err(AdminError {
+                        code: "XRustFSAdminTierInvalidConfig".to_string(),
+                        message: "Huaweicloud tier configuration not found".to_string(),
+                        status_code: StatusCode::BAD_REQUEST,
+                    });
+                }
+            }
+            TierType::Azure => {
+                let azure = tier.azure.as_ref().ok_or_else(|| AdminError {
                     code: "XRustFSAdminTierInvalidConfig".to_string(),
                     message: "Azure tier configuration not found".to_string(),
                     status_code: StatusCode::BAD_REQUEST,
+                })?;
+                let driver = if tier.is_native_azure() {
+                    WarmBackendAzureBlob::new(azure).map(|driver| -> WarmBackendImpl { Box::new(driver) })
+                } else {
+                    WarmBackendAzure::new(azure, &tier.name)
+                        .await
+                        .map(|driver| -> WarmBackendImpl { Box::new(driver) })
+                };
+                d = Some(driver.map_err(|err| AdminError {
+                    code: "XRustFSAdminTierInvalidConfig".to_string(),
+                    message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                    status_code: StatusCode::BAD_REQUEST,
+                })?);
+            }
+            #[cfg(not(feature = "gcs"))]
+            TierType::GCS => {
+                return Err(AdminError {
+                    code: ERR_TIER_TYPE_UNSUPPORTED.code.clone(),
+                    message: "This build does not include the GCS backend; rebuild with the gcs feature".to_string(),
+                    status_code: StatusCode::NOT_IMPLEMENTED,
                 });
             }
-        }
-        #[cfg(not(feature = "gcs"))]
-        TierType::GCS => {
-            return Err(AdminError {
-                code: ERR_TIER_TYPE_UNSUPPORTED.code.clone(),
-                message: "This build does not include the GCS backend; rebuild with the gcs feature".to_string(),
-                status_code: StatusCode::NOT_IMPLEMENTED,
-            });
-        }
-        #[cfg(feature = "gcs")]
-        TierType::GCS => {
-            if let Some(gcs_config) = tier.gcs.as_ref() {
-                let dd = WarmBackendGCS::new(gcs_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            #[cfg(feature = "gcs")]
+            TierType::GCS => {
+                if let Some(gcs_config) = tier.gcs.as_ref() {
+                    let dd = WarmBackendGCS::new(gcs_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create GCS backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "GCS tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create GCS backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "GCS tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
             }
-        }
-        TierType::R2 => {
-            if let Some(r2_config) = tier.r2.as_ref() {
-                let dd = WarmBackendR2::new(r2_config, &tier.name).await;
-                if let Err(err) = dd {
-                    warn!("{}", err);
+            TierType::R2 => {
+                if let Some(r2_config) = tier.r2.as_ref() {
+                    let dd = WarmBackendR2::new(r2_config, &tier.name).await;
+                    if let Err(err) = dd {
+                        warn!("{}", err);
+                        return Err(AdminError {
+                            code: "XRustFSAdminTierInvalidConfig".to_string(),
+                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                            status_code: StatusCode::BAD_REQUEST,
+                        });
+                    }
+                    d = Some(Box::new(dd.expect("Failed to create R2 backend")));
+                } else {
                     return Err(AdminError {
                         code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        message: "R2 tier configuration not found".to_string(),
                         status_code: StatusCode::BAD_REQUEST,
                     });
                 }
-                d = Some(Box::new(dd.expect("Failed to create R2 backend")));
-            } else {
-                return Err(AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "R2 tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                });
+            }
+            _ => {
+                return Err(ERR_TIER_TYPE_UNSUPPORTED.clone());
             }
         }
-        _ => {
-            return Err(ERR_TIER_TYPE_UNSUPPORTED.clone());
+
+        let d = d.ok_or_else(|| AdminError {
+            code: "XRustFSAdminTierInvalidConfig".to_string(),
+            message: "Tier backend not initialized".to_string(),
+            status_code: StatusCode::BAD_REQUEST,
+        })?;
+
+        let d: WarmBackendImpl = Box::new(MeteredWarmBackend { inner: d });
+
+        if probe {
+            check_warm_backend(Some(&d)).await?;
         }
+        Ok(d)
     }
-
-    let d = d.ok_or_else(|| AdminError {
-        code: "XRustFSAdminTierInvalidConfig".to_string(),
-        message: "Tier backend not initialized".to_string(),
-        status_code: StatusCode::BAD_REQUEST,
-    })?;
-
-    let d: WarmBackendImpl = Box::new(MeteredWarmBackend { inner: d });
-
-    if probe {
-        check_warm_backend(Some(&d)).await?;
-    }
-    Ok(d)
+    .boxed()
+    .await
 }
 
 pub(crate) async fn new_transition_candidate_reconciler(
     tier: &TierConfig,
 ) -> Result<Option<Box<dyn TransitionCandidateReconciler + Send + Sync + 'static>>, AdminError> {
-    let reconciler: Box<dyn TransitionCandidateReconciler + Send + Sync + 'static> = match tier.tier_type {
-        TierType::S3 => Box::new(
-            WarmBackendS3::new(tier.s3.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
-                .await
-                .map_err(|err| {
-                    let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                    admin_err.message = err.to_string();
-                    admin_err
-                })?,
-        ),
-        TierType::MinIO => Box::new(
-            WarmBackendMinIO::new(tier.minio.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
-                .await
-                .map_err(|err| {
-                    let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                    admin_err.message = err.to_string();
-                    admin_err
-                })?,
-        ),
-        TierType::RustFS => Box::new(
-            WarmBackendRustFS::new(tier.rustfs.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
-                .await
-                .map_err(|err| {
-                    let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                    admin_err.message = err.to_string();
-                    admin_err
-                })?,
-        ),
-        TierType::R2 => Box::new(
-            WarmBackendR2::new(tier.r2.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
-                .await
-                .map_err(|err| {
-                    let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                    admin_err.message = err.to_string();
-                    admin_err
-                })?,
-        ),
-        _ => return Ok(None),
-    };
-    Ok(Some(Box::new(MeteredTransitionCandidateReconciler { inner: reconciler })))
+    async move {
+        let reconciler: Box<dyn TransitionCandidateReconciler + Send + Sync + 'static> = match tier.tier_type {
+            TierType::Azure if tier.is_native_azure() => Box::new(
+                WarmBackendAzureBlob::new(tier.azure.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?).map_err(
+                    |err| {
+                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+                        admin_err.message = err.to_string();
+                        admin_err
+                    },
+                )?,
+            ),
+            TierType::S3 => Box::new(
+                WarmBackendS3::new(tier.s3.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
+                    .await
+                    .map_err(|err| {
+                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+                        admin_err.message = err.to_string();
+                        admin_err
+                    })?,
+            ),
+            TierType::MinIO => Box::new(
+                WarmBackendMinIO::new(tier.minio.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
+                    .await
+                    .map_err(|err| {
+                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+                        admin_err.message = err.to_string();
+                        admin_err
+                    })?,
+            ),
+            TierType::RustFS => Box::new(
+                WarmBackendRustFS::new(tier.rustfs.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
+                    .await
+                    .map_err(|err| {
+                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+                        admin_err.message = err.to_string();
+                        admin_err
+                    })?,
+            ),
+            TierType::R2 => Box::new(
+                WarmBackendR2::new(tier.r2.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
+                    .await
+                    .map_err(|err| {
+                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+                        admin_err.message = err.to_string();
+                        admin_err
+                    })?,
+            ),
+            _ => return Ok(None),
+        };
+        let metered: Box<dyn TransitionCandidateReconciler + Send + Sync + 'static> =
+            Box::new(MeteredTransitionCandidateReconciler { inner: reconciler });
+        Ok(Some(metered))
+    }
+    .boxed()
+    .await
 }
 
 #[cfg(test)]
@@ -1306,7 +1416,7 @@ mod tests {
 
     struct AuthRejectingProbePutBackend {
         status_code: StatusCode,
-        code: S3ErrorCode,
+        code: RemoteErrorCode,
         probes: Arc<AtomicUsize>,
         removes: Arc<AtomicUsize>,
     }
@@ -1769,10 +1879,10 @@ mod tests {
     #[tokio::test]
     async fn check_warm_backend_reports_auth_rejected_probe_put_as_invalid_credentials() {
         for (status_code, code) in [
-            (StatusCode::FORBIDDEN, S3ErrorCode::AccessDenied),
-            (StatusCode::UNAUTHORIZED, S3ErrorCode::Custom("".into())),
-            (StatusCode::OK, S3ErrorCode::InvalidAccessKeyId),
-            (StatusCode::OK, S3ErrorCode::SignatureDoesNotMatch),
+            (StatusCode::FORBIDDEN, RemoteErrorCode::ACCESS_DENIED),
+            (StatusCode::UNAUTHORIZED, RemoteErrorCode::custom("")),
+            (StatusCode::OK, RemoteErrorCode::INVALID_ACCESS_KEY_ID),
+            (StatusCode::OK, RemoteErrorCode::SIGNATURE_DOES_NOT_MATCH),
         ] {
             let probes = Arc::new(AtomicUsize::new(0));
             let removes = Arc::new(AtomicUsize::new(0));
@@ -1959,7 +2069,7 @@ mod tests {
             region: "us-east-1",
             bucket_lookup: BucketLookupType::BucketLookupDNS,
             provider_tag: "aliyun",
-            validate_endpoint: validate_outbound_url,
+            endpoint_policy: TierEndpointPolicy::PublicOnly,
         }
     }
 
@@ -2008,11 +2118,8 @@ mod tests {
         assert_eq!(err.to_string(), "Invalid endpoint URL: missing host");
     }
 
-    /// Every migrated provider that uses `validate_outbound_url` directly (all
-    /// but RustFS, which injects its own debug-only, env-gated wrapper — see
-    /// rustfs/rustfs#6773) goes through this one construction path, so the
-    /// SSRF guard only needs to be pinned here rather than once per provider
-    /// file (see backlog#2040's migrate steps and rustfs/rustfs#6764).
+    /// Cloud providers retain the strict literal guard through the shared
+    /// constructor; self-hosted providers inject their own policy.
     #[tokio::test]
     async fn s3_compatible_backend_rejects_a_loopback_endpoint_before_any_network_setup() {
         let err = init_error(s3_compatible_params("https://127.0.0.1:9000"), "a loopback endpoint must be rejected").await;
@@ -2067,6 +2174,20 @@ mod tests {
             endpoint_authority(&url).expect("the endpoint should have an authority"),
             "[2001:db8::1]:9443"
         );
+    }
+
+    #[test]
+    fn tier_bucket_is_a_name_not_a_url_component() {
+        assert!(validate_tier_bucket("archive.EU_1").is_ok());
+        for bucket in ["a:b", "a/b", "a?b", "a#b", "a@b", "a%2Fb", "a\\b", "a..b"] {
+            assert!(validate_tier_bucket(bucket).is_err());
+        }
+    }
+
+    #[test]
+    fn endpoint_authority_requires_http_transport() {
+        let url = url::Url::parse("ftp://archive.example").expect("valid URL");
+        assert!(endpoint_authority(&url).is_err());
     }
 
     #[tokio::test]
@@ -2170,16 +2291,29 @@ mod tests {
             metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(),
             ObjectLockLegalHoldStatus::ON.to_string(),
         );
-        metadata.insert(
-            metadata_keys::OBJECT_LOCK_MODE.to_string(),
-            ObjectLockRetentionMode::GOVERNANCE.to_string(),
-        );
+        metadata.insert(metadata_keys::OBJECT_LOCK_MODE.to_string(), ObjectLockMode::GOVERNANCE.to_string());
 
         let opts = build_transition_put_options("COLD".to_string(), metadata);
 
-        assert_eq!(opts.mode.as_str(), ObjectLockRetentionMode::GOVERNANCE);
-        assert_eq!(opts.legalhold.as_str(), ObjectLockLegalHoldStatus::ON);
+        assert_eq!(opts.mode, ObjectLockMode::GOVERNANCE);
+        assert_eq!(opts.legalhold, ObjectLockLegalHoldStatus::ON);
         assert_ne!(opts.retain_until_date, OffsetDateTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn build_transition_put_options_sends_no_object_lock_or_replication_headers_by_default() {
+        let opts = build_transition_put_options("COLD".to_string(), HashMap::new());
+        assert_eq!(opts.mode.as_str(), "");
+        assert_eq!(opts.legalhold.as_str(), "");
+        assert_eq!(opts.internal.replication_status.as_str(), "");
+        let header = opts.header();
+        for name in [
+            "x-amz-object-lock-mode",
+            "x-amz-object-lock-legal-hold",
+            "x-amz-replication-status",
+        ] {
+            assert!(header.get(name).is_none(), "{name} must not be sent: {header:?}");
+        }
     }
 
     #[test]

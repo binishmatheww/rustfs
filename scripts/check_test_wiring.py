@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 from pathlib import Path
+from textwrap import dedent
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -29,6 +31,7 @@ from scanner_abba import (
     RELEASE_PROFILE_ARTIFACTS,
     SCENARIOS,
     digest,
+    measured_provenance_verified,
     number,
     read_json,
     require,
@@ -502,9 +505,15 @@ SCANNER_HEAL_RELEASE_PRESSURE_METRICS = (
     "heal_lock_wait_p99_ms",
     "attempt_cost_samples",
 )
+SCHEDULED_VALIDATION_WORKFLOWS = json.loads((ROOT / ".github/scheduled-validations.json").read_text())["workflows"]
 SCHEDULED_ALERT_WORKFLOWS = tuple(
-    item["workflow"]
-    for item in json.loads((ROOT / ".github/scheduled-validations.json").read_text())
+    item["workflow"] for item in SCHEDULED_VALIDATION_WORKFLOWS
+    if item.get("alert_contract") == "scheduled-validation"
+)
+SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS = tuple(
+    item["workflow"] for item in SCHEDULED_VALIDATION_WORKFLOWS
+    if item.get("failure_owner") == "watchdog" and item["monitor"] == "workflow"
+    and {"workflow_call", "schedule"} <= set(item["events"])
 )
 # Each migrated scheduled-alert workflow requires the new pin; this is not a list of pins that
 # every workflow may choose between during the staged checkout update.
@@ -516,19 +525,14 @@ SCHEDULED_ALERT_CHECKOUT_OVERRIDES = {
     ".github/workflows/e2e-s3tests.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/mint.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/minio-interop.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
-    ".github/workflows/build.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/ci.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/fuzz.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/nightly-gnu.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
-    ".github/workflows/performance-ab.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
+    ".github/workflows/nightly-rdma.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/runner-hygiene.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/scheduled-validation-watchdog.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/scheduled-validation-freshness.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
 }
-
-
-def words(value: str) -> set[str]:
-    return {item.strip() for item in value.split(",") if item.strip()}
 
 
 def rust_code_only(source: str) -> str:
@@ -588,47 +592,551 @@ def rust_code_only(source: str) -> str:
     return "".join(code)
 
 
-def declared(parent: Path, module: str) -> bool:
-    source = parent.read_text()
-    code = rust_code_only(source)
-    pattern = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(module)}\s*;", re.MULTILINE)
+
+CATALOG_FAULT_FEATURE = "catalog-fault-worker"
+CATALOG_FAULT_MODULE = "distributed::catalog_fault_acceptance_test"
+CATALOG_FAULT_SOURCE = "crates/e2e_test/src/distributed/catalog_fault_acceptance_test.rs"
+CATALOG_FAULT_LISTING = "target/catalog-fault-listing.json"
+CATALOG_FAULT_JUNIT = "target/nextest/e2e-distributed/junit.xml"
+
+
+def catalog_fault_workflow_run() -> str:
+    selection = ("--locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed "
+                 "-E 'test(distributed::catalog_fault_acceptance_test::)'")
+    verify = f"python3 scripts/check_test_wiring.py --check-catalog-fault {CATALOG_FAULT_LISTING}"
+    commands = [
+        f"rm -f {CATALOG_FAULT_JUNIT}",
+        f"cargo nextest list {selection} --message-format json > {CATALOG_FAULT_LISTING}",
+        verify,
+        ('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $(CURDIR)/scripts/e2e_catalog_worker.py ci-case --" '
+         + "python3 scripts/e2e_catalog_worker.py run -- cargo nextest run " + selection
+         + " --test-threads 1 --retries 0 --no-tests fail"),
+        f"{verify} {CATALOG_FAULT_JUNIT}",
+    ]
+    return "\n".join(["env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u MAKEOVERRIDES -u BASH_ENV -u ENV make -j4 -f - <<'MAKE'", ".PHONY: catalog-fault",
+                      "catalog-fault: ; " + " && ".join(commands), "MAKE"])
+
+
+def check_catalog_fault_wiring(root: Path) -> list[str]:
+    """Accept this conditional module only with an executable, feature-bound CI lane."""
+    try:
+        manifest = tomllib.loads((root / "crates/e2e_test/Cargo.toml").read_text())
+        require(manifest.get("package", {}).get("name") == "e2e_test", "wrong Catalog test package")
+        features = manifest.get("features", {})
+        require(CATALOG_FAULT_FEATURE in features, "missing Catalog test Cargo feature")
+        require(isinstance(features[CATALOG_FAULT_FEATURE], list)
+                and all(isinstance(item, str) for item in features[CATALOG_FAULT_FEATURE]), "invalid Catalog Cargo feature")
+        registry = json.loads((root / ".github/scheduled-validations.json").read_text())
+        entries = [entry for entry in registry["workflows"]
+                   if entry.get("workflow") == ".github/workflows/e2e-catalog-fault.yml"]
+        require(len(entries) == 1 and entries[0].get("policy") == "active"
+                and "workflow_dispatch" in entries[0].get("events", []), "inactive Catalog fault workflow")
+        lines = (root / ".github/workflows/e2e-catalog-fault.yml").read_text().splitlines()
+        require(not any("GITHUB_ENV" in line and not line.lstrip().startswith("#") for line in lines),
+                "unsupported Catalog workflow environment-file mutation")
+        triggers = [line for line in yaml_block(lines, "on", 0) or [] if line.strip() and not line.lstrip().startswith("#")]
+        require(triggers == ["  workflow_dispatch:"], "privileged Catalog workflow requires manual dispatch")
+        require(not any(re.search(r"\b(?:defaults|shell|MAKEFLAGS|MFLAGS|GNUMAKEFLAGS|MAKEFILES|BASH_ENV|ENV)\s*['\"]?:", line)
+                        for line in lines),
+                "unsupported Catalog workflow shell override")
+        jobs = yaml_block(lines, "jobs", 0) or []
+        job = yaml_block(jobs, "catalog-fault", 2)
+        require(job is not None, "missing Catalog fault job")
+        require(not any(re.match(r"    ['\"]?(?:if|continue-on-error)['\"]?\s*:", line) for line in job),
+                "conditional or failure-suppressing Catalog fault job")
+        step = workflow_step_block(job, "Run native Catalog fault scenarios", key="name")
+        require(step is not None, "missing Catalog fault execution step")
+        body = step[1]
+        require(not any(re.match(r"        ['\"]?(?:if|continue-on-error)['\"]?\s*:", line) for line in body),
+                "conditional or failure-suppressing Catalog fault step")
+        run = body.index("        run: |")
+        source = []
+        for line in body[run + 1:]:
+            if line.strip():
+                require(line.startswith("          "), "unexpected field after Catalog run script")
+                source.append(line[10:])
+        require("\n".join(source) == catalog_fault_workflow_run(),
+                "Catalog list/verify/run commands must bind the feature, selector, and no-tests fail")
+        return []
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [f"Catalog feature test wiring: {error}"]
+
+
+def catalog_fault_test_names(root: Path) -> set[str]:
+    """Inventory tests from the registered canonical Catalog module graph."""
+    src = root / "crates/e2e_test/src"
+    source = root / CATALOG_FAULT_SOURCE
+    parent = module_source(src, Path("distributed"))
+    require(parent is not None and declared(src / "lib.rs", "distributed", root)
+            and declared(parent, source.stem, root), "Catalog source ancestors are not registered")
+    require(module_source(src, source.relative_to(src).with_suffix("")) == source,
+            "Catalog root source is missing or ambiguous")
+    attribute = r"#\[(?:tokio::)?test(?:\([^]\n]*\))?\]"
+    test = (attribute + r"\s*(?:#\[[^]\n]*\]\s*)*"
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<test>\w+)\s*\(")
+    module = r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?P<module>\w+)\s*(?P<module_end>[;{])"
+    tokens = re.compile(f"{test}|{module}|[{{}}]")
+    names: set[str] = set()
+    modules = {CATALOG_FAULT_MODULE}
+    visited: set[Path] = set()
+
+    def visit(path: Path, module_path: list[str]) -> None:
+        identity = path.resolve()
+        require(identity not in visited, f"Catalog source has multiple module owners: {path}")
+        visited.add(identity)
+        original = path.read_text()
+        code = rust_code_only(original)
+        directory = path.parent if path.name == "mod.rs" else path.with_suffix("")
+        scopes: list[str | None] = []
+        test_count = 0
+        for token in tokens.finditer(code):
+            if token.group("module"):
+                require(all(scope is not None for scope in scopes), "Catalog module nested outside a module")
+                child = token.group("module")
+                components = [*module_path, *scopes, child]
+                require(len(components) <= 64, "Catalog module nesting exceeds 64 levels")
+                name = "::".join(components)
+                require(name not in modules, f"duplicate Catalog module identity: {name}")
+                require(module_preamble_allowed(original, code, token.start(), path, child, root),
+                        f"unsupported Catalog module declaration: {name}")
+                modules.add(name)
+                if token.group("module_end") == "{":
+                    scopes.append(child)
+                else:
+                    owner = directory.joinpath(*scopes)
+                    candidates = [candidate for candidate in (owner / f"{child}.rs", owner / child / "mod.rs")
+                                  if candidate.is_file()]
+                    require(len(candidates) == 1, f"missing or ambiguous Catalog module source: {name}")
+                    visit(candidates[0], components)
+            elif token.group("test"):
+                test_count += 1
+                require(all(scope is not None for scope in scopes), "Catalog test nested outside a module")
+                prefix = code[:token.start()]
+                boundary = max(prefix.rfind(";"), prefix.rfind("{"), prefix.rfind("}"))
+                attributes = code[boundary + 1:token.end()]
+                conditions = re.findall(r"#\[\s*(?:ignore|cfg(?:_attr)?)\b[^]]*\]", attributes)
+                require(all(re.sub(r"\s+", "", condition) == "#[cfg(test)]" for condition in conditions),
+                        "Catalog tests must be unconditional and non-ignored")
+                name = "::".join([*module_path, *scopes, token.group("test")])
+                require(name not in names, f"duplicate Catalog test identity: {name}")
+                names.add(name)
+            elif token.group() == "{":
+                scopes.append(None)
+            else:
+                require(bool(scopes), "unbalanced Catalog source braces")
+                scopes.pop()
+        require(not scopes, "unbalanced Catalog source braces")
+        require(test_count == len(re.findall(attribute, code)), f"unrecognized Catalog test declaration: {path}")
+
+    visit(source, [CATALOG_FAULT_MODULE])
+    for path in source.with_suffix("").rglob("*.rs"):
+        if re.search(attribute, rust_code_only(path.read_text())):
+            require(path.resolve() in visited, f"Catalog test source has no module owner: {path}")
+    require(bool(names), "Catalog source graph has no tests")
+    return names
+
+
+def check_catalog_fault_listing(root: Path, listing: Path, junit: Path | None = None) -> list[str]:
+    """Require every source test to be selected, non-ignored, and optionally executed."""
+    try:
+        require(os.name == "posix", "Catalog fault tests require a Unix runner")
+        require(not check_catalog_fault_wiring(root), "Catalog feature workflow is not bound")
+        expected = catalog_fault_test_names(root)
+        suites = json.loads(listing.read_text())["rust-suites"]
+        require(isinstance(suites, dict) and all(isinstance(suite, dict)
+                and isinstance(suite.get("testcases"), dict)
+                and all(isinstance(case, dict) for case in suite["testcases"].values())
+                for suite in suites.values()), "invalid Catalog listing suites")
+        tests = suites.get("e2e_test", {}).get("testcases", {})
+        selected = [name for suite in suites.values() for name, case in suite["testcases"].items()
+                    if case.get("filter-match", {}).get("status") == "matches"]
+        require(len(selected) == len(expected) and set(selected) == expected,
+                "Catalog listing has missing, extra, duplicate, or zero selected tests")
+        require(all(tests.get(name, {}).get("ignored") is False
+                    and tests[name].get("filter-match", {}).get("status") == "matches" for name in expected),
+                "Catalog required test is ignored, absent, or filtered out")
+        if junit is not None:
+            cases = list(ET.parse(junit).getroot().iter("testcase"))
+            require(len(cases) == len(expected) and {case.get("name") for case in cases} == expected,
+                    "Catalog JUnit has missing, duplicate, or unexpected tests")
+            require(all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+                        for case in cases), "Catalog JUnit contains a skipped or failed test")
+        return []
+    except (OSError, ValueError, TypeError, KeyError, ET.ParseError) as error:
+        return [f"Catalog feature test evidence: {error}"]
+
+
+PRODUCTION_DST_FEATURE = "dst"
+PRODUCTION_DST_SUITE = "rustfs-ecstore::dst_production_ecstore"
+PRODUCTION_DST_SOURCE = "crates/ecstore/tests/dst_production_ecstore.rs"
+PRODUCTION_DST_CLIPPY_CMD = (
+    "cargo clippy --locked -p rustfs-ecstore --features dst --lib --test dst_production_ecstore -- -D warnings"
+)
+PRODUCTION_DST_LIST_CMD = (
+    "cargo nextest list --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --message-format json"
+)
+PRODUCTION_DST_RUN_CMD = (
+    "cargo nextest run --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --no-tests fail"
+)
+PRODUCTION_DST_WIRING_LIST_CMD = (
+    "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json"
+)
+PRODUCTION_DST_EVIDENCE_CMD = (
+    "python3 scripts/ci_test_artifact.py evidence artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
+)
+PRODUCTION_DST_WIRING_JUNIT_CMD = (
+    "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
+)
+
+
+def _step_run_lines(step_lines: list[str]) -> list[str]:
+    """Extract normalized active shell lines from a workflow step without PyYAML."""
+    for idx, line in enumerate(step_lines):
+        stripped = line.strip()
+        if stripped.startswith("run:"):
+            value = stripped[4:].strip()
+            if value and value not in ("|", "|-", "|+", ">", ">-", ">+"):
+                raw_script = value
+            else:
+                indent = len(line) - len(line.lstrip())
+                body_lines: list[str] = []
+                for sub in step_lines[idx + 1:]:
+                    if sub.strip() and len(sub) - len(sub.lstrip()) <= indent:
+                        break
+                    body_lines.append(sub[indent + 2:] if len(sub) > indent + 2 else "")
+                raw_script = "\n".join(body_lines)
+            joined = re.sub(r"\\\n[ \t]*", " ", raw_script)
+            active: list[str] = []
+            for raw in joined.splitlines():
+                line_text = raw.strip()
+                if not line_text or line_text.startswith("#"):
+                    continue
+                active.append(re.sub(r"\s+", " ", line_text))
+            return active
+    return []
+
+
+def _needs_contains(job_lines: list[str], target: str) -> bool:
+    for idx, line in enumerate(job_lines):
+        code_line = line.split("#", 1)[0].strip()
+        if code_line.startswith("needs:"):
+            rest = code_line[6:].strip()
+            if rest:
+                items = [item.strip().strip("'\"") for item in rest.strip("[]").split(",") if item.strip()]
+                return target in items
+            indent = len(line) - len(line.lstrip())
+            items = []
+            for sub in job_lines[idx + 1:]:
+                if not sub.strip() or sub.lstrip().startswith("#"):
+                    continue
+                if len(sub) - len(sub.lstrip()) <= indent:
+                    break
+                entry = sub.split("#", 1)[0].strip()
+                if entry.startswith("- "):
+                    items.append(entry[2:].strip().strip("'\""))
+            return target in items
+    return False
+
+
+def production_dst_test_names(root: Path) -> set[str]:
+    """Discover all unconditional production DST tests from crates/ecstore."""
+    manifest = tomllib.loads((root / "crates/ecstore/Cargo.toml").read_text())
+    require(manifest.get("package", {}).get("name") == "rustfs-ecstore", "wrong ECStore package")
+    features = manifest.get("features", {})
+    dst_deps = features.get(PRODUCTION_DST_FEATURE)
+    require(
+        isinstance(dst_deps, list)
+        and "dep:rustfs-dst-runtime" in dst_deps
+        and "dep:rustfs-dst-faults" in dst_deps,
+        "missing or incomplete ECStore dst Cargo feature",
+    )
+    source = root / PRODUCTION_DST_SOURCE
+    original = source.read_text()
+    code = rust_code_only(original)
+    crate_cfg = re.search(r'#!\[\s*cfg\s*\(\s*feature\s*=\s*"dst"\s*\)\s*\]', original)
+    require(
+        crate_cfg is not None and code[crate_cfg.start():crate_cfg.start() + 2] == "#!",
+        "production DST suite must be gated with #![cfg(feature = \"dst\")]",
+    )
+    attribute = r"#\[(?:tokio::)?test(?:\([^]\n]*\))?\]"
+    test_pattern = (
+        attribute
+        + r"\s*(?:#\[[^]\n]*\]\s*)*"
+        + r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<test>\w+)\s*\("
+    )
+    module_pattern = r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?P<module>\w+)\s*(?P<module_end>[;{])"
+    tokens = re.compile(f"{test_pattern}|{module_pattern}|[{{}}]")
+    names: set[str] = set()
+    scopes: list[str | None] = []
+    test_count = 0
+    for token in tokens.finditer(code):
+        if token.group("module"):
+            if token.group("module_end") == "{":
+                require(all(scope is not None for scope in scopes), "production DST inline module nested outside a module")
+                scopes.append(token.group("module"))
+        elif token.group("test"):
+            test_count += 1
+            require(all(scope is not None for scope in scopes), "production DST test nested outside a module")
+            prefix = code[:token.start()]
+            boundary = max(prefix.rfind(";"), prefix.rfind("{"), prefix.rfind("}"))
+            attributes = code[boundary + 1:token.end()]
+            conditions = re.findall(r"#\[\s*(?:ignore|cfg(?:_attr)?)\b[^]]*\]", attributes)
+            require(
+                all(re.sub(r"\s+", "", condition) == "#[cfg(test)]" for condition in conditions),
+                "production DST tests must be unconditional and non-ignored",
+            )
+            name = "::".join([*scopes, token.group("test")])
+            require(name not in names, f"duplicate production DST test identity: {name}")
+            names.add(name)
+        elif token.group() == "{":
+            scopes.append(None)
+        else:
+            require(bool(scopes), "unbalanced production DST source braces")
+            scopes.pop()
+    require(not scopes, "unbalanced production DST source braces")
+    require(test_count == len(re.findall(attribute, code)), "unrecognized production DST test declaration")
+    require(bool(names), "production DST suite has no tests")
+    return names
+
+
+def check_production_dst_wiring(root: Path) -> list[str]:
+    """Ensure production DST tests remain wired, linted, and fail-closed in CI."""
+    try:
+        production_dst_test_names(root)
+        ci_lines = (root / ".github/workflows/ci.yml").read_text().splitlines()
+        jobs = yaml_block(ci_lines, "jobs", 0)
+        require(jobs is not None, "missing jobs block in .github/workflows/ci.yml")
+        job = yaml_block(jobs, "production-dst", 2)
+        require(job is not None, "missing production-dst job in .github/workflows/ci.yml")
+        require(
+            any(line.split("#", 1)[0].strip() == "runs-on: ubuntu-latest" for line in job),
+            "production-dst must run on ubuntu-latest",
+        )
+        require(
+            not any(re.match(r"    ['\"]?continue-on-error['\"]?\s*:", line) for line in job),
+            "production-dst job must not suppress failures",
+        )
+        required_checks = yaml_block(jobs, "required-checks", 2)
+        require(
+            required_checks is not None and _needs_contains(required_checks, "production-dst"),
+            "required-checks must depend on production-dst",
+        )
+        alert_job = yaml_block(jobs, "alert-on-failure", 2)
+        require(
+            alert_job is not None and _needs_contains(alert_job, "production-dst"),
+            "alert-on-failure must depend on production-dst",
+        )
+        setup_step = workflow_step_block(job, "./.github/actions/setup", key="uses")
+        require(setup_step is not None, "production-dst missing ./.github/actions/setup step")
+        setup_text = "\n".join(line.split("#", 1)[0] for line in setup_step[1])
+        require("cache-shared-key: ci-dst-hosted" in setup_text, "production-dst must read ci-dst-hosted cache")
+        require(
+            re.search(r"cache-save-if:\s*['\"]?false['\"]?\s*$", setup_text, re.MULTILINE) is not None,
+            "production-dst must set cache-save-if: 'false'",
+        )
+        clippy_step = workflow_step_block(job, "Run production DST clippy lints", key="name")
+        require(clippy_step is not None, "missing production DST clippy step")
+        require(
+            not any(re.match(r"        ['\"]?(?:if|continue-on-error)['\"]?\s*:", line) for line in clippy_step[1]),
+            "production DST clippy step must be unconditional and fail-closed",
+        )
+        clippy_lines = _step_run_lines(clippy_step[1])
+        require(
+            PRODUCTION_DST_CLIPPY_CMD in clippy_lines
+            and not any(re.search(r"\|\|\s*(?:true|:)\b|\bset\s+\+e\b", line) for line in clippy_lines),
+            "production DST clippy step must run clippy with --features dst and -D warnings without masking errors",
+        )
+        run_step = workflow_step_block(job, "Run production DST tests", key="name")
+        require(run_step is not None, "missing production DST execution step")
+        require(
+            not any(re.match(r"        ['\"]?(?:if|continue-on-error)['\"]?\s*:", line) for line in run_step[1]),
+            "production DST execution step must be unconditional and fail-closed",
+        )
+        run_lines = _step_run_lines(run_step[1])
+        require(
+            not any(re.search(r"\|\|\s*(?:true|:)\b|\bset\s+\+e\b|--run-ignored\b", line) for line in run_lines),
+            "production DST execution step must not mask failures or alter ignored selection",
+        )
+        required_sequence = (
+            (PRODUCTION_DST_LIST_CMD, f"{PRODUCTION_DST_LIST_CMD} > artifacts/production-dst/test-listing.json"),
+            (PRODUCTION_DST_WIRING_LIST_CMD, PRODUCTION_DST_WIRING_LIST_CMD),
+            (PRODUCTION_DST_RUN_CMD, None),
+            (PRODUCTION_DST_EVIDENCE_CMD, PRODUCTION_DST_EVIDENCE_CMD),
+            (PRODUCTION_DST_WIRING_JUNIT_CMD, PRODUCTION_DST_WIRING_JUNIT_CMD),
+        )
+        cursor = 0
+        for label, exact in required_sequence:
+            if exact is not None:
+                found = next((idx for idx in range(cursor, len(run_lines)) if run_lines[idx] == exact), None)
+            else:
+                found = next(
+                    (
+                        idx
+                        for idx in range(cursor, len(run_lines))
+                        if re.match(rf"^(?:NEXTEST_HIDE_PROGRESS_BAR=1 )?{re.escape(label)}(?: |$)", run_lines[idx])
+                    ),
+                    None,
+                )
+            require(found is not None, f"production DST run step missing ordered command: {label}")
+            cursor = found + 1
+
+        warm_lines = (root / ".github/workflows/cache-warm.yml").read_text().splitlines()
+        warm_jobs = yaml_block(warm_lines, "jobs", 0)
+        warm_job = yaml_block(warm_jobs or [], "warm-ci-dst", 2)
+        require(warm_job is not None, "missing warm-ci-dst job in .github/workflows/cache-warm.yml")
+        require(
+            any(line.split("#", 1)[0].strip() == "runs-on: ubuntu-latest" for line in warm_job),
+            "warm-ci-dst must run on ubuntu-latest",
+        )
+        warm_setup = workflow_step_block(warm_job, "./.github/actions/setup", key="uses")
+        require(warm_setup is not None, "warm-ci-dst missing ./.github/actions/setup step")
+        warm_setup_text = "\n".join(line.split("#", 1)[0] for line in warm_setup[1])
+        require("cache-shared-key: ci-dst-hosted" in warm_setup_text, "warm-ci-dst must own ci-dst-hosted cache")
+        require(
+            re.search(r"cache-save-if:\s*['\"]?true['\"]?\s*$", warm_setup_text, re.MULTILINE) is not None,
+            "warm-ci-dst must save ci-dst-hosted cache",
+        )
+        return []
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [f"Production DST test wiring: {error}"]
+
+
+def check_production_dst_listing(root: Path, listing: Path, junit: Path | None = None) -> list[str]:
+    """Require every production DST source test to be selected, non-ignored, and cleanly executed."""
+    try:
+        require(not check_production_dst_wiring(root), "production DST CI workflow is not bound")
+        expected = production_dst_test_names(root)
+        suites = json.loads(listing.read_text())["rust-suites"]
+        require(
+            isinstance(suites, dict)
+            and all(
+                isinstance(suite, dict)
+                and isinstance(suite.get("testcases"), dict)
+                and all(isinstance(case, dict) for case in suite["testcases"].values())
+                for suite in suites.values()
+            ),
+            "invalid production DST listing suites",
+        )
+        dst_suite = suites.get(PRODUCTION_DST_SUITE, {})
+        require(dst_suite.get("status") == "listed", f"{PRODUCTION_DST_SUITE} suite is not listed")
+        tests = dst_suite.get("testcases", {})
+        selected = [
+            name
+            for suite in suites.values()
+            for name, case in suite["testcases"].items()
+            if case.get("filter-match", {}).get("status") == "matches"
+        ]
+        require(
+            len(selected) == len(expected) and set(selected) == expected,
+            "production DST listing has missing, extra, duplicate, or zero selected tests",
+        )
+        require(
+            all(
+                tests.get(name, {}).get("ignored") is False
+                and tests[name].get("filter-match", {}).get("status") == "matches"
+                for name in expected
+            ),
+            "production DST required test is ignored, absent, or filtered out",
+        )
+        if junit is not None:
+            report = ET.parse(junit).getroot()
+            require(
+                report.tag == "testsuites"
+                and report.get("failures") == "0"
+                and report.get("errors") == "0"
+                and report.get("skipped", "0") == "0",
+                "production DST JUnit report must be a clean nextest run",
+            )
+            bad_tags = ("skipped", "failure", "error", "flakyFailure", "flakyError", "rerunFailure", "rerunError")
+            executed: set[str] = set()
+            for suite in report.findall("testsuite"):
+                suite_name = suite.get("name", "")
+                cases = suite.findall("testcase")
+                if suite_name.startswith("@setup-script:"):
+                    setup_id = suite_name.removeprefix("@setup-script:")
+                    require(
+                        bool(setup_id)
+                        and len(cases) == 1
+                        and cases[0].get("name") == setup_id
+                        and cases[0].get("classname") == suite_name,
+                        "invalid production DST setup-script execution",
+                    )
+                    require(
+                        cases[0].get("status", "passed") == "passed"
+                        and not any(cases[0].find(tag) is not None for tag in bad_tags),
+                        "production DST setup-script did not pass cleanly",
+                    )
+                    continue
+                require(suite_name == PRODUCTION_DST_SUITE, f"unexpected production DST JUnit suite: {suite_name}")
+                for case in cases:
+                    case_name = case.get("name")
+                    require(
+                        isinstance(case_name, str)
+                        and case_name not in executed
+                        and case.get("classname") == PRODUCTION_DST_SUITE,
+                        "duplicate or misplaced production DST JUnit testcase",
+                    )
+                    require(
+                        case.get("status", "passed") == "passed"
+                        and not any(case.find(tag) is not None for tag in bad_tags),
+                        "production DST JUnit contains a skipped, failed, or retried test",
+                    )
+                    executed.add(case_name)
+            require(executed == expected, "production DST JUnit has missing or unexpected tests")
+        return []
+    except (OSError, ValueError, TypeError, KeyError, ET.ParseError) as error:
+        return [f"Production DST test evidence: {error}"]
+
+
+def module_preamble_allowed(source: str, code: str, offset: int, parent: Path,
+                            module: str, root: Path | None) -> bool:
+    prefix = code[:offset]
+    boundary = max(prefix.rfind(";"), prefix.rfind("{"), prefix.rfind("}"))
+    code_preamble = re.sub(r"\s+", "", prefix[boundary + 1:])
     allowed_preambles = {
         "#[cfg(test)]": "#[cfg(test)]",
         "#[cfg(all(test,target_os=))]": '#[cfg(all(test,target_os="linux"))]',
     }
+    if not code_preamble:
+        return True
+    attr_start = prefix.rfind("#[cfg", boundary + 1)
+    preamble = re.sub(r"\s+", "", source[attr_start:offset]) if attr_start >= 0 else ""
+    if code_preamble in allowed_preambles:
+        return preamble == allowed_preambles[code_preamble]
+    if (root is not None
+            and parent == root / "crates/e2e_test/src/distributed/mod.rs"
+            and module == "catalog_fault_acceptance_test"
+            and code_preamble == "#[cfg(all(feature=,unix))]"
+            and preamble == '#[cfg(all(feature="catalog-fault-worker",unix))]'):
+        return not check_catalog_fault_wiring(root)
+    return False
+
+
+def declared(parent: Path, module: str, root: Path | None = None) -> bool:
+    source = parent.read_text()
+    code = rust_code_only(source)
+    pattern = re.compile(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(module)}\s*;", re.MULTILINE)
+    declarations = []
     for match in pattern.finditer(code):
-        prefix = code[: match.start()]
         depths = {"(": 0, "[": 0, "{": 0}
         pairs = {")": "(", "]": "[", "}": "{"}
-        for char in prefix:
+        for char in code[:match.start()]:
             if char in depths:
                 depths[char] += 1
             elif char in pairs:
                 depths[pairs[char]] -= 1
-        if any(depths.values()):
-            continue
-
-        boundary = max(prefix.rfind(";"), prefix.rfind("{"), prefix.rfind("}"))
-        code_preamble = re.sub(r"\s+", "", prefix[boundary + 1 :])
-        if not code_preamble:
-            return True
-        if code_preamble in allowed_preambles:
-            attr_start = prefix.rfind("#[cfg", boundary + 1)
-            if attr_start >= 0 and re.sub(r"\s+", "", source[attr_start : match.start()]) == allowed_preambles[code_preamble]:
-                return True
-    return False
+        if not any(depths.values()):
+            declarations.append(match)
+    return (len(declarations) == 1
+            and module_preamble_allowed(source, code, declarations[0].start(), parent, module, root))
 
 
 def module_source(src: Path, directory: Path) -> Path | None:
     if not directory.parts:
         return src / "lib.rs"
-
-    mod_file = src / directory / "mod.rs"
-    if mod_file.is_file():
-        return mod_file
-
-    sibling = src.joinpath(*directory.parts[:-1], f"{directory.name}.rs")
-    return sibling if sibling.is_file() else None
+    candidates = [path for path in (src / directory / "mod.rs",
+                                    src.joinpath(*directory.parts[:-1], f"{directory.name}.rs")) if path.is_file()]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def check_e2e_modules(root: Path) -> list[str]:
@@ -642,8 +1150,10 @@ def check_e2e_modules(root: Path) -> list[str]:
             errors.append(f"{relative}: no canonical parent module")
             continue
 
-        if not declared(parent, test_file.stem):
+        if not declared(parent, test_file.stem, root):
             errors.append(f"{relative}: not declared by {parent.relative_to(root).as_posix()}")
+            if relative == CATALOG_FAULT_SOURCE:
+                errors.extend(check_catalog_fault_wiring(root))
         while directory.parts:
             module = directory.name
             directory = directory.parent
@@ -651,7 +1161,7 @@ def check_e2e_modules(root: Path) -> list[str]:
             if parent is None:
                 errors.append(f"{relative}: module {module} has no canonical parent")
                 break
-            if not declared(parent, module):
+            if not declared(parent, module, root):
                 errors.append(f"{relative}: module {module} not declared by {parent.relative_to(root).as_posix()}")
     return errors
 
@@ -679,46 +1189,73 @@ def check_vault_test_groups(root: Path) -> list[str]:
 
 
 def check_ilm_build_budget(root: Path) -> list[str]:
-    workflow_path = root / ".github/workflows/ci.yml"
-    if not workflow_path.is_file():
-        return [".github/workflows/ci.yml: missing workflow"]
-    workflow = workflow_path.read_text()
-    job = re.search(
-        r"^  test-and-lint:\n(?P<body>.*?)(?=^  [a-z0-9-]+:\n)",
-        workflow,
-        re.MULTILINE | re.DOTALL,
-    )
-    if job is None:
-        return [".github/workflows/ci.yml: ILM integration must share the workspace test job"]
-
-    step = re.search(
-        r"^      - name: Run ignored ILM integration tests serially\n(?P<body>.*?)(?=^      - name:|\Z)",
-        job.group("body"),
-        re.MULTILINE | re.DOTALL,
-    )
-    if step is None:
-        return [".github/workflows/ci.yml: missing ignored ILM integration step"]
-
-    budget = (
-        "CARGO_BUILD_JOBS: ${{ (github.event_name == 'push' || "
-        "github.event_name == 'workflow_dispatch') && '3' || '2' }}"
-    )
-    if budget not in step.group("body"):
-        return [".github/workflows/ci.yml: ILM integration must keep the measured 3/2 Cargo build budget"]
-    for required in (
-        "        if: needs.classify-changes.outputs.mode == 'full'",
-        "cargo nextest run --profile default -j1 --run-ignored ignored-only",
-        "--all --exclude e2e_test",
-        "-E 'binary(lifecycle_integration_test) or (package(rustfs) and test(lifecycle_transition_api_test))'",
-        'status=${PIPESTATUS[0]}',
-        'exit "${status}"',
-    ):
-        if required not in step.group("body"):
-            return [f".github/workflows/ci.yml: ILM integration is missing {required.strip()}"]
+    """Preserve the serial ignored-test contract while allowing archive reuse."""
+    from ci_gate import condition, workflow_document
+    try:
+        jobs = workflow_document((root / ".github/workflows/ci.yml").read_text())["jobs"]
+        matches = [(name, job, step) for name, job in jobs.items() for step in job.get("steps", [])
+                   if "--run-ignored" in step.get("run", "")]
+        if len(matches) != 1:
+            return ["CI must have exactly one ignored ILM execution"]
+        name, job, step = matches[0]
+        command = step.get("run", "").replace("\\\n", " ")
+        tokens = shlex.split(command)
+        for mode in ("docs", "e2e", "full"):
+            if condition(step.get("if", "true"), {"needs.classify-changes.outputs.mode": mode}) != (mode == "full"):
+                return ["ILM integration must run for full validation only"]
+        for required in ("cargo", "nextest", "run", "--profile", "default", "-j1", "--run-ignored", "ignored-only",
+                         "-E", "binary(lifecycle_integration_test) or (package(rustfs) and test(lifecycle_transition_api_test))"):
+            if required not in tokens:
+                return [f"ILM integration is missing {required}"]
+        reuse_options = {
+            "--cargo-metadata": "target/nextest/cargo-metadata.json",
+            "--binaries-metadata": "target/nextest/binaries-metadata.json",
+            "--workspace-remap": "$GITHUB_WORKSPACE",
+            "--target-dir-remap": "$GITHUB_WORKSPACE/target",
+        }
+        if ("workspace-lint-and-build" not in job.get("needs", []) or "--archive-file" in tokens
+                or any(tokens.count(flag) != 1 or tokens[tokens.index(flag) + 1:tokens.index(flag) + 2] != [value]
+                       for flag, value in reuse_options.items())):
+            return ["ILM integration must consume the workspace producer archive"]
+        preceding = job["steps"][:job["steps"].index(step)]
+        listings = [(index, item) for index, item in enumerate(preceding) if "cargo nextest list" in item.get("run", "")]
+        if len(listings) != 1:
+            return ["workspace tests must extract and list their archive exactly once"]
+        index, listing_step = listings[0]
+        listed = shlex.split(listing_step["run"].replace("\\\n", " "))
+        for flag, value in {"--archive-file": "$RUNNER_TEMP/workspace-tests.tar.zst", "--extract-to": "$GITHUB_WORKSPACE"}.items():
+            if listed.count(flag) != 1 or listed[listed.index(flag) + 1:listed.index(flag) + 2] != [value]:
+                return ["workspace listing must extract the producer archive into the checkout"]
+        verification = shell_command_contract(
+            'python3 scripts/ci_test_artifact.py verify --configuration workspace --archive "$RUNNER_TEMP/workspace-tests.tar.zst"'
+        )
+        verified = [item for item in preceding[:index] if shell_command_contract(item.get("run", "")) == verification]
+        if (len(verified) != 1 or any("if" in item or item.get("continue-on-error", "false") != "false"
+                                    for item in [listing_step, *verified])):
+            return ["workspace archive must be verified before extraction"]
+        if any(item.get("continue-on-error", "false") != "false" for item in (job, step)):
+            return ["ILM integration must propagate failures"]
+        if 'status=${PIPESTATUS[0]}' not in command or 'exit "${status}"' not in command or "|| true" in command.split('status=${PIPESTATUS[0]}')[0]:
+            return ["ILM integration must retain the actual test exit status"]
+        producer_steps = jobs.get("workspace-lint-and-build", {}).get("steps", [])
+        setups = [item for item in producer_steps if item.get("uses") == "./.github/actions/setup"]
+        if len(setups) != 1 or str(setups[0].get("with", {}).get("install-fast-linker", "")).lower() != "true":
+            return ["workspace archive must enable install-fast-linker for the workspace archive build"]
+        builds = [item for item in producer_steps if "ci_test_artifact.py build --configuration workspace" in item.get("run", "")]
+        if len(builds) != 1:
+            return ["ILM integration requires one workspace archive producer"]
+        budget = builds[0].get("env", {}).get("CARGO_BUILD_JOBS", "")
+        # Execution reuses this archive and does not invoke Cargo builds.
+        if str(budget) != "2":
+            return ["workspace archive must use the measured two-worker Cargo build budget"]
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return [f"invalid ILM workflow contract: {error}"]
     return []
 
 
 def check_fuzz_targets(root: Path) -> list[str]:
+    from ci_gate import workflow_document
+
     manifest = tomllib.loads((root / "fuzz/Cargo.toml").read_text())
     expected = {item["name"] for item in manifest.get("bin", []) if "name" in item}
     errors: list[str] = []
@@ -731,17 +1268,63 @@ def check_fuzz_targets(root: Path) -> list[str]:
     if runner_targets != expected:
         errors.append(f"scripts/fuzz/run.sh targets {sorted(runner_targets)} != manifest {sorted(expected)}")
 
-    workflow = (root / ".github/workflows/fuzz.yml").read_text()
-    matrices = [words(value) for value in re.findall(r"^\s*target:\s*\[([^]]+)]", workflow, re.MULTILINE)]
-    if len(matrices) != 2:
-        errors.append(f".github/workflows/fuzz.yml: expected smoke and nightly target matrices, found {len(matrices)}")
-    for index, matrix in enumerate(matrices, start=1):
-        if matrix != expected:
-            errors.append(f".github/workflows/fuzz.yml matrix {index} {sorted(matrix)} != manifest {sorted(expected)}")
+    workflow_path = ".github/workflows/fuzz.yml"
+    selector_path = root / "scripts/fuzz/select_targets.py"
+    selector_text = selector_path.read_text() if selector_path.is_file() else ""
 
-    runtime_targets = re.findall(r"^\s*FUZZ_TARGET:\s*(\S.*?)\s*$", workflow, re.MULTILINE)
-    if runtime_targets != ["${{ matrix.target }}", "${{ matrix.target }}"]:
-        errors.append(".github/workflows/fuzz.yml: smoke and nightly jobs must pass matrix.target to FUZZ_TARGET")
+    try:
+        workflow = workflow_document((root / workflow_path).read_text())
+        triggers = workflow["on"]
+        jobs = workflow["jobs"]
+        if "workflow_call" not in triggers or "pull_request" in triggers:
+            errors.append(f"{workflow_path}: require workflow_call without a duplicate pull_request trigger")
+
+        build = jobs["fuzz-build"]
+        smoke = jobs["pr-fuzz-smoke"]
+        nightly = jobs["nightly-fuzz-corpus"]
+        if build["strategy"]["matrix"] != "${{ fromJSON(needs.select-targets.outputs.build_matrix) }}":
+            errors.append(f"{workflow_path}: fuzz-build must consume the selected build matrix")
+        selected_matrix = "${{ fromJSON(needs.select-targets.outputs.targets_json) }}"
+        if smoke["strategy"]["matrix"]["target"] != selected_matrix:
+            errors.append(f"{workflow_path}: pr-fuzz-smoke must consume the selected target matrix")
+        if nightly["strategy"]["matrix"]["target"] != selected_matrix:
+            errors.append(f"{workflow_path}: nightly-fuzz-corpus must consume the selected target matrix")
+
+        runner = ["./scripts/fuzz/run.sh"]
+        for job_id, command, target in (
+            ("fuzz-build", ["BUILD_ONLY=1", *runner], "matrix.targets_csv"),
+            ("pr-fuzz-smoke", runner, "matrix.target"),
+            ("nightly-fuzz-corpus", runner, "matrix.target"),
+        ):
+            bindings = [
+                step.get("env", {}).get("FUZZ_TARGET")
+                for step in jobs[job_id]["steps"]
+                if shell_command_contract(step.get("run", "")) == command
+            ]
+            if bindings != [f"${{{{ {target} }}}}"]:
+                errors.append(f"{workflow_path}: {job_id} must pass {target} to FUZZ_TARGET on its fuzz runner step")
+
+        staging_steps = [step for step in build["steps"] if step.get("name") == "Stage prebuilt fuzz binaries"]
+        stage = staging_steps[0] if len(staging_steps) == 1 else {}
+        stage_lines = {line.strip() for line in stage.get("run", "").splitlines()}
+        required_lines = {
+            'if ! [[ "$SELECTED_TARGETS_CSV" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then',
+            'IFS=, read -r -a targets <<< "$SELECTED_TARGETS_CSV"',
+            'for target in "${targets[@]}"; do',
+            'install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"',
+        }
+        if stage.get("env", {}).get("SELECTED_TARGETS_CSV") != "${{ matrix.targets_csv }}" or not required_lines <= stage_lines:
+            errors.append(f"{workflow_path}: stage prebuilt binaries from the validated build target selection")
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+        return [*errors, f"{workflow_path}: invalid fuzz workflow contract: {error}"]
+
+    if not selector_text:
+        errors.append("scripts/fuzz/select_targets.py: missing trusted fuzz target selector")
+    else:
+        sel_match = re.search(r"ALL_TARGETS\s*=\s*\(([^)]+)\)", selector_text, re.DOTALL)
+        sel_targets = set(re.findall(r'"([a-z0-9_]+)"', sel_match.group(1))) if sel_match else set()
+        if sel_targets != expected:
+            errors.append(f"scripts/fuzz/select_targets.py ALL_TARGETS {sorted(sel_targets)} != manifest {sorted(expected)}")
 
     dependency_paths = {
         f"{path.removeprefix('../')}/**"
@@ -750,14 +1333,17 @@ def check_fuzz_targets(root: Path) -> list[str]:
         and isinstance(path := dependency.get("path"), str)
         and path.startswith("../crates/")
     }
-    missing_paths = sorted(path for path in dependency_paths if f'"{path}"' not in workflow)
+    missing_paths = sorted(path for path in dependency_paths if f'"{path}"' not in selector_text)
     if missing_paths:
-        errors.append(f".github/workflows/fuzz.yml missing direct dependency paths: {', '.join(missing_paths)}")
+        errors.append(f"fuzz path coverage missing direct dependency paths: {', '.join(missing_paths)}")
 
-    staged_matches = re.findall(r"^\s*for target in ([^;]+); do", workflow, re.MULTILINE)
-    staged = set(staged_matches[0].split()) if staged_matches else set()
-    if staged != expected:
-        errors.append(f".github/workflows/fuzz.yml staged binaries {sorted(staged)} != manifest {sorted(expected)}")
+    mutants_config = root / ".config/security-rejection-mutants.toml"
+    mutants_script = root / "scripts/security/check_rejection_mutants.py"
+    if "rejection-mutants" in jobs:
+        if not mutants_config.is_file():
+            errors.append(".config/security-rejection-mutants.toml: missing rejection-mutant registry")
+        if not mutants_script.is_file():
+            errors.append("scripts/security/check_rejection_mutants.py: missing rejection-mutant checker")
 
     return errors
 
@@ -1043,63 +1629,52 @@ def yaml_scalar_continues(lines: list[str], index: int, indent: int) -> bool:
     return following is not None and len(following) - len(following.lstrip()) > indent
 
 
-def check_quick_checks(root: Path) -> list[str]:
-    errors: list[str] = []
-    bypass_key = r'''(?:if|continue-on-error|needs|"if"|"continue-on-error"|"needs"|'if'|'continue-on-error'|'needs')\s*:'''
-    for name in ("ci.yml",):
-        relative = f".github/workflows/{name}"
-        path = root / relative
-        job = yaml_block(path.read_text().splitlines(), "quick-checks", 2) if path.is_file() else None
-        if job is None:
-            errors.append(f"{relative}: missing Quick Checks job")
-            continue
-        conditions = [index for index, line in enumerate(job) if re.match(rf"^    {bypass_key}", line)]
-        expected = ["if: github.event_name != 'pull_request' || github.event.action != 'closed'"] if name == "ci.yml" else []
-        if [job[index].strip() for index in conditions] != expected or any(
-            yaml_scalar_continues(job, index, 4) for index in conditions
-        ):
-            errors.append(f"{relative}: Quick Checks job must not add dependencies, bypass failures, or change its event condition")
-        checkout_ref = SCHEDULED_ALERT_CHECKOUT_OVERRIDES.get(
-            relative, "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0"
-        )
-        checkout = workflow_step_block(job, checkout_ref)
-        action = workflow_step_block(job, "./.github/actions/quick-checks")
-        if checkout is None or action is None:
-            errors.append(f"{relative}: Quick Checks requires checkout and the shared quick-checks action")
-            continue
-        if checkout[0] >= action[0]:
-            errors.append(f"{relative}: checkout must run before shared Quick Checks")
-        if "          persist-credentials: false" not in checkout[1]:
-            errors.append(f"{relative}: Quick Checks checkout must disable persisted credentials")
-        for step in (checkout, action):
-            if any(re.match(rf"^\s+(?:- )?{bypass_key}", line) for line in step[1]):
-                errors.append(f"{relative}: Quick Checks checkout and shared action must run without bypasses")
+def shell_command_contract(source: str) -> list[str]:
+    """Normalize harmless multiline shell spelling; never accept extra commands."""
+    source = source.replace("\\\n", " ")
+    lines = [line.strip() for line in source.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if lines and lines[0] == "set -euo pipefail":
+        lines.pop(0)
+    tokens = shlex.split(" ; ".join(lines), comments=True)
+    return [";" if token == "&&" else token for token in tokens]
 
-    relative = ".github/actions/quick-checks/action.yml"
-    path = root / relative
-    runs = yaml_block(path.read_text().splitlines(), "runs", 0) if path.is_file() else None
-    if runs is None or "  using: composite" not in runs:
-        errors.append(f"{relative}: missing composite action")
-        return errors
-    steps = yaml_block(runs, "steps", 2) or []
-    for command in (
-        "shellcheck --version && actionlint", "./scripts/check_error_other_format_ratchet.sh", "make script-tests",
-        "python3 ./scripts/test_object_generation_protocol_model.py",
-    ):
-        step = workflow_step_block(steps, command, key="run", indent=4)
-        if step is None:
-            errors.append(f"{relative}: missing direct execution of {command}")
-            continue
-        if "      shell: bash" not in step[1] or any(
-            re.match(rf"^\s+(?:- )?{bypass_key}", line) for line in step[1]
-        ):
-            errors.append(f"{relative}: {command} must use bash without a condition or continue-on-error")
-        run_index = next(
-            index for index, line in enumerate(step[1])
-            if line.split("#", 1)[0].rstrip() in (f"      run: {command}", f"    - run: {command}")
-        )
-        if yaml_scalar_continues(step[1], run_index, 6):
-            errors.append(f"{relative}: {command} must remain a single-line run scalar")
+
+def check_quick_checks(root: Path) -> list[str]:
+    from ci_gate import condition, workflow_document
+    errors: list[str] = []
+    try:
+        caller = workflow_document((root / ".github/workflows/ci.yml").read_text())
+        job = caller["jobs"]["quick-checks"]
+        if job.get("needs") or job.get("continue-on-error", "false") != "false":
+            errors.append("Quick Checks must not depend on other jobs or bypass failures")
+        for event in ("pull_request", "push", "merge_group", "schedule", "workflow_dispatch"):
+            for action in ("opened", "closed", "synchronize"):
+                context = {"github.event_name": event, "github.event.action": action}
+                if condition(job.get("if", "true"), context) != (event != "pull_request" or action != "closed"):
+                    errors.append("Quick Checks event condition changes required responsibility")
+        steps = job.get("steps", [])
+        checkout = [(index, step) for index, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@")]
+        actions = [(index, step) for index, step in enumerate(steps) if step.get("uses") == "./.github/actions/quick-checks"]
+        if len(checkout) != 1 or len(actions) != 1 or checkout[0][0] >= actions[0][0]:
+            errors.append("Quick Checks requires checkout before its shared action")
+        else:
+            if checkout[0][1].get("with", {}).get("persist-credentials") != "false":
+                errors.append("Quick Checks checkout must disable persisted credentials")
+            for _, step in checkout + actions:
+                if "if" in step or step.get("continue-on-error", "false") != "false":
+                    errors.append("Quick Checks steps must not bypass execution or failure")
+        action = workflow_document((root / ".github/actions/quick-checks/action.yml").read_text())["runs"]
+        if action.get("using") != "composite":
+            errors.append("Quick Checks must use the shared composite action")
+        for command in ("shellcheck --version && actionlint", "./scripts/check_error_other_format_ratchet.sh", "make script-tests",
+                        "python3 ./scripts/test_object_generation_protocol_model.py"):
+            matching = [step for step in action.get("steps", []) if shell_command_contract(step.get("run", "")) == shell_command_contract(command)]
+            if len(matching) != 1:
+                errors.append(f"Quick Checks must execute {command} exactly once with failure propagation")
+            elif matching[0].get("shell") != "bash" or "if" in matching[0] or matching[0].get("continue-on-error", "false") != "false":
+                errors.append(f"Quick Checks must execute {command} in fail-fast bash without bypasses")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        errors.append(f"invalid Quick Checks contract: {error}")
     return errors
 
 
@@ -1156,7 +1731,7 @@ def schedule_utc_slots(hour: int, minute: int, timezone_name: str | None) -> set
 def check_scheduled_alerts(root: Path) -> list[str]:
     errors: list[str] = []
     schedule_slots: dict[tuple[int, int], list[str]] = {}
-    for relative in SCHEDULED_ALERT_WORKFLOWS:
+    for relative in SCHEDULED_ALERT_WORKFLOWS + SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS:
         path = root / relative
         try:
             lines = path.read_text().splitlines()
@@ -1178,12 +1753,19 @@ def check_scheduled_alerts(root: Path) -> list[str]:
                     errors.append(f"{relative}: missing simple numeric schedule")
                     continue
                 minute, hour = map(int, schedule.groups())
-                if minute == 0:
-                    errors.append(f"{relative}: scheduled validation must avoid minute zero")
                 entry_end = cron_indices[position + 1] if position + 1 < len(cron_indices) else len(schedule_lines)
                 entry = "\n".join(schedule_lines[cron_index + 1 : entry_end])
                 timezone_match = re.search(r"^\s*timezone:\s*[\"']?([^\"'\s]+)", entry, re.MULTILINE)
                 timezone_name = timezone_match.group(1) if timezone_match else None
+                # nightly-rdma.yml is pinned to midnight Asia/Shanghai. Every
+                # other scheduled validation still avoids minute zero. The UTC
+                # slot is checked for collisions below.
+                midnight_shanghai = (
+                    relative == ".github/workflows/nightly-rdma.yml"
+                    and (minute, hour, timezone_name) == (0, 0, "Asia/Shanghai")
+                )
+                if minute == 0 and not midnight_shanghai:
+                    errors.append(f"{relative}: scheduled validation must avoid minute zero")
                 try:
                     utc_slots = schedule_utc_slots(hour, minute, timezone_name)
                 except ZoneInfoNotFoundError:
@@ -1193,6 +1775,10 @@ def check_scheduled_alerts(root: Path) -> list[str]:
                     schedule_slots.setdefault(slot, []).append(relative)
 
         job_lines = yaml_block(lines, "alert-on-failure", 2)
+        if relative in SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS:
+            if job_lines is not None or workflow_step_block(lines, "./.github/actions/schedule-failure-issue"):
+                errors.append(f"{relative}: watchdog-owned workflow must delegate its failure alert")
+            continue
         if job_lines is None:
             errors.append(f"{relative}: missing alert-on-failure job")
             continue
@@ -1200,11 +1786,14 @@ def check_scheduled_alerts(root: Path) -> list[str]:
         checkout_ref = SCHEDULED_ALERT_CHECKOUT_OVERRIDES.get(
             relative, "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0"
         )
+        # A read-only caller can still alert the backlog using the required separate token.
+        reusable = yaml_block(on_block or [], "workflow_call", 2) is not None
+        source_permission = "actions: read" if reusable and "issues: write" not in job else "issues: write"
         required = (
             "always()",
             "github.event_name == 'schedule'",
             "contains(needs.*.result, 'failure')",
-            "issues: write",
+            source_permission,
             f"uses: {checkout_ref}",
             "uses: ./.github/actions/schedule-failure-issue",
             "github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}",
@@ -1216,7 +1805,7 @@ def check_scheduled_alerts(root: Path) -> list[str]:
             errors.extend(
                 f"{relative}: {error}"
                 for error in alert_step_errors(
-                    job_lines, None, ("issues: write",),
+                    job_lines, None, (source_permission,),
                     ("github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}",), checkout_ref=checkout_ref,
                 )
             )
@@ -1235,21 +1824,9 @@ def check_scheduled_alerts(root: Path) -> list[str]:
         return errors
     watchdog_on = yaml_block(watchdog_lines, "on", 0)
     watchdog_run = yaml_block(watchdog_on or [], "workflow_run", 2)
-    watchdog_workflows = yaml_block(watchdog_run or [], "workflows", 4)
-    if watchdog_workflows is None:
-        errors.append(".github/workflows/scheduled-validation-watchdog.yml: missing workflow_run workflows")
-        return errors
-    watchdog_sources = "\n".join(line.split("#", 1)[0] for line in watchdog_workflows)
-    for relative in SCHEDULED_ALERT_WORKFLOWS:
-        path = root / relative
-        if not path.is_file():
-            continue
-        source = path.read_text()
-        match = re.search(r"^name:\s*[\"']?([^\"'\n]+)", source, re.MULTILINE)
-        if not match:
-            errors.append(f"{relative}: missing workflow name")
-        elif f'- "{match.group(1).strip()}"' not in watchdog_sources:
-            errors.append(f"{relative}: missing from scheduled completion watchdog")
+    watchdog_sources = "\n".join(line.split("#", 1)[0] for line in watchdog_run or [])
+    if not re.search(r'^    workflows:\s*\["\*"\]\s*$', watchdog_sources, re.MULTILINE):
+        errors.append(".github/workflows/scheduled-validation-watchdog.yml: missing registry-wide completion subscription")
     watchdog_job_lines = yaml_block(watchdog_lines, "alert-on-incomplete-run", 2)
     if watchdog_job_lines is None:
         errors.append(".github/workflows/scheduled-validation-watchdog.yml: missing alert-on-incomplete-run job")
@@ -1260,9 +1837,9 @@ def check_scheduled_alerts(root: Path) -> list[str]:
         "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
     )
     required = (
-        "github.event.workflow_run.event == 'schedule'",
-        "github.event.workflow_run.conclusion != 'success'",
-        "github.event.workflow_run.conclusion != 'failure'",
+        "python3 scripts/validation_registry.py watchdog",
+        "id: registry",
+        "if: steps.registry.outputs.selected == 'true'",
         "actions: read",
         "issues: write",
         f"uses: {watchdog_checkout_ref}",
@@ -1285,7 +1862,7 @@ def check_scheduled_alerts(root: Path) -> list[str]:
             ".github/workflows/scheduled-validation-watchdog.yml: " + error
             for error in alert_step_errors(
                 watchdog_job_lines,
-                None,
+                "if: steps.registry.outputs.selected == 'true'",
                 ("actions: read", "issues: write"),
                 (
                     "github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}",
@@ -2734,6 +3311,16 @@ def validate_release_bundle_domain_evidence(gate: str, field: str, evidence: dic
                                      f"{gate}.{field}.recovered_pending_migration")
 
 
+def segment_oracle_provenance_verified(_bundle_dir: Path, _field: str) -> bool:
+    # Original post-stop and segment/oracle evidence is not verified yet.
+    return False
+
+
+def distributed_window_provenance_verified(_bundle_dir: Path, _field: str) -> bool:
+    # Original multi-node generation and invalidation evidence is not verified yet.
+    return False
+
+
 def validate_release_bundle_artifact(bundle_path: Path, source_revision: str, gate: str, field: str,
                                      evidence: dict[str, object]) -> str:
     require(evidence.get("evidence_type") == "measured", f"{gate}.{field} must be measured evidence")
@@ -2973,6 +3560,18 @@ def validate_release_bundle_artifact(bundle_path: Path, source_revision: str, ga
                 evidence_integer(item.get("resolved_samples"), f"{gate}.{artifact_field}.resolved_samples",
                                  0, 2**63 - 1)
     validate_release_bundle_domain_evidence(gate, field, evidence)
+    if (gate, field) in (("G10", "pressure_recovery_evidence"),
+                         ("P1", "cold_walk_share_measurement"),
+                         ("P1", "foreground_latency_throughput_measurement"),
+                         ("P3", "two_hour_pressure_measurement")):
+        require(measured_provenance_verified(bundle_path.parent),
+                f"{gate}.{field} source windows and client percentiles are not independently verified")
+    if gate == "P2" and field in ("post_stop_convergence_measurement", "cold_segment_reuse_measurement"):
+        require(segment_oracle_provenance_verified(bundle_path.parent, field),
+                f"{gate}.{field} post-stop and segment/oracle provenance is not independently verified")
+    if gate == "G14" and field in ("same_window_field_evidence", "distributed_segment_invalidation_evidence"):
+        require(distributed_window_provenance_verified(bundle_path.parent, field),
+                f"{gate}.{field} multi-node generation and window provenance is not independently verified")
     return window_id
 
 
@@ -3499,6 +4098,7 @@ def write_scanner_heal_release_bundle_fixture(root: Path, directory: Path) -> Pa
 def validate(root: Path) -> list[str]:
     errors: list[str] = []
     errors.extend(check_core_fixtures(root))
+    errors.extend(check_production_dst_wiring(root))
     errors.extend(check_e2e_modules(root))
     errors.extend(check_vault_test_groups(root))
     errors.extend(check_ilm_build_budget(root))
@@ -3513,6 +4113,19 @@ def validate(root: Path) -> list[str]:
 
 
 class SelfTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Structural fixtures exercise the other validators with a simulated
+        # source verifier. The real verifier is checked separately below.
+        self.provenance_verifier = mock.patch.object(sys.modules[__name__], "measured_provenance_verified", return_value=True)
+        self.provenance_verifier.start()
+        self.addCleanup(self.provenance_verifier.stop)
+        self.segment_verifier = mock.patch.object(sys.modules[__name__], "segment_oracle_provenance_verified", return_value=True)
+        self.segment_verifier.start()
+        self.addCleanup(self.segment_verifier.stop)
+        self.distributed_verifier = mock.patch.object(sys.modules[__name__], "distributed_window_provenance_verified", return_value=True)
+        self.distributed_verifier.start()
+        self.addCleanup(self.distributed_verifier.stop)
+
     def test_quick_checks_rejects_caller_and_execution_bypasses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3544,6 +4157,11 @@ class SelfTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source)
             self.assertEqual(check_quick_checks(root), [])
+            for command in ("shellcheck --version && actionlint", "make script-tests"):
+                formatted = action.replace(f"run: {command}", f"run: |\n        {command}")
+                (root / ".github/actions/quick-checks/action.yml").write_text(formatted)
+                self.assertEqual(check_quick_checks(root), [])
+            (root / ".github/actions/quick-checks/action.yml").write_text(action)
             for relative in (".github/workflows/ci.yml",):
                 source = sources[relative]
                 mutations = {
@@ -4185,6 +4803,28 @@ class SelfTests(unittest.TestCase):
         bundle = bundle_dir / "release-evidence.json"
         write_json(bundle, {"schema": 1, "evidence": "measured", "source_revision": source_revision, "gates": gates})
         return root, bundle
+
+    def test_scanner_heal_release_bundle_rejects_unverified_measurements(self) -> None:
+        self.provenance_verifier.stop()
+        self.segment_verifier.stop()
+        self.distributed_verifier.stop()
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bundle = self.scanner_heal_release_bundle_fixture(Path(tmp))
+            payload = read_json(bundle)
+            payload["measurement_provenance"] = "verified"
+            write_json(bundle, payload)
+            with mock.patch("subprocess.check_output", return_value="b" * 40):
+                status = scanner_heal_release_bundle_status(root, bundle)
+                unverified = [scanner_heal_release_bundle_gate_status(root, bundle, gate)
+                              for gate in ("G10", "G14", "P1", "P2", "P3")]
+                g09 = scanner_heal_release_bundle_gate_status(root, bundle, "G09")
+            self.assertFalse(status["release_approved"])
+            for gate in ("G10", "G14", "P1", "P2", "P3"):
+                self.assertIn(gate, status["rejected_gates"])
+            for gate in unverified:
+                self.assertEqual(gate["decision"], "blocked")
+                self.assertTrue(any("not independently verified" in error for error in gate["rejected_errors"]))
+            self.assertEqual(g09["verified_gate"], "G09")
 
     def test_scanner_heal_release_bundle_accepts_complete_measured_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5569,44 +6209,44 @@ class SelfTests(unittest.TestCase):
             listing.write_text("not json")
             self.assertIn("cannot read", check_core_listing(root, listing)[0])
 
-    def test_ilm_lane_keeps_the_measured_cargo_build_budget(self) -> None:
+    def test_ilm_lane_keeps_archive_reuse_and_serial_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             workflow = root / ".github/workflows/ci.yml"
             workflow.parent.mkdir(parents=True)
-            valid = (
-                "jobs:\n"
-                "  test-and-lint:\n"
-                "    steps:\n"
-                "      - name: Run ignored ILM integration tests serially\n"
-                "        if: needs.classify-changes.outputs.mode == 'full'\n"
-                "        env:\n"
-                "          CARGO_BUILD_JOBS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '3' || '2' }}\n"
-                "        run: |\n"
-                "          cargo nextest run --profile default -j1 --run-ignored ignored-only --all --exclude e2e_test \\\n"
-                "            -E 'binary(lifecycle_integration_test) or (package(rustfs) and test(lifecycle_transition_api_test))'\n"
-                "          status=${PIPESTATUS[0]}\n"
-                '          exit "${status}"\n'
-                "  next-job:\n"
-                "    steps: []\n"
-            )
+            valid = (ROOT / ".github/workflows/ci.yml").read_text()
             workflow.write_text(valid)
             self.assertEqual(check_ilm_build_budget(root), [])
-
-            workflow.write_text(valid.replace("          CARGO_BUILD_JOBS:", "          BUILD_JOBS:"))
-            self.assertEqual(len(check_ilm_build_budget(root)), 1)
             for old, new in (
-                ("test-and-lint:", "test-ilm-integration-serial:"),
+                ('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "3"'),
+                ('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "6"'),
+                (
+                    'CARGO_BUILD_JOBS: "2"',
+                    "CARGO_BUILD_JOBS: ${{ (github.event_name == 'push' "
+                    "|| github.event_name == 'workflow_dispatch') && '6' || '2' }}",
+                ),
+                ("install-fast-linker: 'true'", "install-fast-linker: 'false'"),
                 ("outputs.mode == 'full'", "outputs.mode == 'docs'"),
-                ("--profile default", "--profile ci"),
-                ("-j1", "-j2"),
+                ("--profile default -j1", "--profile ci -j1"),
+                ("-j1 --run-ignored", "-j2 --run-ignored"),
                 ("ignored-only", "default"),
-                ("--all --exclude e2e_test", "-p rustfs-scanner -p rustfs"),
                 ("binary(lifecycle_integration_test)", "none()"),
                 ('exit "${status}"', "exit 0"),
+                ("--archive-file", "--not-an-archive"),
+                ("--cargo-metadata", "--not-cargo-metadata"),
+                ("--binaries-metadata", "--not-binaries-metadata"),
+                ("target/nextest/binaries-metadata.json", "target/unrelated.json"),
+                ('--extract-to "$GITHUB_WORKSPACE"', '--extract-to "$RUNNER_TEMP"'),
+                ("verify --configuration workspace", "verify --configuration e2e"),
+                ("build --configuration workspace", "build --configuration e2e"),
             ):
                 workflow.write_text(valid.replace(old, new))
                 self.assertTrue(check_ilm_build_budget(root), (old, new))
+            # Formatting and the consumer job ID are not execution contracts.
+            workflow.write_text(valid.replace('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: 2'))
+            self.assertEqual(check_ilm_build_budget(root), [])
+            workflow.write_text(valid.replace("  workspace-tests:", "  renamed-workspace-tests:"))
+            self.assertEqual(check_ilm_build_budget(root), [])
 
     def test_vault_tests_require_cross_process_serialization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5665,6 +6305,352 @@ class SelfTests(unittest.TestCase):
             )
             self.assertEqual(len(check_runner_selection(root)), 1)
 
+
+    def catalog_feature_fixture(self, root: Path) -> tuple[Path, Path]:
+        files = {
+            "crates/e2e_test/Cargo.toml": '[package]\nname="e2e_test"\n[features]\ncatalog-fault-worker=[]\n',
+            "crates/e2e_test/src/lib.rs": '#[cfg(test)]\nmod distributed;\n',
+            "crates/e2e_test/src/distributed/mod.rs": '#[cfg(all(feature="catalog-fault-worker", unix))]\nmod catalog_fault_acceptance_test;\n',
+            CATALOG_FAULT_SOURCE: ('#[tokio::test]\nasync fn fault_observed() {}\n'
+                                  '#[test]\nfn record_checked() {}\n'
+                                  '#[cfg(test)]\nmod oracle { #[test]\nfn invalid_record_rejected() {} }\n'),
+            ".github/scheduled-validations.json": json.dumps({"workflows": [{
+                "workflow": ".github/workflows/e2e-catalog-fault.yml", "policy": "active",
+                "events": ["workflow_dispatch"]}]}),
+            ".github/workflows/e2e-catalog-fault.yml": (
+                'name: e2e-catalog-fault\non:\n  workflow_dispatch:\njobs:\n  catalog-fault:\n'
+                '    runs-on: sm-standard-4\n    steps:\n      - name: Run native Catalog fault scenarios\n'
+                '        run: |\n' + '\n'.join('          ' + line for line in catalog_fault_workflow_run().splitlines()) + '\n'),
+        }
+        for path, content in files.items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        names = catalog_fault_test_names(root)
+        listing = root / "listing.json"
+        listing.write_text(json.dumps({"rust-suites": {"e2e_test": {"testcases": {
+            name: {"ignored": False, "filter-match": {"status": "matches"}} for name in names}}}}))
+        junit = root / "junit.xml"
+        suite = ET.Element("testsuite")
+        for name in sorted(names):
+            ET.SubElement(suite, "testcase", {"name": name})
+        ET.ElementTree(suite).write(junit)
+        return listing, junit
+
+    def test_catalog_make_propagates_failure_with_inherited_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            command = catalog_fault_workflow_run().splitlines()[0].split(" <<", 1)[0]
+            environment = dict(os.environ, MAKEFLAGS="-i", MFLAGS="-i", GNUMAKEFLAGS="-i")
+            result = subprocess.run(
+                shlex.split(command),
+                input=".PHONY: verify\nverify: ; false && touch accepted\n",
+                text=True, capture_output=True, cwd=tmp, env=environment, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((Path(tmp) / "accepted").exists())
+
+    def test_catalog_feature_requires_cargo_and_active_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.catalog_feature_fixture(root)
+            self.assertEqual(check_e2e_modules(root), [])
+            self.assertEqual(check_catalog_fault_wiring(root), [])
+            mutations = [
+                ("missing feature", "crates/e2e_test/Cargo.toml", "catalog-fault-worker=[]", "other=[]"),
+                ("wrong package", "crates/e2e_test/Cargo.toml", 'name="e2e_test"', 'name="other"'),
+                ("invalid feature declaration", "crates/e2e_test/Cargo.toml", 'catalog-fault-worker=[]', 'catalog-fault-worker="invalid"'),
+                ("paused workflow", ".github/scheduled-validations.json", '"active"', '"paused"'),
+                ("wrong workflow", ".github/scheduled-validations.json", "e2e-catalog-fault.yml", "other.yml"),
+                ("missing trigger", ".github/workflows/e2e-catalog-fault.yml", "  workflow_dispatch:", "  push:"),
+                ("untrusted trigger", ".github/workflows/e2e-catalog-fault.yml", "  workflow_dispatch:",
+                 "  workflow_dispatch:\n  pull_request_target:"),
+                ("missing device runner", ".github/workflows/e2e-catalog-fault.yml", "scripts/e2e_catalog_worker.py ci-case --", "other"),
+                ("disabled job", ".github/workflows/e2e-catalog-fault.yml", "    runs-on:", "    if: false\n    runs-on:"),
+                ("disabled step", ".github/workflows/e2e-catalog-fault.yml", "        run: |", "        if: false\n        run: |"),
+                ("quoted disabled step", ".github/workflows/e2e-catalog-fault.yml", "        run: |", "        'if' : false\n        run: |"),
+                ("ignored failure", ".github/workflows/e2e-catalog-fault.yml", "        run: |", "        continue-on-error: true\n        run: |"),
+                ("feature not enabled", ".github/workflows/e2e-catalog-fault.yml", "--features catalog-fault-worker", "--features other"),
+                ("selector mismatch", ".github/workflows/e2e-catalog-fault.yml", "test(distributed::catalog_fault_acceptance_test::)", "test(distributed::other::)"),
+                ("no zero-test refusal", ".github/workflows/e2e-catalog-fault.yml", "--no-tests fail", "--no-tests pass"),
+                ("list-run mismatch", ".github/workflows/e2e-catalog-fault.yml", "cargo nextest run --locked", "cargo nextest run --no-default-features --locked"),
+                ("missing verifier", ".github/workflows/e2e-catalog-fault.yml", "python3 scripts/check_test_wiring.py", "echo scripts/check_test_wiring.py"),
+                ("swallowed failure", ".github/workflows/e2e-catalog-fault.yml", "--no-tests fail &&", "--no-tests fail || true &&"),
+                ("commented recipe", ".github/workflows/e2e-catalog-fault.yml", "          catalog-fault: ;", "          # catalog-fault: ;"),
+                ("failure-ignoring make", ".github/workflows/e2e-catalog-fault.yml", "    steps:", "    env: {MAKEFLAGS: '-i'}\n    steps:"),
+                ("inherited failure-ignoring make", ".github/workflows/e2e-catalog-fault.yml", "    steps:",
+                 '    steps:\n      - run: echo "MAKEFLAGS=-i" >> "$GITHUB_ENV"'),
+                ("stale JUnit", ".github/workflows/e2e-catalog-fault.yml", "rm -f target/nextest/e2e-distributed/junit.xml", "true"),
+            ]
+            for label, path, before, after in mutations:
+                with self.subTest(label=label):
+                    target = root / path
+                    original = target.read_text()
+                    self.assertIn(before, original)
+                    target.write_text(original.replace(before, after))
+                    self.assertTrue(check_catalog_fault_wiring(root))
+                    self.assertTrue(check_e2e_modules(root))
+                    target.write_text(original)
+
+    def test_catalog_feature_keeps_strict_declarations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.catalog_feature_fixture(root)
+            parent = root / "crates/e2e_test/src/distributed/mod.rs"
+            for source in [
+                '#[cfg(any())]\nmod catalog_fault_acceptance_test;',
+                '#[cfg(any())]\n#[cfg(all(feature="catalog-fault-worker", unix))]\nmod catalog_fault_acceptance_test;',
+                '#[cfg(not(feature="catalog-fault-worker"))]\nmod catalog_fault_acceptance_test;',
+                '#[cfg(all(feature="catalog-fault-worker", windows))]\nmod catalog_fault_acceptance_test;',
+                '#[cfg(all(feature="catalog-fault-worker", unix))]\n#[cfg(any())]\nmod catalog_fault_acceptance_test;',
+                '// #[cfg(all(feature="catalog-fault-worker", unix))]\n// mod catalog_fault_acceptance_test;',
+                'const X: &str = "mod catalog_fault_acceptance_test;";',
+                'phantom! { mod catalog_fault_acceptance_test; }',
+            ]:
+                with self.subTest(source=source):
+                    parent.write_text(source)
+                    self.assertTrue(check_e2e_modules(root))
+
+    def test_catalog_feature_evidence_cli_rejects_ignored_and_empty_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            listing, junit = self.catalog_feature_fixture(root)
+            with mock.patch(__name__ + ".ROOT", root), mock.patch.object(sys, "argv", [
+                "check_test_wiring.py", "--check-catalog-fault", str(listing), str(junit)
+            ]), mock.patch("builtins.print"):
+                self.assertEqual(main(), 0)
+                data = json.loads(listing.read_text())
+                cases = data["rust-suites"]["e2e_test"]["testcases"]
+                cases[next(iter(cases))]["ignored"] = True
+                listing.write_text(json.dumps(data))
+                self.assertEqual(main(), 1)
+                cases.clear()
+                listing.write_text(json.dumps(data))
+                self.assertEqual(main(), 1)
+
+    def test_catalog_feature_listing_and_junit_require_every_test(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            listing, junit = self.catalog_feature_fixture(root)
+            self.assertEqual(len(catalog_fault_test_names(root)), 3)
+            self.assertEqual(check_catalog_fault_listing(root, listing), [])
+            self.assertEqual(check_catalog_fault_listing(root, listing, junit), [])
+            original_listing = listing.read_text()
+            original_junit = junit.read_text()
+            for mode in ("missing", "ignored", "filtered", "zero", "extra", "wrong-suite"):
+                with self.subTest(mode=mode):
+                    data = json.loads(original_listing)
+                    cases = data["rust-suites"]["e2e_test"]["testcases"]
+                    name = next(iter(cases))
+                    if mode == "missing":
+                        del cases[name]
+                    elif mode == "ignored":
+                        cases[name]["ignored"] = True
+                    elif mode == "filtered":
+                        cases[name]["filter-match"]["status"] = "mismatch"
+                    elif mode == "zero":
+                        cases.clear()
+                    elif mode == "extra":
+                        cases["other::extra"] = {"ignored": False, "filter-match": {"status": "matches"}}
+                    else:
+                        data["rust-suites"]["other"] = data["rust-suites"].pop("e2e_test")
+                    listing.write_text(json.dumps(data))
+                    self.assertTrue(check_catalog_fault_listing(root, listing))
+            listing.write_text(original_listing)
+            for mode in ("missing", "duplicate", "skipped", "failure", "error", "zero"):
+                with self.subTest(junit=mode):
+                    tree = ET.fromstring(original_junit)
+                    case = tree.find("testcase")
+                    if mode == "missing":
+                        tree.remove(case)
+                    elif mode == "duplicate":
+                        ET.SubElement(tree, "testcase", dict(case.attrib))
+                    elif mode == "zero":
+                        tree.clear()
+                    else:
+                        ET.SubElement(case, mode)
+                    ET.ElementTree(tree).write(junit)
+                    self.assertTrue(check_catalog_fault_listing(root, listing, junit))
+            junit.write_text(original_junit)
+            with mock.patch.object(os, "name", "nt"):
+                self.assertTrue(check_catalog_fault_listing(root, listing, junit))
+            source = root / CATALOG_FAULT_SOURCE
+            source.write_text(source.read_text() + '\n#[test]\nfn new_fault_case() {}\n')
+            self.assertTrue(check_catalog_fault_listing(root, listing, junit))
+
+    def catalog_nested_feature_fixture(self, root: Path) -> tuple[Path, Path, set[str]]:
+        listing, junit = self.catalog_feature_fixture(root)
+        source = root / CATALOG_FAULT_SOURCE
+        source.write_text(source.read_text() + "mod branch_test;\n")
+        directory = source.with_suffix("")
+        files = {
+            "branch_test.rs": ('#[test]\nfn external_case() {}\n'
+                               'mod inline { mod deeper { #[test]\nfn inline_case() {} } }\n'
+                               'mod child_test;\nmod folder;\n'),
+            "branch_test/child_test.rs": '#[tokio::test]\nasync fn child_case() {}\n',
+            "branch_test/folder/mod.rs": 'mod nested { #[test]\nfn folder_case() {} }\n',
+        }
+        for path, content in files.items():
+            target = directory / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        names = {CATALOG_FAULT_MODULE + "::" + name for name in (
+            "fault_observed", "record_checked", "oracle::invalid_record_rejected",
+            "branch_test::external_case", "branch_test::inline::deeper::inline_case",
+            "branch_test::child_test::child_case", "branch_test::folder::nested::folder_case",
+        )}
+        listing.write_text(json.dumps({"rust-suites": {"e2e_test": {"testcases": {
+            name: {"ignored": False, "filter-match": {"status": "matches"}} for name in names}}}}))
+        suite = ET.Element("testsuite")
+        for name in sorted(names):
+            ET.SubElement(suite, "testcase", {"name": name})
+        ET.ElementTree(suite).write(junit)
+        return listing, junit, names
+
+    def test_catalog_canonical_descendants_keep_feature_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.catalog_nested_feature_fixture(root)
+            self.assertEqual(check_e2e_modules(root), [])
+            mutations = (
+                ("crates/e2e_test/src/distributed/mod.rs", 'feature="catalog-fault-worker"', 'feature="other"'),
+                ("crates/e2e_test/Cargo.toml", "catalog-fault-worker=[]", "other=[]"),
+                (".github/workflows/e2e-catalog-fault.yml", "--no-tests fail", "--no-tests pass"),
+            )
+            for path, before, after in mutations:
+                with self.subTest(path=path):
+                    target = root / path
+                    original = target.read_text()
+                    target.write_text(original.replace(before, after))
+                    errors = check_e2e_modules(root)
+                    self.assertTrue(any("branch_test.rs:" in error for error in errors), errors)
+                    self.assertTrue(any("child_test.rs:" in error for error in errors), errors)
+                    target.write_text(original)
+
+    def test_catalog_recursive_inventory_includes_canonical_and_inline_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            listing, junit, names = self.catalog_nested_feature_fixture(root)
+            self.assertEqual(catalog_fault_test_names(root), names)
+            self.assertEqual(check_catalog_fault_listing(root, listing, junit), [])
+
+    def test_catalog_recursive_inventory_rejects_invalid_source_graphs(self) -> None:
+        for mode in ("missing-source", "ambiguous-source", "missing-declaration", "wrong-owner",
+                     "path-override", "duplicate-declaration", "duplicate-inline", "duplicate-test",
+                     "disabled-module", "disabled-inline", "ignored-test", "ignored-before-test",
+                     "disabled-test", "nonmodule-test", "unrecognized-test"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                listing, junit, _ = self.catalog_nested_feature_fixture(root)
+                source = root / CATALOG_FAULT_SOURCE
+                directory = source.with_suffix("")
+                branch = directory / "branch_test.rs"
+                if mode == "missing-source":
+                    branch.unlink()
+                elif mode == "ambiguous-source":
+                    (directory / "branch_test/mod.rs").write_text("#[test]\nfn another_case() {}\n")
+                elif mode == "missing-declaration":
+                    source.write_text(source.read_text().replace("mod branch_test;", ""))
+                elif mode == "wrong-owner":
+                    branch.rename(directory / "wrong_test.rs")
+                elif mode == "path-override":
+                    source.write_text(source.read_text().replace("mod branch_test;", '#[path="elsewhere.rs"]\nmod branch_test;'))
+                elif mode == "duplicate-declaration":
+                    source.write_text(source.read_text() + "mod branch_test;\n")
+                elif mode == "duplicate-inline":
+                    branch.write_text(branch.read_text() + "mod inline {}\n")
+                elif mode == "duplicate-test":
+                    branch.write_text(branch.read_text() + "#[test]\nfn external_case() {}\n")
+                elif mode == "disabled-module":
+                    source.write_text(source.read_text().replace("mod branch_test;", "#[cfg(any())]\nmod branch_test;"))
+                elif mode == "disabled-inline":
+                    branch.write_text(branch.read_text().replace("mod inline", "#[cfg(any())]\nmod inline"))
+                elif mode == "ignored-test":
+                    branch.write_text(branch.read_text().replace("#[test]", "#[test]\n#[ignore]", 1))
+                elif mode == "ignored-before-test":
+                    branch.write_text(branch.read_text().replace("#[test]", "#[ignore]\n#[test]", 1))
+                elif mode == "disabled-test":
+                    branch.write_text(branch.read_text().replace("#[test]", "#[cfg(any())]\n#[test]", 1))
+                elif mode == "nonmodule-test":
+                    branch.write_text(branch.read_text() + "fn hidden() { #[test]\nfn unreachable() {} }\n")
+                else:
+                    branch.write_text(branch.read_text() + "#[test]\nconst HIDDEN: bool = true;\n")
+                with self.assertRaises((OSError, ValueError)):
+                    catalog_fault_test_names(root)
+                self.assertTrue(check_catalog_fault_listing(root, listing, junit))
+
+    def test_catalog_recursive_inventory_checks_registered_ancestors(self) -> None:
+        for path, before, after in (
+            ("crates/e2e_test/src/lib.rs", "#[cfg(test)]", "#[cfg(any())]"),
+            ("crates/e2e_test/src/distributed/mod.rs", 'feature="catalog-fault-worker"', 'feature="other"'),
+            ("crates/e2e_test/src/distributed/mod.rs", "mod catalog_fault_acceptance_test;", ""),
+        ):
+            with self.subTest(path=path, after=after), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.catalog_nested_feature_fixture(root)
+                target = root / path
+                target.write_text(target.read_text().replace(before, after))
+                with self.assertRaises(ValueError):
+                    catalog_fault_test_names(root)
+
+    def test_catalog_recursive_evidence_requires_every_descendant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            listing, junit, names = self.catalog_nested_feature_fixture(root)
+            self.assertEqual(check_catalog_fault_listing(root, listing, junit), [])
+            original_listing, original_junit = listing.read_text(), junit.read_text()
+            descendant = CATALOG_FAULT_MODULE + "::branch_test::child_test::child_case"
+            for mode in ("missing", "extra", "ignored", "filtered", "wrong-owner", "duplicate-suite"):
+                with self.subTest(listing=mode):
+                    data = json.loads(original_listing)
+                    cases = data["rust-suites"]["e2e_test"]["testcases"]
+                    if mode == "missing":
+                        del cases[descendant]
+                    elif mode == "extra":
+                        cases[descendant + "_extra"] = dict(cases[descendant])
+                    elif mode == "ignored":
+                        cases[descendant]["ignored"] = True
+                    elif mode == "filtered":
+                        cases[descendant]["filter-match"]["status"] = "mismatch"
+                    elif mode == "wrong-owner":
+                        cases[descendant.replace("::branch_test::", "::another::")] = cases.pop(descendant)
+                    else:
+                        data["rust-suites"]["duplicate"] = {"testcases": {descendant: dict(cases[descendant])}}
+                    listing.write_text(json.dumps(data))
+                    self.assertTrue(check_catalog_fault_listing(root, listing, junit))
+            listing.write_text(original_listing)
+            for mode in ("missing", "extra", "duplicate", "skipped", "failure", "error", "missing-file"):
+                with self.subTest(junit=mode):
+                    tree = ET.fromstring(original_junit)
+                    case = next(case for case in tree if case.get("name") == descendant)
+                    if mode == "missing":
+                        tree.remove(case)
+                    elif mode in ("extra", "duplicate"):
+                        ET.SubElement(tree, "testcase", {"name": descendant if mode == "duplicate" else descendant + "_extra"})
+                    elif mode != "missing-file":
+                        ET.SubElement(case, mode)
+                    ET.ElementTree(tree).write(junit)
+                    if mode == "missing-file":
+                        junit.unlink()
+                    self.assertTrue(check_catalog_fault_listing(root, listing, junit))
+            junit.write_text(original_junit)
+            self.assertEqual(catalog_fault_test_names(root), names)
+            self.assertEqual(check_catalog_fault_listing(root, listing, junit), [])
+
+    def test_catalog_canonical_parents_reject_ambiguous_sources_and_declarations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.catalog_nested_feature_fixture(root)
+            src = root / "crates/e2e_test/src"
+            directory = Path("distributed/catalog_fault_acceptance_test/branch_test")
+            (src / directory / "mod.rs").write_text("mod child_test;\n")
+            self.assertIsNone(module_source(src, directory))
+            self.assertTrue(check_e2e_modules(root))
+            (src / directory / "mod.rs").unlink()
+            parent = root / CATALOG_FAULT_SOURCE
+            parent.write_text(parent.read_text() + "mod branch_test;\n")
+            self.assertFalse(declared(parent, "branch_test", root))
+            self.assertTrue(check_e2e_modules(root))
+
     def test_e2e_requires_registration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -5710,24 +6696,85 @@ class SelfTests(unittest.TestCase):
             )
             self.assertEqual(len(check_e2e_modules(root)), 1)
 
-    def test_fuzz_runtime_uses_matrix_target(self) -> None:
+    def test_fuzz_jobs_use_their_own_matrix_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "fuzz").mkdir()
             (root / "scripts/fuzz").mkdir(parents=True)
             (root / ".github/workflows").mkdir(parents=True)
             (root / "fuzz/Cargo.toml").write_text(
-                'dep = { path = "../crates/dep" }\n[[bin]]\nname = "one"\n'
+                '[dependencies]\ndep = { path = "../crates/dep" }\n'
+                '[[bin]]\nname = "one"\n[[bin]]\nname = "two"\n'
             )
-            (root / "scripts/fuzz/run.sh").write_text('targets="one"\n')
-            (root / ".github/workflows/fuzz.yml").write_text(
-                'paths:\n  - "crates/dep/**"\n'
-                "target: [one]\nFUZZ_TARGET: fixed\n"
-                "target: [one]\nFUZZ_TARGET: ${{ matrix.target }}\n"
-                "for target in one; do\n"
-                "  fuzz/prebuilt/${{ env.CARGO_BUILD_TARGET }}/release/one\n"
+            (root / "scripts/fuzz/run.sh").write_text('targets="one two"\n')
+            (root / "scripts/fuzz/select_targets.py").write_text(
+                'ALL_TARGETS = ("one", "two")\nTARGET_PATH_RULES = {"one": ("crates/dep/**",)}\n'
             )
-            self.assertEqual(len(check_fuzz_targets(root)), 1)
+            workflow_path = root / ".github/workflows/fuzz.yml"
+            workflow = dedent("""\
+                on:
+                  workflow_call:
+                jobs:
+                  fuzz-build:
+                    strategy:
+                      matrix: ${{ fromJSON(needs.select-targets.outputs.build_matrix) }}
+                    steps:
+                      - env:
+                          FUZZ_TARGET: ${{ matrix.targets_csv }}
+                        run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
+                      - name: Stage prebuilt fuzz binaries
+                        env:
+                          SELECTED_TARGETS_CSV: ${{ matrix.targets_csv }}
+                        run: |
+                          if ! [[ "$SELECTED_TARGETS_CSV" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+                            exit 1
+                          fi
+                          IFS=, read -r -a targets <<< "$SELECTED_TARGETS_CSV"
+                          for target in "${targets[@]}"; do
+                            install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
+                          done
+                  pr-fuzz-smoke:
+                    strategy:
+                      matrix:
+                        target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}
+                    steps:
+                      - env:
+                          FUZZ_TARGET: ${{ matrix.target }}
+                        run: ./scripts/fuzz/run.sh
+                  nightly-fuzz-corpus:
+                    strategy:
+                      matrix:
+                        target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}
+                    steps:
+                      - env:
+                          FUZZ_TARGET: ${{ matrix.target }}
+                        run: ./scripts/fuzz/run.sh
+                """)
+            workflow_path.write_text(workflow)
+            self.assertEqual(check_fuzz_targets(root), [])
+
+            # Swapping build and smoke bindings preserves the workflow-wide counts.
+            swapped = workflow.replace("matrix.target }}", "matrix.swapped }}", 1)
+            swapped = swapped.replace("matrix.targets_csv }}", "matrix.target }}", 1)
+            swapped = swapped.replace("matrix.swapped }}", "matrix.targets_csv }}", 1)
+            workflow_path.write_text(swapped)
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertIn("fuzz-build must pass matrix.targets_csv", errors[0])
+            self.assertIn("pr-fuzz-smoke must pass matrix.target", errors[1])
+
+            nightly_miswired = workflow.rsplit("matrix.target }}", 1)
+            workflow_path.write_text("matrix.targets_csv }}".join(nightly_miswired))
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("nightly-fuzz-corpus must pass matrix.target", errors[0])
+
+            hardcoded_nightly = workflow.rsplit("${{ fromJSON(needs.select-targets.outputs.targets_json) }}", 1)
+            workflow_path.write_text("[one]".join(hardcoded_nightly).replace('for target in "${targets[@]}";', "for target in one;"))
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertIn("nightly-fuzz-corpus must consume the selected target matrix", errors[0])
+            self.assertIn("stage prebuilt binaries from the validated build target selection", errors[1])
 
     def test_s3_runner_rejects_unbounded_failure_locals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5789,6 +6836,7 @@ class SelfTests(unittest.TestCase):
                 mock.patch(__name__ + ".check_vault_test_groups", return_value=[]),
                 mock.patch(__name__ + ".check_fuzz_targets", return_value=[]),
                 mock.patch(__name__ + ".check_core_fixtures", return_value=[]),
+                mock.patch(__name__ + ".check_production_dst_wiring", return_value=[]),
                 mock.patch(__name__ + ".check_runner_selection", return_value=[]),
                 mock.patch(__name__ + ".check_workflow_readiness", return_value=[]),
                 mock.patch(__name__ + ".check_profile_definitions", return_value=[]),
@@ -5943,11 +6991,10 @@ class SelfTests(unittest.TestCase):
             ".github/workflows/e2e-s3tests.yml",
             ".github/workflows/mint.yml",
             ".github/workflows/minio-interop.yml",
-            ".github/workflows/build.yml",
             ".github/workflows/ci.yml",
             ".github/workflows/fuzz.yml",
             ".github/workflows/nightly-gnu.yml",
-            ".github/workflows/performance-ab.yml",
+            ".github/workflows/nightly-rdma.yml",
             ".github/workflows/runner-hygiene.yml",
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -5976,23 +7023,29 @@ class SelfTests(unittest.TestCase):
                     f'on:\n  schedule:\n    - cron: "{index} {index} * * *"\n'
                     f'jobs:\n{workflow_alert}'
                 )
+            for index, relative in enumerate(SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS, start=len(names) + 1):
+                (root / relative).write_text(
+                    'on:\n  workflow_call:\n  schedule:\n'
+                    f'    - cron: "{index} {index} * * *"\n'
+                    'jobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                )
             watchdog_checkout = new_checkout
             freshness_checkout = new_checkout
             watchdog = root / ".github/workflows/scheduled-validation-watchdog.yml"
             watchdog.write_text(
-                "on:\n  workflow_run:\n    workflows:\n"
-                + "\n".join(f'      - "{name}"' for name in names)
-                + "\njobs:\n"
+                'on:\n  workflow_run:\n    workflows: ["*"]\n'
+                + "jobs:\n"
                 + "  alert-on-incomplete-run:\n"
-                + "    github.event.workflow_run.event == 'schedule'\n"
-                + "    github.event.workflow_run.conclusion != 'success'\n"
-                + "    github.event.workflow_run.conclusion != 'failure'\n"
+
                 + "    permissions:\n"
                 + "      actions: read\n"
                 + "      issues: write\n"
                 + "    steps:\n"
                 + f"      - uses: {watchdog_checkout}\n"
+                + "      - run: python3 scripts/validation_registry.py watchdog\n"
+                + "        id: registry\n"
                 + "      - uses: ./.github/actions/schedule-failure-issue\n"
+                + "        if: steps.registry.outputs.selected == 'true'\n"
                 + "        with:\n"
                 + "          github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}\n"
                 + "          workflow-name: ${{ github.event.workflow_run.name }}\n"
@@ -6022,6 +7075,28 @@ class SelfTests(unittest.TestCase):
             checker.parent.mkdir()
             checker.write_text("")
             self.assertEqual(check_scheduled_alerts(root), [])
+
+            build = root / ".github/workflows/build.yml"
+            original = build.read_text()
+            build.write_text(original + alert.replace("alert-on-failure:", "duplicate-alert:"))
+            self.assertEqual(check_scheduled_alerts(root), [
+                ".github/workflows/build.yml: watchdog-owned workflow must delegate its failure alert",
+            ])
+            build.write_text(re.sub(r'- cron: "\d+ \d+', '- cron: "0 0', original, count=1))
+            self.assertEqual(check_scheduled_alerts(root), [
+                ".github/workflows/build.yml: scheduled validation must avoid minute zero",
+            ])
+            build.write_text(original)
+
+            reusable = root / ".github/workflows/fuzz.yml"
+            original = reusable.read_text()
+            read_only = original.replace("on:\n", "on:\n  workflow_call:\n").replace("issues: write", "actions: read")
+            reusable.write_text(read_only)
+            self.assertEqual(check_scheduled_alerts(root), [])
+            for required in ("actions: read", "github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}"):
+                reusable.write_text(read_only.replace(required, "missing"))
+                self.assertEqual(len(check_scheduled_alerts(root)), 1)
+            reusable.write_text(original)
 
             # Reverting a migrated workflow must fail, just as independently
             # upgrading an unmigrated one must fail: no shared two-pin allowlist.
@@ -6167,20 +7242,33 @@ class SelfTests(unittest.TestCase):
             first.write_text(first_original)
 
             watchdog.write_text(
-                watchdog_original.replace(f'      - "{names[0]}"\n', "")
+                watchdog_original.replace('    workflows: ["*"]\n', '    workflows: ["unrelated"]\n')
                 + f'  decoy:\n    strategy:\n      matrix:\n        workflow:\n          - "{names[0]}"\n'
                 + '    runs-on: ubuntu-latest\n    steps:\n      - run: true\n'
             )
             self.assertEqual(len(check_scheduled_alerts(root)), 1)
             watchdog.write_text(watchdog_original)
 
-            watchdog.write_text(watchdog_original.replace(f'      - "{names[0]}"\n', ""))
+            watchdog.write_text(watchdog_original.replace('    workflows: ["*"]\n', '    workflows: ["unrelated"]\n'))
             self.assertEqual(len(check_scheduled_alerts(root)), 1)
             watchdog.write_text(watchdog_original)
             original = first.read_text()
             first.write_text(re.sub(r'- cron: "\d+ \d+', '- cron: "0 0', original, count=1))
             self.assertEqual(len(check_scheduled_alerts(root)), 1)
             first.write_text(original)
+
+            rdma = root / ".github/workflows/nightly-rdma.yml"
+            rdma_original = rdma.read_text()
+            rdma.write_text(re.sub(
+                r'- cron: "\d+ \d+ \* \* \*"\n',
+                '- cron: "0 0 * * *"\n      timezone: "Asia/Shanghai"\n',
+                rdma_original,
+                count=1,
+            ))
+            self.assertEqual(check_scheduled_alerts(root), [])
+            rdma.write_text(re.sub(r'- cron: "\d+ \d+', '- cron: "0 0', rdma_original, count=1))
+            self.assertTrue(any("must avoid minute zero" in error for error in check_scheduled_alerts(root)))
+            rdma.write_text(rdma_original)
 
             second = root / SCHEDULED_ALERT_WORKFLOWS[1]
             second_original = second.read_text()
@@ -6235,6 +7323,219 @@ class SelfTests(unittest.TestCase):
                 + "  decoy:\n    permissions:\n      issues: write\n"
             )
             self.assertEqual(len(check_scheduled_alerts(root)), 1)
+
+    def test_production_dst_wiring_and_evidence_contract(self) -> None:
+        self.assertEqual(check_production_dst_wiring(ROOT), [])
+        live_names = production_dst_test_names(ROOT)
+        self.assertEqual(len(live_names), 7)
+        with mock.patch(__name__ + ".check_production_dst_wiring", return_value=["Production DST test wiring: synthetic failure"]):
+            self.assertIn("Production DST test wiring: synthetic failure", validate(ROOT))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "crates/ecstore/Cargo.toml": (ROOT / "crates/ecstore/Cargo.toml").read_text(),
+                PRODUCTION_DST_SOURCE: (ROOT / PRODUCTION_DST_SOURCE).read_text(),
+                ".github/workflows/ci.yml": (ROOT / ".github/workflows/ci.yml").read_text(),
+                ".github/workflows/cache-warm.yml": (ROOT / ".github/workflows/cache-warm.yml").read_text(),
+            }
+
+            def reset() -> None:
+                for rel, content in files.items():
+                    target = root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content)
+
+            reset()
+            self.assertEqual(check_production_dst_wiring(root), [])
+
+            fixture_index = 0
+
+            def next_fixture_path(prefix: str, label: str, suffix: str) -> Path:
+                nonlocal fixture_index
+                fixture_index += 1
+                slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "case"
+                return root / f"{prefix}-{fixture_index:02d}-{slug}{suffix}"
+
+            def write_listing(
+                testcases: dict[str, dict[str, object]],
+                *,
+                label: str = "listing",
+                status: str = "listed",
+                suite_name: str = PRODUCTION_DST_SUITE,
+                extra_suites: dict[str, object] | None = None,
+            ) -> Path:
+                suites: dict[str, object] = {
+                    suite_name: {"status": status, "testcases": testcases},
+                }
+                if extra_suites:
+                    suites.update(extra_suites)
+                path = next_fixture_path("dst-listing", label, ".json")
+                path.write_text(json.dumps({"rust-suites": suites}))
+                return path
+
+            def write_junit(
+                cases: list[tuple[str, str]],
+                *,
+                label: str = "junit",
+                failures: str = "0",
+                errors: str = "0",
+                skipped: str = "0",
+                setup_child: str = "",
+                extra_suite: str = "",
+            ) -> Path:
+                body = "\n".join(
+                    f'    <testcase name="{name}" classname="{PRODUCTION_DST_SUITE}">{child}</testcase>'
+                    for name, child in cases
+                )
+                xml = (
+                    f'<testsuites name="nextest-run" tests="{len(cases) + 1}" skipped="{skipped}" '
+                    f'failures="{failures}" errors="{errors}">\n'
+                    '  <testsuite name="@setup-script:ecstore-base-stack" tests="1" skipped="0" errors="0" failures="0">\n'
+                    f'    <testcase name="ecstore-base-stack" classname="@setup-script:ecstore-base-stack">{setup_child}</testcase>\n'
+                    "  </testsuite>\n"
+                    f'  <testsuite name="{PRODUCTION_DST_SUITE}" tests="{len(cases)}" skipped="{skipped}" errors="{errors}" failures="{failures}">\n'
+                    f"{body}\n"
+                    "  </testsuite>\n"
+                    f"{extra_suite}"
+                    "</testsuites>\n"
+                )
+                path = next_fixture_path("dst-junit", label, ".xml")
+                path.write_text(xml)
+                return path
+
+            good_cases = {
+                name: {"ignored": False, "filter-match": {"status": "matches"}}
+                for name in sorted(live_names)
+            }
+            good_listing = write_listing(good_cases, label="good")
+            good_junit = write_junit([(name, "") for name in sorted(live_names)], label="good")
+            self.assertEqual(check_production_dst_listing(root, good_listing), [])
+            self.assertEqual(check_production_dst_listing(root, good_listing, good_junit), [])
+
+            wiring_mutations = [
+                ("missing dst feature dep", "crates/ecstore/Cargo.toml", 'dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]', 'dst = ["dep:rustfs-dst-runtime"]'),
+                ("missing crate cfg", PRODUCTION_DST_SOURCE, '#![cfg(feature = "dst")]', '// disabled'),
+                ("ignored dst test", PRODUCTION_DST_SOURCE, "#[tokio::test]\nasync fn dst_prod_test1_", "#[tokio::test]\n#[ignore]\nasync fn dst_prod_test1_"),
+                ("extra cfg on dst test", PRODUCTION_DST_SOURCE, "#[tokio::test]\nasync fn dst_prod_test1_", '#[tokio::test]\n#[cfg(feature = "other")]\nasync fn dst_prod_test1_'),
+                ("dropped production-dst job", ".github/workflows/ci.yml", "  production-dst:\n", "  other-dst:\n"),
+                ("non-hosted runner", ".github/workflows/ci.yml", "    name: Production DST (ecstore)\n    if: needs.classify-changes.outputs.mode == 'full' && (github.event_name != 'pull_request' || github.event.action != 'closed')\n    needs: [ quick-checks, classify-changes ]\n    runs-on: ubuntu-latest", "    name: Production DST (ecstore)\n    if: needs.classify-changes.outputs.mode == 'full' && (github.event_name != 'pull_request' || github.event.action != 'closed')\n    needs: [ quick-checks, classify-changes ]\n    runs-on: sm-standard-4"),
+                ("dropped required-checks dep", ".github/workflows/ci.yml", "      - workspace-tests\n      - production-dst\n      - core-contract", "      - workspace-tests\n      - core-contract"),
+                ("save cache in ci", ".github/workflows/ci.yml", "          cache-shared-key: ci-dst-hosted\n          cache-save-if: 'false'", "          cache-shared-key: ci-dst-hosted\n          cache-save-if: 'true'"),
+                ("masked clippy failure", ".github/workflows/ci.yml", PRODUCTION_DST_CLIPPY_CMD, f"{PRODUCTION_DST_CLIPPY_CMD} || true"),
+                ("dropped no-tests fail", ".github/workflows/ci.yml", "--no-tests fail --status-level all", "--status-level all"),
+                ("dropped post-run wiring check", ".github/workflows/ci.yml", PRODUCTION_DST_WIRING_JUNIT_CMD, "true"),
+                ("dropped evidence check", ".github/workflows/ci.yml", PRODUCTION_DST_EVIDENCE_CMD, "true"),
+                ("dropped warm-ci-dst", ".github/workflows/cache-warm.yml", "  warm-ci-dst:\n", "  warm-ci-other:\n"),
+            ]
+            for label, rel, old, new in wiring_mutations:
+                with self.subTest(wiring_mutation=label):
+                    reset()
+                    target = root / rel
+                    self.assertIn(old, target.read_text(), label)
+                    target.write_text(target.read_text().replace(old, new, 1))
+                    self.assertTrue(check_production_dst_wiring(root), label)
+                    self.assertTrue(check_production_dst_listing(root, good_listing, good_junit), label)
+
+            reset()
+            sorted_names = sorted(live_names)
+            bad_listings = [
+                (
+                    "missing case",
+                    write_listing({name: good_cases[name] for name in sorted_names[:-1]}, label="missing case"),
+                    "Production DST test evidence: production DST listing has missing, extra, duplicate, or zero selected tests",
+                ),
+                (
+                    "extra case",
+                    write_listing(
+                        {**good_cases, "dst_prod_extra": {"ignored": False, "filter-match": {"status": "matches"}}},
+                        label="extra case",
+                    ),
+                    "Production DST test evidence: production DST listing has missing, extra, duplicate, or zero selected tests",
+                ),
+                (
+                    "ignored case",
+                    write_listing(
+                        {**good_cases, sorted_names[0]: {"ignored": True, "filter-match": {"status": "matches"}}},
+                        label="ignored case",
+                    ),
+                    "Production DST test evidence: production DST required test is ignored, absent, or filtered out",
+                ),
+                (
+                    "filtered mismatch",
+                    write_listing(
+                        {**good_cases, sorted_names[0]: {"ignored": False, "filter-match": {"status": "mismatch"}}},
+                        label="filtered mismatch",
+                    ),
+                    "Production DST test evidence: production DST listing has missing, extra, duplicate, or zero selected tests",
+                ),
+                (
+                    "unlisted suite",
+                    write_listing(good_cases, label="unlisted suite", status="not-listed"),
+                    f"Production DST test evidence: {PRODUCTION_DST_SUITE} suite is not listed",
+                ),
+                (
+                    "wrong suite name",
+                    write_listing(good_cases, label="wrong suite name", suite_name="rustfs-ecstore"),
+                    f"Production DST test evidence: {PRODUCTION_DST_SUITE} suite is not listed",
+                ),
+            ]
+            self.assertEqual(len({bad_path for _, bad_path, _ in bad_listings} | {good_listing}), len(bad_listings) + 1)
+            for label, bad_path, expected_error in bad_listings:
+                with self.subTest(bad_listing=label):
+                    self.assertEqual(check_production_dst_listing(root, bad_path), [expected_error], label)
+
+            bad_junits = [
+                (
+                    "missing testcase",
+                    write_junit([(name, "") for name in sorted_names[:-1]], label="missing testcase"),
+                    "Production DST test evidence: production DST JUnit has missing or unexpected tests",
+                ),
+                (
+                    "duplicate testcase",
+                    write_junit([(name, "") for name in sorted_names] + [(sorted_names[0], "")], label="duplicate testcase"),
+                    "Production DST test evidence: duplicate or misplaced production DST JUnit testcase",
+                ),
+                (
+                    "skipped testcase",
+                    write_junit([(sorted_names[0], "<skipped/>")] + [(name, "") for name in sorted_names[1:]], label="skipped testcase"),
+                    "Production DST test evidence: production DST JUnit contains a skipped, failed, or retried test",
+                ),
+                (
+                    "failed testcase",
+                    write_junit([(sorted_names[0], "<failure/>")] + [(name, "") for name in sorted_names[1:]], label="failed testcase"),
+                    "Production DST test evidence: production DST JUnit contains a skipped, failed, or retried test",
+                ),
+                (
+                    "flaky testcase",
+                    write_junit([(sorted_names[0], "<flakyFailure/>")] + [(name, "") for name in sorted_names[1:]], label="flaky testcase"),
+                    "Production DST test evidence: production DST JUnit contains a skipped, failed, or retried test",
+                ),
+                (
+                    "failed setup script",
+                    write_junit([(name, "") for name in sorted_names], label="failed setup script", setup_child="<failure/>"),
+                    "Production DST test evidence: production DST setup-script did not pass cleanly",
+                ),
+                (
+                    "top-level failure count",
+                    write_junit([(name, "") for name in sorted_names], label="top-level failure count", failures="1"),
+                    "Production DST test evidence: production DST JUnit report must be a clean nextest run",
+                ),
+                (
+                    "extra unexpected suite",
+                    write_junit(
+                        [(name, "") for name in sorted_names],
+                        label="extra unexpected suite",
+                        extra_suite='  <testsuite name="other" tests="0"/>\n',
+                    ),
+                    "Production DST test evidence: unexpected production DST JUnit suite: other",
+                ),
+            ]
+            self.assertEqual(len({bad_path for _, bad_path, _ in bad_junits} | {good_junit}), len(bad_junits) + 1)
+            self.assertEqual(check_production_dst_listing(root, good_listing, good_junit), [])
+            for label, bad_path, expected_error in bad_junits:
+                with self.subTest(bad_junit=label):
+                    self.assertEqual(check_production_dst_listing(root, good_listing, bad_path), [expected_error], label)
 
 def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
@@ -6308,6 +7609,20 @@ def main() -> int:
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--check-catalog-fault":
+        errors = check_catalog_fault_listing(ROOT, Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) == 4 else None)
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        if not errors:
+            print("OK: Catalog feature tests are selected" + (" and executed" if len(sys.argv) == 4 else ""))
+        return 1 if errors else 0
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--check-production-dst":
+        errors = check_production_dst_listing(ROOT, Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) == 4 else None)
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        if not errors:
+            print("OK: Production DST tests are selected" + (" and executed" if len(sys.argv) == 4 else ""))
+        return 1 if errors else 0
     if len(sys.argv) == 3 and sys.argv[1] == "--check-core":
         errors = check_core_listing(ROOT, Path(sys.argv[2]))
         for error in errors:
@@ -6330,7 +7645,8 @@ def main() -> int:
         return 0
     if sys.argv[1:]:
         print(
-            "usage: check_test_wiring.py [--self-test | --check-core LISTING | --check-profile PROFILE LISTING | "
+            "usage: check_test_wiring.py [--self-test | --check-catalog-fault LISTING [JUNIT] | "
+            "--check-production-dst LISTING [JUNIT] | --check-core LISTING | --check-profile PROFILE LISTING | "
             "--update-profile PROFILE LISTING PLATFORM | --check-scanner-heal-release-bundle FILE | "
             "--check-scanner-heal-release-bundle-gate FILE GATE | "
             "--assemble-scanner-heal-release-bundle DESCRIPTOR [DESCRIPTOR ...] DIR | "

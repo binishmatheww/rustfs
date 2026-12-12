@@ -49,6 +49,7 @@ pub(crate) fn test_single_inflight_construction_count() -> u64 {
 }
 
 type FillTask = oneshot::Receiver<FillResult>;
+type FillBatch = (Vec<u8>, VecDeque<Vec<u8>>);
 
 struct FillWorker {
     tx: mpsc::Sender<FillRequest>,
@@ -293,7 +294,7 @@ where
         Self::new_with_fill_policy_inner(source, engine, total_length, metrics_path, fill_policy)
     }
 
-    fn poll_fill_result(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Vec<u8>>>> {
+    fn poll_fill_result(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<FillBatch>>> {
         if self.fill.is_none() {
             let fill_worker_tx = match self.fill_worker_tx() {
                 Ok(tx) => tx,
@@ -345,15 +346,6 @@ where
         if let Some(deferred_error) = deferred_error {
             self.prefetch_error = Some(deferred_error);
         }
-        // Queued stripes are delivered to the client via `prefetched_bufs.pop_front()`
-        // in `poll_read` without touching `self.remaining`, so their bytes must be
-        // accounted for here. Otherwise, under multi-in-flight fill policies (e.g. the
-        // default `DualInFlight`), `remaining` never reaches 0 and a fully delivered
-        // multi-block object still terminates the GET with `LessData`. Buffers in
-        // `queued_buffers` come only from `Ok(true)` decodes, so they are non-empty and
-        // their total is bounded by `remaining - main_buf.len()`, ruling out underflow.
-        self.remaining -= queued_buffers.iter().map(Vec::len).sum::<usize>();
-        self.prefetched_bufs.extend(queued_buffers);
 
         match result {
             Ok(Some(buf)) => {
@@ -362,8 +354,14 @@ where
                 }
                 rustfs_io_metrics::record_get_object_reader_stripe(self.metrics_path);
                 rustfs_io_metrics::record_get_object_reader_bytes(self.metrics_path, buf.len());
+                // Queued stripes are delivered to the client via `prefetched_bufs.pop_front()`
+                // in `poll_read` without touching `self.remaining`, so their bytes must be
+                // accounted for here alongside the primary stripe. Buffers in `queued_buffers`
+                // come only from `Ok(true)` decodes, so they are non-empty and their total is
+                // bounded by `remaining - buf.len()`, ruling out underflow.
                 self.remaining -= buf.len();
-                Poll::Ready(Ok(Some(buf)))
+                self.remaining -= queued_buffers.iter().map(Vec::len).sum::<usize>();
+                Poll::Ready(Ok(Some((buf, queued_buffers))))
             }
             Ok(None) => {
                 if self.remaining == 0 {
@@ -401,8 +399,8 @@ where
         };
 
         match fill {
-            Ok(Some(buf)) => {
-                let output_has_remaining = self.output_pos < self.output_buf.len();
+            Ok(Some((buf, queued_buffers))) => {
+                let output_has_remaining = self.output_pos < self.output_buf.len() || !self.prefetched_bufs.is_empty();
                 let mut queued_count = 0usize;
                 let mut queued_bytes = 0usize;
 
@@ -420,6 +418,7 @@ where
                     self.output_buf = buf;
                     self.output_pos = 0;
                 }
+                self.prefetched_bufs.extend(queued_buffers);
 
                 if !self.prefetched_bufs.is_empty() {
                     let total_prefetched_bytes = self.prefetched_bufs.iter().map(Vec::len).sum::<usize>();
@@ -451,7 +450,7 @@ where
                 Poll::Ready(Ok(()))
             }
             Err(err) => {
-                if self.output_pos < self.output_buf.len() {
+                if self.output_pos < self.output_buf.len() || !self.prefetched_bufs.is_empty() {
                     rustfs_io_metrics::record_get_object_reader_prefetch(self.metrics_path, GET_READER_PREFETCH_ERROR_DEFERRED);
                     self.prefetch_error = Some(err);
                     Poll::Ready(Ok(()))
@@ -790,11 +789,28 @@ where
         return Ok(false);
     }
     if !state.can_decode() {
+        if let Some(err) = state.parts_mut().1.iter_mut().find_map(|slot| match slot.take() {
+            Some(DiskError::Io(err))
+                if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::WouldBlock | ErrorKind::OutOfMemory) =>
+            {
+                Some(err)
+            }
+            other => {
+                *slot = other;
+                None
+            }
+        }) {
+            return Err(err);
+        }
         return Err(DiskError::ErasureReadQuorum.into());
     }
 
     let reconstruct_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     if state.data_shards_complete(engine.data_shards()) {
+        // Surplus-parity verification and corrupt-shard localization are owned
+        // once upstream by `ParallelReader::read_next_stripe` under the
+        // foreground candidate budget (`MAX_LOCALIZE_CANDIDATES_FOREGROUND`),
+        // so complete stripes emit directly without a second parity pass.
         rustfs_io_metrics::record_get_object_reconstruct_outcome(
             metrics_path,
             engine.engine_name(),
@@ -1052,9 +1068,9 @@ mod tests {
             Ok(NoopDecodeWorkspace { shard_len })
         }
 
-        fn reconstruct_into(
+        fn reconstruct_into<S: crate::erasure::codec::shard_buf::ShardBytes>(
             &self,
-            _shards: &mut [Option<Vec<u8>>],
+            _shards: &mut [Option<S>],
             _workspace: &mut Self::Workspace,
         ) -> io::Result<&'static str> {
             Ok("noop_called")
@@ -1861,6 +1877,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn erasure_decode_reader_dual_inflight_preserves_stripe_order_when_prefetch_completes_before_output_drains() {
+        let erasure = Erasure::new(4, 2, 16);
+        let data = (0..96u8).collect::<Vec<_>>();
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let mut source = source_from_data(&erasure, &data, &[]);
+        source.read_count = Some(Arc::clone(&read_count));
+        let engine = LegacyEcDecodeEngine::new(erasure);
+        let mut reader = ErasureDecodeReader::new_with_fill_policy(
+            source,
+            engine,
+            data.len(),
+            GET_OBJECT_PATH_CODEC_STREAMING,
+            FillPolicy::DualInFlight,
+        )
+        .expect("reader should be constructed");
+
+        let mut decoded = Vec::with_capacity(data.len());
+        let mut chunk = [0u8; 5];
+        loop {
+            let n = reader.read(&mut chunk).await.expect("chunk read should succeed");
+            if n == 0 {
+                break;
+            }
+            decoded.extend_from_slice(&chunk[..n]);
+            // Yield between partial reads so the DualInFlight worker completes
+            // a 2-stripe fill (primary + queued_buffers) while output_buf still
+            // has unconsumed bytes.
+            for _ in 0..4 {
+                yield_now().await;
+            }
+        }
+
+        assert_eq!(decoded, data);
+    }
+
+    #[tokio::test]
     async fn erasure_decode_reader_dual_inflight_reads_multi_block_object_to_end() {
         // Regression for the byte-accounting bug: under DualInFlight each fill
         // delivers a main stripe plus a queued stripe, but only the main stripe
@@ -2477,5 +2529,189 @@ mod tests {
 
         assert_eq!(decoded, data);
         assert!(reader.worker.is_some());
+    }
+
+    fn raw_bitrot_readers_from_payload(
+        erasure: &Erasure,
+        data: &[u8],
+        corrupt_first_stripe_indices: &[usize],
+    ) -> Vec<Option<BitrotReader<Cursor<Vec<u8>>>>> {
+        let total = erasure.total_shard_count();
+        let shard_size = erasure.shard_size();
+        let mut per_shard = vec![Vec::new(); total];
+        for (stripe_idx, block) in data.chunks(erasure.block_size).enumerate() {
+            let encoded = erasure.encode_data(block).expect("test stripe should encode");
+            for (shard_idx, shard) in encoded.into_iter().enumerate() {
+                let mut bytes = shard.to_vec();
+                if stripe_idx == 0 && corrupt_first_stripe_indices.contains(&shard_idx) {
+                    let flip_at = if bytes.len() > 64 { 65 } else { 0 };
+                    bytes[flip_at] ^= 0x5a;
+                }
+                per_shard[shard_idx].extend_from_slice(&bytes);
+            }
+        }
+        per_shard
+            .into_iter()
+            .map(|bytes| Some(BitrotReader::new(Cursor::new(bytes), shard_size, HashAlgorithm::None, false)))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn erasure_decode_reader_codec_streaming_verifies_surplus_parity_stripes_once() {
+        use crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS;
+        use crate::erasure::coding::erasure::{MAX_LOCALIZE_CANDIDATES_FOREGROUND, TestVerificationRecorder};
+
+        const BLOCK_SIZE: usize = 524;
+        const STRIPES: usize = 2;
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("false"))], async {
+            let erasure = Erasure::new(4, 2, BLOCK_SIZE);
+            let data: Vec<u8> = (0..(BLOCK_SIZE * STRIPES)).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+
+            for single_inflight in [false, true] {
+                let recorder = TestVerificationRecorder::for_block_size(BLOCK_SIZE);
+                let readers = raw_bitrot_readers_from_payload(&erasure, &data, &[]);
+                let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+                    readers,
+                    erasure.clone(),
+                    0,
+                    data.len(),
+                    Some(GET_OBJECT_PATH_CODEC_STREAMING),
+                );
+                let engine = CodecStreamingDecodeEngine::rustfs(&erasure).expect("rustfs codec engine should be created");
+                assert_eq!(engine.engine_name(), GET_CODEC_STREAMING_ENGINE_RUSTFS);
+                let mut reader = if single_inflight {
+                    ErasureDecodeReader::new_single_inflight_with_metrics_path(
+                        source,
+                        engine,
+                        data.len(),
+                        GET_OBJECT_PATH_CODEC_STREAMING,
+                    )
+                } else {
+                    ErasureDecodeReader::new_with_metrics_path(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING)
+                }
+                .expect("codec-streaming reader should be constructed");
+
+                let mut decoded = Vec::new();
+                reader
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("healthy surplus-parity codec-streaming read should succeed");
+                drop(reader);
+
+                assert_eq!(decoded, data);
+                let invocations = recorder.snapshot();
+                assert_eq!(
+                    invocations.len(),
+                    STRIPES,
+                    "each surplus-parity stripe must be verified exactly once (single_inflight={single_inflight})"
+                );
+                for invocation in invocations {
+                    assert_eq!(invocation.max_candidates, MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+                    assert_eq!(invocation.candidates_evaluated, 0);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn erasure_decode_reader_codec_streaming_localizes_corrupt_surplus_stripe_once_with_foreground_budget() {
+        use crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS;
+        use crate::erasure::coding::erasure::{MAX_LOCALIZE_CANDIDATES_FOREGROUND, TestVerificationRecorder};
+        use crate::set_disk::shard_source::ShardReadRepair;
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("false"))], async {
+            for (block_size, corrupt_idx) in [(548usize, 1usize), (556usize, 4usize)] {
+                let recorder = TestVerificationRecorder::for_block_size(block_size);
+                let erasure = Erasure::new(4, 2, block_size);
+                let data: Vec<u8> = (0..block_size).map(|i| ((i * 53 + 19) % 251) as u8).collect();
+                let readers = raw_bitrot_readers_from_payload(&erasure, &data, &[corrupt_idx]);
+                let repair = Arc::new(ShardReadRepair::default());
+                let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+                    readers,
+                    erasure.clone(),
+                    0,
+                    data.len(),
+                    Some(GET_OBJECT_PATH_CODEC_STREAMING),
+                )
+                .with_repair_evidence(Arc::clone(&repair));
+                let engine = CodecStreamingDecodeEngine::rustfs(&erasure).expect("rustfs codec engine should be created");
+                assert_eq!(engine.engine_name(), GET_CODEC_STREAMING_ENGINE_RUSTFS);
+                let mut reader =
+                    ErasureDecodeReader::new_with_metrics_path(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING)
+                        .expect("codec-streaming reader should be constructed");
+
+                let mut decoded = Vec::new();
+                reader
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("single corrupt shard in surplus stripe must localize and repair");
+                drop(reader);
+
+                assert_eq!(decoded, data);
+                assert!(
+                    repair.needed(false),
+                    "localized corrupt shard {corrupt_idx} must record read-repair evidence"
+                );
+                let invocations = recorder.snapshot();
+                assert_eq!(
+                    invocations.len(),
+                    1,
+                    "corrupt surplus stripe must be verified exactly once (corrupt_idx={corrupt_idx})"
+                );
+                assert_eq!(invocations[0].max_candidates, MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+                assert_eq!(invocations[0].candidates_evaluated, 6);
+                assert!(invocations[0].candidates_evaluated <= MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn erasure_decode_reader_codec_streaming_enforces_foreground_candidate_budget_on_wide_stripe() {
+        use crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS;
+        use crate::erasure::coding::erasure::{MAX_LOCALIZE_CANDIDATES_FOREGROUND, TestVerificationRecorder};
+
+        const BLOCK_SIZE: usize = 852;
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("false"))], async {
+            let recorder = TestVerificationRecorder::for_block_size(BLOCK_SIZE);
+            let erasure = Erasure::new(12, 4, BLOCK_SIZE);
+            let data: Vec<u8> = (0..BLOCK_SIZE).map(|i| ((i * 71 + 7) % 251) as u8).collect();
+            let readers = raw_bitrot_readers_from_payload(&erasure, &data, &[2, 14]);
+            let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+                readers,
+                erasure.clone(),
+                0,
+                data.len(),
+                Some(GET_OBJECT_PATH_CODEC_STREAMING),
+            );
+            let engine = CodecStreamingDecodeEngine::rustfs(&erasure).expect("rustfs codec engine should be created");
+            assert_eq!(engine.engine_name(), GET_CODEC_STREAMING_ENGINE_RUSTFS);
+            let mut reader =
+                ErasureDecodeReader::new_with_metrics_path(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING)
+                    .expect("codec-streaming reader should be constructed");
+
+            let mut decoded = Vec::new();
+            let err = reader
+                .read_to_end(&mut decoded)
+                .await
+                .expect_err("two corrupt shards on 12+4 must fail closed under foreground budget");
+            drop(reader);
+
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(err.to_string().contains("inconsistent read source shards"));
+            assert!(decoded.is_empty());
+            let invocations = recorder.snapshot();
+            assert_eq!(invocations.len(), 1, "over-budget wide stripe must be verified exactly once");
+            assert_eq!(invocations[0].max_candidates, MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+            assert_eq!(invocations[0].candidates_evaluated, 16);
+            assert!(invocations[0].candidates_evaluated <= MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+        })
+        .await;
     }
 }

@@ -99,6 +99,10 @@ pub struct AddOrUpdateUserReq {
     #[serde(rename = "secretKey")]
     pub secret_key: String,
 
+    /// Deprecated legacy field from older admin payloads. `/admin/v3/add-user`
+    /// manages user credentials and status only and rejects non-empty values
+    /// with `InvalidArgument`; callers must attach policies via the dedicated
+    /// policy-attachment endpoints.
     #[serde(rename = "policy", skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
 
@@ -411,6 +415,19 @@ pub struct AccountInfo {
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct BucketAccessInfo {
     pub name: String,
+    /// Whether the snapshot view authorizes displaying initial progress for this bucket incarnation.
+    /// Older servers and requests without `view=snapshot` leave this field absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_scan: Option<bool>,
+    /// Display-only accepted scan progress, never a replacement for total usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_progress: Option<BucketScanProgress>,
+    /// Value provenance: certified, carried, observed or unknown. Preserve future labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_value_state: Option<String>,
+    /// Unix milliseconds of the original complete statistic, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_updated_at: Option<u64>,
     // Usage stats are absent (not zero) when no scanner snapshot covers the
     // bucket yet, so clients can distinguish "unknown" from "empty"
     // (rustfs/backlog#1306).
@@ -427,6 +444,28 @@ pub struct BucketAccessInfo {
     #[serde(rename = "expiration", with = "time::serde::rfc3339::option")]
     pub created: Option<OffsetDateTime>,
     pub access: AccountAccess,
+}
+
+/// Accepted scan coverage for display, independent of total usage and quotas.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BucketScanProgress {
+    /// Observation stage. Clients must preserve unfamiliar diagnostic labels.
+    pub stage: String,
+    /// Oldest contributing measurement time in Unix milliseconds.
+    pub updated_at: u64,
+    /// Enumeration alone leaves both counters absent.
+    pub objects: Option<u64>,
+    pub size: Option<u64>,
+    pub sources_observed: u64,
+    pub sources_total: u64,
+    /// Whether the sample lacks an authoritative complete sweep, when reported by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    /// Whether every expected source completed and agreed, when reported by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -754,6 +793,38 @@ mod tests {
         assert!(!obj.contains_key("objects"));
         assert!(!obj.contains_key("object_sizes_histogram"));
         assert!(!obj.contains_key("object_versions_histogram"));
+        assert!(!obj.contains_key("initial_scan"));
+        assert!(!obj.contains_key("scan_progress"));
+        assert!(!obj.contains_key("usage_value_state"));
+        assert!(!obj.contains_key("usage_updated_at"));
+    }
+
+    #[test]
+    fn bucket_access_info_scan_progress_does_not_fill_total_usage() {
+        let mut wire = serde_json::to_value(BucketAccessInfo::default()).expect("empty account bucket response");
+        wire["scan_progress"] = serde_json::json!({
+            "stage": "scanning", "updated_at": 1000, "objects": 7, "size": 71,
+            "sources_observed": 1, "sources_total": 2,
+        });
+        let bucket: BucketAccessInfo = serde_json::from_value(wire.clone()).expect("decode scan progress response");
+        let value = serde_json::to_value(bucket).expect("encode scan progress response");
+        assert_eq!(value, wire, "scan coverage must round-trip without synthesizing total usage");
+    }
+
+    #[test]
+    fn bucket_access_info_preserves_future_progress_and_provenance_values() {
+        let mut wire = serde_json::to_value(BucketAccessInfo::default()).expect("empty account bucket response");
+        wire["scan_progress"] = serde_json::json!({
+            "stage": "future_stage", "updated_at": 1000, "objects": null, "size": null,
+            "sources_observed": 1, "sources_total": 2,
+        });
+        wire["initial_scan"] = serde_json::json!(true);
+        wire["scan_progress"]["partial"] = serde_json::json!(true);
+        wire["scan_progress"]["converged"] = serde_json::json!(false);
+        wire["scan_progress"]["blocker"] = serde_json::json!("future_blocker");
+        wire["usage_value_state"] = serde_json::json!("future_provenance");
+        let bucket: BucketAccessInfo = serde_json::from_value(wire.clone()).expect("SDK accepts future diagnostic labels");
+        assert_eq!(serde_json::to_value(bucket).expect("preserve diagnostic labels"), wire);
     }
 
     /// Wire pin (rustfs/backlog#1306): populated usage stats keep their
@@ -1119,6 +1190,10 @@ mod tests {
 
         let bucket_info = BucketAccessInfo {
             name: "test-bucket".to_string(),
+            initial_scan: None,
+            scan_progress: None,
+            usage_value_state: None,
+            usage_updated_at: None,
             size: Some(6000000),
             objects: Some(150),
             object_sizes_histogram: Some(sizes_histogram),

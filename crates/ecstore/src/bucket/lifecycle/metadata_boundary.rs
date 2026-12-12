@@ -14,7 +14,8 @@
 
 use std::sync::Arc;
 
-use s3s::dto::{BucketLifecycleConfiguration, ObjectLockConfiguration};
+use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration;
+use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -24,7 +25,8 @@ use crate::error::{Error, Result};
 
 #[derive(Debug)]
 pub(crate) struct LifecycleExpiryConfigs {
-    pub(crate) lifecycle: Option<Arc<BucketLifecycleConfiguration>>,
+    pub(crate) lifecycle: Option<Arc<PersistedLifecycleConfiguration>>,
+    pub(crate) hourly: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     pub(crate) object_lock: Option<Arc<ObjectLockConfiguration>>,
     pub(crate) bucket_incarnation_id: Uuid,
     pub(crate) table_bucket_enabled: bool,
@@ -54,6 +56,34 @@ pub(crate) async fn lifecycle_expiry_allowed(
         .table_bucket_enabled())
 }
 
+/// A freshly committed current version cannot match a positive hourly expiration yet.
+/// Existing standard rules still need the complete version group for noncurrent actions.
+pub(crate) async fn cached_metadata_may_have_lifecycle(
+    api: &crate::store::ECStore,
+    bucket: &str,
+    committed_at: Option<OffsetDateTime>,
+) -> bool {
+    let Ok(sys) = metadata_sys::bucket_metadata_sys_of(&api.ctx) else {
+        return true;
+    };
+    let sys = sys.read().await.clone();
+    match sys.get(bucket).await {
+        Ok(metadata) => {
+            metadata.needs_bucket_creation_commit()
+                || metadata.lifecycle_config.is_some()
+                || !metadata.lifecycle_config_xml.is_empty()
+                || (committed_at.is_none_or(|time| {
+                    time.checked_add(time::Duration::HOUR)
+                        .is_some_and(|earliest_expiry| earliest_expiry <= OffsetDateTime::now_utc())
+                }) && sys
+                    .get_hourly_lifecycle_config(bucket)
+                    .await
+                    .map_or(true, |config| config.has_active_rules("")))
+        }
+        Err(_) => true,
+    }
+}
+
 pub(crate) async fn get_expiry_configs(api: &crate::store::ECStore, bucket: &str) -> Result<LifecycleExpiryConfigs> {
     get_expiry_configs_for_options(api, bucket, &crate::object_api::ObjectOptions::default()).await
 }
@@ -76,9 +106,12 @@ pub(crate) async fn get_expiry_configs_for_options(
             .filter(|config| !config.rules.is_empty())
             .map(Arc::new)
     };
-    if lifecycle.is_none() {
+    let hourly = metadata_sys::get_hourly_lifecycle_config_in(&api.ctx, bucket).await?;
+    let hourly = hourly.has_active_rules("").then_some(hourly);
+    if lifecycle.is_none() && hourly.is_none() {
         return Ok(LifecycleExpiryConfigs {
             lifecycle: None,
+            hourly: None,
             object_lock: None,
             bucket_incarnation_id,
             table_bucket_enabled,
@@ -94,15 +127,19 @@ pub(crate) async fn get_expiry_configs_for_options(
 
     Ok(LifecycleExpiryConfigs {
         lifecycle,
+        hourly,
         object_lock,
         bucket_incarnation_id,
         table_bucket_enabled,
     })
 }
 
-pub(crate) async fn get_lifecycle_config(bucket: &str) -> Result<(BucketLifecycleConfiguration, OffsetDateTime)> {
+pub(crate) async fn get_lifecycle_config(bucket: &str) -> Result<(PersistedLifecycleConfiguration, OffsetDateTime)> {
     metadata_sys::get_lifecycle_config(bucket).await
 }
+
+#[cfg(test)]
+pub(crate) use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support};
 
 #[cfg(test)]
 mod tests {
@@ -110,15 +147,15 @@ mod tests {
     use crate::bucket::metadata::BucketMetadata;
     use crate::bucket::metadata_sys::{self, test_support::isolated_store_over_temp_disks};
     use crate::storage_api_contracts::bucket::MakeBucketOptions;
-    use s3s::dto::{ExpirationStatus, LifecycleExpiration, LifecycleRule};
+    use rustfs_gateway_types::persistence::{PersistedLifecycleExpiration, PersistedLifecycleRule};
     use serial_test::serial;
 
-    fn lifecycle_config() -> BucketLifecycleConfiguration {
-        BucketLifecycleConfiguration {
+    fn lifecycle_config() -> PersistedLifecycleConfiguration {
+        PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(1),
                     ..Default::default()
                 }),
@@ -174,5 +211,36 @@ mod tests {
                 .unwrap()
         );
         assert!(get_expiry_configs(&store_b, bucket).await.unwrap().lifecycle.is_none());
+
+        let snapshot = store_a.object_lock_config_snapshot(bucket).await.unwrap();
+        assert_eq!(
+            snapshot.validated_bucket_incarnation_for(store_a.id, bucket, Some(configs.bucket_incarnation_id)),
+            Some(configs.bucket_incarnation_id)
+        );
+        assert_eq!(
+            snapshot.validated_bucket_incarnation_for(store_a.id, bucket, Some(uuid::Uuid::new_v4())),
+            None
+        );
+        assert_eq!(snapshot.validated_bucket_incarnation_for(store_b.id, bucket, None), None);
+        let opts = crate::object_api::ObjectOptions {
+            object_lock_config_snapshot: Some(snapshot.clone()),
+            expected_bucket_incarnation_id: Some(configs.bucket_incarnation_id),
+            ..Default::default()
+        };
+        assert_eq!(
+            get_expiry_configs_for_options(&store_a, bucket, &opts)
+                .await
+                .unwrap()
+                .bucket_incarnation_id,
+            configs.bucket_incarnation_id
+        );
+        let unguarded = crate::object_api::ObjectLockConfigSnapshot::for_store_bucket(
+            store_a.id,
+            bucket,
+            configs.bucket_incarnation_id,
+            time::OffsetDateTime::UNIX_EPOCH,
+            metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
+        );
+        assert_eq!(unguarded.validated_bucket_incarnation_for(store_a.id, bucket, None), None);
     }
 }

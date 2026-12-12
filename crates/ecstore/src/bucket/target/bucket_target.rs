@@ -28,7 +28,7 @@ const REDACTED_CREDENTIAL: &str = "<redacted>";
 const GO_YEAR_ONE_START_UNIX_SECONDS: i64 = -62_135_596_800;
 const GO_YEAR_TWO_START_UNIX_SECONDS: i64 = -62_104_060_800;
 
-#[derive(Deserialize, Serialize, Default, Clone)]
+#[derive(Deserialize, Serialize, Default, Clone, PartialEq, Eq)]
 pub struct Credentials {
     #[serde(rename = "accessKey")]
     pub access_key: String,
@@ -87,7 +87,7 @@ impl fmt::Debug for Credentials {
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[allow(
     dead_code,
-    reason = "MinIO-parity bucket-target service discriminator with no caller in this port (backlog#1823)"
+    reason = "service discriminator for MinIO-compatible replication targets (backlog#1823)"
 )]
 pub enum ServiceType {
     #[default]
@@ -283,8 +283,13 @@ impl BucketTarget {
         self.target_bucket.is_empty() && self.endpoint.is_empty() && self.arn.is_empty()
     }
     pub fn url(&self) -> Result<Url> {
+        let trimmed = self.endpoint.trim();
+        let host_and_path = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
         let scheme = if self.secure { "https" } else { "http" };
-        Url::parse(&format!("{}://{}", scheme, self.endpoint)).map_err(Error::other)
+        Url::parse(&format!("{}://{}", scheme, host_and_path)).map_err(Error::other)
     }
 }
 

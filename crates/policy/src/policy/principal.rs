@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 /// Principal that serializes AWS field as single string when containing only "*",
 /// or as an array otherwise (matching AWS S3 API format).
-/// Also supports Service principals (e.g., "logging.s3.amazonaws.com").
+/// Service principals round-trip for compatibility but do not match access keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Principal {
     aws: HashSet<String>,
@@ -131,12 +131,19 @@ impl Principal {
                 return true;
             }
         }
-        for pattern in self.service.iter() {
-            if wildcard::is_simple_match(pattern, principal) {
-                return true;
-            }
-        }
         false
+    }
+
+    /// Returns `true` when the principal admits callers it does not name, matching
+    /// either the wildcard account `"*"` or the empty account `""` used to evaluate
+    /// unauthenticated requests.
+    pub fn is_public(&self) -> bool {
+        self.is_match("*") || self.is_match("")
+    }
+
+    /// Whether an AWS entry is empty or uses a wildcard in a name or ARN.
+    pub fn has_non_exact_aws_principal(&self) -> bool {
+        self.aws.iter().any(|entry| entry.is_empty() || entry.contains(['*', '?']))
     }
 }
 
@@ -225,7 +232,7 @@ mod test {
             service: HashSet::from(["logging.s3.amazonaws.com".to_string()]),
         };
 
-        assert!(principal.is_match("logging.s3.amazonaws.com"));
+        assert!(!principal.is_match("logging.s3.amazonaws.com"));
         assert!(!principal.is_match("replication.s3.amazonaws.com"));
         assert!(!principal.is_match("arn:aws:iam::123456789012:root"));
     }
@@ -238,7 +245,43 @@ mod test {
         };
 
         assert!(principal.is_match("arn:aws:iam::123456789012:root"));
-        assert!(principal.is_match("logging.s3.amazonaws.com"));
+        assert!(!principal.is_match("logging.s3.amazonaws.com"));
         assert!(!principal.is_match("other-principal"));
+    }
+
+    #[test_case(r#""*""#, true ; "wildcard_string")]
+    #[test_case(r#"{"AWS": ["*"]}"#, true ; "aws_wildcard")]
+    #[test_case(r#"{"AWS": "**"}"#, true ; "aws_double_wildcard")]
+    #[test_case(r#"{"AWS": "?"}"#, true ; "aws_single_char_wildcard")]
+    #[test_case(r#"{"AWS": [""]}"#, true ; "aws_empty_array")]
+    #[test_case(r#"{"AWS": ""}"#, true ; "aws_empty_string")]
+    #[test_case(r#"{"AWS": ["alice", ""]}"#, true ; "aws_named_and_empty")]
+    #[test_case(r#"{"AWS": ["?nobody"]}"#, true ; "aws_leading_question_mark")]
+    #[test_case(r#"{"AWS": ["*?nobody"]}"#, true ; "aws_star_question_mark")]
+    #[test_case(r#"{"AWS": ["alice"]}"#, false ; "aws_named")]
+    #[test_case(r#"{"AWS": ["alice*"]}"#, false ; "aws_named_prefix")]
+    #[test_case(r#"{"AWS": ["arn:aws:iam::123456789012:root"]}"#, false ; "aws_arn")]
+    #[test_case(r#"{"Service": ""}"#, false ; "service_empty")]
+    #[test_case(r#"{"Service": "logging.s3.amazonaws.com"}"#, false ; "service_named")]
+    fn test_principal_is_public(json: &str, expected: bool) {
+        let principal: Principal = serde_json::from_str(json).expect("Should parse");
+        assert_eq!(principal.is_public(), expected, "input: {json}");
+        // Unauthenticated requests are evaluated under the empty account; any principal
+        // matching it must be classified as public.
+        assert!(!principal.is_match("") || principal.is_public(), "input: {json}");
+    }
+
+    #[test_case(r#""*""#, true ; "wildcard_root")]
+    #[test_case(r#"{"AWS": ""}"#, true ; "empty_aws_string")]
+    #[test_case(r#"{"AWS": [""]}"#, true ; "empty_aws_array")]
+    #[test_case(r#"{"AWS": "?"}"#, true ; "question_mark")]
+    #[test_case(r#"{"AWS": ["alice*"]}"#, true ; "prefix_wildcard")]
+    #[test_case(r#"{"AWS": ["user-?"]}"#, true ; "single_char_pattern")]
+    #[test_case(r#"{"AWS": ["alice", "arn:aws:iam::123456789012:user/*"]}"#, true ; "mixed_exact_and_arn_pattern")]
+    #[test_case(r#"{"AWS": ["alice"]}"#, false ; "exact_user")]
+    #[test_case(r#"{"Service": "logging.s3.amazonaws.com"}"#, false ; "exact_service")]
+    fn test_principal_has_non_exact_aws_principal(json: &str, expected: bool) {
+        let principal: Principal = serde_json::from_str(json).expect("Should parse");
+        assert_eq!(principal.has_non_exact_aws_principal(), expected, "input: {json}");
     }
 }

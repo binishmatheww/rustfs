@@ -21,15 +21,42 @@ use rustfs_lock::NamespaceLockWrapper;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-pub(crate) use rustfs_ecstore::with_background_disk_io as ecstore_with_background_disk_io;
-
-pub(crate) use s3s::dto::{
-    BucketLifecycleConfiguration as EcstoreBucketLifecycleConfiguration, LifecycleRuleFilter as EcstoreLifecycleRuleFilter,
-    ObjectLockConfiguration as EcstoreObjectLockConfiguration, VersioningConfiguration as EcstoreVersioningConfiguration,
-};
 #[cfg(test)]
-pub(crate) use s3s::dto::{ExpirationStatus as EcstoreExpirationStatus, LifecycleRule as EcstoreLifecycleRule};
+pub(crate) mod remote_transport_fixture {
+    pub(crate) use rustfs_ecstore::api::disk::error::{Error, Result};
+    pub(crate) use rustfs_ecstore::api::disk::{FileReader, FileWriter};
+    pub(crate) use rustfs_ecstore::api::rpc::test_util::remote_disk_with_transport;
+    pub(crate) use rustfs_ecstore::api::rpc::{
+        InternodeDataTransport, InternodeDataTransportCapabilities, NsScannerCapabilityRequest, NsScannerStreamRequest,
+        ReadStreamRequest, WalkDirStreamRequest, WriteStreamRequest,
+    };
+    pub(crate) use rustfs_storage_api::{NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse};
+}
 
+pub(crate) use rustfs_ecstore::api::rpc::with_rpc_background_request as ecstore_with_rpc_background_request;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::rpc::{
+    gen_signature_headers as ecstore_gen_signature_headers, rpc_background_admission as ecstore_rpc_background_admission,
+};
+pub(crate) use rustfs_ecstore::spawn_blocking_with_resource_ownership as ecstore_spawn_blocking_with_resource_ownership;
+pub(crate) use rustfs_ecstore::with_background_disk_io as ecstore_with_background_disk_io;
+pub(crate) use rustfs_ecstore::with_background_resource_set as ecstore_with_background_resource_set;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::with_background_resource_unit as ecstore_with_background_resource_unit;
+
+#[cfg(test)]
+pub(crate) use rustfs_gateway_types::persistence::PersistedLifecycleRule as EcstoreLifecycleRule;
+pub(crate) use rustfs_gateway_types::persistence::{
+    PersistedLifecycleConfiguration as EcstoreBucketLifecycleConfiguration,
+    PersistedLifecycleFilter as EcstoreLifecycleRuleFilter,
+};
+pub(crate) use rustfs_gateway_types::persistence::{
+    PersistedObjectLockConfiguration as EcstoreObjectLockConfiguration,
+    PersistedVersioningConfiguration as EcstoreVersioningConfiguration,
+};
+
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::data_usage::load_admin_usage_snapshot as ecstore_load_admin_usage_snapshot;
 pub(crate) use rustfs_ecstore::api::data_usage::{
     MAX_SCANNER_PAUSE_BACKLOG_BYTES, ScannerPauseBacklogRetirementError, ScannerPauseBacklogRetirementPlan,
     ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
@@ -39,28 +66,42 @@ pub(crate) use rustfs_ecstore::api::data_usage::{NativeScannerPauseBacklogWriteF
 
 pub(crate) use rustfs_ecstore::api::bucket::bucket_target_sys::BucketTargetSys as EcstoreBucketTargetSys;
 pub(crate) use rustfs_ecstore::api::bucket::lifecycle::bucket_lifecycle_audit::LcEventSrc as EcstoreLcEventSrc;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::bucket::lifecycle::bucket_lifecycle_ops::ExpiryState as EcstoreExpiryState;
 pub(crate) use rustfs_ecstore::api::bucket::lifecycle::bucket_lifecycle_ops::{
-    apply_expiry_rule as ecstore_apply_expiry_rule, apply_transition_rule as ecstore_apply_transition_rule,
+    apply_expiry_rule as ecstore_apply_expiry_rule,
+    apply_transition_rule_with_incarnation as ecstore_apply_transition_rule_with_incarnation,
     lifecycle_version_delete_target as ecstore_lifecycle_version_delete_target,
 };
 pub(crate) use rustfs_ecstore::api::bucket::lifecycle::lifecycle::object_opts_from_object_info as ecstore_object_opts_from_object_info;
+pub(crate) use rustfs_ecstore::api::bucket::metadata::is_vector_pagination_session;
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::init_bucket_metadata_sys as ecstore_init_bucket_metadata_sys;
+pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::read_hourly_lifecycle_config;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::replace_hourly_lifecycle_config;
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
-    BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard, get_lifecycle_config as ecstore_get_lifecycle_config,
-    get_object_lock_config as ecstore_get_object_lock_config, get_replication_config as ecstore_get_replication_config,
+    BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard, BucketMetadataSys as EcstoreBucketMetadataSys,
+    ScannerBucketIncarnationReadGuard as EcstoreScannerBucketIncarnationReadGuard,
+    get_lifecycle_config as ecstore_get_lifecycle_config, get_object_lock_config as ecstore_get_object_lock_config,
+    get_replication_config as ecstore_get_replication_config,
 };
 pub(crate) use rustfs_ecstore::api::bucket::replication::{
     ReplicateObjectInfo, ReplicationConfig as EcstoreReplicationConfig,
     ReplicationConfigurationExt as EcstoreReplicationConfigurationExt,
     ReplicationHealQueueResult as EcstoreReplicationHealQueueResult,
     ReplicationQueueAdmission as EcstoreReplicationQueueAdmission, ReplicationScannerBridge as EcstoreReplicationScannerBridge,
-    ReplicationType,
+    ReplicationType, is_site_replication_rule as ecstore_is_site_replication_rule,
 };
 pub(crate) use rustfs_ecstore::api::bucket::replication::{ReplicationStatusType, VersionPurgeStatusType};
 pub(crate) use rustfs_ecstore::api::bucket::target::BucketTargets as EcstoreBucketTargets;
 pub(crate) use rustfs_ecstore::api::bucket::versioning::VersioningApi as EcstoreVersioningApi;
 pub(crate) use rustfs_ecstore::api::bucket::versioning_sys::BucketVersioningSys as EcstoreBucketVersioningSys;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::bucket::{
+    metadata_sys::BucketMetadataSys as EcstoreQuotaMetadataSys,
+    quota::{QuotaError as EcstoreQuotaError, checker::QuotaChecker as EcstoreQuotaChecker},
+};
 pub(crate) use rustfs_ecstore::api::cache::{
     ListPathRawOptions as EcstoreListPathRawOptions, list_path_raw as ecstore_list_path_raw,
 };
@@ -94,6 +135,10 @@ pub(crate) use rustfs_ecstore::api::disk::{
 pub(crate) use rustfs_ecstore::api::disk::{
     DiskOption as EcstoreDiskOption, DiskStore as EcstoreDiskStore, new_disk as ecstore_new_disk,
 };
+#[cfg(all(test, unix))]
+pub(crate) use rustfs_ecstore::api::disk::{
+    LocalPublicationPause as EcstoreLocalPublicationPause, LocalPublicationStage as EcstoreLocalPublicationStage,
+};
 pub(crate) use rustfs_ecstore::api::error::{
     Error as EcstoreErrorType, Result as EcstoreResultType, StorageError as EcstoreStorageError,
 };
@@ -103,8 +148,10 @@ pub(crate) use rustfs_ecstore::api::layout::{
     EndpointServerPools as EcstoreEndpointServerPools, Endpoints as EcstoreEndpoints, PoolEndpoints as EcstorePoolEndpoints,
     SetupType as EcstoreSetupType,
 };
-pub(crate) use rustfs_ecstore::api::notification::NotificationSys as EcstoreNotificationSys;
 pub(crate) use rustfs_ecstore::api::notification::scanner_peer_transport_error_message_is_retryable;
+pub(crate) use rustfs_ecstore::api::notification::{
+    NotificationSys as EcstoreNotificationSys, ScannerPublicationLeaseGrant as EcstoreScannerPublicationLeaseGrant,
+};
 pub(crate) use rustfs_ecstore::api::object::{
     SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, ScannerPublicationCommitScope, ScannerPublicationCommitState,
 };
@@ -113,8 +160,6 @@ pub(crate) use rustfs_ecstore::api::rebalance::{
     RebalStatus as EcstoreRebalStatus, RebalanceInfo as EcstoreRebalanceInfo, RebalanceMeta as EcstoreRebalanceMeta,
     RebalanceStats as EcstoreRebalanceStats,
 };
-#[cfg(test)]
-pub(crate) use rustfs_ecstore::api::rpc::ScannerPeerDirtyUsageBucket as EcstoreScannerPeerDirtyUsageBucket;
 pub(crate) use rustfs_ecstore::api::rpc::{
     ScannerBucketListing as EcstoreScannerBucketListing,
     ScannerDirtyUsageAcknowledgement as EcstoreScannerDirtyUsageAcknowledgement,
@@ -122,14 +167,23 @@ pub(crate) use rustfs_ecstore::api::rpc::{
     ScannerScopedDirtyUsageAckEntry as EcstoreScannerScopedDirtyUsageAckEntry,
 };
 #[cfg(test)]
+pub(crate) use rustfs_ecstore::api::rpc::{
+    ScannerPeerDirtyUsageBucket as EcstoreScannerPeerDirtyUsageBucket, ScannerPublicationLease as EcstoreScannerPublicationLease,
+};
+#[cfg(test)]
 pub(crate) use rustfs_ecstore::api::runtime::InstanceContext as EcstoreInstanceContext;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::runtime::set_object_store_resolver as ecstore_set_object_store_resolver;
 pub(crate) use rustfs_ecstore::api::runtime::{
     expiry_state_handle as ecstore_expiry_state_handle, global_tier_config_mgr as ecstore_get_global_tier_config_mgr,
-    object_store_handle as ecstore_resolve_object_store_handle, setup_is_erasure as ecstore_is_erasure,
+    object_store_handle as ecstore_resolve_object_store_handle,
+    register_scanner_recovery_wake_hook as ecstore_register_scanner_recovery_wake_hook, setup_is_erasure as ecstore_is_erasure,
 };
 pub(crate) use rustfs_ecstore::api::set_disk::SetDisks as EcstoreSetDisks;
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::storage::SCANNER_PUBLICATION_LEASE_TTL_MS as ECSTORE_SCANNER_PUBLICATION_LEASE_TTL_MS;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::storage::init_local_disks as ecstore_init_local_disks;
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::storage::init_local_disks_with_instance_ctx as ecstore_init_local_disks_with_instance_ctx;
 pub(crate) use rustfs_ecstore::api::storage::{
@@ -155,13 +209,29 @@ pub(crate) type EcstoreHealResultItem = <EcstoreStore as storage_contracts::Heal
 
 pub(crate) mod owner {
     #[cfg(test)]
+    pub(crate) use super::EcstoreExpiryState;
+    #[cfg(test)]
+    pub(crate) use super::ecstore_set_object_store_resolver;
+    #[cfg(test)]
+    pub(crate) use super::ecstore_spawn_blocking_with_resource_ownership;
+    pub(crate) use super::ecstore_with_background_resource_set;
+    #[cfg(test)]
     pub(crate) use super::storage_contracts::DiskSetSelector;
+    #[cfg(all(test, unix))]
+    pub(crate) use super::{
+        EcstoreLocalPublicationPause, EcstoreLocalPublicationStage, ecstore_with_background_disk_io,
+        ecstore_with_background_resource_unit,
+    };
     pub(crate) use super::{
         MAX_SCANNER_PAUSE_BACKLOG_BYTES, ScannerPauseBacklogRetirementError, ScannerPauseBacklogRetirementPlan,
         ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
     };
     #[cfg(test)]
     pub(crate) use super::{NativeScannerPauseBacklogWriteFault, SourceCleanupDeleteBarrier};
+    pub(crate) use rustfs_ecstore::api::disk::{
+        BackgroundEncodeBuffer as EcstoreBackgroundEncodeBuffer, BackgroundMemoryBudget as EcstoreBackgroundMemoryBudget,
+        PhysicalDiskBinding, PhysicalDiskPlan,
+    };
 
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::object::{WriteCommitGuard, WriteCompletion};
@@ -170,6 +240,7 @@ pub(crate) mod owner {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::set_disk::test_util::{
         PutObjectCommitBarrier, PutObjectCommitPause, hold_namespace_commit as ecstore_hold_namespace_commit,
+        namespace_commits_pending as ecstore_namespace_commits_pending,
     };
 
     pub(crate) use super::storage_contracts::{
@@ -186,9 +257,9 @@ pub(crate) mod owner {
         EcstoreReplicationScannerBridge, EcstoreResultType, EcstoreScanGuard, EcstoreSetDisks, EcstoreStorageError, EcstoreStore,
         EcstoreVersioningApi, EcstoreVersioningConfiguration, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY,
         ScannerPublicationCommitScope, ScannerPublicationCommitState, ScannerReplicationHealObject, ScannerReplicationHealResult,
-        ScannerReplicationQueueAdmission, ecstore_apply_expiry_rule, ecstore_apply_transition_rule, ecstore_expiry_state_handle,
-        ecstore_get_global_tier_config_mgr, ecstore_get_lifecycle_config, ecstore_get_object_lock_config,
-        ecstore_get_replication_config, ecstore_invalidate_admin_data_usage_snapshot_cache,
+        ScannerReplicationQueueAdmission, ecstore_apply_expiry_rule, ecstore_apply_transition_rule_with_incarnation,
+        ecstore_expiry_state_handle, ecstore_get_global_tier_config_mgr, ecstore_get_lifecycle_config,
+        ecstore_get_object_lock_config, ecstore_get_replication_config, ecstore_invalidate_admin_data_usage_snapshot_cache,
         ecstore_invalidate_data_usage_snapshot_cache, ecstore_is_erasure, ecstore_is_reserved_or_invalid_bucket,
         ecstore_lifecycle_version_delete_target, ecstore_list_path_raw, ecstore_object_opts_from_object_info,
         ecstore_path2_bucket_object, ecstore_path2_bucket_object_with_base_path, ecstore_read_config,
@@ -199,9 +270,9 @@ pub(crate) mod owner {
     #[cfg(test)]
     pub(crate) use super::{
         EcstoreDiskOption, EcstoreDiskStore, EcstoreEndpoint, EcstoreEndpointServerPools, EcstoreEndpoints,
-        EcstoreExpirationStatus, EcstoreInstanceContext, EcstoreLifecycleRule, EcstorePoolDecommissionInfo, EcstorePoolEndpoints,
-        EcstoreRebalStatus, EcstoreRebalanceInfo, EcstoreRebalanceMeta, EcstoreRebalanceStats, ecstore_config_init,
-        ecstore_init_bucket_metadata_sys, ecstore_init_local_disks_with_instance_ctx, ecstore_new_disk,
+        EcstoreInstanceContext, EcstoreLifecycleRule, EcstorePoolDecommissionInfo, EcstorePoolEndpoints, EcstoreRebalStatus,
+        EcstoreRebalanceInfo, EcstoreRebalanceMeta, EcstoreRebalanceStats, ecstore_config_init, ecstore_init_bucket_metadata_sys,
+        ecstore_init_local_disks_with_instance_ctx, ecstore_new_disk,
     };
 }
 
@@ -209,7 +280,10 @@ pub(crate) mod owner {
 pub struct ScannerReplicationConfig(EcstoreReplicationConfig);
 
 impl ScannerReplicationConfig {
-    pub(crate) fn new(config: Option<s3s::dto::ReplicationConfiguration>, remotes: Option<EcstoreBucketTargets>) -> Self {
+    pub(crate) fn new(
+        config: Option<rustfs_gateway_types::persistence::PersistedReplicationConfiguration>,
+        remotes: Option<EcstoreBucketTargets>,
+    ) -> Self {
         Self(EcstoreReplicationConfig::new(config, remotes))
     }
 
@@ -220,6 +294,32 @@ impl ScannerReplicationConfig {
                 .config
                 .as_ref()
                 .is_some_and(|config| EcstoreReplicationConfigurationExt::has_active_rules(config, prefix, recursive))
+    }
+
+    pub(crate) fn has_site_replication_targets(&self) -> bool {
+        self.0
+            .remotes
+            .as_ref()
+            .is_some_and(|remotes| remotes.targets.iter().any(|target| !target.deployment_id.trim().is_empty()))
+            || self.0.config.as_ref().is_some_and(|config| {
+                config
+                    .rules
+                    .iter()
+                    .any(|rule| !rule.status.eq_ignore_ascii_case("Disabled") && ecstore_is_site_replication_rule(rule))
+            })
+    }
+
+    pub(crate) fn has_bucket_replication_targets(&self) -> bool {
+        self.0
+            .remotes
+            .as_ref()
+            .is_some_and(|remotes| remotes.targets.iter().any(|target| target.deployment_id.trim().is_empty()))
+            || self.0.config.as_ref().is_some_and(|config| {
+                config
+                    .rules
+                    .iter()
+                    .any(|rule| !rule.status.eq_ignore_ascii_case("Disabled") && !ecstore_is_site_replication_rule(rule))
+            })
     }
 
     pub(crate) fn into_ecstore(self) -> EcstoreReplicationConfig {
@@ -344,28 +444,43 @@ impl From<EcstoreReplicationHealQueueResult> for ScannerReplicationHealResult {
 }
 
 pub(crate) mod scan {
-    #[cfg(test)]
     pub(crate) use super::storage_contracts::BucketOperations;
     pub(crate) use super::storage_contracts::{
         BucketOptions, NamespaceLocking, SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION,
     };
     #[cfg(test)]
-    pub(crate) use super::storage_contracts::{DeleteBucketOptions, MakeBucketOptions, ObjectIO};
+    pub(crate) use super::storage_contracts::{DeleteBucketOptions, MakeBucketOptions, ObjectIO, StorageAdminApi};
     pub use super::storage_contracts::{
-        SCANNER_ACTIVITY_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_DIRTY_USAGE_SNAPSHOT_MAX_ENTRIES,
-        SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION, SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE,
-        SCANNER_SCOPED_DIRTY_USAGE_ACK_MAX_ENTRIES,
+        SCANNER_ACTIVITY_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION,
+        SCANNER_DIRTY_USAGE_SNAPSHOT_MAX_ENTRIES, SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION,
+        SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE, SCANNER_SCOPED_DIRTY_USAGE_ACK_MAX_ENTRIES,
     };
+    #[cfg(test)]
+    pub(crate) use super::{
+        EcstoreScannerPeerDirtyUsageBucket, EcstoreScannerPeerDirtyUsageSnapshot, EcstoreScannerPublicationLease,
+        EcstoreScannerPublicationLeaseGrant,
+    };
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::acquire_scanner_bucket_incarnation_fence as ecstore_scanner_ack_fence;
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::disk::HEALING_MARKER_PATH;
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::notification::new_global_notification_sys;
 }
 
 pub(crate) mod scanner_io {
-    pub(crate) use super::storage_contracts::{BucketInfo, BucketOptions};
+    pub(crate) use super::storage_contracts::{BucketInfo, BucketOptions, NsScannerCapabilities};
     #[cfg(test)]
     pub(crate) use super::storage_contracts::{HTTPRangeSpec, ObjectIO};
+    pub(crate) use rustfs_ecstore::api::layout::EndpointServerPools;
+    pub(crate) use rustfs_ecstore::api::runtime::{
+        ScannerUsageWatchKnown, ScannerUsageWatchObservation, ScannerUsageWatchRequest,
+    };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::{
         bucket::{
-            lifecycle::bucket_lifecycle_ops::init_background_expiry, metadata::BUCKET_LIFECYCLE_CONFIG,
+            lifecycle::bucket_lifecycle_ops::init_background_expiry,
+            metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG},
             metadata_sys::update as update_bucket_metadata,
         },
         data_usage::{
@@ -388,6 +503,19 @@ pub(crate) trait ScannerStorage:
     + storage_contracts::NamespaceLocking<Error = EcstoreErrorType, NamespaceLock = NamespaceLockWrapper>
 {
     fn scanner_topology_digest(&self) -> [u8; 32];
+    fn scanner_store_id(&self) -> uuid::Uuid {
+        uuid::Uuid::nil()
+    }
+    fn scanner_topology_retired(&self) -> bool {
+        false
+    }
+    fn scanner_topology_generation_watcher(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys>;
+    fn scanner_local_node_name(&self) -> Option<String> {
+        None
+    }
     fn scanner_namespace_mutation_generation(&self) -> u64;
     async fn scanner_data_movement_activity(&self) -> (bool, bool, u64);
     async fn scanner_data_usage_publication_blocked(&self) -> bool;
@@ -396,18 +524,26 @@ pub(crate) trait ScannerStorage:
     fn scanner_data_movement_generation(&self) -> u64;
     fn scanner_data_movement_changed(&self) -> Arc<Notify>;
     fn scanner_notification_system(&self) -> Option<Arc<ScannerNotificationSys>>;
+    async fn scanner_usage_watch_store_handle(&self) -> Option<Arc<EcstoreStore>> {
+        None
+    }
+    /// Backends without producer watches cannot authorize nonempty proofs.
+    async fn scanner_verify_usage_watches(&self, proofs: &[crate::scanner_io::ScannerUsageWatchProof]) -> bool {
+        proofs.is_empty()
+    }
     async fn setup_is_erasure(&self) -> bool;
     async fn setup_is_dist_erasure(&self) -> bool;
     async fn setup_is_erasure_sd(&self) -> bool;
     async fn list_bucket_for_scanner(&self, opts: &storage_contracts::BucketOptions) -> EcstoreResultType<ScannerBucketListing>;
     fn all_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>>;
     async fn scanner_pause_backlog_writable_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>>;
-    async fn save_scanner_pause_backlog_replica(
+    async fn save_scanner_pause_backlog_replica_for_membership(
         self: Arc<Self>,
         pool_index: usize,
         set_index: usize,
         data: Vec<u8>,
         preconditions: storage_contracts::HTTPPreconditions,
+        writable_pool_indices: Arc<[usize]>,
     ) -> EcstoreResultType<()>;
     #[cfg(test)]
     fn scanner_observed_probe_store_key(&self) -> usize;
@@ -415,8 +551,46 @@ pub(crate) trait ScannerStorage:
 
 #[async_trait::async_trait]
 impl ScannerStorage for EcstoreStore {
+    async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys> {
+        self.instance_bucket_metadata_sys().await
+    }
+
+    async fn scanner_usage_watch_store_handle(&self) -> Option<Arc<EcstoreStore>> {
+        EcstoreStore::scanner_usage_watch_store_handle(self).await
+    }
+    async fn scanner_verify_usage_watches(&self, proofs: &[crate::scanner_io::ScannerUsageWatchProof]) -> bool {
+        for batch in proofs.chunks(4) {
+            let checks = batch.iter().map(|proof| proof.verify_with_store(self)).collect::<Vec<_>>();
+            if futures::future::join_all(checks).await.into_iter().any(|valid| !valid) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn scanner_topology_digest(&self) -> [u8; 32] {
         crate::scanner::scanner_topology_digest(self)
+    }
+
+    fn scanner_store_id(&self) -> uuid::Uuid {
+        self.id
+    }
+
+    fn scanner_topology_retired(&self) -> bool {
+        EcstoreStore::is_retired(self)
+    }
+
+    fn scanner_topology_generation_watcher(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(EcstoreStore::subscribe_topology_generation(self))
+    }
+
+    fn scanner_local_node_name(&self) -> Option<String> {
+        self.endpoints()
+            .0
+            .iter()
+            .flat_map(|pool| pool.endpoints.as_ref().iter())
+            .find(|endpoint| endpoint.is_local)
+            .map(|endpoint| endpoint.grid_host())
     }
 
     fn scanner_namespace_mutation_generation(&self) -> u64 {
@@ -475,16 +649,24 @@ impl ScannerStorage for EcstoreStore {
         EcstoreStore::scanner_pause_backlog_writable_set_disks(self).await
     }
 
-    async fn save_scanner_pause_backlog_replica(
+    async fn save_scanner_pause_backlog_replica_for_membership(
         self: Arc<Self>,
         pool_index: usize,
         set_index: usize,
         data: Vec<u8>,
         preconditions: storage_contracts::HTTPPreconditions,
+        writable_pool_indices: Arc<[usize]>,
     ) -> EcstoreResultType<()> {
-        EcstoreStore::save_scanner_pause_backlog_replica(&self, pool_index, set_index, data, preconditions)
-            .await
-            .map(|_| ())
+        EcstoreStore::save_scanner_pause_backlog_replica_for_membership(
+            &self,
+            pool_index,
+            set_index,
+            data,
+            preconditions,
+            writable_pool_indices,
+        )
+        .await
+        .map(|_| ())
     }
 
     #[cfg(test)]
@@ -588,6 +770,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ScannerStorage for FakeScannerStorage {
+        async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys> {
+            Err(EcstoreErrorType::other("fake scanner storage has no bucket metadata"))
+        }
+
         fn scanner_topology_digest(&self) -> [u8; 32] {
             [0; 32]
         }
@@ -651,12 +837,13 @@ mod tests {
             Vec::new()
         }
 
-        async fn save_scanner_pause_backlog_replica(
+        async fn save_scanner_pause_backlog_replica_for_membership(
             self: Arc<Self>,
             _pool_index: usize,
             _set_index: usize,
             _data: Vec<u8>,
             _preconditions: storage_contracts::HTTPPreconditions,
+            _writable_pool_indices: Arc<[usize]>,
         ) -> EcstoreResultType<()> {
             Err(EcstoreErrorType::InvalidArgument(
                 "scanner-backlog".into(),

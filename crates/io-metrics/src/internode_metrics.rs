@@ -43,6 +43,7 @@ pub const INTERNODE_OPERATION_GRPC_FORCE_UNLOCK: &str = "grpc_force_unlock";
 pub const INTERNODE_OPERATION_GRPC_OTHER: &str = "grpc_other";
 pub const INTERNODE_TRANSPORT_BACKEND_TCP_HTTP: &str = "tcp-http";
 pub const INTERNODE_TRANSPORT_BACKEND_GRPC: &str = "grpc";
+pub const INTERNODE_TRANSPORT_BACKEND_RDMA: &str = "rdma";
 pub const INTERNODE_TRANSPORT_BACKEND_UNKNOWN: &str = "unknown";
 
 /// Direction of a msgpack/JSON codec decode, for the JSON-fallback counter: a server decoding a
@@ -148,6 +149,7 @@ pub enum ReadVersionContextBoundary {
     RemoteRpc,
     ScannerCacheLoad,
     ScannerCycleStateLoad,
+    ConfigTask,
     ConfigWrite,
     ScannerConfigWrite,
     WritePreconditionLookup,
@@ -155,6 +157,9 @@ pub enum ReadVersionContextBoundary {
     AppPutOwner,
     PutCommitOwner,
     TierFreeVersionSourceLookup,
+    BucketTask,
+    BackgroundTask,
+    DetachedMutation,
 }
 
 #[cfg(feature = "diagnostic-read-version-caller")]
@@ -172,6 +177,7 @@ impl ReadVersionContextBoundary {
             Self::RemoteRpc => "remote_rpc",
             Self::ScannerCacheLoad => "scanner_cache_load",
             Self::ScannerCycleStateLoad => "scanner_cycle_state_load",
+            Self::ConfigTask => "config_task",
             Self::ConfigWrite => "config_write",
             Self::ScannerConfigWrite => "scanner_config_write",
             Self::WritePreconditionLookup => "write_precondition_lookup",
@@ -179,6 +185,9 @@ impl ReadVersionContextBoundary {
             Self::AppPutOwner => "app_put_owner",
             Self::PutCommitOwner => "put_commit_owner",
             Self::TierFreeVersionSourceLookup => "tier_free_version_source_lookup",
+            Self::BucketTask => "bucket_task",
+            Self::BackgroundTask => "background_task",
+            Self::DetachedMutation => "detached_mutation",
         }
     }
 }
@@ -421,6 +430,16 @@ const INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL: &str = "rustfs_system_network
 const INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL: &str = "rustfs_system_network_internode_operation_requests_incoming_total";
 const INTERNODE_OPERATION_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_errors_total";
 const INTERNODE_OPERATION_DURATION_MS: &str = "rustfs_system_network_internode_operation_duration_ms";
+const INTERNODE_OPERATION_SERVER_DURATION_MS: &str = "rustfs_system_network_internode_operation_server_duration_ms";
+const INTERNODE_RPC_ACTIVE: &str = "rustfs_system_network_internode_rpc_active";
+const INTERNODE_RPC_COMPLETIONS_TOTAL: &str = "rustfs_system_network_internode_rpc_completions_total";
+const INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL: &str = "rustfs_system_network_internode_channel_rebuild_attempts_total";
+#[cfg(feature = "diagnostic-internode-http2-ping")]
+const INTERNODE_HTTP2_PING_TIMEOUTS_TOTAL: &str = "rustfs_system_network_internode_http2_ping_timeouts_total";
+const INTERNODE_BULK_BODY_WAIT_DURATION_MS: &str = "rustfs_system_network_internode_bulk_body_wait_duration_ms";
+const INTERNODE_BULK_BODY_WAITERS: &str = "rustfs_system_network_internode_bulk_body_waiters";
+const INTERNODE_BULK_BODY_ACTIVE: &str = "rustfs_system_network_internode_bulk_body_active";
+const INTERNODE_BULK_BODY_ADMISSIONS_TOTAL: &str = "rustfs_system_network_internode_bulk_body_admissions_total";
 const INTERNODE_OPERATION_STAGE_DURATION_MS: &str = "rustfs_system_network_internode_operation_stage_duration_ms";
 const INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_classified_errors_total";
 const INTERNODE_OPERATION_RETRIES_TOTAL: &str = "rustfs_system_network_internode_operation_retries_total";
@@ -435,8 +454,26 @@ const INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL: &str = "rustfs_system_network_in
 const INTERNODE_MSGPACK_JSON_DECODE_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_decode_total";
 const INTERNODE_MSGPACK_JSON_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_fallback_total";
 const INTERNODE_MSGPACK_JSON_DECODE_ERROR_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_decode_error_total";
+const INTERNODE_MSGPACK_SEND_DECISIONS_TOTAL: &str = "rustfs_system_network_internode_msgpack_send_decisions_total";
 const INTERNODE_SIGNATURE_V1_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_signature_v1_fallback_total";
 const INTERNODE_BODY_DIGEST_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_body_digest_fallback_total";
+
+#[cfg(feature = "diagnostic-internode-http2-ping")]
+tokio::task_local! {
+    static INTERNODE_HTTP2_CLIENT_TASK: ();
+}
+
+/// Scope a tonic/Hyper background task as an internode HTTP/2 client task.
+#[cfg(feature = "diagnostic-internode-http2-ping")]
+pub async fn scope_internode_http2_client_task<T>(future: impl std::future::Future<Output = T>) -> T {
+    INTERNODE_HTTP2_CLIENT_TASK.scope((), future).await
+}
+
+/// Whether the current task belongs to an internode tonic/Hyper client.
+#[cfg(feature = "diagnostic-internode-http2-ping")]
+pub fn is_internode_http2_client_task() -> bool {
+    INTERNODE_HTTP2_CLIENT_TASK.try_with(|()| ()).is_ok()
+}
 const INTERNODE_REPLAY_SCOPE_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_replay_scope_fallback_total";
 const INTERNODE_REPLAY_CACHE_OVERFLOW_TOTAL: &str = "rustfs_system_network_internode_replay_cache_overflow_total";
 const INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL: &str =
@@ -454,6 +491,10 @@ pub struct InternodeOperationMetricDescriptor {
 }
 
 const SERVER_OPERATION_BACKEND_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL];
+const SERVER_OPERATION_BACKEND_SIDE_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, "side"];
+const SERVER_OPERATION_BACKEND_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, "outcome"];
+const SERVER_CLASS_REASON_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, "class", REASON_LABEL, "outcome"];
+const SERVER_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, "outcome"];
 const SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS: &[&str] =
     &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, CLASSIFICATION_LABEL];
 const SERVER_OPERATION_BACKEND_HTTP_VERSION_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, HTTP_VERSION_LABEL];
@@ -554,6 +595,38 @@ pub const INTERNODE_OPERATION_METRICS: &[InternodeOperationMetricDescriptor] = &
         name: INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL,
         labels: SERVER_OPERATION_BACKEND_LABELS,
     },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_OPERATION_SERVER_DURATION_MS,
+        labels: SERVER_OPERATION_BACKEND_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_RPC_ACTIVE,
+        labels: SERVER_OPERATION_BACKEND_SIDE_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_RPC_COMPLETIONS_TOTAL,
+        labels: SERVER_OPERATION_BACKEND_OUTCOME_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL,
+        labels: SERVER_CLASS_REASON_OUTCOME_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_BULK_BODY_WAIT_DURATION_MS,
+        labels: SERVER_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_BULK_BODY_WAITERS,
+        labels: SERVER_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_BULK_BODY_ACTIVE,
+        labels: SERVER_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
+        labels: SERVER_OUTCOME_LABELS,
+    },
 ];
 
 static STABLE_SERVER_LABEL: OnceLock<String> = OnceLock::new();
@@ -583,6 +656,311 @@ impl InternodeServerMetricHandles {
 #[cfg(not(test))]
 static INTERNODE_SERVER_METRIC_HANDLES: LazyLock<InternodeServerMetricHandles> =
     LazyLock::new(|| InternodeServerMetricHandles::new(current_server_label()));
+
+/// Measures a unary handler from entry through its returned response or cancellation. The
+/// handler metric is separate from client round trips, which include transport and body decode.
+pub struct InternodeRpcDurationGuard {
+    started_at: Instant,
+    handles: UnaryRpcMetricHandles,
+    outcome: RpcOutcome,
+}
+
+#[derive(Clone)]
+struct UnaryRpcMetricHandles {
+    duration: metrics::Histogram,
+    active: metrics::Gauge,
+    completion: Option<(metrics::Counter, metrics::Counter, metrics::Counter)>,
+}
+
+#[derive(Clone, Copy)]
+enum RpcOutcome {
+    Success,
+    Error,
+    Cancelled,
+}
+
+impl UnaryRpcMetricHandles {
+    fn new(operation: &'static str, client: bool, detailed: bool) -> Self {
+        let server = current_server_label();
+        let duration_name = if client {
+            INTERNODE_OPERATION_DURATION_MS
+        } else {
+            INTERNODE_OPERATION_SERVER_DURATION_MS
+        };
+        let duration = metrics::histogram!(
+            duration_name,
+            SERVER_LABEL => server, OPERATION_LABEL => operation, BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
+        );
+        let active = if detailed {
+            metrics::gauge!(
+                INTERNODE_RPC_ACTIVE,
+                SERVER_LABEL => server, OPERATION_LABEL => operation, BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC,
+                "side" => if client { "client" } else { "server" }
+            )
+        } else {
+            metrics::Gauge::noop()
+        };
+        let completion = (client && detailed).then(|| {
+            let counter = |outcome| {
+                metrics::counter!(
+                    INTERNODE_RPC_COMPLETIONS_TOTAL,
+                    SERVER_LABEL => server, OPERATION_LABEL => operation,
+                    BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC, "outcome" => outcome
+                )
+            };
+            (counter("success"), counter("error"), counter("cancelled"))
+        });
+        Self {
+            duration,
+            active,
+            completion,
+        }
+    }
+}
+
+// Register once after recorder installation and node identity publication. Before that point,
+// use uncached handles so startup no-op instruments cannot poison the process-lifetime cache.
+#[cfg(not(test))]
+fn cached_unary_rpc_handles(operation: &'static str, client: bool) -> Option<UnaryRpcMetricHandles> {
+    const OPERATIONS: [&str; 4] = [
+        INTERNODE_OPERATION_GRPC_READ_ALL,
+        INTERNODE_OPERATION_GRPC_WRITE_ALL,
+        INTERNODE_OPERATION_GRPC_READ_MULTIPLE,
+        INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+    ];
+    static CLIENT: LazyLock<[UnaryRpcMetricHandles; 4]> =
+        LazyLock::new(|| OPERATIONS.map(|op| UnaryRpcMetricHandles::new(op, true, true)));
+    static SERVER: LazyLock<[UnaryRpcMetricHandles; 4]> =
+        LazyLock::new(|| OPERATIONS.map(|op| UnaryRpcMetricHandles::new(op, false, true)));
+    if !crate::metrics_enabled() {
+        return None;
+    }
+    STABLE_SERVER_LABEL.get()?;
+    let index = OPERATIONS.iter().position(|candidate| *candidate == operation)?;
+    Some(if client {
+        CLIENT[index].clone()
+    } else {
+        SERVER[index].clone()
+    })
+}
+
+impl InternodeRpcDurationGuard {
+    /// Start timing a server handler. `operation` must be a bounded RPC operation constant.
+    pub fn handler(operation: &'static str) -> Self {
+        Self::new(operation, false)
+    }
+
+    fn new(operation: &'static str, client: bool) -> Self {
+        #[cfg(not(test))]
+        let handles = cached_unary_rpc_handles(operation, client)
+            .unwrap_or_else(|| UnaryRpcMetricHandles::new(operation, client, crate::metrics_enabled()));
+        #[cfg(test)]
+        let handles = UnaryRpcMetricHandles::new(operation, client, crate::metrics_enabled());
+        handles.active.increment(1.0);
+        Self {
+            started_at: Instant::now(),
+            handles,
+            outcome: RpcOutcome::Cancelled,
+        }
+    }
+}
+
+impl Drop for InternodeRpcDurationGuard {
+    fn drop(&mut self) {
+        self.handles.duration.record(self.started_at.elapsed().as_secs_f64() * 1000.0);
+        self.handles.active.decrement(1.0);
+        if let Some((success, error, cancelled)) = &self.handles.completion {
+            match self.outcome {
+                RpcOutcome::Success => success,
+                RpcOutcome::Error => error,
+                RpcOutcome::Cancelled => cancelled,
+            }
+            .increment(1);
+        }
+    }
+}
+
+/// Measure one complete client unary attempt, including body consumption by the supplied
+/// future. Dropping a pending attempt records its elapsed time. General metrics enable the
+/// active gauge and success/error/cancelled completion counters alongside the duration.
+/// Transport deadlines returned by the future are errors; outer deadlines cancel the attempt.
+/// Retries should call this once per attempt. `operation` must be a bounded RPC constant.
+pub async fn measure_client_rpc<T, E>(
+    operation: &'static str,
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let mut guard = InternodeRpcDurationGuard::new(operation, true);
+    let result = future.await;
+    guard.outcome = if result.is_ok() {
+        RpcOutcome::Success
+    } else {
+        RpcOutcome::Error
+    };
+    result
+}
+
+/// Record one attempt to publish a replacement after a bounded cached-channel eviction.
+pub fn record_channel_rebuild_attempt(class: &'static str, reason: &'static str, connected: bool) {
+    if !crate::metrics_enabled() {
+        return;
+    }
+    let class = match class {
+        "control" | "bulk" | "recovery" => class,
+        _ => "unknown",
+    };
+    let reason = match reason {
+        "rpc_failure"
+        | "operation_timeout"
+        | "transport_failure"
+        | "lock_timeout"
+        | "lock_transport"
+        | "peer_probe"
+        | "tls_generation_changed"
+        | "manual" => reason,
+        _ => "unknown",
+    };
+    metrics::counter!(
+        INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL,
+        SERVER_LABEL => current_server_label(),
+        "class" => class,
+        REASON_LABEL => reason,
+        "outcome" => if connected { "connected" } else { "failed_or_cancelled" }
+    )
+    .increment(1);
+}
+
+/// Record one Hyper-confirmed HTTP/2 keepalive PING ACK timeout.
+#[cfg(feature = "diagnostic-internode-http2-ping")]
+pub fn record_http2_ping_timeout() {
+    if !crate::metrics_enabled() {
+        return;
+    }
+    metrics::counter!(
+        INTERNODE_HTTP2_PING_TIMEOUTS_TOTAL,
+        SERVER_LABEL => current_server_label()
+    )
+    .increment(1);
+}
+
+#[derive(Clone)]
+struct BulkBodyAdmissionMetricHandles {
+    wait_duration: metrics::Histogram,
+    waiters: metrics::Gauge,
+    active: metrics::Gauge,
+    admitted: metrics::Counter,
+    cancelled: metrics::Counter,
+    timed_out: metrics::Counter,
+}
+
+impl BulkBodyAdmissionMetricHandles {
+    fn new() -> Self {
+        let server = current_server_label();
+        Self {
+            wait_duration: metrics::histogram!(INTERNODE_BULK_BODY_WAIT_DURATION_MS, SERVER_LABEL => server),
+            waiters: metrics::gauge!(INTERNODE_BULK_BODY_WAITERS, SERVER_LABEL => server),
+            active: metrics::gauge!(INTERNODE_BULK_BODY_ACTIVE, SERVER_LABEL => server),
+            admitted: metrics::counter!(
+                INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
+                SERVER_LABEL => server,
+                "outcome" => "admitted"
+            ),
+            cancelled: metrics::counter!(
+                INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
+                SERVER_LABEL => server,
+                "outcome" => "cancelled"
+            ),
+            timed_out: metrics::counter!(
+                INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
+                SERVER_LABEL => server,
+                "outcome" => "timeout"
+            ),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static BULK_BODY_ADMISSION_METRICS: LazyLock<BulkBodyAdmissionMetricHandles> = LazyLock::new(BulkBodyAdmissionMetricHandles::new);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BulkBodyAdmissionState {
+    Waiting,
+    Active,
+    Finished,
+}
+
+/// Tracks one wait for complete-unary admission and, after admission, keeps the active gauge
+/// elevated until the decoded and validated response is released.
+pub struct InternodeBulkBodyAdmissionGuard {
+    started_at: Option<Instant>,
+    handles: Option<BulkBodyAdmissionMetricHandles>,
+    state: BulkBodyAdmissionState,
+}
+
+impl InternodeBulkBodyAdmissionGuard {
+    pub fn waiting() -> Self {
+        #[cfg(not(test))]
+        let handles =
+            (crate::metrics_enabled() && STABLE_SERVER_LABEL.get().is_some()).then(|| BULK_BODY_ADMISSION_METRICS.clone());
+        #[cfg(test)]
+        let handles = crate::metrics_enabled().then(BulkBodyAdmissionMetricHandles::new);
+        if let Some(handles) = &handles {
+            handles.waiters.increment(1.0);
+        }
+        Self {
+            started_at: handles.as_ref().map(|_| Instant::now()),
+            handles,
+            state: BulkBodyAdmissionState::Waiting,
+        }
+    }
+
+    pub fn admitted(&mut self) {
+        if self.state == BulkBodyAdmissionState::Active {
+            return;
+        }
+        if let Some(handles) = &self.handles {
+            handles.waiters.decrement(1.0);
+            handles.active.increment(1.0);
+            handles.admitted.increment(1);
+            if let Some(started_at) = self.started_at.take() {
+                handles.wait_duration.record(started_at.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        self.state = BulkBodyAdmissionState::Active;
+    }
+
+    pub fn timed_out(&mut self) {
+        if self.state != BulkBodyAdmissionState::Waiting {
+            return;
+        }
+        if let Some(handles) = &self.handles {
+            handles.waiters.decrement(1.0);
+            handles.timed_out.increment(1);
+            if let Some(started_at) = self.started_at.take() {
+                handles.wait_duration.record(started_at.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        self.state = BulkBodyAdmissionState::Finished;
+    }
+}
+
+impl Drop for InternodeBulkBodyAdmissionGuard {
+    fn drop(&mut self) {
+        let Some(handles) = &self.handles else {
+            return;
+        };
+        match self.state {
+            BulkBodyAdmissionState::Waiting => {
+                handles.waiters.decrement(1.0);
+                handles.cancelled.increment(1);
+                if let Some(started_at) = self.started_at.take() {
+                    handles.wait_duration.record(started_at.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            BulkBodyAdmissionState::Active => handles.active.decrement(1.0),
+            BulkBodyAdmissionState::Finished => {}
+        }
+    }
+}
 
 #[cfg(not(test))]
 struct GrpcReadVersionMetricHandles {
@@ -680,6 +1058,78 @@ static GRPC_READ_VERSION_METRIC_HANDLES: LazyLock<GrpcReadVersionMetricHandles> 
     LazyLock::new(|| GrpcReadVersionMetricHandles::new(current_server_label()));
 
 #[cfg(not(test))]
+static GRPC_READ_MULTIPLE_DURATION: LazyLock<metrics::Histogram> = LazyLock::new(|| {
+    operation_duration_histogram(
+        INTERNODE_OPERATION_DURATION_MS,
+        INTERNODE_OPERATION_GRPC_READ_MULTIPLE,
+        INTERNODE_TRANSPORT_BACKEND_GRPC,
+    )
+});
+
+#[cfg(not(test))]
+static GRPC_BATCH_READ_VERSION_DURATION: LazyLock<metrics::Histogram> = LazyLock::new(|| {
+    operation_duration_histogram(
+        INTERNODE_OPERATION_DURATION_MS,
+        INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+        INTERNODE_TRANSPORT_BACKEND_GRPC,
+    )
+});
+
+#[cfg(not(test))]
+static GRPC_READ_MULTIPLE_SERVER_DURATION: LazyLock<metrics::Histogram> = LazyLock::new(|| {
+    operation_duration_histogram(
+        INTERNODE_OPERATION_SERVER_DURATION_MS,
+        INTERNODE_OPERATION_GRPC_READ_MULTIPLE,
+        INTERNODE_TRANSPORT_BACKEND_GRPC,
+    )
+});
+
+#[cfg(not(test))]
+static GRPC_BATCH_READ_VERSION_SERVER_DURATION: LazyLock<metrics::Histogram> = LazyLock::new(|| {
+    operation_duration_histogram(
+        INTERNODE_OPERATION_SERVER_DURATION_MS,
+        INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+        INTERNODE_TRANSPORT_BACKEND_GRPC,
+    )
+});
+
+#[cfg(not(test))]
+fn grpc_operation_duration_if_ready(operation: &'static str, backend: &'static str) -> Option<&'static metrics::Histogram> {
+    STABLE_SERVER_LABEL.get()?;
+    if backend != INTERNODE_TRANSPORT_BACKEND_GRPC {
+        return None;
+    }
+    match operation {
+        INTERNODE_OPERATION_GRPC_READ_VERSION => Some(&GRPC_READ_VERSION_METRIC_HANDLES.duration),
+        INTERNODE_OPERATION_GRPC_READ_MULTIPLE => Some(&GRPC_READ_MULTIPLE_DURATION),
+        INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION => Some(&GRPC_BATCH_READ_VERSION_DURATION),
+        _ => None,
+    }
+}
+
+#[cfg(not(test))]
+fn grpc_server_duration_if_ready(operation: &'static str, backend: &'static str) -> Option<&'static metrics::Histogram> {
+    STABLE_SERVER_LABEL.get()?;
+    if backend != INTERNODE_TRANSPORT_BACKEND_GRPC {
+        return None;
+    }
+    match operation {
+        INTERNODE_OPERATION_GRPC_READ_MULTIPLE => Some(&GRPC_READ_MULTIPLE_SERVER_DURATION),
+        INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION => Some(&GRPC_BATCH_READ_VERSION_SERVER_DURATION),
+        _ => None,
+    }
+}
+
+fn operation_duration_histogram(name: &'static str, operation: &'static str, backend: &'static str) -> metrics::Histogram {
+    metrics::histogram!(
+        name,
+        SERVER_LABEL => current_server_label(),
+        OPERATION_LABEL => operation,
+        BACKEND_LABEL => backend
+    )
+}
+
+#[cfg(not(test))]
 fn server_metric_handles_if_ready() -> Option<&'static InternodeServerMetricHandles> {
     STABLE_SERVER_LABEL.get()?;
     Some(&INTERNODE_SERVER_METRIC_HANDLES)
@@ -707,7 +1157,8 @@ pub fn set_internode_server_label(label: impl Into<String>) {
     let _ = STABLE_SERVER_LABEL.set(label.into());
 }
 
-fn current_server_label() -> &'static str {
+/// Returns the injected stable local node/server label, or `"unset"` before node initialization.
+pub fn current_server_label() -> &'static str {
     STABLE_SERVER_LABEL.get().map(String::as_str).unwrap_or("unset")
 }
 
@@ -936,17 +1387,28 @@ impl InternodeMetrics {
     pub fn record_duration_for_operation_and_backend(&self, operation: &'static str, backend: &'static str, duration: Duration) {
         let duration_ms = duration.as_secs_f64() * 1000.0;
         #[cfg(not(test))]
-        if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
-            handles.duration.record(duration_ms);
+        if let Some(histogram) = grpc_operation_duration_if_ready(operation, backend) {
+            histogram.record(duration_ms);
             return;
         }
-        metrics::histogram!(
-            INTERNODE_OPERATION_DURATION_MS,
-            SERVER_LABEL => current_server_label(),
-            OPERATION_LABEL => operation,
-            BACKEND_LABEL => backend
-        )
-        .record(duration_ms);
+        operation_duration_histogram(INTERNODE_OPERATION_DURATION_MS, operation, backend).record(duration_ms);
+    }
+
+    /// Records server-side handler latency in a separate histogram from client RPC duration.
+    /// The caller supplies the handler lifetime, including any error or cancellation path.
+    pub fn record_server_duration_for_operation_and_backend(
+        &self,
+        operation: &'static str,
+        backend: &'static str,
+        duration: Duration,
+    ) {
+        let duration_ms = duration.as_secs_f64() * 1000.0;
+        #[cfg(not(test))]
+        if let Some(histogram) = grpc_server_duration_if_ready(operation, backend) {
+            histogram.record(duration_ms);
+            return;
+        }
+        operation_duration_histogram(INTERNODE_OPERATION_SERVER_DURATION_MS, operation, backend).record(duration_ms);
     }
 
     pub fn record_stage_duration_for_operation_and_backend(
@@ -1140,6 +1602,25 @@ impl InternodeMetrics {
             DIRECTION_LABEL => direction,
             MESSAGE_LABEL => message,
             CODEC_LABEL => codec
+        )
+        .increment(1);
+    }
+
+    /// Record one eligible request's fixed-cardinality JSON/msgpack send decision.
+    pub fn record_msgpack_send_decision(&self, decision: &'static str, reason: &'static str) {
+        let decision = match decision {
+            "msgpack_only" | "dual_write" => decision,
+            _ => "dual_write",
+        };
+        let reason = match reason {
+            "manual_fleet" | "peer_capable" | "peer_unknown" | "peer_revoked" | "not_requested" => reason,
+            _ => "peer_unknown",
+        };
+        counter!(
+            INTERNODE_MSGPACK_SEND_DECISIONS_TOTAL,
+            SERVER_LABEL => current_server_label(),
+            "decision" => decision,
+            REASON_LABEL => reason
         )
         .increment(1);
     }
@@ -1379,15 +1860,15 @@ fn publish_offline_gauge(peers: &HashMap<String, PeerHealthState>) {
     gauge!(CLUSTER_SERVERS_OFFLINE_TOTAL).set(offline as f64);
 }
 
-/// Canonicalize a peer address before using it as the `CLUSTER_PEER_HEALTH` key.
+/// Return the transport address shared by peer reachability, disk RPCs, and lock RPCs.
 ///
-/// The same physical peer is referenced by different subsystems in slightly different string forms
-/// — the data path keys by `endpoint.grid_host()` (`scheme://host:port`, no trailing slash) while
-/// the lock path keys by `url::Url::to_string()` (`scheme://host:port/`, trailing slash). Without
-/// normalization each form becomes its own health entry, so one downed node counts as 2 in the
-/// `rustfs_cluster_servers_offline_total` gauge (and 2N for N nodes). Trimming trailing slashes
-/// collapses them to a single canonical key.
-fn normalize_peer_key(addr: &str) -> &str {
+/// Disk endpoints may include a mount path. Health is tracked per scheme and authority.
+pub fn normalize_peer_key(addr: &str) -> &str {
+    if let Some((scheme, rest)) = addr.split_once("://")
+        && let Some(suffix_start) = rest.find(['/', '?', '#'])
+    {
+        return &addr[..scheme.len() + 3 + suffix_start];
+    }
     addr.trim_end_matches('/')
 }
 
@@ -1401,6 +1882,28 @@ pub fn record_peer_reachable(addr: &str) {
     entry.consecutive_failures = 0;
     entry.last_reprobe = None;
     publish_offline_gauge(&peers);
+}
+
+/// Record a successful interaction with a cluster peer, but only when the peer is currently
+/// marked offline. This is the fast recovery path for cached-channel RPCs, recovery probes,
+/// and lock-path successes that do not go through a fresh dial.
+///
+/// Fast path (peer unknown or already online): a shared read lock, no write, no gauge
+/// republish — the overwhelmingly common case on a healthy cluster. Slow path (offline →
+/// online transition): upgrades to the write lock and delegates to [`record_peer_reachable`].
+pub fn record_peer_reachable_if_offline(addr: &str) {
+    let key = normalize_peer_key(addr);
+    // Fast path: read lock to check whether the peer is currently offline.
+    {
+        let peers = CLUSTER_PEER_HEALTH.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match peers.get(key) {
+            None => return,
+            Some(entry) if entry.online => return,
+            Some(_) => {} // offline: fall through to the write path
+        }
+    }
+    // Slow path: the peer is offline, so flip it back online and republish the gauge.
+    record_peer_reachable(addr);
 }
 
 /// Record a failed interaction with a cluster peer (dial failure or RPC-triggered eviction). After
@@ -1498,6 +2001,157 @@ mod tests {
     use metrics::with_local_recorder;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn unary_rpc_metrics_separate_handler_and_client_and_cover_cancellation() {
+        use std::future::{Future, pending};
+        use std::task::{Context, Poll, Waker};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let previously_enabled = crate::metrics_enabled();
+        crate::set_metrics_enabled(true);
+        with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                let operation = INTERNODE_OPERATION_GRPC_READ_MULTIPLE;
+                assert_eq!(measure_client_rpc(operation, async { Ok::<_, ()>(7) }).await, Ok(7));
+                assert_eq!(measure_client_rpc(operation, async { Err::<(), _>("transport") }).await, Err("transport"));
+                let mut cancelled = Box::pin(measure_client_rpc(operation, pending::<Result<(), ()>>()));
+                assert!(matches!(cancelled.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending));
+                drop(cancelled);
+                drop(InternodeRpcDurationGuard::handler(operation));
+            });
+        });
+        crate::set_metrics_enabled(previously_enabled);
+        let entries = snapshotter.snapshot().into_vec();
+        let histogram_samples = |name| {
+            entries
+                .iter()
+                .find_map(|(key, _, _, value)| {
+                    if key.key().name() != name {
+                        return None;
+                    }
+                    match value {
+                        DebugValue::Histogram(values) => Some(values.len()),
+                        _ => None,
+                    }
+                })
+                .expect("duration histogram")
+        };
+        assert_eq!(histogram_samples(INTERNODE_OPERATION_DURATION_MS), 3);
+        assert_eq!(histogram_samples(INTERNODE_OPERATION_SERVER_DURATION_MS), 1);
+        let mut outcomes = HashSet::new();
+        let mut active_sides = HashSet::new();
+        for (key, _, _, value) in entries {
+            match key.key().name() {
+                INTERNODE_RPC_COMPLETIONS_TOTAL => {
+                    assert!(matches!(value, DebugValue::Counter(1)));
+                    outcomes.insert(
+                        key.key()
+                            .labels()
+                            .find(|label| label.key() == "outcome")
+                            .expect("outcome")
+                            .value()
+                            .to_owned(),
+                    );
+                }
+                INTERNODE_RPC_ACTIVE => {
+                    assert!(matches!(value, DebugValue::Gauge(value) if value.into_inner() == 0.0));
+                    active_sides.insert(
+                        key.key()
+                            .labels()
+                            .find(|label| label.key() == "side")
+                            .expect("side")
+                            .value()
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            outcomes,
+            HashSet::from(["success".to_owned(), "error".to_owned(), "cancelled".to_owned()])
+        );
+        assert_eq!(active_sides, HashSet::from(["client".to_owned(), "server".to_owned()]));
+    }
+
+    #[test]
+    fn transport_lifecycle_metrics_use_bounded_labels() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let previously_enabled = crate::metrics_enabled();
+        crate::set_metrics_enabled(true);
+        with_local_recorder(&recorder, || {
+            record_channel_rebuild_attempt("bulk", "tls_generation_changed", true);
+            record_channel_rebuild_attempt("control", "transport_failure", false);
+            record_channel_rebuild_attempt("untrusted-class", "untrusted-reason", false);
+            #[cfg(feature = "diagnostic-internode-http2-ping")]
+            record_http2_ping_timeout();
+        });
+        crate::set_metrics_enabled(previously_enabled);
+        let entries = snapshotter.snapshot().into_vec();
+        let rebuild = entries
+            .iter()
+            .filter(|(key, _, _, _)| key.key().name() == INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL)
+            .count();
+        assert_eq!(rebuild, 3);
+        assert!(entries.iter().any(|(key, _, _, _)| {
+            key.key().name() == INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL
+                && key.key().labels().filter(|label| label.value() == "unknown").count() == 2
+        }));
+        #[cfg(feature = "diagnostic-internode-http2-ping")]
+        assert!(entries.iter().any(|(key, _, _, value)| {
+            key.key().name() == INTERNODE_HTTP2_PING_TIMEOUTS_TOTAL && matches!(value, DebugValue::Counter(1))
+        }));
+    }
+
+    #[test]
+    fn bulk_body_admission_metrics_balance_wait_cancel_and_active() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let previously_enabled = crate::metrics_enabled();
+        crate::set_metrics_enabled(true);
+        with_local_recorder(&recorder, || {
+            drop(InternodeBulkBodyAdmissionGuard::waiting());
+            let mut active = InternodeBulkBodyAdmissionGuard::waiting();
+            active.admitted();
+            drop(active);
+            let mut timed_out = InternodeBulkBodyAdmissionGuard::waiting();
+            timed_out.timed_out();
+            drop(timed_out);
+        });
+        crate::set_metrics_enabled(previously_enabled);
+        let entries = snapshotter.snapshot().into_vec();
+        for name in [INTERNODE_BULK_BODY_WAITERS, INTERNODE_BULK_BODY_ACTIVE] {
+            let value = entries
+                .iter()
+                .find(|(key, _, _, _)| key.key().name() == name)
+                .map(|(_, _, _, value)| value)
+                .expect("admission gauge");
+            assert!(matches!(value, DebugValue::Gauge(value) if value.into_inner() == 0.0));
+        }
+        let outcomes = entries
+            .iter()
+            .filter(|(key, _, _, _)| key.key().name() == INTERNODE_BULK_BODY_ADMISSIONS_TOTAL)
+            .map(|(key, _, _, value)| {
+                assert!(matches!(value, DebugValue::Counter(1)));
+                key.key()
+                    .labels()
+                    .find(|label| label.key() == "outcome")
+                    .expect("outcome")
+                    .value()
+                    .to_owned()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            outcomes,
+            HashSet::from(["admitted".to_owned(), "cancelled".to_owned(), "timeout".to_owned()])
+        );
+    }
 
     #[test]
     fn snapshot_reports_recorded_values() {
@@ -1669,7 +2323,21 @@ mod tests {
 
     #[test]
     fn operation_metric_descriptors_include_backend_and_operation_labels() {
-        assert_eq!(INTERNODE_OPERATION_METRICS.len(), 22);
+        assert_eq!(INTERNODE_OPERATION_METRICS.len(), 30);
+        assert_eq!(INTERNODE_OPERATION_METRICS[23].name, INTERNODE_RPC_ACTIVE);
+        assert_eq!(INTERNODE_OPERATION_METRICS[23].labels, SERVER_OPERATION_BACKEND_SIDE_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[24].name, INTERNODE_RPC_COMPLETIONS_TOTAL);
+        assert_eq!(INTERNODE_OPERATION_METRICS[24].labels, SERVER_OPERATION_BACKEND_OUTCOME_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[25].name, INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL);
+        assert_eq!(INTERNODE_OPERATION_METRICS[25].labels, SERVER_CLASS_REASON_OUTCOME_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[26].name, INTERNODE_BULK_BODY_WAIT_DURATION_MS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[26].labels, SERVER_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[27].name, INTERNODE_BULK_BODY_WAITERS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[27].labels, SERVER_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[28].name, INTERNODE_BULK_BODY_ACTIVE);
+        assert_eq!(INTERNODE_OPERATION_METRICS[28].labels, SERVER_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[29].name, INTERNODE_BULK_BODY_ADMISSIONS_TOTAL);
+        assert_eq!(INTERNODE_OPERATION_METRICS[29].labels, SERVER_OUTCOME_LABELS);
         for metric in &INTERNODE_OPERATION_METRICS[..6] {
             assert_eq!(metric.labels, &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL]);
         }
@@ -1707,6 +2375,8 @@ mod tests {
         // Payload histogram + large-payload counter carry operation+backend labels.
         assert_eq!(INTERNODE_OPERATION_METRICS[20].labels, &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL]);
         assert_eq!(INTERNODE_OPERATION_METRICS[21].labels, &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL]);
+        assert_eq!(INTERNODE_OPERATION_METRICS[22].labels, &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL]);
+        assert_eq!(INTERNODE_OPERATION_METRICS[22].name, INTERNODE_OPERATION_SERVER_DURATION_MS);
     }
 
     #[test]
@@ -2052,6 +2722,52 @@ mod tests {
     }
 
     #[test]
+    fn msgpack_send_decision_counter_keeps_fixed_decision_and_reason_labels() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let metrics = InternodeMetrics::default();
+        metrics::with_local_recorder(&recorder, || {
+            for (decision, reason) in [
+                ("msgpack_only", "manual_fleet"),
+                ("msgpack_only", "peer_capable"),
+                ("dual_write", "peer_unknown"),
+                ("dual_write", "peer_revoked"),
+                ("dual_write", "not_requested"),
+            ] {
+                metrics.record_msgpack_send_decision(decision, reason);
+            }
+            metrics.record_msgpack_send_decision("untrusted", "untrusted");
+        });
+
+        let observed: HashMap<(String, String), u64> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(composite, _, _, _)| composite.key().name() == INTERNODE_MSGPACK_SEND_DECISIONS_TOTAL)
+            .map(|(composite, _, _, value)| {
+                let labels: HashMap<String, String> = composite
+                    .key()
+                    .labels()
+                    .map(|label| (label.key().to_string(), label.value().to_string()))
+                    .collect();
+                let count = match value {
+                    DebugValue::Counter(count) => count,
+                    other => panic!("msgpack send decision must be a counter, got {other:?}"),
+                };
+                (
+                    (
+                        labels.get("decision").cloned().unwrap_or_default(),
+                        labels.get(REASON_LABEL).cloned().unwrap_or_default(),
+                    ),
+                    count,
+                )
+            })
+            .collect();
+        assert_eq!(observed.len(), 5);
+        assert_eq!(observed.get(&("dual_write".to_string(), "peer_unknown".to_string())), Some(&2));
+    }
+
+    #[test]
     fn msgpack_json_decode_counter_tracks_codec_direction_and_message() {
         let metrics = InternodeMetrics::default();
         assert_eq!(metrics.msgpack_json_decode_total_for_test(), 0);
@@ -2141,14 +2857,15 @@ mod tests {
 
     #[test]
     fn peer_health_key_is_normalized_across_address_forms() {
-        // Same physical peer, two address forms the codebase actually uses: the data path's
-        // grid_host() (no trailing slash) and the lock path's url::Url::to_string() (trailing slash).
-        // They MUST collapse to one health entry, else one downed node counts as 2 in the gauge.
+        // An RPC transport address and drive endpoints on the same peer share reachability.
         let bare = "http://cluster-peer-health-normalize-test:9000";
         let slashed = "http://cluster-peer-health-normalize-test:9000/";
+        let drive = "http://cluster-peer-health-normalize-test:9000/mnt/drive-a";
 
         record_peer_unreachable(bare, 1);
         record_peer_unreachable(slashed, 1);
+        record_peer_unreachable(drive, 1);
+        assert_eq!(normalize_peer_key("https://[::1]:9010/drive"), "https://[::1]:9010");
 
         let keys: Vec<String> = cluster_peer_health_keys()
             .into_iter()
@@ -2159,7 +2876,8 @@ mod tests {
         // Either form observes the peer offline, and a reachable dial via one form clears the other.
         assert!(cluster_peer_is_offline(bare));
         assert!(cluster_peer_is_offline(slashed));
-        record_peer_reachable(slashed);
+        assert!(cluster_peer_is_offline(drive));
+        record_peer_reachable(drive);
         assert!(!cluster_peer_is_offline(bare), "reachable via one form must mark the shared entry online");
     }
 
@@ -2178,6 +2896,34 @@ mod tests {
     #[test]
     fn cluster_servers_offline_total_name_is_stable() {
         assert_eq!(CLUSTER_SERVERS_OFFLINE_TOTAL, "rustfs_cluster_servers_offline_total");
+    }
+
+    #[test]
+    fn record_peer_reachable_if_offline_recovers_stale_offline_state() {
+        let addr = "http://cluster-peer-recover-if-offline-test:9000";
+
+        // Mark the peer offline.
+        record_peer_unreachable(addr, 1);
+        assert!(cluster_peer_is_offline(addr));
+
+        // A successful cached-channel RPC (no fresh dial) clears the offline state.
+        record_peer_reachable_if_offline(addr);
+        assert!(!cluster_peer_is_offline(addr));
+        assert_eq!(cluster_peer_observed_online_status(addr), Some(true));
+    }
+
+    #[test]
+    fn record_peer_reachable_if_offline_no_op_for_online_peer() {
+        let addr = "http://cluster-peer-recover-noop-test:9000";
+
+        record_peer_reachable(addr);
+        // Should not panic or change state for an already-online peer.
+        record_peer_reachable_if_offline(addr);
+        assert_eq!(cluster_peer_observed_online_status(addr), Some(true));
+
+        // Should also be a no-op for unknown peers.
+        record_peer_reachable_if_offline("http://cluster-peer-recover-unknown-test:9000");
+        assert_eq!(cluster_peer_observed_online_status("http://cluster-peer-recover-unknown-test:9000"), None);
     }
 
     #[test]

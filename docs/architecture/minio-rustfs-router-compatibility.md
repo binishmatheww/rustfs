@@ -1,7 +1,7 @@
 # MinIO ↔ RustFS Router Compatibility (Exceptions Only)
 
 **Use this when:** a client or `mc` call that works against MinIO fails against RustFS and you need to know whether the endpoint is missing, stubbed, or deliberately different.
-**Source of truth:** S3 plane: the `s3s::S3` trait impl in `rustfs/src/storage/ecfs.rs`. Admin plane: `make_admin_route` in `rustfs/src/admin/mod.rs`, the registration inventory `rustfs/src/admin/route_registration_test.rs`, and the route/action guardrail [admin-route-action-snapshot.md](admin-route-action-snapshot.md).
+**Source of truth:** S3 plane: the registered operation families in `rustfs/src/server/gateway_handlers/mod.rs`. Admin plane: `make_admin_router` in `rustfs/src/admin/mod.rs`, the registration inventory `rustfs/src/admin/route_registration_test.rs`, and the route/action guardrail [admin-route-action-snapshot.md](admin-route-action-snapshot.md).
 
 This document lists only exceptions. Anything not listed here is implemented with MinIO-equivalent behavior. For the s3tests-level claim see [s3-compatibility-matrix.md](s3-compatibility-matrix.md).
 
@@ -18,14 +18,16 @@ Admin paths are relative to the canonical `/rustfs/admin` prefix; `/minio/admin`
 
 ## S3 Data Plane
 
-All `s3s::S3` trait methods are implemented in `rustfs/src/storage/ecfs.rs` except the following.
+Run `python3 scripts/s3-tests/api_coverage.py` for the registered gateway operations and the missing operations in the pinned S3 reference. The following table records compatibility exceptions.
 
 | S3 operation | Status | Detail |
 |---|---|---|
 | GetBucketReplicationMetrics | 缺失 | No `get_bucket_replication_metrics`; replication metrics are exposed via admin `/v3/replicationmetrics`. |
 | GetBucketOwnershipControls | 缺失 | No handler; s3tests entries remain in `scripts/s3-tests/unimplemented_tests.txt`. |
 | PutBucketOwnershipControls, DeleteBucketOwnershipControls | 缺失 | No handler. |
-| DeleteBucketNotification, DeleteBucketLogging, DeleteBucketRequestPayment, DeleteBucketAccelerate | 部分兼容 | No distinct DELETE handlers; clear the config by writing an empty configuration through the PUT path. |
+| DeleteBucketNotificationConfiguration, DeleteBucketLogging | RustFS 扩展 | A SigV4-signed configuration-only DELETE removes the corresponding configuration and returns `204 No Content`, including when that configuration is already absent. A missing bucket returns `404 NoSuchBucket`. The operations require `s3:PutBucketNotification` and `s3:PutBucketLogging`, respectively. AWS S3 clients can use the corresponding PUT with an empty configuration. |
+| BucketEngineOperation | RustFS 扩展 | `POST /{bucket}?x-rustfs-engine-op=<op>` calls a custom operation of the engine a bucket is bound to and is selected ahead of every standard bucket POST. It requires a SigV4 header signature and the S3 action the engine declares for the operation; a bucket without an engine binding returns `501 NotImplemented`. See [bucket-engines.md](bucket-engines.md). |
+| DeleteBucketRequestPayment, DeleteBucketAccelerate | 部分兼容 | DELETE is unsupported. Use `PutBucketRequestPayment` with `BucketOwner` to restore owner billing, or `PutBucketAccelerateConfiguration` with `Suspended` to disable transfer acceleration. |
 | PutBucketAcl, PutObjectAcl | 部分兼容 | Canned-ACL headers only; XML grant bodies return `NotImplemented` (`put_bucket_acl`, `put_object_acl`). |
 | GetObjectTorrent | 行为不一致 | `get_object_torrent` returns `404 NoSuchKey` by design, not `501 NotImplemented`, so clients degrade gracefully. |
 

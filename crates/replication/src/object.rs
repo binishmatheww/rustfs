@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::filemeta::{ReplicationAction, ReplicationType};
+use crate::filemeta::{NULL_VERSION_ID, ReplicationAction, ReplicationType};
 use crate::http::{
     AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_TAGGING,
     AMZ_WEBSITE_REDIRECT_LOCATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, EXPIRES,
@@ -148,7 +148,24 @@ pub fn target_is_newer_than_source_null_version(
     target
         .last_modified
         .is_some_and(|target_mod_time| target_mod_time > source.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH))
-        && source.version_id.is_none()
+        && is_null_version_id(source.version_id.as_deref())
+}
+
+/// Whether a version id names the null version: absent, empty, the S3
+/// literal `null`, or the nil UUID a versioned bucket stores it as.
+fn is_null_version_id(version_id: Option<&str>) -> bool {
+    version_id.is_none_or(|version_id| {
+        let version_id = version_id.trim();
+        version_id.is_empty()
+            || version_id.eq_ignore_ascii_case(NULL_VERSION_ID)
+            || uuid::Uuid::parse_str(version_id).is_ok_and(|uuid| uuid.is_nil())
+    })
+}
+
+/// Version identity comparison that treats every spelling of the null
+/// version as the same version.
+fn same_version_id(source: Option<&str>, target: Option<&str>) -> bool {
+    source == target || (is_null_version_id(source) && is_null_version_id(target))
 }
 
 pub fn replication_action_for_target(
@@ -161,7 +178,7 @@ pub fn replication_action_for_target(
     }
 
     if source.etag.map(trim_etag) != target.etag.map(trim_etag)
-        || source.version_id.as_deref() != target.version_id
+        || !same_version_id(source.version_id.as_deref(), target.version_id)
         || source.actual_size != target.content_length
         || source.delete_marker != target.delete_marker
         || source.mod_time != target.last_modified
@@ -217,6 +234,15 @@ fn tag_metadata_differs(source: &ReplicationSourceObject<'_>, target: &Replicati
 fn comparable_metadata(metadata: Option<&HashMap<String, String>>) -> HashMap<String, String> {
     let mut comparable = HashMap::new();
     for (key, value) in metadata.into_iter().flatten() {
+        // An `m-compatible` build stores user metadata under `x-amz-meta-` keys, while
+        // a target's HEAD answers it with the prefix stripped: compared by that
+        // prefix, a replica carrying the same user metadata could never match
+        // and every check would re-send the metadata. Such a build therefore
+        // leaves user metadata out of the comparison, which is what a build
+        // storing bare keys has always done.
+        if cfg!(feature = "m-compatible") && has_prefix_fold(key, AMZ_META_PREFIX) {
+            continue;
+        }
         if REPLICATION_METADATA_COMPARE_KEYS
             .iter()
             .any(|prefix| has_prefix_fold(key, prefix))
@@ -388,12 +414,71 @@ pub fn ssec_passthrough_evidence_present(sse_customer_algorithm: Option<&str>) -
     sse_customer_algorithm.is_some_and(|algo| !algo.is_empty())
 }
 
+/// Recognizes the S3 validation response for a lock deadline that has passed.
+pub fn expired_retention_rejection(
+    retain_until: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+    status: Option<u16>,
+    code: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    retain_until != time::OffsetDateTime::UNIX_EPOCH
+        && retain_until <= now
+        && status == Some(400)
+        && matches!(code, Some("InvalidArgument" | "InvalidRequest"))
+        && message.is_some_and(|message| {
+            message
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case("the retain until date must be in the future")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ObjectLockIntegrity, object_lock_put_integrity};
 
     const SOURCE_MD5: &str = "9a0364b9e99bb480dd25e1f0284c8555";
     const FRAMED_MD5: &str = "0f343b0931126a20f133d67c2b018a3b";
+
+    #[test]
+    fn expired_retention_rejection_requires_specific_s3_validation() {
+        let deadline = time::macros::datetime!(2026-01-01 0:00 UTC);
+        let message = Some("The retain until date must be in the future.");
+        let code = Some("InvalidArgument");
+        assert!(super::expired_retention_rejection(deadline, deadline, Some(400), code, message));
+        assert!(!super::expired_retention_rejection(
+            deadline,
+            deadline - time::Duration::SECOND,
+            Some(400),
+            code,
+            message
+        ));
+        assert!(!super::expired_retention_rejection(
+            time::OffsetDateTime::UNIX_EPOCH,
+            deadline,
+            Some(400),
+            code,
+            message
+        ));
+        for status in [None, Some(403), Some(429), Some(500)] {
+            assert!(!super::expired_retention_rejection(deadline, deadline, status, code, message));
+        }
+        assert!(!super::expired_retention_rejection(
+            deadline,
+            deadline,
+            Some(400),
+            code,
+            Some("Unrelated invalid argument")
+        ));
+        assert!(!super::expired_retention_rejection(
+            deadline,
+            deadline,
+            Some(400),
+            Some("AccessDenied"),
+            message
+        ));
+    }
 
     #[test]
     fn single_part_replica_mismatch_is_only_decided_on_plain_md5_pairs() {
@@ -481,6 +566,36 @@ mod tests {
         assert!(replication_etags_match(source.etag, target.etag));
     }
 
+    /// The stored key shape decides whether user metadata takes part in the
+    /// comparison: the target side always arrives with the prefix stripped.
+    #[test]
+    fn an_identical_replica_matches_whatever_shape_user_metadata_is_stored_in() {
+        let target_metadata = HashMap::from([("owner".to_string(), "alice".to_string())]);
+        let target = ReplicationTargetObject {
+            tag_count: 0,
+            ..target_object(&target_metadata)
+        };
+        let action = |stored_key: &str| {
+            let source_metadata = HashMap::from([(stored_key.to_string(), "alice".to_string())]);
+            let source = ReplicationSourceObject {
+                user_tags: "",
+                ..source_object(&source_metadata)
+            };
+            replication_action_for_target(&source, &target, ReplicationType::Object)
+        };
+
+        assert_eq!(action("owner"), ReplicationAction::None, "a bare stored key is never compared");
+        // A build that stores the prefixed key must not see a perpetual
+        // difference against the stripped key the target reports.
+        let prefixed = if cfg!(feature = "m-compatible") {
+            ReplicationAction::None
+        } else {
+            ReplicationAction::Metadata
+        };
+        assert_eq!(action("x-amz-meta-owner"), prefixed);
+        assert_eq!(action("X-Amz-Meta-Owner"), prefixed);
+    }
+
     #[test]
     fn target_newer_null_version_skips_existing_object_replication() {
         let source_metadata = HashMap::new();
@@ -498,6 +613,72 @@ mod tests {
         assert_eq!(
             replication_action_for_target(&source, &target, ReplicationType::ExistingObject),
             ReplicationAction::None
+        );
+    }
+
+    /// A versioned bucket's null version reaches the comparison as the nil
+    /// UUID (rustfs/rustfs#8747); it is the same null version the newer-target
+    /// guard protects.
+    #[test]
+    fn target_newer_null_version_guard_recognizes_nil_uuid_source() {
+        let source_metadata = HashMap::new();
+        let target_metadata = HashMap::new();
+        let source = ReplicationSourceObject {
+            version_id: Some(uuid::Uuid::nil().to_string()),
+            ..source_object(&source_metadata)
+        };
+        let target = ReplicationTargetObject {
+            last_modified: Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(20)),
+            version_id: Some("null"),
+            ..target_object(&target_metadata)
+        };
+
+        assert!(target_is_newer_than_source_null_version(&source, &target));
+        assert_eq!(
+            replication_action_for_target(&source, &target, ReplicationType::ExistingObject),
+            ReplicationAction::None
+        );
+
+        let versioned_source = ReplicationSourceObject {
+            version_id: Some(uuid::Uuid::from_u128(7).to_string()),
+            ..source_object(&source_metadata)
+        };
+        assert!(!target_is_newer_than_source_null_version(&versioned_source, &target));
+    }
+
+    /// The source names the null version by the nil UUID while a target
+    /// reports it as `"null"` (or not at all when unversioned): an already
+    /// replicated null version must compare equal instead of being re-sent.
+    #[test]
+    fn replication_action_treats_nil_uuid_and_null_target_as_same_version() {
+        let source_metadata = HashMap::new();
+        let target_metadata = HashMap::new();
+        let source = ReplicationSourceObject {
+            version_id: Some(uuid::Uuid::nil().to_string()),
+            user_tags: "",
+            ..source_object(&source_metadata)
+        };
+        for target_version in [Some("null"), Some("NULL"), None] {
+            let target = ReplicationTargetObject {
+                version_id: target_version,
+                tag_count: 0,
+                ..target_object(&target_metadata)
+            };
+            assert_eq!(
+                replication_action_for_target(&source, &target, ReplicationType::ExistingObject),
+                ReplicationAction::None,
+                "null version reported as {target_version:?} must match the nil UUID source"
+            );
+        }
+
+        let target = ReplicationTargetObject {
+            version_id: Some("other-version"),
+            tag_count: 0,
+            ..target_object(&target_metadata)
+        };
+        assert_eq!(
+            replication_action_for_target(&source, &target, ReplicationType::ExistingObject),
+            ReplicationAction::All
         );
     }
 

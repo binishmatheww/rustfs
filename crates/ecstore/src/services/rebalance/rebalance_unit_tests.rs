@@ -25,17 +25,18 @@ use super::meta::{
     rebalance_requires_worker_activation, record_rebalance_cleanup_warning_in_meta, remove_rebalanced_buckets_from_queue,
     resolve_next_rebalance_bucket, resolve_rebalance_participants, should_accept_rebalance_stats_update,
     should_ignore_rebalance_data_usage_cache, should_pool_participate, should_preserve_rebalance_stopped_state,
-    should_skip_start_rebalance, stop_rebalance_meta_snapshot, stop_rebalance_state, take_bucket_from_rebalance_queue,
-    validate_init_rebalance_state, validate_start_rebalance_state,
+    should_propagate_rebalance_terminal_reload, should_skip_start_rebalance, stop_rebalance_meta_snapshot, stop_rebalance_state,
+    take_bucket_from_rebalance_queue, validate_init_rebalance_state, validate_start_rebalance_state,
 };
 use super::migration::{
     MigrationBackend, MigrationVersionResult, migrate_entry_version, migrate_entry_version_with_retry_wait,
     rebalance_delete_marker_opts,
 };
 use super::runtime::{
-    RebalanceLocalActivationOutcome, commit_local_rebalance_worker_activation,
+    RebalanceLocalActivationOutcome, clear_rebalance_terminal_reload_hook_for_test, commit_local_rebalance_worker_activation,
     commit_local_rebalance_worker_activation_candidate, reached_rebalance_source_cleanup_defer_limit,
-    should_fail_repeated_rebalance_bucket_defer, source_cleanup_defer_attempt, stage_local_rebalance_worker_activation,
+    set_rebalance_terminal_reload_hook_for_test, should_fail_repeated_rebalance_bucket_defer, source_cleanup_defer_attempt,
+    stage_local_rebalance_worker_activation,
 };
 use super::worker::{
     RebalanceEntryCleanupResult, ensure_rebalance_listing_disks_available, is_transient_rebalance_error,
@@ -43,11 +44,11 @@ use super::worker::{
     resolve_load_rebalance_stats_update_result, resolve_rebalance_bucket_error, resolve_rebalance_bucket_result,
     resolve_rebalance_deferred_last_error, resolve_rebalance_entry_cleanup_delete_result,
     resolve_rebalance_file_info_versions_result, resolve_rebalance_meta_load_result, resolve_rebalance_meta_save_result,
-    resolve_rebalance_migrate_result_error, resolve_rebalance_optional_bucket_config_result, resolve_rebalance_save_task_result,
-    resolve_rebalance_stats_update_result, resolve_rebalance_terminal_error, resolve_rebalance_worker_result,
-    run_rebalance_listing_with_retry, send_rebalance_done_signal, should_cleanup_rebalance_source_entry,
-    should_count_rebalance_version_complete, should_defer_rebalance_entry_failure, should_retry_rebalance_listing,
-    should_skip_rebalance_delete_marker, wait_rebalance_entry_tasks, wait_rebalance_listing_retry, with_rebalance_entry_context,
+    resolve_rebalance_migrate_result_error, resolve_rebalance_save_task_result, resolve_rebalance_stats_update_result,
+    resolve_rebalance_terminal_error, resolve_rebalance_worker_result, run_rebalance_listing_with_retry,
+    send_rebalance_done_signal, should_cleanup_rebalance_source_entry, should_count_rebalance_version_complete,
+    should_defer_rebalance_entry_failure, should_retry_rebalance_listing, should_skip_rebalance_delete_marker,
+    wait_rebalance_entry_tasks, wait_rebalance_listing_retry, with_rebalance_entry_context,
 };
 use super::{
     DiskStat, GetObjectReader, ObjectInfo, ObjectOptions, RebalSaveOpt, RebalStatus, RebalanceBucketConfigs,
@@ -59,7 +60,7 @@ use super::{
 };
 use crate::bucket::replication::{ReplicationState, ReplicationStatusType, replication_state_to_filemeta};
 use crate::data_movement;
-use crate::data_movement::SourceCleanupError;
+use crate::data_movement::{DataMovementCopy, SourceCleanupError};
 use crate::data_usage::DATA_USAGE_CACHE_NAME;
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::disk::error::DiskError;
@@ -68,7 +69,6 @@ use crate::storage_api_contracts::range::HTTPRangeSpec;
 use rustfs_filemeta::TRANSITION_COMPLETE;
 use rustfs_filemeta::{FileInfo, MetaCacheEntry};
 use rustfs_rio::Index;
-use s3s::dto::ReplicationConfiguration;
 use serde::Serialize;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -286,7 +286,7 @@ async fn test_migrate_entry_version_remote_version_is_moved_without_transfer() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -332,7 +332,7 @@ async fn test_migrate_entry_version_remote_not_found_is_cleanup_ignored() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -361,6 +361,51 @@ async fn test_migrate_entry_version_remote_not_found_is_cleanup_ignored() {
     assert_eq!(backend.get_calls(), 0);
 }
 
+/// A tier free version reads as a delete marker with no transition status; it
+/// must still move as tier metadata so its remote owner reaches the target.
+#[tokio::test]
+async fn test_migrate_entry_version_moves_tier_free_version_as_remote_metadata() {
+    let backend = MigrationBackendSpy::new(None, None);
+    let mut version = FileInfo {
+        name: "object.bin".to_string(),
+        version_id: Some(uuid::Uuid::new_v4()),
+        deleted: true,
+        transition_tier: "WARM".to_string(),
+        transitioned_objname: "remote/object.bin".to_string(),
+        ..Default::default()
+    };
+    version.set_tier_free_version();
+    assert!(!version.is_remote());
+    let delete_marker_calls = Arc::new(AtomicUsize::new(0));
+    let delete_marker = {
+        let delete_marker_calls = delete_marker_calls.clone();
+        move |_: String, _: String, _: ObjectOptions| {
+            delete_marker_calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<_, Error>(ObjectInfo::default()) }
+        }
+    };
+
+    let result = migrate_entry_version(
+        &backend,
+        "bucket".to_string(),
+        0,
+        &version,
+        version.version_id.map(|v| v.to_string()),
+        Some(uuid::Uuid::new_v4()),
+        3,
+        false,
+        |_, _, _| async move { Ok(DataMovementCopy::Committed) },
+        delete_marker,
+    )
+    .await;
+
+    assert!(result.moved);
+    assert!(!result.failed);
+    assert_eq!(backend.move_remote_calls(), 1);
+    assert_eq!(delete_marker_calls.load(Ordering::SeqCst), 0, "a free version is no delete marker");
+    assert_eq!(backend.get_calls(), 0);
+}
+
 #[tokio::test]
 async fn test_migrate_entry_version_remote_overwrite_is_not_ignored() {
     let backend = MigrationBackendSpy::new(
@@ -372,7 +417,7 @@ async fn test_migrate_entry_version_remote_overwrite_is_not_ignored() {
         ))),
     );
     let version = version_remote();
-    let mut transfer = |_, _, _| async move { Ok(()) };
+    let mut transfer = |_, _, _| async move { Ok(DataMovementCopy::Committed) };
 
     let result = migrate_entry_version(
         &backend,
@@ -408,7 +453,7 @@ async fn test_migrate_entry_version_remote_failure_is_reported() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -441,7 +486,7 @@ async fn test_migrate_entry_version_remote_failure_is_reported() {
 async fn test_migrate_entry_version_deleted_version_routes_delete_through_store_and_moved() {
     let backend = MigrationBackendSpy::new(None, None);
     let version = version_deleted();
-    let mut transfer = |_, _, _| async move { Ok(()) };
+    let mut transfer = |_, _, _| async move { Ok(DataMovementCopy::Committed) };
     // The delete marker must be routed through the store closure (cross-pool routing), never
     // through the source SetDisks. Assert the closure is invoked and the source set is not.
     let delete_calls = Arc::new(AtomicUsize::new(0));
@@ -483,7 +528,7 @@ async fn test_migrate_entry_version_deleted_version_routes_delete_through_store_
 async fn test_migrate_entry_version_deleted_version_not_found_is_ignored() {
     let backend = MigrationBackendSpy::new(None, None);
     let version = version_deleted();
-    let mut transfer = |_, _, _| async move { Ok(()) };
+    let mut transfer = |_, _, _| async move { Ok(DataMovementCopy::Committed) };
     let delete_calls = Arc::new(AtomicUsize::new(0));
     let mut delete_marker = {
         let delete_calls = delete_calls.clone();
@@ -522,7 +567,7 @@ async fn test_migrate_entry_version_deleted_version_not_found_is_ignored() {
 async fn test_migrate_entry_version_deleted_version_overwrite_is_not_ignored() {
     let backend = MigrationBackendSpy::new(None, None);
     let version = version_deleted();
-    let mut transfer = |_, _, _| async move { Ok(()) };
+    let mut transfer = |_, _, _| async move { Ok(DataMovementCopy::Committed) };
     let delete_calls = Arc::new(AtomicUsize::new(0));
     let mut delete_marker = {
         let delete_calls = delete_calls.clone();
@@ -567,7 +612,7 @@ async fn test_migrate_entry_version_reader_not_found_is_ignored() {
     let backend =
         MigrationBackendSpy::new(Some(Err(Error::ObjectNotFound("bucket".to_string(), "object.bin".to_string()))), None);
     let version = version_normal();
-    let mut transfer = |_, _, _| async move { Ok(()) };
+    let mut transfer = |_, _, _| async move { Ok(DataMovementCopy::Committed) };
 
     let result = migrate_entry_version(
         &backend,
@@ -602,7 +647,7 @@ async fn test_migrate_entry_version_reader_retries_before_success() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -691,7 +736,7 @@ async fn test_migrate_entry_version_reader_fails_after_retries() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -730,7 +775,7 @@ async fn test_migrate_entry_version_zero_max_attempts_still_attempts_once() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -773,7 +818,7 @@ async fn test_migrate_entry_version_transfer_retries_before_success() {
                 if attempt == 0 {
                     return Err(Error::SlowDown);
                 }
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -809,7 +854,9 @@ async fn test_migrate_entry_version_transfer_retries_before_success() {
     assert_eq!(transfer_count.load(Ordering::SeqCst), 2);
     assert_eq!(wait_count.load(Ordering::SeqCst), 1);
     let read_opts = backend.last_get_opts();
-    assert_eq!(read_opts.version_id.as_deref(), version.version_id.map(|id| id.to_string()).as_deref());
+    // `version_normal` is a null version; `None` would read the latest version.
+    assert!(version.version_id.is_none());
+    assert_eq!(read_opts.version_id, Some(uuid::Uuid::nil().to_string()));
     assert!(read_opts.no_lock);
     assert!(read_opts.data_movement);
     assert!(read_opts.raw_data_movement_read);
@@ -1000,7 +1047,7 @@ async fn test_migrate_entry_version_ignores_data_usage_cache_when_enabled() {
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -1043,7 +1090,7 @@ async fn test_migrate_entry_version_data_usage_cache_moves_when_ignore_disabled(
             let transfer_count = transfer_count.clone();
             async move {
                 transfer_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(DataMovementCopy::Committed)
             }
         }
     };
@@ -1841,6 +1888,48 @@ fn test_resolve_rebalance_entry_cleanup_delete_result_defers_stage_wrapped_lock_
 }
 
 #[test]
+fn test_resolve_rebalance_entry_cleanup_delete_result_defers_stage_wrapped_preflight_timeout() {
+    for transient in [
+        Error::Timeout,
+        Error::ErasureReadQuorum,
+        Error::InsufficientReadQuorum("bkt-logs".to_string(), "prod/image/000109.jpg".to_string()),
+        Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+    ] {
+        let err = data_movement::data_movement_stage_error_for_test(
+            "rebalance",
+            "source cleanup preflight",
+            "bkt-logs",
+            "prod/image/000109.jpg",
+            transient,
+        );
+        match resolve_rebalance_entry_cleanup_delete_result(Err(err.into()), "bkt-logs", "prod/image/000109.jpg") {
+            RebalanceEntryCleanupResult::Deferred { last_error } => {
+                assert!(
+                    last_error.starts_with(REBALANCE_SOURCE_CLEANUP_DEFERRED_ERROR_PREFIX),
+                    "preflight transient failure must use source-cleanup defer prefix: {last_error}"
+                );
+            }
+            RebalanceEntryCleanupResult::Completed { warning } => {
+                panic!("stage-wrapped preflight transient error must defer instead of warning: {warning:?}");
+            }
+        }
+    }
+
+    let permanent = data_movement::data_movement_stage_error_for_test(
+        "rebalance",
+        "source cleanup preflight",
+        "bkt-logs",
+        "prod/image/000109.jpg",
+        Error::FileAccessDenied,
+    );
+    assert!(matches!(
+        resolve_rebalance_entry_cleanup_delete_result(Err(permanent.into()), "bkt-logs", "prod/image/000109.jpg"),
+        RebalanceEntryCleanupResult::Completed { warning: Some(ref message) }
+            if message.contains("source cleanup preflight failed for bkt-logs/prod/image/000109.jpg")
+    ));
+}
+
+#[test]
 fn test_resolve_rebalance_entry_cleanup_delete_result_ignores_stage_wrapped_not_found() {
     let err = data_movement::data_movement_stage_error_for_test(
         "rebalance",
@@ -2184,7 +2273,7 @@ async fn test_rebalance_stage_wrapped_lock_timeout_retries_real_migration_loop()
             let attempt = attempts.fetch_add(1, Ordering::SeqCst);
             async move {
                 if succeeds_on_retry && attempt > 0 {
-                    return Ok(());
+                    return Ok(DataMovementCopy::Committed);
                 }
                 Err(data_movement::data_movement_stage_error_for_test(
                     "rebalance_object",
@@ -2453,7 +2542,7 @@ async fn test_migrate_entry_version_transfer_failure_reports_write_target_stage(
 #[tokio::test]
 async fn test_migrate_entry_version_reader_failure_reports_read_source_stage() {
     let backend = AlwaysFailGetBackend::new();
-    let mut transfer = |_, _, _| async { Ok(()) };
+    let mut transfer = |_, _, _| async { Ok(DataMovementCopy::Committed) };
     let version = version_normal();
 
     let result = migrate_entry_version(
@@ -2622,34 +2711,6 @@ fn test_should_cleanup_rebalance_source_entry_rejects_unmigrated_version() {
 #[test]
 fn test_should_cleanup_rebalance_source_entry_rejects_counter_overrun() {
     assert!(!should_cleanup_rebalance_source_entry(2, 2, 1));
-}
-
-#[test]
-fn test_resolve_rebalance_optional_bucket_config_result_passthrough() {
-    let result = resolve_rebalance_optional_bucket_config_result(
-        "bucket-a",
-        "replication",
-        Ok((ReplicationConfiguration::default(), OffsetDateTime::UNIX_EPOCH)),
-    )
-    .expect("bucket config should pass through");
-    assert!(result.is_some());
-}
-
-#[test]
-fn test_resolve_rebalance_optional_bucket_config_result_returns_none_for_missing_config() {
-    let result = resolve_rebalance_optional_bucket_config_result::<()>("bucket-a", "versioning", Err(Error::ConfigNotFound))
-        .expect("missing bucket config should map to None");
-    assert!(result.is_none());
-}
-
-#[test]
-fn test_resolve_rebalance_optional_bucket_config_result_wraps_other_errors() {
-    let err = resolve_rebalance_optional_bucket_config_result::<()>("bucket-a", "replication", Err(Error::SlowDown))
-        .expect_err("unexpected bucket config errors should be wrapped with context");
-    assert!(
-        err.to_string()
-            .contains("rebalance replication config load failed for bucket bucket-a")
-    );
 }
 
 #[test]
@@ -3365,9 +3426,10 @@ fn test_store_with_rebalance_meta(meta: RebalanceMeta) -> Arc<crate::store::ECSt
         rebalance_meta: tokio::sync::RwLock::new(Some(meta)),
         decommission_cancelers: tokio::sync::RwLock::new(Vec::new()),
         start_gate: tokio::sync::Mutex::new(()),
-        pool_meta_save_gate: tokio::sync::Mutex::default(),
+        pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
         ctx: crate::runtime::instance::bootstrap_ctx(),
         bucket_fence_registry: std::sync::Arc::default(),
+        bucket_validation: Default::default(),
     })
 }
 
@@ -4511,4 +4573,171 @@ fn test_rebalance_goal_reached_requires_target_ratio() {
     assert!(!rebalance_goal_reached(init_free_space, init_capacity, 0, goal));
     assert!(!rebalance_goal_reached(init_free_space, init_capacity, 129, goal));
     assert!(rebalance_goal_reached(init_free_space, init_capacity, 130, goal));
+}
+
+#[test]
+fn test_should_propagate_rebalance_terminal_reload_only_for_autonomous_terminal_transitions() {
+    assert!(should_propagate_rebalance_terminal_reload(
+        RebalStatus::Started,
+        RebalStatus::Completed,
+        false,
+        false,
+        false,
+    ));
+    assert!(should_propagate_rebalance_terminal_reload(
+        RebalStatus::Started,
+        RebalStatus::Failed,
+        false,
+        false,
+        false,
+    ));
+    assert!(!should_propagate_rebalance_terminal_reload(
+        RebalStatus::Started,
+        RebalStatus::Stopped,
+        false,
+        false,
+        true,
+    ));
+    assert!(!should_propagate_rebalance_terminal_reload(
+        RebalStatus::Started,
+        RebalStatus::Completed,
+        true,
+        false,
+        false,
+    ));
+    assert!(!should_propagate_rebalance_terminal_reload(
+        RebalStatus::Started,
+        RebalStatus::Completed,
+        false,
+        true,
+        false,
+    ));
+    assert!(!should_propagate_rebalance_terminal_reload(
+        RebalStatus::Completed,
+        RebalStatus::Completed,
+        false,
+        false,
+        false,
+    ));
+}
+
+#[tokio::test]
+async fn test_rebalance_buckets_completion_propagates_terminal_reload_to_peer_store() {
+    let rebalance_id = "rebalance-worker-peer-sync";
+    let initial_meta = RebalanceMeta {
+        id: rebalance_id.to_string(),
+        percent_free_goal: 0.5,
+        pool_stats: vec![
+            RebalanceStats {
+                participating: true,
+                init_free_space: 100,
+                init_capacity: 1_000,
+                info: RebalanceInfo {
+                    status: RebalStatus::Started,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RebalanceStats {
+                participating: false,
+                init_free_space: 900,
+                init_capacity: 1_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (_temp_dirs, coordinator, peer) = super::test_two_pool_stores_with_isolated_node_contexts(Some(initial_meta)).await;
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    {
+        let mut meta = coordinator.rebalance_meta.write().await;
+        meta.as_mut().expect("coordinator rebalance metadata").cancel = Some(cancel.clone());
+    }
+
+    assert!(coordinator.is_pool_rebalancing(0).await);
+    assert!(peer.is_pool_rebalancing(0).await);
+
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_for_hook = Arc::clone(&observed);
+    let peer_for_hook = Arc::clone(&peer);
+    set_rebalance_terminal_reload_hook_for_test(
+        coordinator.id,
+        Arc::new(move |pool_idx, run_id| {
+            let observed = Arc::clone(&observed_for_hook);
+            let peer = Arc::clone(&peer_for_hook);
+            Box::pin(async move {
+                observed
+                    .lock()
+                    .expect("terminal reload observer should not be poisoned")
+                    .push((pool_idx, run_id));
+                peer.load_rebalance_meta()
+                    .await
+                    .expect("peer should reload terminal rebalance metadata");
+            })
+        }),
+    );
+
+    let result = coordinator.rebalance_buckets(cancel, 0, Arc::from(rebalance_id)).await;
+    clear_rebalance_terminal_reload_hook_for_test(coordinator.id);
+    result.expect("rebalance worker should finish cleanly");
+
+    assert_eq!(*observed.lock().expect("terminal reload observer"), vec![(0, rebalance_id.to_string())]);
+    assert!(!coordinator.is_pool_rebalancing(0).await, "coordinator pool 0 must be Completed");
+    assert!(
+        !peer.is_pool_rebalancing(0).await,
+        "peer pool 0 must also transition out of Started via terminal reload propagation"
+    );
+    let peer_meta = peer.rebalance_meta.read().await;
+    let peer_meta = peer_meta.as_ref().expect("peer rebalance metadata");
+    assert_eq!(peer_meta.pool_stats[0].info.status, RebalStatus::Completed);
+}
+
+#[tokio::test]
+async fn test_rebalance_buckets_cancelled_by_stop_skips_duplicate_terminal_reload() {
+    let rebalance_id = "rebalance-worker-stop-no-dup-reload";
+    let initial_meta = RebalanceMeta {
+        id: rebalance_id.to_string(),
+        stop_requested: true,
+        pool_stats: vec![RebalanceStats {
+            participating: true,
+            info: RebalanceInfo {
+                status: RebalStatus::Started,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (_temp_dirs, store) = super::test_store_with_persisted_rebalance_meta(initial_meta).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    {
+        let mut meta = store.rebalance_meta.write().await;
+        meta.as_mut().expect("store rebalance metadata").cancel = Some(cancel.clone());
+    }
+
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_for_hook = Arc::clone(&observed);
+    set_rebalance_terminal_reload_hook_for_test(
+        store.id,
+        Arc::new(move |_pool_idx, _run_id| {
+            let observed = Arc::clone(&observed_for_hook);
+            Box::pin(async move {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }),
+    );
+
+    let err = store
+        .rebalance_buckets(cancel, 0, Arc::from(rebalance_id))
+        .await
+        .expect_err("cancelled rebalance worker should return OperationCanceled");
+    clear_rebalance_terminal_reload_hook_for_test(store.id);
+    assert!(matches!(err, Error::OperationCanceled), "unexpected cancellation error: {err}");
+    assert_eq!(
+        observed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stop-driven cancellation must leave peer reload coordination to stop_rebalance"
+    );
 }

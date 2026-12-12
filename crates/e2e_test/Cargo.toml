@@ -25,11 +25,9 @@ workspace = true
 
 [features]
 default = []
+scanner-peer-mixed-version = []
+catalog-fault-worker = []
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
-    "hotpath/reqwest-0-13",
     "rustfs-config/hotpath",
     "rustfs-credentials/hotpath",
     "rustfs-data-usage/hotpath",
@@ -44,7 +42,6 @@ hotpath = [
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-config/hotpath-alloc",
     "rustfs-credentials/hotpath-alloc",
     "rustfs-data-usage/hotpath-alloc",
@@ -59,7 +56,6 @@ hotpath-alloc = [
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-config/hotpath-cpu",
     "rustfs-credentials/hotpath-cpu",
     "rustfs-data-usage/hotpath-cpu",
@@ -76,7 +72,6 @@ ftps = []
 sftp = []
 
 [dependencies]
-hotpath.workspace = true
 rustfs-config = { workspace = true, features = ["constants"] }
 rustfs-credentials.workspace = true
 rustfs-ecstore.workspace = true
@@ -90,25 +85,22 @@ rustfs-protos.workspace = true
 rmp-serde.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-tonic = { workspace = true, features = ["gzip", "deflate"] }
+tonic = { workspace = true, features = ["codegen", "router", "transport", "gzip", "deflate"] }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
 tokio-stream = { workspace = true }
 rustfs-madmin.workspace = true
 rustfs-filemeta.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
-aws-sdk-sts = { workspace = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-config = { workspace = true }
 aws-smithy-http-client = { workspace = true, default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-types.workspace = true
-async-compression = { workspace = true, features = ["tokio", "bzip2", "lz4", "xz"] }
 async-trait = { workspace = true }
 flate2.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio", "server-auto", "server-graceful", "tracing"] }
-reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
+hyper-util = { workspace = true, features = ["tokio", "server-auto", "server-graceful", "client-legacy", "tracing"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json", "multipart", "stream"] }
 rustfs-signer.workspace = true
 
 # The MFA e2e test computes RFC 6238 codes itself rather than calling the
@@ -125,25 +117,40 @@ urlencoding.workspace = true
 walkdir.workspace = true
 base64-simd = { workspace = true }
 rand = { workspace = true, features = ["serde"] }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 hex-simd = { workspace = true }
 md-5 = { workspace = true }
-opentelemetry-proto = { workspace = true }
 prost.workspace = true
 sha2 = { workspace = true }
-rustfs-tokio-tar = { workspace = true }
-s3s = { workspace = true, features = ["minio"] }
+rustfs-s3-types = { workspace = true }
 zstd.workspace = true
 time = { workspace = true, features = ["parsing", "formatting", "macros", "serde"] }
-suppaftp = { workspace = true, features = ["rustls-aws-lc-rs", "tokio-rustls-aws-lc-rs"] }
 rcgen.workspace = true
 local-ip-address.workspace = true
 anyhow.workspace = true
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
-russh = { workspace = true, features = ["serde"] }
-russh-sftp = { workspace = true }
-zip.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]
+rustfs-gateway.workspace = true
+rustfs-gateway-types.workspace = true
+rustfs-gateway-stream.workspace = true
+serde-value.workspace = true
+s3s = { git = "https://github.com/s3s-project/s3s", rev = "5761ddfe4c509fcac87e3b99fd5bd9e176b442c0", features = ["minio"] }
+s3s-sigv4 = { git = "https://github.com/s3s-project/s3s", rev = "5761ddfe4c509fcac87e3b99fd5bd9e176b442c0" }
+url.workspace = true
+async-compression = { workspace = true, features = ["tokio", "bzip2", "lz4", "xz"] }
+aws-config = { workspace = true }
+aws-sdk-s3vectors = { workspace = true, features = ["rt-tokio"] }
+aws-sdk-sts = { workspace = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
+opentelemetry-proto = { workspace = true }
+russh = { workspace = true, features = ["serde"] }
+russh-sftp = { workspace = true }
+suppaftp = { workspace = true, features = ["rustls-aws-lc-rs", "tokio-rustls-aws-lc-rs"] }
+rustfs-tokio-tar = { workspace = true }
+zip.workspace = true
+same-file.workspace = true
+aws-smithy-http-client = { workspace = true, default-features = false, features = ["test-util"] }
+rustfs-heal.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

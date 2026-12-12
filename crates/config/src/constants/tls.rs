@@ -118,6 +118,19 @@ pub const DEFAULT_H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024; // 64 KB
 pub const ENV_H2_MAX_CONCURRENT_STREAMS: &str = "RUSTFS_H2_MAX_CONCURRENT_STREAMS";
 pub const DEFAULT_H2_MAX_CONCURRENT_STREAMS: u32 = 2048;
 
+/// Environment variable for HTTP/2 max pending-accept reset streams on external connections.
+/// Keeps CVE-2023-44487 (HTTP/2 Rapid Reset) protection bounded for untrusted clients.
+/// Default: 20 (matching h2's default).
+pub const ENV_H2_MAX_PENDING_ACCEPT_RESET_STREAMS: &str = "RUSTFS_H2_MAX_PENDING_ACCEPT_RESET_STREAMS";
+pub const DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+
+/// Environment variable for HTTP/2 max pending-accept reset streams on cluster peer connections.
+/// Inter-node gRPC quorum reads, lock hedges, and probes legitimately cancel surplus RPC
+/// streams in bursts over shared HTTP/2 connections.
+/// Default: 2048 (matching `DEFAULT_H2_MAX_CONCURRENT_STREAMS`).
+pub const ENV_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS: &str = "RUSTFS_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS";
+pub const DEFAULT_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 2048;
+
 /// Environment variable for HTTP/2 keep-alive interval (seconds)
 /// Default: 20
 pub const ENV_H2_KEEP_ALIVE_INTERVAL: &str = "RUSTFS_H2_KEEP_ALIVE_INTERVAL";
@@ -175,12 +188,17 @@ pub const ENV_HTTP_SOCKET_RECV_BUFFER_BYTES: &str = "RUSTFS_HTTP_SOCKET_RECV_BUF
 pub const DEFAULT_HTTP_SOCKET_RECV_BUFFER_BYTES: usize = 0;
 
 /// Environment variable for the S3 request-body inter-chunk read timeout
-/// (seconds). Default: 300. Set to 0 to disable.
+/// (seconds). Default: 300. Set to 0 to disable the inactivity timeout.
 ///
 /// This bounds how long a `PutObject`/upload may wait for the *next* body chunk
 /// while more bytes are still expected. It resets on every chunk, so it does not
 /// penalize slow-but-progressing uploads — it only fires when a peer sends a
 /// partial body and then goes silent *without* closing the connection (no EOF).
+/// Independently of this knob, `PutObject` and `UploadPart` require at least
+/// 64 KiB of body progress per 60 seconds of server wait (the minimum-progress
+/// floor, logged as `upload_body_progress_stalled`); it bounds trickle uploads
+/// that would otherwise pin upload admission indefinitely, and it stays in
+/// force when this timeout is set to 0.
 /// A reverse proxy or CDN that forwards a truncated body this way would
 /// otherwise make RustFS wait forever for bytes that never arrive; with this
 /// timeout the stalled read is aborted and logged with the received/expected
@@ -189,6 +207,11 @@ pub const DEFAULT_HTTP_SOCKET_RECV_BUFFER_BYTES: usize = 0;
 /// promptly and is unaffected by this setting.
 pub const ENV_HTTP_REQUEST_BODY_READ_TIMEOUT: &str = "RUSTFS_HTTP_REQUEST_BODY_READ_TIMEOUT";
 pub const DEFAULT_HTTP_REQUEST_BODY_READ_TIMEOUT: u64 = 300;
+
+/// HTTP/1.1 and HTTP/2 grace period in seconds before cancelling active connections.
+pub const ENV_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: &str = "RUSTFS_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT";
+pub const DEFAULT_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: u64 = 10;
+pub const MAX_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: u64 = 300;
 
 // ── TLS Hot Reload Parameters ──
 

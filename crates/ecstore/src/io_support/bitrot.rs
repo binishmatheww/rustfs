@@ -39,7 +39,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tracing::debug;
 
 #[cfg(all(test, feature = "hotpath"))]
@@ -142,6 +142,7 @@ struct BitrotReaderSource {
     path: String,
     offset: usize,
     length: usize,
+    small_shard: bool,
     use_mmap_read: bool,
     stage_metrics: Option<BitrotReaderStageMetrics>,
 }
@@ -155,6 +156,7 @@ impl BitrotReaderSource {
             &self.path,
             self.offset,
             self.length,
+            self.small_shard,
             self.use_mmap_read,
             self.stage_metrics.map(|metrics| metrics.path),
         )
@@ -170,6 +172,7 @@ async fn open_reader_source(
     path: &str,
     offset: usize,
     length: usize,
+    small_shard: bool,
     use_mmap_read: bool,
     metrics_path: Option<&'static str>,
 ) -> disk::error::Result<Option<BoxedObjectReader>> {
@@ -182,12 +185,41 @@ async fn open_reader_source(
     } else if let Some(disk) = disk {
         #[cfg(test)]
         crate::set_disk::disk_call_counters::record_shard_open(path, false);
-        open_disk_reader(disk, bucket, path, offset, length, use_mmap_read, metrics_path)
-            .await
-            .map(Some)
+        let buffer_stream = small_shard && length >= MIN_BUFFERED_STREAM_BYTES;
+        let reader = open_disk_reader(disk, bucket, path, offset, length, use_mmap_read, metrics_path).await?;
+        let reader = if buffer_stream && matches!(reader, ShardReader::Stream(_)) && disk.is_local() {
+            buffer_local_shard_stream(reader, length)?
+        } else {
+            reader
+        };
+        Ok(Some(reader))
     } else {
         Ok(None)
     }
+}
+
+const MIN_BUFFERED_STREAM_BYTES: usize = 1024 * 1024;
+
+fn buffer_local_shard_stream(reader: ShardReader, length: usize) -> disk::error::Result<ShardReader> {
+    if length < MIN_BUFFERED_STREAM_BYTES {
+        return Ok(reader);
+    }
+    let ShardReader::Stream(reader) = reader else {
+        return Ok(reader);
+    };
+    let limit = u64::try_from(length).map_err(|_| DiskError::FileCorrupt)?;
+    if disk::has_resource_io_scope() {
+        // ResourceFileReader reserves its buffer on demand. Prefetching here would
+        // enlarge that reservation and allocate a second, unaccounted buffer.
+        return Ok(ShardReader::Stream(Box::new(reader.take(limit))));
+    }
+    // Buffer long reads of small frames to avoid a blocking dispatch per frame.
+    // Prefetch stays within the requested span, and each frame authenticates
+    // when consumed by the bitrot reader.
+    Ok(ShardReader::Stream(Box::new(tokio::io::BufReader::with_capacity(
+        256 * 1024,
+        reader.take(limit),
+    ))))
 }
 
 struct FirstReadMetricsReader {
@@ -398,25 +430,31 @@ async fn open_disk_reader(
     // request the entire part span in one call. Over-cap reads (e.g. a huge
     // single-part object, rustfs#5123) take the bounded streaming path below.
     let use_mmap_copy = if use_mmap_read && disk.is_local() {
-        let mmap_read_cap = object_mmap_read_max_length();
-        let within_cap = length <= mmap_read_cap;
-        if !within_cap {
-            rustfs_io_metrics::record_zero_copy_fallback("read_length_exceeds_cap");
-            debug!(
-                length,
-                mmap_read_cap,
-                path = %path,
-                "zero_copy_read_skipped_over_cap"
-            );
+        let inflight_budget = crate::set_disk::read_budget::object_mmap_read_max_inflight_bytes();
+        if inflight_budget == 0 || length > inflight_budget {
+            rustfs_io_metrics::record_zero_copy_fallback("in_flight_read_budget_exceeded");
+            false
+        } else {
+            let mmap_read_cap = object_mmap_read_max_length();
+            let within_cap = length <= mmap_read_cap;
+            if !within_cap {
+                rustfs_io_metrics::record_zero_copy_fallback("read_length_exceeds_cap");
+                debug!(
+                    length,
+                    mmap_read_cap,
+                    path = %path,
+                    "zero_copy_read_skipped_over_cap"
+                );
+            }
+            within_cap
         }
-        within_cap
     } else {
         false
     };
 
     if use_mmap_copy {
-        let start = stage_metrics_enabled.then(Instant::now);
-        let zero_copy_start = Instant::now();
+        let zero_copy_metrics_enabled = rustfs_io_metrics::metrics_enabled();
+        let started = (stage_metrics_enabled || zero_copy_metrics_enabled).then(Instant::now);
         let mmap_metrics = metrics_path.map(|metrics_path| MmapCopyStageMetrics {
             path: metrics_path,
             access_check_stage: GET_STAGE_READER_MMAP_ACCESS_CHECK,
@@ -452,11 +490,18 @@ async fn open_disk_reader(
         };
         match mmap_result {
             Ok(bytes) => {
-                let duration_ms = zero_copy_start.elapsed().as_secs_f64() * 1000.0;
-
-                rustfs_io_metrics::record_zero_copy_read(bytes.len(), duration_ms);
-                if let Some(metrics_path) = metrics_path {
-                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS, start);
+                if let Some(started) = started {
+                    let elapsed_secs = started.elapsed().as_secs_f64();
+                    if zero_copy_metrics_enabled {
+                        rustfs_io_metrics::record_zero_copy_read(bytes.len(), elapsed_secs * 1000.0);
+                    }
+                    if let Some(metrics_path) = metrics_path {
+                        rustfs_io_metrics::record_get_object_stage_duration(
+                            metrics_path,
+                            GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS,
+                            elapsed_secs,
+                        );
+                    }
                 }
                 debug!(
                     size = bytes.len(),
@@ -468,7 +513,7 @@ async fn open_disk_reader(
             }
             Err(err) => {
                 if let Some(metrics_path) = metrics_path {
-                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_FALLBACK, start);
+                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_FALLBACK, started);
                 }
                 let reason = format!("{err:?}");
                 rustfs_io_metrics::record_zero_copy_fallback(&reason);
@@ -490,6 +535,7 @@ async fn open_disk_reader(
                         let reader = instrument_raw_shard_reader(reader, disk.is_local());
                         Ok(wrap_first_read_metrics(reader, metrics_path))
                     }
+                    Err(stream_err) if crate::set_disk::read_budget::is_in_flight_read_budget_exhausted(&err) => Err(stream_err),
                     Err(_) => Err(err),
                 };
             }
@@ -553,6 +599,29 @@ fn instrument_raw_shard_writer(writer: FileWriter, is_local: bool) -> FileWriter
 
 fn bitrot_encoded_range(offset: usize, length: usize, shard_size: usize, checksum_algo: HashAlgorithm) -> (usize, usize) {
     adjust_shard_read_params(offset, length, shard_size, &checksum_algo)
+}
+
+pub(crate) fn bitrot_encoded_range_with_frame_size(
+    offset: usize,
+    length: usize,
+    shard_size: usize,
+    frame_size: usize,
+    checksum_algo: HashAlgorithm,
+) -> (usize, usize) {
+    if frame_size == shard_size {
+        return bitrot_encoded_range(offset, length, shard_size, checksum_algo);
+    }
+
+    // A frame-aligned range may begin inside a logical shard. Skip the hashes
+    // in preceding logical shards as well as those before this frame.
+    let frames_per_shard = shard_size.div_ceil(frame_size);
+    let hash_size = checksum_algo.size();
+    let logical_shards = offset / shard_size;
+    let within_shard = offset % shard_size;
+    let frame_index = within_shard / frame_size;
+    let physical_offset = logical_shards * (shard_size + frames_per_shard * hash_size) + within_shard + frame_index * hash_size;
+    let physical_length = length + length.div_ceil(frame_size) * hash_size;
+    (physical_offset, physical_length)
 }
 
 /// Adjusts a raw (offset, length) pair to account for per-shard checksum overhead.
@@ -687,11 +756,43 @@ pub(crate) async fn create_bitrot_reader_from_bytes_with_stage_metrics(
     use_mmap_read: bool,
     stage_metrics: Option<BitrotReaderStageMetrics>,
 ) -> disk::error::Result<Option<BitrotReader<ShardReader>>> {
+    create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
+        inline_data,
+        disk,
+        bucket,
+        path,
+        offset,
+        length,
+        shard_size,
+        shard_size,
+        checksum_algo,
+        skip_verify,
+        use_mmap_read,
+        stage_metrics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
+    inline_data: Option<Bytes>,
+    disk: Option<&DiskStore>,
+    bucket: &str,
+    path: &str,
+    offset: usize,
+    length: usize,
+    shard_size: usize,
+    frame_size: usize,
+    checksum_algo: HashAlgorithm,
+    skip_verify: bool,
+    use_mmap_read: bool,
+    stage_metrics: Option<BitrotReaderStageMetrics>,
+) -> disk::error::Result<Option<BitrotReader<ShardReader>>> {
     let stage_metrics = stage_metrics.filter(|_| rustfs_io_metrics::get_stage_metrics_enabled());
     let stage_metrics_enabled = stage_metrics.is_some();
 
     let reader_construction_start = stage_metrics_enabled.then(Instant::now);
-    let (offset, length) = bitrot_encoded_range(offset, length, shard_size, checksum_algo.clone());
+    let (offset, length) = bitrot_encoded_range_with_frame_size(offset, length, shard_size, frame_size, checksum_algo.clone());
     if let Some(metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(metrics.path, metrics.reader_construction_stage, reader_construction_start);
     }
@@ -704,6 +805,7 @@ pub(crate) async fn create_bitrot_reader_from_bytes_with_stage_metrics(
         path,
         offset,
         length,
+        shard_size != 0 && shard_size <= 128 * 1024,
         use_mmap_read,
         stage_metrics.map(|metrics| metrics.path),
     )
@@ -713,7 +815,8 @@ pub(crate) async fn create_bitrot_reader_from_bytes_with_stage_metrics(
     }
 
     let bitrot_reader_init_start = stage_metrics_enabled.then(Instant::now);
-    let reader = reader.map(|reader| BitrotReader::new(reader, shard_size, checksum_algo, skip_verify));
+    let reader =
+        reader.map(|reader| BitrotReader::new_with_frame_size(reader, shard_size, frame_size, checksum_algo, skip_verify));
     if let Some(metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(metrics.path, metrics.bitrot_reader_init_stage, bitrot_reader_init_start);
     }
@@ -766,8 +869,38 @@ pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle(
     skip_verify: bool,
     use_mmap_read: bool,
 ) -> (BitrotReader<ShardReader>, DeferredReaderStripeHandle) {
-    let stripe_stride = shard_size + checksum_algo.size();
-    let (offset, length) = bitrot_encoded_range(offset, length, shard_size, checksum_algo.clone());
+    create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
+        inline_data,
+        disk,
+        bucket,
+        path,
+        offset,
+        length,
+        shard_size,
+        shard_size,
+        checksum_algo,
+        skip_verify,
+        use_mmap_read,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
+    inline_data: Option<Bytes>,
+    disk: Option<DiskStore>,
+    bucket: &str,
+    path: &str,
+    offset: usize,
+    length: usize,
+    shard_size: usize,
+    frame_size: usize,
+    checksum_algo: HashAlgorithm,
+    skip_verify: bool,
+    use_mmap_read: bool,
+) -> (BitrotReader<ShardReader>, DeferredReaderStripeHandle) {
+    let frames_per_shard = shard_size.div_ceil(frame_size);
+    let stripe_stride = shard_size + frames_per_shard * checksum_algo.size();
+    let (offset, length) = bitrot_encoded_range_with_frame_size(offset, length, shard_size, frame_size, checksum_algo.clone());
     let inline_source = inline_data.is_some();
     let source = BitrotReaderSource {
         inline_data,
@@ -776,6 +909,7 @@ pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle(
         path: if inline_source { String::new() } else { path.to_string() },
         offset,
         length,
+        small_shard: shard_size != 0 && shard_size <= 128 * 1024,
         use_mmap_read,
         stage_metrics: None,
     };
@@ -785,7 +919,13 @@ pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle(
     // The deferred parity reader opens its source lazily, so it cannot hand out an
     // in-memory block up front; it stays on the streaming path. Parity shards are
     // only read when a data shard fails, so the fast path is not needed here.
-    let reader = BitrotReader::new(ShardReader::Stream(Box::new(deferred)), shard_size, checksum_algo, skip_verify);
+    let reader = BitrotReader::new_with_frame_size(
+        ShardReader::Stream(Box::new(deferred)),
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify,
+    );
     (reader, handle)
 }
 
@@ -812,12 +952,20 @@ pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle(
 /// a fixed body length when locating the authenticated trailer. Clamping it
 /// to `0` would claim an empty body and misframe the stream. `0` stays `0`
 /// because a genuinely empty object still means an empty body.
-fn bitrot_create_file_size(length: i64, shard_size: usize, checksum_algo: &HashAlgorithm) -> i64 {
+fn bitrot_create_file_size(length: i64, shard_size: usize, checksum_algo: &HashAlgorithm) -> disk::error::Result<i64> {
     if length <= 0 {
-        return length;
+        return Ok(length);
     }
-    let length = length as usize;
-    (length.div_ceil(shard_size) * checksum_algo.size() + length) as i64
+    if shard_size == 0 {
+        return Err(DiskError::other("bitrot shard size is zero"));
+    }
+    let payload = usize::try_from(length).map_err(|_| DiskError::other("bitrot shard length exceeds usize"))?;
+    let framed = payload
+        .div_ceil(shard_size)
+        .checked_mul(checksum_algo.size())
+        .and_then(|overhead| payload.checked_add(overhead))
+        .ok_or_else(|| DiskError::other("bitrot framed length overflows"))?;
+    i64::try_from(framed).map_err(|_| DiskError::other("bitrot framed length exceeds i64"))
 }
 
 pub async fn create_bitrot_writer(
@@ -829,15 +977,64 @@ pub async fn create_bitrot_writer(
     shard_size: usize,
     checksum_algo: HashAlgorithm,
 ) -> disk::error::Result<BitrotWriterWrapper> {
-    let writer = if is_inline_buffer {
-        CustomWriter::new_inline_buffer()
-    } else if let Some(disk) = disk {
-        let length = bitrot_create_file_size(length, shard_size, &checksum_algo);
+    create_bitrot_writer_with_orig_volume(is_inline_buffer, disk, "", volume, path, length, shard_size, checksum_algo).await
+}
 
-        let file = disk.create_file("", volume, path, length).await?;
+#[allow(clippy::too_many_arguments)]
+pub async fn create_bitrot_writer_with_orig_volume(
+    is_inline_buffer: bool,
+    disk: Option<&DiskStore>,
+    origvolume: &str,
+    volume: &str,
+    path: &str,
+    length: i64,
+    shard_size: usize,
+    checksum_algo: HashAlgorithm,
+) -> disk::error::Result<BitrotWriterWrapper> {
+    create_bitrot_writer_with_orig_volume_and_cache_reclaim(
+        is_inline_buffer,
+        disk,
+        origvolume,
+        volume,
+        path,
+        length,
+        shard_size,
+        checksum_algo,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_bitrot_writer_with_orig_volume_and_cache_reclaim(
+    is_inline_buffer: bool,
+    disk: Option<&DiskStore>,
+    origvolume: &str,
+    volume: &str,
+    path: &str,
+    length: i64,
+    shard_size: usize,
+    checksum_algo: HashAlgorithm,
+    reclaim_cache_on_close: bool,
+) -> disk::error::Result<BitrotWriterWrapper> {
+    let framed_length = bitrot_create_file_size(length, shard_size, &checksum_algo)?;
+    let writer = if is_inline_buffer {
+        if framed_length < 0 {
+            CustomWriter::new_inline_buffer()
+        } else {
+            let limit = usize::try_from(framed_length).map_err(|_| DiskError::other("inline buffer limit exceeds usize"))?;
+            CustomWriter::new_bounded_inline_buffer(limit)
+        }
+    } else if let Some(disk) = disk {
+        let file = if reclaim_cache_on_close {
+            disk.create_file_with_cache_reclaim(origvolume, volume, path, framed_length, true)
+                .await?
+        } else {
+            disk.create_file(origvolume, volume, path, framed_length).await?
+        };
         #[cfg(feature = "hotpath")]
         let file = instrument_raw_shard_writer(file, disk.is_local());
-        CustomWriter::new_tokio_writer(file)
+        CustomWriter::from_file_writer(file)
     } else {
         return Err(DiskError::DiskNotFound);
     };
@@ -850,24 +1047,214 @@ mod tests {
     use super::*;
     use rustfs_rio::ChunkReader;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingWindowReader {
+        source: Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+        bytes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingWindowReader {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            let before = out.filled().len();
+            let result = Pin::new(&mut self.source).poll_read(cx, out);
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(out.filled().len() - before, Ordering::Relaxed);
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_local_shard_stream_coalesces_reads_without_crossing_window() {
+        const SHARD: usize = 32 * 1024;
+        const TAIL: usize = 12_001;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = vec![37; 37 * SHARD + TAIL];
+        let mut encoded = Vec::new();
+        {
+            let mut writer = crate::erasure::coding::BitrotWriter::new(&mut encoded, SHARD, algo.clone());
+            for chunk in data.chunks(SHARD) {
+                writer.write(chunk).await.expect("encode full shards and short tail");
+            }
+        }
+        let window = encoded.len();
+        encoded.extend_from_slice(&vec![99; 100_000]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let source = ShardReader::Stream(Box::new(CountingWindowReader {
+            source: Cursor::new(encoded),
+            reads: Arc::clone(&reads),
+            bytes: Arc::clone(&bytes),
+        }));
+        let source = buffer_local_shard_stream(source, window).expect("buffer the exact local window");
+        let mut reader = BitrotReader::new(source, SHARD, algo, false);
+        let mut actual = Vec::new();
+        for chunk in data.chunks(SHARD) {
+            reader
+                .read_appending(&mut actual, chunk.len())
+                .await
+                .expect("verify each buffered shard");
+        }
+        assert_eq!(actual, data);
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            window,
+            "prefetch must not consume the sentinel beyond the window"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            5,
+            "thirty-eight logical reads should share five bounded source reads"
+        );
+        let mut extra = vec![0; 1];
+        assert_eq!(
+            reader.read(&mut extra).await.expect_err("window ended").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(bytes.load(Ordering::Relaxed), window);
+    }
+
+    #[tokio::test]
+    async fn buffered_local_shard_stream_still_rejects_corrupt_prefetched_frame() {
+        const SHARD: usize = 32 * 1024;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let payload = vec![73; SHARD];
+        let mut encoded = Vec::new();
+        {
+            let mut writer = crate::erasure::coding::BitrotWriter::new(&mut encoded, SHARD, algo.clone());
+            for _ in 0..33 {
+                writer.write(&payload).await.expect("encode fixture shards");
+            }
+        }
+        encoded[SHARD + algo.size() + algo.size() + 7] ^= 1;
+        let window = encoded.len();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let source = buffer_local_shard_stream(
+            ShardReader::Stream(Box::new(CountingWindowReader {
+                source: Cursor::new(encoded),
+                reads: Arc::clone(&reads),
+                bytes: Arc::clone(&bytes),
+            })),
+            window,
+        )
+        .expect("buffer corruption fixture");
+        let mut reader = BitrotReader::new(source, SHARD, algo, false);
+        let mut output = vec![0xa5; SHARD];
+        reader.read(&mut output).await.expect("first frame is valid");
+        assert_eq!(output, payload);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            256 * 1024,
+            "long stream must prefetch the corrupt second frame"
+        );
+        output.fill(0xa5);
+        assert_eq!(
+            reader
+                .read(&mut output)
+                .await
+                .expect_err("corrupt second frame must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(
+            output.iter().all(|byte| *byte == 0xa5),
+            "corrupt prefetched data must not escape verification"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "corrupt prefetched frame must fail without another source read"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_local_shard_stream_keeps_short_range_reads_direct() {
+        const BLOCK: usize = 256 * 1024;
+        const SHARD: usize = BLOCK / 2;
+        let algo = HashAlgorithm::HighwayHash256S;
+        // A short stream may be consumed only in part before cancellation.
+        let logical_window = 5 * SHARD;
+        let (_, wire_window) = adjust_shard_read_params(0, logical_window, SHARD, &algo);
+        let payload = vec![73; SHARD];
+        let mut encoded = Vec::new();
+        {
+            let mut writer = crate::erasure::coding::BitrotWriter::new(&mut encoded, SHARD, algo.clone());
+            for _ in 0..4 {
+                writer.write(&payload).await.expect("encode requested range frames");
+            }
+            writer.write(&vec![99; SHARD]).await.expect("encode unread tail frame");
+        }
+        assert_eq!(encoded.len(), wire_window);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let source = buffer_local_shard_stream(
+            ShardReader::Stream(Box::new(CountingWindowReader {
+                source: Cursor::new(encoded),
+                reads: Arc::clone(&reads),
+                bytes: Arc::clone(&bytes),
+            })),
+            wire_window,
+        )
+        .expect("open short range stream");
+        let mut reader = BitrotReader::new(source, SHARD, algo.clone(), false);
+        let mut output = Vec::new();
+        for _ in 0..4 {
+            reader
+                .read_appending(&mut output, SHARD)
+                .await
+                .expect("read and authenticate requested frame");
+        }
+        assert_eq!(output, payload.repeat(4));
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            4 * (SHARD + algo.size()),
+            "four decoded frames must not prefetch the unrequested fifth frame"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            4,
+            "short range should retain direct per-frame source reads"
+        );
+    }
 
     #[test]
     fn bitrot_create_file_size_grows_known_length_by_checksums() {
-        // 10 bytes over 4-byte shards = 3 shards, each followed by a 32-byte hash.
-        assert_eq!(bitrot_create_file_size(10, 4, &HashAlgorithm::HighwayHash256), 10 + 3 * 32);
-        assert_eq!(bitrot_create_file_size(10, 4, &HashAlgorithm::None), 10);
+        // 10 bytes over 4-byte shards = 3 frames with a 32-byte prefix each.
+        assert_eq!(
+            bitrot_create_file_size(10, 4, &HashAlgorithm::HighwayHash256).expect("known frame size"),
+            10 + 3 * 32
+        );
+        assert_eq!(bitrot_create_file_size(10, 4, &HashAlgorithm::None).expect("unhashed frame size"), 10);
     }
 
     #[test]
     fn bitrot_create_file_size_keeps_empty_and_unknown_distinct() {
-        assert_eq!(bitrot_create_file_size(0, 4, &HashAlgorithm::HighwayHash256), 0);
+        assert_eq!(
+            bitrot_create_file_size(0, 4, &HashAlgorithm::HighwayHash256).expect("empty frame size"),
+            0
+        );
         // SSE/compression streams advertise SIZE_PRESERVE_LAYER (-1); the remote
         // put_file_stream receiver relies on a non-positive size to parse the auth
         // trailer from the stream tail, so the sentinel must survive untouched.
         assert_eq!(
-            bitrot_create_file_size(rustfs_rio::HashReader::SIZE_PRESERVE_LAYER, 4, &HashAlgorithm::HighwayHash256),
+            bitrot_create_file_size(rustfs_rio::HashReader::SIZE_PRESERVE_LAYER, 4, &HashAlgorithm::HighwayHash256)
+                .expect("unknown length sentinel"),
             rustfs_rio::HashReader::SIZE_PRESERVE_LAYER
         );
+    }
+
+    #[test]
+    fn bitrot_create_file_size_rejects_invalid_geometry_and_overflow() {
+        assert!(bitrot_create_file_size(1, 0, &HashAlgorithm::HighwayHash256S).is_err());
+        assert!(bitrot_create_file_size(i64::MAX, 1, &HashAlgorithm::HighwayHash256S).is_err());
+        assert_eq!(
+            bitrot_create_file_size(-7, 0, &HashAlgorithm::HighwayHash256S).expect("negative sentinel"),
+            -7
+        );
+        assert_eq!(bitrot_create_file_size(0, 0, &HashAlgorithm::HighwayHash256S).expect("empty body"), 0);
     }
 
     struct TestChunkReader {
@@ -1022,6 +1409,96 @@ mod tests {
         .expect("local disk should be created");
 
         (disk, dir)
+    }
+
+    #[tokio::test]
+    async fn resource_scoped_local_shard_reads_on_demand_within_its_window() {
+        use crate::disk::{BackgroundMemoryBudget, test_resource_units, with_optional_resource_unit};
+
+        let (disk, _dir) = local_test_disk().await;
+        let window = MIN_BUFFERED_STREAM_BYTES;
+        disk.make_volume("test-bucket").await.expect("create volume");
+        disk.write_all("test-bucket", "obj/shard", Bytes::from(vec![37; window + 1]))
+            .await
+            .expect("write shard with a byte beyond the window");
+        let budget = BackgroundMemoryBudget::new();
+        budget.set_sampled_limit(128 * 1024, std::time::Duration::from_secs(60));
+        let (resources, _) = test_resource_units(1);
+        let mut reader = with_optional_resource_unit(
+            Some(resources.with_memory_budget(budget.clone())),
+            open_reader_source(None, Some(&disk), "test-bucket", "obj/shard", 0, window, true, false, None),
+        )
+        .await
+        .expect("open resource-scoped shard")
+        .expect("local reader");
+        let mut chunk = [0u8; 8192];
+        let mut total = 0;
+        loop {
+            let n = reader.read(&mut chunk).await.expect("read without a 256 KiB prefetch grant");
+            if n == 0 {
+                break;
+            }
+            assert!(chunk[..n].iter().all(|&byte| byte == 37));
+            total += n;
+        }
+        assert_eq!(total, window);
+        drop(reader);
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn deferred_local_opener_applies_buffer_gate_to_current_window() {
+        use tokio::io::AsyncReadExt;
+
+        const SHARD: usize = 128 * 1024;
+        const WINDOW: usize = 1024 * 1024;
+        let (disk, _dir) = local_test_disk().await;
+        let payload: Vec<_> = (0u8..=250).cycle().take(2 * WINDOW + 1).collect();
+        disk.make_volume("test-bucket").await.expect("create test volume");
+        disk.write_all("test-bucket", "obj/buffer-gate", Bytes::from(payload.clone()))
+            .await
+            .expect("write source with bytes beyond every requested window");
+        for (shard_size, length, advance, expected_end) in [
+            (SHARD, WINDOW, 0, WINDOW),
+            (SHARD + 1, WINDOW, 0, payload.len()),
+            (SHARD, WINDOW + SHARD, 1, WINDOW + SHARD),
+            (SHARD, WINDOW, 1, payload.len()),
+        ] {
+            let (_reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+                None,
+                Some(disk.clone()),
+                "test-bucket",
+                "obj/buffer-gate",
+                0,
+                length,
+                shard_size,
+                HashAlgorithm::None,
+                false,
+                false,
+            );
+            assert!(handle.advance_stripes(advance), "advance the unopened source");
+            let source = {
+                let mut state = handle.state.lock().expect("lock pending reader state");
+                let DeferredObjectReaderState::Pending(source) = &mut *state else {
+                    panic!("advancing stripes must leave the source unopened");
+                };
+                source.take().expect("pending source must be available")
+            };
+            let mut source = source
+                .open()
+                .await
+                .expect("open advanced local source")
+                .expect("disk source must produce a reader");
+            let mut actual = Vec::new();
+            source.read_to_end(&mut actual).await.expect("read the opened source");
+            // Unbuffered local streams expose the file remainder; buffered streams
+            // must stop at the current encoded window, including after an advance.
+            assert_eq!(
+                actual.as_slice(),
+                &payload[advance * shard_size..expected_end],
+                "wrong buffering boundary for shard {shard_size}, advance {advance}"
+            );
+        }
     }
 
     #[cfg(feature = "hotpath")]
@@ -1347,6 +1824,48 @@ mod tests {
         });
     }
 
+    #[test]
+    fn open_disk_reader_mmap_copy_records_only_enabled_metrics() {
+        use crate::test_metrics::CapturingRecorder;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mmap-copy metrics runtime");
+        let (disk, _dir) = runtime.block_on(local_test_disk());
+        runtime.block_on(async {
+            disk.make_volume("test-bucket").await.expect("create test volume");
+            disk.write_all("test-bucket", "obj/part.1", Bytes::from_static(b"payload"))
+                .await
+                .expect("write test shard");
+        });
+
+        let previous_metrics = rustfs_io_metrics::metrics_enabled();
+        let previous_stage = rustfs_io_metrics::get_stage_metrics_enabled();
+        let previous_summary = rustfs_io_metrics::get_stage_local_summary_enabled();
+        for (metrics, stage) in [(false, false), (false, true), (true, false), (true, true)] {
+            let recorder = CapturingRecorder::default();
+            rustfs_io_metrics::set_metrics_enabled(metrics);
+            rustfs_io_metrics::set_get_stage_metrics_enabled(stage);
+            rustfs_io_metrics::set_get_stage_local_summary_enabled(false);
+            let reader = metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(open_disk_reader(&disk, "test-bucket", "obj/part.1", 0, 7, true, Some("test_mmap")))
+            });
+            rustfs_io_metrics::set_get_stage_local_summary_enabled(previous_summary);
+            rustfs_io_metrics::set_get_stage_metrics_enabled(previous_stage);
+            rustfs_io_metrics::set_metrics_enabled(previous_metrics);
+
+            assert!(matches!(reader.expect("open test shard"), ShardReader::InMemory(_)));
+            let general = recorder.histogram_values("rustfs_zero_copy_read_duration_ms", &[]);
+            assert_eq!(general.len(), usize::from(metrics) * if cfg!(unix) { 2 } else { 1 });
+            let stages = recorder.histogram_values(
+                "rustfs_io_get_object_stage_duration_seconds",
+                &[("path", "test_mmap"), ("stage", GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS)],
+            );
+            assert_eq!(stages.len(), usize::from(stage));
+        }
+    }
+
     // rustfs#5123: whole-part shard reads of large single-part objects must not
     // be materialized in memory by the mmap-copy path; over-cap reads stream.
     #[tokio::test]
@@ -1403,6 +1922,95 @@ mod tests {
             assert!(
                 matches!(disabled, ShardReader::Stream(_)),
                 "cap 0 must route every non-empty read to the streaming path"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn open_disk_reader_preserves_disk_errors_and_streams_under_inflight_budget() {
+        use crate::set_disk::read_budget::global_in_flight_read_budget;
+        use rustfs_config::ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES;
+        use tokio::io::AsyncReadExt;
+
+        let (disk, _dir) = local_test_disk().await;
+        let payload = vec![0x5Au8; 2048];
+        disk.make_volume("test-bucket").await.expect("volume should be created");
+        disk.write_all("test-bucket", "obj/part.1", Bytes::from(payload.clone()))
+            .await
+            .expect("shard file should be written");
+
+        // 1. Exhausted non-zero budget: existing shard falls back to streaming,
+        //    missing shard preserves DiskError::FileNotFound instead of WouldBlock.
+        temp_env::async_with_vars([(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, Some("2048"))], async {
+            let held_permit = global_in_flight_read_budget()
+                .try_reserve(2048)
+                .expect("initial permit should reserve full test budget");
+
+            let existing = open_disk_reader(&disk, "test-bucket", "obj/part.1", 0, payload.len(), true, None)
+                .await
+                .expect("existing shard must fall back to streaming when budget is exhausted");
+            assert!(
+                matches!(existing, ShardReader::Stream(_)),
+                "budget exhaustion must route open_disk_reader to ShardReader::Stream"
+            );
+            let mut existing = existing;
+            let mut streamed = Vec::new();
+            existing
+                .read_to_end(&mut streamed)
+                .await
+                .expect("streamed fallback read should succeed");
+            assert_eq!(streamed, payload);
+
+            let missing_err = open_disk_reader(&disk, "test-bucket", "obj/missing.1", 0, payload.len(), true, None)
+                .await
+                .err()
+                .expect("missing shard must return an error");
+            assert!(
+                matches!(missing_err, DiskError::FileNotFound),
+                "budget exhaustion must preserve DiskError::FileNotFound on missing shard, got: {missing_err:?}"
+            );
+
+            // Releasing the held permit restores the in-memory fast path and reclaims on drop.
+            drop(held_permit);
+            let fast = open_disk_reader(&disk, "test-bucket", "obj/part.1", 0, payload.len(), true, None)
+                .await
+                .expect("read under reclaimed budget should succeed");
+            assert!(
+                matches!(fast, ShardReader::InMemory(_)),
+                "read after permit reclamation must resume InMemory fast path"
+            );
+            assert_eq!(global_in_flight_read_budget().in_flight_bytes(), payload.len());
+            drop(fast);
+            assert_eq!(global_in_flight_read_budget().in_flight_bytes(), 0);
+        })
+        .await;
+
+        // 2. Zero budget disables mmap-copy upfront: existing shard streams and
+        //    missing shard preserves DiskError::FileNotFound.
+        temp_env::async_with_vars([(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, Some("0"))], async {
+            let existing = open_disk_reader(&disk, "test-bucket", "obj/part.1", 0, payload.len(), true, None)
+                .await
+                .expect("existing shard with zero budget must stream");
+            assert!(
+                matches!(existing, ShardReader::Stream(_)),
+                "zero budget must route existing shard to ShardReader::Stream"
+            );
+            let mut existing = existing;
+            let mut streamed = Vec::new();
+            existing
+                .read_to_end(&mut streamed)
+                .await
+                .expect("streamed read with zero budget should succeed");
+            assert_eq!(streamed, payload);
+
+            let missing_err = open_disk_reader(&disk, "test-bucket", "obj/missing.1", 0, payload.len(), true, None)
+                .await
+                .err()
+                .expect("missing shard with zero budget must return an error");
+            assert!(
+                matches!(missing_err, DiskError::FileNotFound),
+                "zero budget must preserve DiskError::FileNotFound on missing shard, got: {missing_err:?}"
             );
         })
         .await;
@@ -1536,7 +2144,7 @@ mod tests {
             writer.write(chunk).await.expect("write chunk");
         }
 
-        let inline_data = Bytes::from(writer.into_inline_data().expect("inline buffer"));
+        let inline_data = writer.into_inline_data().expect("inline buffer");
         let mut reader = create_bitrot_reader_from_bytes(
             Some(inline_data),
             None,
@@ -1584,7 +2192,7 @@ mod tests {
 
         let inline_data = writer.into_inline_data().expect("inline buffer");
         let mut reader = create_deferred_bitrot_reader(
-            Some(inline_data.into()),
+            Some(inline_data),
             None,
             "test-bucket",
             "test-path",
@@ -1626,7 +2234,7 @@ mod tests {
 
             for stripe in 0..payload.len() / shard_size {
                 let (mut reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
-                    Some(inline_data.clone().into()),
+                    Some(inline_data.clone()),
                     None,
                     "test-bucket",
                     "test-path",
@@ -1671,7 +2279,7 @@ mod tests {
         for chunk in payload.chunks(shard_size) {
             writer.write(chunk).await.expect("write chunk");
         }
-        let mut inline_data = writer.into_inline_data().expect("inline buffer");
+        let mut inline_data = writer.into_inline_data().expect("inline buffer").to_vec();
 
         // Corrupt one payload byte of block 2 (blocks are hash + data).
         let block_len = algo.size() + shard_size;
@@ -1718,7 +2326,7 @@ mod tests {
         let inline_data = writer.into_inline_data().expect("inline buffer");
 
         let (mut reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
-            Some(inline_data.into()),
+            Some(inline_data),
             None,
             "test-bucket",
             "test-path",
@@ -1746,6 +2354,28 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_inline_bitrot_writer_counts_each_frame_header() {
+        let mut writer = create_bitrot_writer(true, None, "bucket", "object", 6, 4, HashAlgorithm::HighwayHash256S)
+            .await
+            .expect("bounded inline writer");
+        writer.write(b"abcd").await.expect("first full frame");
+        writer.write(b"ef").await.expect("final partial frame");
+        let raw = writer.into_inline_data().expect("export framed bytes");
+        assert_eq!(raw.len(), 6 + 2 * 32);
+        let mut exact = create_bitrot_writer(true, None, "bucket", "object", 4, 4, HashAlgorithm::HighwayHash256S)
+            .await
+            .expect("exact bounded writer");
+        exact.write(b"abcd").await.expect("fill admitted frame");
+        assert!(exact.write(b"e").await.is_err());
+        assert_eq!(exact.into_inline_data().expect("intact first frame").len(), 4 + 32);
+        assert!(
+            create_bitrot_writer(true, None, "bucket", "object", 1, 0, HashAlgorithm::HighwayHash256S)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1844,5 +2474,123 @@ mod tests {
             .expect("fragmented remote shard should verify after multiple polls");
 
         assert_eq!(output, data);
+    }
+
+    mod inline_memory_regressions {
+        use super::*;
+        use crate::disk::background_memory::Reservation;
+        use crate::disk::{BackgroundMemoryBudget, test_resource_units, with_optional_resource_unit};
+        use std::time::Duration;
+
+        #[tokio::test]
+        async fn owned_inline_reader_retains_existing_receipt_without_a_new_grant() {
+            let memory = BackgroundMemoryBudget::new();
+            memory.set_sampled_limit(64, Duration::from_secs(30));
+            let receipt = memory.reserve(64).expect("existing metadata payload grant");
+            let bytes = Reservation::wrap(Bytes::from(vec![7; 64]), Some(receipt));
+            memory.set_sampled_limit(0, Duration::ZERO);
+            let (resources, _) = test_resource_units(1);
+            let mut reader = with_optional_resource_unit(
+                Some(resources.with_memory_budget(memory.clone())),
+                create_bitrot_reader_from_bytes(
+                    Some(bytes.clone()),
+                    None,
+                    "bucket",
+                    "inline",
+                    0,
+                    64,
+                    64,
+                    HashAlgorithm::None,
+                    false,
+                    false,
+                ),
+            )
+            .await
+            .expect("owned data requires no allocation")
+            .expect("inline reader");
+            drop(bytes);
+            assert_eq!(memory.snapshot().used, 64, "the source owner must remain attached to the reader");
+            let mut output = [0; 64];
+            assert_eq!(reader.read(&mut output).await.expect("read existing payload"), 64);
+            assert_eq!(output, [7; 64]);
+            assert_eq!(memory.snapshot().used, 64);
+            drop(reader);
+            assert_eq!(memory.snapshot().used, 0);
+        }
+
+        #[tokio::test]
+        async fn accounted_inline_writer_round_trips_bitrot_and_preserves_export_lifetime() {
+            let memory = BackgroundMemoryBudget::new();
+            memory.set_sampled_limit(192, Duration::from_secs(30));
+            let (resources, _) = test_resource_units(1);
+            let bytes = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+                let mut writer = create_bitrot_writer(true, None, "bucket", "inline", 64, 64, HashAlgorithm::HighwayHash256S)
+                    .await
+                    .expect("inline writer");
+                assert_eq!(writer.write(&[19; 64]).await.expect("complete shard"), 64);
+                writer.shutdown().await.expect("shutdown");
+                writer.into_inline_data().expect("bitrot bytes")
+            })
+            .await;
+            assert_eq!(bytes.len(), 96);
+            assert_eq!(memory.snapshot().used, 96, "exported [hash][shard] remains charged");
+            let (resources, _) = test_resource_units(1);
+            let mut reader = with_optional_resource_unit(
+                Some(resources.with_memory_budget(memory.clone())),
+                create_bitrot_reader_from_bytes(
+                    Some(bytes.clone()),
+                    None,
+                    "bucket",
+                    "inline",
+                    0,
+                    64,
+                    64,
+                    HashAlgorithm::HighwayHash256S,
+                    false,
+                    false,
+                ),
+            )
+            .await
+            .expect("reader")
+            .expect("inline reader");
+            let mut output = [0; 64];
+            assert_eq!(reader.read(&mut output).await.expect("bitrot remains verified"), 64);
+            assert_eq!(output, [19; 64]);
+            assert_eq!(memory.snapshot().used, 192, "input owner and verification scratch are both live");
+            drop(reader);
+            assert_eq!(memory.snapshot().used, 96);
+            let slice = bytes.slice(32..36);
+            drop(bytes);
+            assert_eq!(memory.snapshot().used, 96);
+            drop(slice);
+            assert_eq!(memory.snapshot().used, 0);
+        }
+
+        #[tokio::test]
+        async fn inline_heal_writer_memory_denial_is_retryable_after_read_and_verify_fit() {
+            use crate::erasure::coding::Erasure;
+            let erasure = Erasure::new(2, 1, 16);
+            let encoded = erasure.encode_data(&[37; 16]).expect("foreground test fixture");
+            let readers = encoded
+                .into_iter()
+                .map(|shard| Some(BitrotReader::new(Cursor::new(shard), 8, HashAlgorithm::None, false)))
+                .collect();
+            let memory = BackgroundMemoryBudget::new();
+            // Read shards: 24 bytes; source parity: 8; verify scratch: 8.
+            // After verification, input shards still use 24. The target needs a
+            // new 40-byte [hash][shard] allocation and must fail before copying.
+            memory.set_sampled_limit(40, Duration::from_secs(30));
+            let (resources, _) = test_resource_units(1);
+            let result = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+                let writer = create_bitrot_writer(true, None, "bucket", "inline", 8, 8, HashAlgorithm::HighwayHash256S)
+                    .await
+                    .expect("writer setup does not allocate payload");
+                let mut writers = vec![Some(writer), None, None];
+                erasure.heal(&mut writers, readers, 16, &[]).await
+            })
+            .await;
+            assert!(matches!(result, Err(DiskError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock));
+            assert_eq!(memory.snapshot().used, 0);
+        }
     }
 }

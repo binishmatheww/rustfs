@@ -27,16 +27,19 @@ use super::attrs;
 use super::constants::limits::S3_COPY_OBJECT_MAX_SIZE;
 use super::errors::{SftpError, auth_err, auth_err_unreachable, is_no_such_upload_error, ok_status, s3_error_to_sftp};
 use super::lifecycle::SessionDiag;
-use super::paths::{parse_s3_path, sanitise_control_bytes};
+use super::paths::{copy_source_value, parse_s3_path, sanitise_control_bytes};
 use super::state::{HandleState, WritePhase};
 use super::write::{build_write_tombstone, fstat_reported_size, rejects_excl_or_trunc_without_create, should_abort_on_drop};
-use crate::common::client::s3::StorageBackend;
+use crate::common::client::s3::{MultipartRequest, StorageBackend};
 use crate::common::gateway::{AuthorizationError, S3Action};
 use crate::common::session::SessionContext;
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status, StatusCode, Version,
+};
 use rustfs_credentials::Credentials;
+use rustfs_gateway_types::dto::{AbortMultipartUploadInput, CopyObjectInput, ListObjectsV2Input};
+use rustfs_gateway_types::{BucketName, ObjectKey};
 use rustfs_utils::MaskedAccessKey;
-use s3s::dto::{AbortMultipartUploadInput, CopyObjectInput, CopySource, ListObjectsV2Input};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
@@ -207,6 +210,12 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         }
     }
 
+    /// russh-sftp 4 hands the Handler opaque `SftpHandle` bytes; the table
+    /// keys remain the UTF-8 UUID strings this driver mints.
+    fn handle_table_key(handle: SftpHandle) -> Result<String, SftpError> {
+        String::from_utf8(handle.into_bytes()).map_err(|_| SftpError::code(StatusCode::Failure))
+    }
+
     /// Generate a fresh UUID v4 handle, insert the given state into the
     /// per-session handle table, and return the handle string. Enforces
     /// self.handles_per_session before any UUID generation. Cap-exceeded
@@ -301,9 +310,31 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         self.await_authorization(action, bucket, key, auth_fut).await
     }
 
+    /// Like authorize, but a policy deny returns Ok(false) instead of
+    /// PermissionDenied, without the SFTP driver's access_denied warn,
+    /// for callers that fall back to a narrower operation when the
+    /// action is denied. The storage layer may still log the denial.
+    /// IamUnavailable and the deadline are handled exactly as in
+    /// authorize.
+    pub(super) async fn is_authorized(&self, action: &S3Action, bucket: &str, key: Option<&str>) -> Result<bool, SftpError> {
+        let auth_fut = self.storage.authorize_operation(&self.session_context, action, bucket, key);
+        let mut denied = false;
+        let deny_as_ok = async {
+            match auth_fut.await {
+                Err(AuthorizationError::AccessDenied) => {
+                    denied = true;
+                    Ok(())
+                }
+                other => other,
+            }
+        };
+        self.await_authorization(action, bucket, key, deny_as_ok).await?;
+        Ok(!denied)
+    }
+
     pub(super) async fn authorize_list_objects(&self, input: &ListObjectsV2Input) -> Result<(), SftpError> {
         let auth_fut = self.storage.authorize_list_objects(&self.session_context, input);
-        self.await_authorization(&S3Action::ListBucket, &input.bucket, input.prefix.as_deref(), auth_fut)
+        self.await_authorization(&S3Action::ListBucket, input.bucket.as_str(), input.prefix.as_deref(), auth_fut)
             .await
     }
 
@@ -471,8 +502,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     /// Streaming returns (next_part_number - 1) * part_size + buffer
     /// length. Failed returns the size recorded at the most recent
     /// successful write. An unknown handle returns Failure.
-    #[tracing::instrument(level = "debug", skip(self), fields(id, handle = %handle), err(Debug))]
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    #[tracing::instrument(level = "debug", skip(self), fields(id, handle = ?handle), err(Debug))]
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        let handle = Self::handle_table_key(handle)?;
         self.session_diag.stamp();
         let part_size = self.part_size;
         let result = self.with_handle_ref(&handle, |state| match state {
@@ -518,8 +550,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     /// exhaustion, so it is normal control flow on this handler. The
     /// instrument attribute therefore omits err(Debug) and non-Eof
     /// failures are surfaced via the explicit error log below.
-    #[tracing::instrument(level = "debug", skip(self), fields(id, handle = %handle))]
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    #[tracing::instrument(level = "debug", skip(self), fields(id, handle = ?handle))]
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let handle = Self::handle_table_key(handle)?;
         self.session_diag.stamp();
         let result = self.readdir_inner(id, handle.clone()).await;
         self.session_diag.stamp();
@@ -594,8 +627,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     /// read-past-end-of-file, so it is normal control flow on this
     /// handler. The instrument attribute therefore omits err(Debug) and
     /// non-Eof failures are surfaced via the explicit error log below.
-    #[tracing::instrument(level = "debug", skip(self), fields(id, handle = %handle, offset, len))]
-    async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<Data, Self::Error> {
+    #[tracing::instrument(level = "debug", skip(self), fields(id, handle = ?handle, offset, len))]
+    async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Result<Data, Self::Error> {
+        let handle = Self::handle_table_key(handle)?;
         self.session_diag.stamp();
         let result = self.read_inner(id, handle.clone(), offset, len).await;
         self.session_diag.stamp();
@@ -627,8 +661,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     ///
     /// A missing handle is treated as Ok to tolerate clients that
     /// double-close on session teardown.
-    #[tracing::instrument(level = "info", skip(self), fields(id, handle = %handle), err(Debug))]
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    #[tracing::instrument(level = "info", skip(self), fields(id, handle = ?handle), err(Debug))]
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        let handle = Self::handle_table_key(handle)?;
         self.session_diag.stamp();
         let removed = self.handles.remove(&handle);
         let Some(HandleState::Write {
@@ -732,8 +767,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     /// to Streaming by issuing CreateMultipartUpload. A Failed handle
     /// rejects every subsequent write with the same status that caused
     /// the failure.
-    #[tracing::instrument(level = "debug", skip(self, data), fields(id, handle = %handle, offset, len = data.len()), err(Debug))]
-    async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
+    #[tracing::instrument(level = "debug", skip(self, data), fields(id, handle = ?handle, offset, len = data.len()), err(Debug))]
+    async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
+        let handle = Self::handle_table_key(handle)?;
         self.session_diag.stamp();
         self.enforce_server_readonly()?;
 
@@ -809,14 +845,10 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
 
     /// SSH_FXP_MKDIR, SFTP Internet Draft section 6.6. Bucket-level path
     /// (only the bucket component is set) issues CreateBucket. Sub-bucket
-    /// path issues PutObject of a zero-byte object at the encoded
-    /// directory marker key. MKDIR at the SFTP root returns Failure
-    /// because there is no parent into which a new top-level entity could
-    /// be added.
-    ///
-    /// The directory-marker key is built with rustfs_utils::path::
-    /// encode_dir_object so the key format matches the convention used
-    /// by the rest of RustFS (S3, Swift, WebDAV).
+    /// path issues PutObject of a zero-byte object at the logical prefix
+    /// plus a trailing slash. Storage encodes that client key into the
+    /// directory marker. MKDIR at the SFTP root returns Failure because
+    /// there is no parent into which a new top-level entity could be added.
     #[tracing::instrument(level = "info", skip(self, _attrs), fields(id, path = %sanitise_control_bytes(&path)), err(Debug))]
     async fn mkdir(&mut self, id: u32, path: String, _attrs: FileAttributes) -> Result<Status, Self::Error> {
         self.enforce_server_readonly()?;
@@ -836,8 +868,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     /// SSH_FXP_RMDIR, SFTP Internet Draft section 6.6. Empty check then
     /// delete. Bucket-level path lists the bucket with max_keys=1 and,
     /// on an empty result, calls DeleteBucket. Sub-bucket path lists the
-    /// prefix and, on an empty result, calls DeleteObject on the encoded
-    /// directory marker.
+    /// prefix and, on an empty result, calls DeleteObject on the
+    /// trailing-slash directory key. Storage encodes that key to the
+    /// on-disk marker.
     ///
     /// validate_directory_empty propagates the list error rather than
     /// swallowing it. Without that, a transient backend error during
@@ -917,16 +950,10 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
         // Multipart UploadPartCopy above that.
         if content_length <= S3_COPY_OBJECT_MAX_SIZE {
             self.authorize(&S3Action::CopyObject, &dst_bucket, Some(&dst_object)).await?;
-            let input = CopyObjectInput::builder()
-                .copy_source(CopySource::Bucket {
-                    bucket: src_bucket.clone().into(),
-                    key: src_object.clone().into(),
-                    version_id: None,
-                })
-                .bucket(dst_bucket.clone())
-                .key(dst_object.clone())
-                .build()
-                .map_err(|e| s3_error_to_sftp("build_copy_object", e))?;
+            let input = CopyObjectInput::builder(copy_source_value(&src_bucket, &src_object))
+                .bucket(BucketName::new(dst_bucket.clone()).map_err(|e| s3_error_to_sftp("build_copy_object", e))?)
+                .key(ObjectKey::new(dst_object.clone()).map_err(|e| s3_error_to_sftp("build_copy_object", e))?)
+                .build();
             self.run_backend("copy_object", self.storage.copy_object(input, self.credentials()))
                 .await?;
         } else {
@@ -969,8 +996,8 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
     /// SSH_FXP_FSETSTAT, SFTP Internet Draft section 6.6. Same rationale
     /// as setstat: S3 cannot honour POSIX attributes, and clients use
     /// FSETSTAT during transfers to stamp the in-flight handle.
-    #[tracing::instrument(level = "debug", skip(self, _attrs), fields(id, handle = %_handle), err(Debug))]
-    async fn fsetstat(&mut self, id: u32, _handle: String, _attrs: FileAttributes) -> Result<Status, Self::Error> {
+    #[tracing::instrument(level = "debug", skip(self, _attrs), fields(id, handle = ?_handle), err(Debug))]
+    async fn fsetstat(&mut self, id: u32, _handle: SftpHandle, _attrs: FileAttributes) -> Result<Status, Self::Error> {
         self.enforce_server_readonly()?;
         Ok(ok_status(id))
     }
@@ -1097,32 +1124,13 @@ impl<S: StorageBackend + Send + Sync + 'static> Drop for SftpDriver<S> {
                         peer = %peer,
                         "aborting orphaned multipart upload on session drop"
                     );
-                    // Build AbortMultipartUploadInput inside the spawned
-                    // task so the builder Result is handled in async
-                    // context. The builder only fails on missing required
-                    // fields. bucket, key, and upload_id are all set, so
-                    // log and return on any unexpected failure.
-                    let input = match AbortMultipartUploadInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.clone())
-                        .upload_id(upload_id.clone())
-                        .build()
-                    {
-                        Ok(input) => input,
-                        Err(e) => {
-                            tracing::error!(
-                                bucket = %bucket,
-                                key = %key,
-                                upload_id = %upload_id,
-                                err = %e,
-                                "failed to build AbortMultipartUploadInput on session drop"
-                            );
-                            return;
-                        }
-                    };
+                    let input = AbortMultipartUploadInput::builder()
+                        .bucket(BucketName::new(bucket.clone()).expect("validated bucket name"))
+                        .key(ObjectKey::new(key.clone()).expect("validated object key"))
+                        .build();
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(backend_op_timeout_secs),
-                        storage.abort_multipart_upload(input, &credentials),
+                        storage.abort_multipart_upload(MultipartRequest::abort(input, upload_id.clone()), &credentials),
                     )
                     .await
                     {
@@ -1256,9 +1264,9 @@ mod tests {
             ..Default::default()
         };
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 1234, attrs.clone()))
+            .allocate_handle(file_handle("bucket", "k", 1234, attrs.clone()))
             .expect("allocate");
-        let out = driver.fstat(4, handle_id).await.expect("fstat on File must succeed");
+        let out = driver.fstat(4, handle_id.into()).await.expect("fstat on File must succeed");
         assert_eq!(out.attrs.size, Some(1234));
         assert_eq!(out.attrs.mtime, Some(1_700_000_000));
     }
@@ -1270,8 +1278,8 @@ mod tests {
         let phase = WritePhase::Buffering {
             part_buffer: vec![0u8; 4096],
         };
-        let handle_id = driver.allocate_handle(write_handle("b", "k", phase)).expect("allocate");
-        let out = driver.fstat(5, handle_id).await.expect("fstat on Write must succeed");
+        let handle_id = driver.allocate_handle(write_handle("bucket", "k", phase)).expect("allocate");
+        let out = driver.fstat(5, handle_id.into()).await.expect("fstat on Write must succeed");
         assert_eq!(
             out.attrs.size,
             Some(4096),
@@ -1284,10 +1292,10 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         let mut driver = build_driver(backend, TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 0, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 0, FileAttributes::default()))
             .expect("allocate");
         let status = driver
-            .fsetstat(6, handle_id, FileAttributes::default())
+            .fsetstat(6, handle_id.into(), FileAttributes::default())
             .await
             .expect("fsetstat must succeed on any attrs");
         assert!(matches!(status.status_code, StatusCode::Ok));
@@ -1401,7 +1409,7 @@ mod tests {
             "list_objects_v2 transient failure".into(),
         ));
         let driver = build_driver(backend.clone(), TEST_PART_SIZE);
-        let result = with_test_auth_override(|_, _, _| true, driver.validate_directory_empty("b", "")).await;
+        let result = with_test_auth_override(|_, _, _| true, driver.validate_directory_empty("bucket", "")).await;
         assert!(result.is_err(), "list_objects_v2 error must propagate as Err");
     }
 
@@ -1410,7 +1418,7 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         backend.queue_list_objects_v2_ok_empty();
         let driver = build_driver(backend.clone(), TEST_PART_SIZE);
-        let result = with_test_auth_override(|_, _, _| true, driver.validate_directory_empty("b", "")).await;
+        let result = with_test_auth_override(|_, _, _| true, driver.validate_directory_empty("bucket", "")).await;
         assert!(result.is_ok(), "empty listing must return Ok");
     }
 
@@ -1419,9 +1427,9 @@ mod tests {
         let backend = Arc::new(DummyBackend::new());
         let mut driver = build_readonly_driver(backend, TEST_PART_SIZE);
         let handle_id = driver
-            .allocate_handle(file_handle("b", "k", 0, FileAttributes::default()))
+            .allocate_handle(file_handle("bucket", "k", 0, FileAttributes::default()))
             .expect("allocate");
-        let result = driver.fsetstat(10, handle_id, FileAttributes::default()).await;
+        let result = driver.fsetstat(10, handle_id.into(), FileAttributes::default()).await;
         match result {
             Err(err) => assert!(matches!(err.0, StatusCode::PermissionDenied)),
             Ok(_) => panic!("fsetstat must error in read-only mode"),
@@ -1436,7 +1444,7 @@ mod tests {
     async fn authorize_maps_iam_unavailable_to_failure() {
         let backend = Arc::new(DummyBackend::new());
         let driver = build_driver(backend, TEST_PART_SIZE);
-        let result = with_test_iam_unavailable(driver.authorize(&S3Action::PutObject, "b", Some("k"))).await;
+        let result = with_test_iam_unavailable(driver.authorize(&S3Action::PutObject, "bucket", Some("k"))).await;
         let err = result.expect_err("IAM unavailable must surface as Err");
         assert!(
             matches!(err.0, StatusCode::Failure),
@@ -1451,7 +1459,7 @@ mod tests {
     async fn authorize_maps_access_denied_to_permission_denied() {
         let backend = Arc::new(DummyBackend::new());
         let driver = build_driver(backend, TEST_PART_SIZE);
-        let result = with_test_auth_override(|_, _, _| false, driver.authorize(&S3Action::PutObject, "b", Some("k"))).await;
+        let result = with_test_auth_override(|_, _, _| false, driver.authorize(&S3Action::PutObject, "bucket", Some("k"))).await;
         let err = result.expect_err("Deny must surface as Err");
         assert!(matches!(err.0, StatusCode::PermissionDenied), "AccessDenied must map to PermissionDenied");
     }

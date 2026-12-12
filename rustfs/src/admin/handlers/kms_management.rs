@@ -16,24 +16,28 @@
 
 use super::kms_dynamic::current_kms_config_fingerprint;
 use super::kms_keys::{CreateKeyHandler, DescribeKeyHandler, GenerateDataKeyHandler, ListKeysHandler};
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
     current_kms_runtime_service_manager, current_notification_system, current_or_init_kms_runtime_service_manager,
 };
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use hyper::{HeaderMap, Method, StatusCode};
 use matchit::Params;
 use rustfs_kms::KmsBackend;
 use rustfs_policy::policy::action::{Action, KmsAction};
-use s3s::header::CONTENT_TYPE;
-use s3s::{Body, S3Request, S3Response, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-async fn kms_encryption_service_from_context() -> Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>> {
-    let manager = kms_service_manager_from_context();
-    manager.get_encryption_service().await
+fn kms_encryption_service_from_context() -> BoxFuture<'static, Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>>> {
+    Box::pin(async move {
+        let manager = kms_service_manager_from_context();
+        manager.get_encryption_service().await
+    })
 }
 
 fn kms_service_manager_from_context() -> std::sync::Arc<rustfs_kms::KmsServiceManager> {
@@ -72,12 +76,14 @@ fn kms_clear_cache_actions() -> Vec<Action> {
 ///
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_kms_management_request(req: &S3Request<Body>, actions: Vec<Action>) -> S3Result<()> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
-    authorize_admin_request(req, actions).await?;
-    Ok(())
+fn authorize_kms_management_request(req: &AdminRequest, actions: Vec<Action>) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope(req.envelope(), actions).await?;
+        Ok(())
+    })
 }
 
 /// Response of `POST /kms/clear-cache`.
@@ -136,29 +142,31 @@ const LOCAL_NODE_HOST: &str = "local";
 const UNKNOWN_PEER_HOST: &str = "<unknown>";
 
 /// Collect the configuration fingerprint of this node and of every peer.
-async fn collect_cluster_config_status() -> KmsClusterConfigStatus {
-    let mut nodes = vec![KmsNodeConfigStatus {
-        host: LOCAL_NODE_HOST.to_string(),
-        config_fingerprint: current_kms_config_fingerprint().await,
-        error: None,
-    }];
+fn collect_cluster_config_status() -> BoxFuture<'static, KmsClusterConfigStatus> {
+    Box::pin(async move {
+        let mut nodes = vec![KmsNodeConfigStatus {
+            host: LOCAL_NODE_HOST.to_string(),
+            config_fingerprint: current_kms_config_fingerprint().await,
+            error: None,
+        }];
 
-    if let Some(notification_sys) = current_notification_system() {
-        for peer in notification_sys.kms_config_fingerprints().await {
-            nodes.push(KmsNodeConfigStatus {
-                host: if peer.host.is_empty() {
-                    UNKNOWN_PEER_HOST.to_string()
-                } else {
-                    peer.host
-                },
-                config_fingerprint: peer.fingerprint,
-                error: peer.err.map(|err| err.to_string()),
-            });
+        if let Some(notification_sys) = current_notification_system() {
+            for peer in notification_sys.kms_config_fingerprints().await {
+                nodes.push(KmsNodeConfigStatus {
+                    host: if peer.host.is_empty() {
+                        UNKNOWN_PEER_HOST.to_string()
+                    } else {
+                        peer.host
+                    },
+                    config_fingerprint: peer.fingerprint,
+                    error: peer.err.map(|err| err.to_string()),
+                });
+            }
         }
-    }
 
-    let consistent = cluster_config_is_consistent(&nodes);
-    KmsClusterConfigStatus { consistent, nodes }
+        let consistent = cluster_config_is_consistent(&nodes);
+        KmsClusterConfigStatus { consistent, nodes }
+    })
 }
 
 /// Whether every node was observed running the same KMS configuration.
@@ -270,7 +278,7 @@ pub struct KmsStatusHandler {}
 
 #[async_trait::async_trait]
 impl Operation for KmsStatusHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_kms_management_request(&req, kms_service_control_actions()).await?;
 
         let Some(service) = kms_encryption_service_from_context().await else {
@@ -312,7 +320,7 @@ impl Operation for KmsStatusHandler {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), headers))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
     }
 }
 
@@ -321,7 +329,7 @@ pub struct KmsConfigHandler {}
 
 #[async_trait::async_trait]
 impl Operation for KmsConfigHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_kms_management_request(&req, kms_configure_actions()).await?;
 
         let Some(service) = kms_encryption_service_from_context().await else {
@@ -346,7 +354,7 @@ impl Operation for KmsConfigHandler {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), headers))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
     }
 }
 
@@ -355,7 +363,7 @@ pub struct KmsClearCacheHandler {}
 
 #[async_trait::async_trait]
 impl Operation for KmsClearCacheHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_kms_management_request(&req, kms_clear_cache_actions()).await?;
 
         let Some(service) = kms_encryption_service_from_context().await else {
@@ -376,7 +384,7 @@ impl Operation for KmsClearCacheHandler {
                 let mut headers = HeaderMap::new();
                 headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
 
-                Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), headers))
+                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
             }
             Err(e) => {
                 error!("Failed to clear KMS cache: {}", e);
@@ -395,7 +403,7 @@ mod tests {
     use crate::admin::handlers::kms_keys::stable_json_value;
     use hyper::HeaderMap;
     use rustfs_policy::policy::action::{Action, AdminAction, KmsAction};
-    use s3s::{Body, S3Request};
+    use rustfs_s3_types::Body;
 
     fn assert_has_action(actions: &[Action], action: Action) {
         assert!(actions.contains(&action), "expected action list to contain {action:?}");
@@ -410,22 +418,16 @@ mod tests {
     /// message these endpoints have always returned (rustfs/backlog#1829).
     #[tokio::test]
     async fn kms_management_gate_keeps_its_missing_credentials_message() {
-        let req = S3Request {
-            input: Body::from(String::new()),
-            method: http::Method::GET,
-            uri: "/rustfs/admin/v3/kms/status".parse().expect("uri should parse"),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let req = crate::admin::operation::test_support::TestRequest::new(http::Method::GET, "/rustfs/admin/v3/kms/status")
+            .headers(HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::from(String::new()))
+            .build();
 
         let err = authorize_kms_management_request(&req, kms_service_control_actions())
             .await
             .expect_err("a request without credentials must be rejected");
-        assert_eq!(err.code(), &s3s::S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("authentication required"));
     }
 

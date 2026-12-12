@@ -34,6 +34,14 @@ pub fn is_separator(c: u8) -> bool {
 /// On other platforms, it is case-sensitive.
 pub fn has_suffix(s: &str, suffix: &str) -> bool {
     if cfg!(target_os = "windows") {
+        if s.ends_with(suffix) {
+            return true;
+        }
+        if s.is_ascii() && suffix.is_ascii() {
+            return s.len() >= suffix.len()
+                && s.get(s.len() - suffix.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix));
+        }
         s.to_lowercase().ends_with(&suffix.to_lowercase())
     } else {
         s.ends_with(suffix)
@@ -47,7 +55,11 @@ pub fn has_suffix(s: &str, suffix: &str) -> bool {
 /// If it does not end with a slash, the name is returned as is.
 pub fn encode_dir_object_ref(object: &str) -> Cow<'_, str> {
     if has_suffix(object, SLASH_SEPARATOR) {
-        Cow::Owned(format!("{}{}", object.trim_end_matches(SLASH_SEPARATOR), GLOBAL_DIR_SUFFIX))
+        let trimmed = object.trim_end_matches(SLASH_SEPARATOR);
+        let mut encoded = String::with_capacity(trimmed.len() + GLOBAL_DIR_SUFFIX.len());
+        encoded.push_str(trimmed);
+        encoded.push_str(GLOBAL_DIR_SUFFIX);
+        Cow::Owned(encoded)
     } else {
         Cow::Borrowed(object)
     }
@@ -62,8 +74,7 @@ pub fn encode_dir_object(object: &str) -> String {
 ///
 /// Returns true if the object name ends with `GLOBAL_DIR_SUFFIX`.
 pub fn is_dir_object(object: &str) -> bool {
-    let obj = encode_dir_object(object);
-    obj.ends_with(GLOBAL_DIR_SUFFIX)
+    has_suffix(object, SLASH_SEPARATOR) || object.ends_with(GLOBAL_DIR_SUFFIX)
 }
 
 /// Decodes a directory object name by replacing `GLOBAL_DIR_SUFFIX` with a trailing slash.
@@ -72,7 +83,11 @@ pub fn is_dir_object(object: &str) -> bool {
 /// Otherwise, the name is returned as is.
 pub fn decode_dir_object(object: &str) -> String {
     if has_suffix(object, GLOBAL_DIR_SUFFIX) {
-        format!("{}{}", object.trim_end_matches(GLOBAL_DIR_SUFFIX), SLASH_SEPARATOR)
+        let trimmed = object.trim_end_matches(GLOBAL_DIR_SUFFIX);
+        let mut decoded = String::with_capacity(trimmed.len() + SLASH_SEPARATOR.len());
+        decoded.push_str(trimmed);
+        decoded.push_str(SLASH_SEPARATOR);
+        decoded
     } else {
         object.to_string()
     }
@@ -84,14 +99,13 @@ pub fn decode_dir_object(object: &str) -> String {
 /// If it already ends with a slash, it is returned as is.
 /// Otherwise, a slash is appended.
 pub fn retain_slash(s: &str) -> String {
-    if s.is_empty() {
+    if s.is_empty() || s.ends_with(SLASH_SEPARATOR) {
         return s.to_string();
     }
-    if s.ends_with(SLASH_SEPARATOR) {
-        s.to_string()
-    } else {
-        format!("{s}{SLASH_SEPARATOR}")
-    }
+    let mut out = String::with_capacity(s.len() + SLASH_SEPARATOR.len());
+    out.push_str(s);
+    out.push_str(SLASH_SEPARATOR);
+    out
 }
 
 /// Checks if string `s` starts with `prefix` using case-insensitive comparison.
@@ -135,16 +149,22 @@ pub fn path_join<P: AsRef<Path>>(elem: &[P]) -> PathBuf {
 
     for e in elem {
         let s = e.as_ref().to_string_lossy();
-        if added > 0 || !s.is_empty() {
-            if added > 0 {
-                dst.push_str(SLASH_SEPARATOR);
-            }
-            dst.push_str(&s);
-            added += s.len();
+        if s.is_empty() {
+            continue;
         }
+        if added > 0 && (cfg!(target_os = "windows") || !(dst.ends_with(SLASH_SEPARATOR) ^ s.starts_with(SLASH_SEPARATOR))) {
+            dst.push_str(SLASH_SEPARATOR);
+        }
+        dst.push_str(&s);
+        added += s.len();
     }
 
-    if path_needs_clean(dst.as_bytes()) {
+    let check_str = match dst.strip_suffix(SLASH_SEPARATOR) {
+        Some(trimmed) if !cfg!(target_os = "windows") && trailing_slash && !trimmed.is_empty() => trimmed,
+        _ => dst.as_str(),
+    };
+
+    if path_needs_clean(check_str.as_bytes()) {
         let mut clean_path = clean(&dst);
         if trailing_slash {
             clean_path.push_str(SLASH_SEPARATOR);
@@ -152,7 +172,7 @@ pub fn path_join<P: AsRef<Path>>(elem: &[P]) -> PathBuf {
         return clean_path.into();
     }
 
-    if trailing_slash {
+    if trailing_slash && (dst.len() <= 1 || !dst.ends_with(SLASH_SEPARATOR)) {
         dst.push_str(SLASH_SEPARATOR);
     }
 
@@ -175,17 +195,23 @@ pub fn path_join_buf(elements: &[&str]) -> String {
     let mut dst = String::with_capacity(len);
     let mut added = 0;
 
-    for e in elements {
-        if added > 0 || !e.is_empty() {
-            if added > 0 {
-                dst.push_str(SLASH_SEPARATOR);
-            }
-            dst.push_str(e);
-            added += e.len();
+    for &e in elements {
+        if e.is_empty() {
+            continue;
         }
+        if added > 0 && (cfg!(target_os = "windows") || !(dst.ends_with(SLASH_SEPARATOR) ^ e.starts_with(SLASH_SEPARATOR))) {
+            dst.push_str(SLASH_SEPARATOR);
+        }
+        dst.push_str(e);
+        added += e.len();
     }
 
-    if path_needs_clean(dst.as_bytes()) {
+    let check_str = match dst.strip_suffix(SLASH_SEPARATOR) {
+        Some(trimmed) if !cfg!(target_os = "windows") && trailing_slash && !trimmed.is_empty() => trimmed,
+        _ => dst.as_str(),
+    };
+
+    if path_needs_clean(check_str.as_bytes()) {
         let mut clean_path = clean(&dst);
         if trailing_slash {
             clean_path.push_str(SLASH_SEPARATOR);
@@ -193,11 +219,78 @@ pub fn path_join_buf(elements: &[&str]) -> String {
         return clean_path;
     }
 
-    if trailing_slash {
+    if trailing_slash && (dst.len() <= 1 || !dst.ends_with(SLASH_SEPARATOR)) {
         dst.push_str(SLASH_SEPARATOR);
     }
 
     dst
+}
+
+/// Object name in the segment form the local disk resolves it to.
+///
+/// Windows disks treat `\` as a path separator and `path_join_buf` drops the
+/// empty segments that leaves behind, so `a\b`, `a\\b`, `\a\b` and `a\b\`
+/// all address the xl.meta of `a/b`. In-memory identities that must agree
+/// with that file (namespace locks, metadata caches) fold through this.
+/// Elsewhere `\` is an ordinary key byte and the name is returned verbatim.
+pub fn object_name_disk_identity(object: &str) -> Cow<'_, str> {
+    fold_object_name_path_separators(object, cfg!(target_os = "windows"))
+}
+
+/// Splits on `/` and, when `backslash_is_separator`, `\`, dropping empty
+/// segments. `.` and `..` segments stay as they are: that can only leave two
+/// spellings of one file apart, never merge two different files.
+pub fn fold_object_name_path_separators(object: &str, backslash_is_separator: bool) -> Cow<'_, str> {
+    // Names without `\` already passed the `//` and leading-`/` checks.
+    if !backslash_is_separator || !object.contains('\\') {
+        return Cow::Borrowed(object);
+    }
+    let segments: Vec<&str> = object.split(['/', '\\']).filter(|segment| !segment.is_empty()).collect();
+    Cow::Owned(segments.join(SLASH_SEPARATOR))
+}
+
+#[inline(always)]
+const fn swar_dot_or_slash_mask(w: u64) -> u64 {
+    let y = (w | 0x0101_0101_0101_0101) ^ 0x5050_5050_5050_5050;
+    y.wrapping_add(0x0101_0101_0101_0101) & 0x8080_8080_8080_8080
+}
+
+/// SWAR fast-path detector for already-clean ASCII paths (length >= 8).
+///
+/// Precondition: caller (`path_needs_clean`) has already rejected Windows backslashes (`\\`),
+/// leading `.`, and trailing `/`.
+///
+/// Checks 8 bytes at a time via `slice::as_chunks::<8>()` in little-endian byte order that no
+/// byte has the high bit set (`> 127`) and no two adjacent bytes are both in `{'.', '/'}`
+/// (which covers `"//"`, `"/."`, `"./"`, and `".."`).
+/// Both `'.'` (`0x2e`) and `'/'` (`0x2f`) satisfy `(b | 0x01) == 0x2f`, and `0x2f ^ 0x50 == 0x7f`;
+/// adding `0x01` sets bit 7 (`0x80`) iff an ASCII byte is `'.'` or `'/'`, with zero cross-byte carry.
+#[inline(always)]
+const fn swar_is_clean_ascii_path(path: &[u8]) -> bool {
+    let (chunks, rem) = path.as_chunks::<8>();
+    if chunks.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let mut prev_hi = 0u64;
+    while i < chunks.len() {
+        let w = u64::from_le_bytes(chunks[i]);
+        let m = swar_dot_or_slash_mask(w);
+        if ((w & 0x8080_8080_8080_8080) | (m & ((m << 8) | prev_hi))) != 0 {
+            return false;
+        }
+        prev_hi = m >> 56;
+        i += 1;
+    }
+    if rem.is_empty() {
+        return true;
+    }
+    let Some(&tail) = path.last_chunk::<8>() else {
+        return false;
+    };
+    let w = u64::from_le_bytes(tail);
+    let m = swar_dot_or_slash_mask(w);
+    ((w & 0x8080_8080_8080_8080) | (m & (m << 8))) == 0
 }
 
 /// path_needs_clean returns whether path cleaning may change the path.
@@ -213,10 +306,18 @@ fn path_needs_clean(path: &[u8]) -> bool {
         return true;
     }
 
-    let rooted = path[0] == b'/';
-    let n = path.len();
+    if let [first, .., last] = path
+        && *first != b'.'
+        && *first <= 127
+        && *last != b'/'
+        && swar_is_clean_ascii_path(path)
+    {
+        return false;
+    }
 
-    let (mut r, mut w) = if rooted { (1, 1) } else { (0, 0) };
+    let n = path.len();
+    let rooted = path[0] == b'/';
+    let mut r = if rooted { 1 } else { 0 };
 
     while r < n {
         match path[r] {
@@ -237,40 +338,22 @@ fn path_needs_clean(path: &[u8]) -> bool {
                     // .. element: remove to last / - assume it has to be cleaned.
                     return true;
                 }
-                // Handle single dot case
-                if r + 1 == n {
-                    // . element - assume it has to be cleaned.
-                    return true;
-                }
                 // Copy the dot
-                w += 1;
                 r += 1;
             }
             _ => {
-                // real path element.
-                // add slash if needed
-                if (rooted && w != 1) || (!rooted && w != 0) {
-                    w += 1;
-                }
-                // copy element
-                while r < n && path[r] != b'/' {
-                    if cfg!(target_os = "windows") && path[r] == b'\\' {
-                        return true;
+                // Advance to next slash (backslashes on Windows were already rejected above).
+                if let Some(pos) = path[r..].iter().position(|&b| b == b'/') {
+                    r += pos;
+                    // allow one slash, not at end
+                    if r < n - 1 {
+                        r += 1;
                     }
-                    w += 1;
-                    r += 1;
-                }
-                // allow one slash, not at end
-                if r < n - 1 && path[r] == b'/' {
-                    r += 1;
+                } else {
+                    break;
                 }
             }
         }
-    }
-
-    // Turn empty string into "."
-    if w == 0 {
-        return true;
     }
 
     false
@@ -357,19 +440,18 @@ pub fn path_to_bucket_object(s: &str) -> (String, String) {
 /// If the prefix does not contain a separator, or resolves to root/current dir, an empty string is returned.
 /// The result ensures a trailing slash if not empty.
 pub fn base_dir_from_prefix(prefix: &str) -> String {
-    let mut base_dir = dir(prefix);
-    if base_dir == "." || base_dir == "./" || base_dir == "/" {
-        base_dir = "".to_owned();
-    }
-
     let has_separator = if cfg!(target_os = "windows") {
         prefix.contains(['/', '\\'])
     } else {
         prefix.contains('/')
     };
-
     if !has_separator {
-        base_dir = "".to_owned();
+        return String::new();
+    }
+
+    let mut base_dir = dir(prefix);
+    if base_dir == "." || base_dir == "./" || base_dir == "/" {
+        return String::new();
     }
     if !base_dir.is_empty() && !base_dir.ends_with(SLASH_SEPARATOR) {
         base_dir.push_str(SLASH_SEPARATOR);
@@ -431,6 +513,76 @@ impl LazyBuf {
     }
 }
 
+struct SliceLazyBuf<'a> {
+    s: &'a str,
+    buf: Option<Vec<u8>>,
+    w: usize,
+}
+
+impl<'a> SliceLazyBuf<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self { s, buf: None, w: 0 }
+    }
+
+    #[inline]
+    fn index(&self, i: usize) -> u8 {
+        if let Some(ref buf) = self.buf {
+            buf[i]
+        } else {
+            self.s.as_bytes()[i]
+        }
+    }
+
+    #[inline]
+    fn ensure_buf(&mut self) -> &mut Vec<u8> {
+        let s_bytes = self.s.as_bytes();
+        let w = self.w;
+        self.buf.get_or_insert_with(|| {
+            let mut new_buf = vec![0; s_bytes.len()];
+            new_buf[..w].copy_from_slice(&s_bytes[..w]);
+            new_buf
+        })
+    }
+
+    #[inline]
+    fn append(&mut self, c: u8) {
+        if self.buf.is_none() && self.w < self.s.len() && self.s.as_bytes()[self.w] == c {
+            self.w += 1;
+            return;
+        }
+        let w = self.w;
+        let buf = self.ensure_buf();
+        buf[w] = c;
+        self.w = w + 1;
+    }
+
+    #[inline]
+    fn append_range(&mut self, start: usize, end: usize) {
+        let len = end - start;
+        if self.buf.is_none() && self.w == start {
+            self.w += len;
+            return;
+        }
+        let s_bytes = self.s.as_bytes();
+        let w = self.w;
+        let buf = self.ensure_buf();
+        buf[w..w + len].copy_from_slice(&s_bytes[start..end]);
+        self.w = w + len;
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        if let Some(mut buf) = self.buf {
+            buf.truncate(self.w);
+            // Input `self.s` is valid UTF-8 and separator/dot replacements are ASCII boundaries.
+            String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        } else {
+            self.s[..self.w].to_string()
+        }
+    }
+}
+
 /// Returns the shortest path name equivalent to the given path.
 ///
 /// It applies the following rules iteratively until no further processing can be done:
@@ -454,9 +606,10 @@ pub fn clean(path: &str) -> String {
         return ".".to_string();
     }
 
-    let rooted = path.starts_with('/') || (cfg!(target_os = "windows") && path.starts_with('\\'));
-    let n = path.len();
-    let mut out = LazyBuf::new(path.to_string());
+    let bytes = path.as_bytes();
+    let rooted = is_separator(bytes[0]);
+    let n = bytes.len();
+    let mut out = SliceLazyBuf::new(path);
     let mut r = 0;
     let mut dotdot = 0;
 
@@ -467,18 +620,15 @@ pub fn clean(path: &str) -> String {
     }
 
     while r < n {
-        let c = path.as_bytes()[r];
+        let c = bytes[r];
 
         if is_separator(c) {
             // Empty path element
             r += 1;
-        } else if c == b'.' && (r + 1 == n || is_separator(path.as_bytes()[r + 1])) {
+        } else if c == b'.' && (r + 1 == n || is_separator(bytes[r + 1])) {
             // . element
             r += 1;
-        } else if c == b'.'
-            && (r + 1 < n && path.as_bytes()[r + 1] == b'.')
-            && (r + 2 == n || is_separator(path.as_bytes()[r + 2]))
-        {
+        } else if c == b'.' && (r + 1 < n && bytes[r + 1] == b'.') && (r + 2 == n || is_separator(bytes[r + 2])) {
             // .. element: remove to last /
             r += 2;
 
@@ -504,15 +654,10 @@ pub fn clean(path: &str) -> String {
                 out.append(b'/');
             }
 
-            // Copy element
-            while r < n {
-                let c = path.as_bytes()[r];
-                if is_separator(c) {
-                    break;
-                }
-                out.append(c);
-                r += 1;
-            }
+            // Copy element slice in bulk
+            let seg_len = bytes[r..].iter().position(|&b| is_separator(b)).unwrap_or(n - r);
+            out.append_range(r, r + seg_len);
+            r += seg_len;
         }
     }
 
@@ -521,7 +666,7 @@ pub fn clean(path: &str) -> String {
         return ".".to_string();
     }
 
-    out.string()
+    out.into_string()
 }
 
 /// Splits path immediately following the final separator, separating it into a directory and file name component.
@@ -560,6 +705,358 @@ pub fn dir(path: &str) -> String {
 /// Trims double quotes from an ETag string.
 pub fn trim_etag(etag: &str) -> String {
     etag.trim_matches('"').to_string()
+}
+
+/// Exact 64-bit SWAR byte equality mask for `b'.'` (`0x2e`) with zero cross-byte carry.
+/// Bit `7 + 8 * k` is set in the returned mask iff byte `k` of `w` equals `b'.'`.
+#[inline(always)]
+const fn swar_exact_dot_mask(w: u64) -> u64 {
+    let x = w ^ 0x2e2e_2e2e_2e2e_2e2e;
+    let low = (x & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+    !(low | x) & 0x8080_8080_8080_8080
+}
+
+/// Exact 64-bit SWAR mask for `b'.'` (`0x2e`) or `b'/'` (`0x2f`) across all byte values `0x00..=0xFF`.
+/// Since `0x2e` and `0x2f` differ only in bit 0, `(b & 0xfe) == 0x2e` holds iff `b` is `.` or `/`.
+#[inline(always)]
+const fn swar_exact_dot_or_slash_mask(w: u64) -> u64 {
+    swar_exact_dot_mask(w & 0xfefe_fefe_fefe_fefe)
+}
+
+#[inline(always)]
+const fn is_unix_dot_or_dotdot_at(path: &[u8], dot_idx: usize) -> bool {
+    if dot_idx > 0 && path[dot_idx - 1] != b'/' {
+        return false;
+    }
+    let next = dot_idx + 1;
+    if next == path.len() || path[next] == b'/' {
+        return true;
+    }
+    path[next] == b'.' && (next + 1 == path.len() || path[next + 1] == b'/')
+}
+
+#[inline(always)]
+const fn is_unix_dotdot_at(path: &[u8], dot_idx: usize) -> bool {
+    if dot_idx > 0 && path[dot_idx - 1] != b'/' {
+        return false;
+    }
+    let next = dot_idx + 1;
+    next < path.len() && path[next] == b'.' && (next + 1 == path.len() || path[next + 1] == b'/')
+}
+
+/// Returns `true` iff `path` (interpreted with Unix `/` separators) contains a `..` segment.
+/// Scans 8 bytes at a time using carry-free 64-bit SWAR so ordinary filenames containing dots
+/// (such as `xl.meta`, `part.1`, or `.rustfs.sys`) do not trigger component parsing.
+#[inline]
+pub const fn unix_path_has_dotdot_segment(path: &[u8]) -> bool {
+    let (chunks, rem) = path.as_chunks::<8>();
+    let mut c_idx = 0;
+    while c_idx < chunks.len() {
+        let mut mask = swar_exact_dot_mask(u64::from_le_bytes(chunks[c_idx]));
+        while mask != 0 {
+            let lane = (mask.trailing_zeros() >> 3) as usize;
+            if is_unix_dotdot_at(path, c_idx * 8 + lane) {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        c_idx += 1;
+    }
+    let base = chunks.len() * 8;
+    let mut r_idx = 0;
+    while r_idx < rem.len() {
+        if rem[r_idx] == b'.' && is_unix_dotdot_at(path, base + r_idx) {
+            return true;
+        }
+        r_idx += 1;
+    }
+    false
+}
+
+#[inline(always)]
+const fn is_invalid_adjacent_dot_slash_pair(path: &[u8], idx: usize) -> bool {
+    let prev = path[idx - 1];
+    let curr = path[idx];
+    if prev == b'/' && curr == b'/' {
+        return true;
+    }
+    if prev == b'/' && curr == b'.' {
+        return is_unix_dot_or_dotdot_at(path, idx);
+    }
+    if prev == b'.' && curr == b'/' {
+        return is_unix_dot_or_dotdot_at(path, idx - 1);
+    }
+    if prev == b'.' && curr == b'.' {
+        return is_unix_dotdot_at(path, idx - 1);
+    }
+    false
+}
+
+/// Returns `true` when `path` is a non-empty Unix path with no repeated slashes (`//`),
+/// no trailing slash (except `"/"`), and no `.` or `..` segments.
+#[inline]
+pub const fn unix_is_canonical_ascii_path(path: &[u8]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    if path.len() == 1 {
+        return path[0] != b'.';
+    }
+    let first = path[0];
+    let last = path[path.len() - 1];
+    if last == b'/' || (first == b'.' && is_unix_dot_or_dotdot_at(path, 0)) {
+        return false;
+    }
+    let (chunks, rem) = path.as_chunks::<8>();
+    let mut c_idx = 0;
+    let mut prev_hi = 0u64;
+    while c_idx < chunks.len() {
+        let w = u64::from_le_bytes(chunks[c_idx]);
+        let m = swar_exact_dot_or_slash_mask(w);
+        let mut pair_mask = m & ((m << 8) | prev_hi);
+        while pair_mask != 0 {
+            let lane = (pair_mask.trailing_zeros() >> 3) as usize;
+            let idx = c_idx * 8 + lane;
+            if idx > 0 && is_invalid_adjacent_dot_slash_pair(path, idx) {
+                return false;
+            }
+            pair_mask &= pair_mask - 1;
+        }
+        prev_hi = m >> 56;
+        c_idx += 1;
+    }
+    let base = chunks.len() * 8;
+    let mut r_idx = 0;
+    while r_idx < rem.len() {
+        let b = rem[r_idx];
+        let idx = base + r_idx;
+        if (b == b'/' || b == b'.') && idx > 0 {
+            let prev = path[idx - 1];
+            if (prev == b'/' || prev == b'.') && is_invalid_adjacent_dot_slash_pair(path, idx) {
+                return false;
+            }
+        }
+        r_idx += 1;
+    }
+    true
+}
+
+#[inline(always)]
+const fn trim_trailing_slashes_and_curdir(mut bytes: &[u8]) -> &[u8] {
+    while bytes.len() > 1 {
+        if bytes[bytes.len() - 1] == b'/' {
+            bytes = bytes.split_at(bytes.len() - 1).0;
+        } else if bytes.len() >= 2 && bytes[bytes.len() - 2] == b'/' && bytes[bytes.len() - 1] == b'.' {
+            if bytes.len() == 2 {
+                bytes = b"/";
+                break;
+            }
+            bytes = bytes.split_at(bytes.len() - 2).0;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline(always)]
+const fn strip_leading_slashes_and_curdir(mut rem: &[u8]) -> &[u8] {
+    while !rem.is_empty() {
+        if rem[0] == b'/' {
+            rem = rem.split_at(1).1;
+        } else if rem.len() == 1 && rem[0] == b'.' {
+            rem = b"";
+        } else if rem.len() >= 2 && rem[0] == b'.' && rem[1] == b'/' {
+            rem = rem.split_at(2).1;
+        } else {
+            break;
+        }
+    }
+    rem
+}
+
+#[inline(always)]
+fn unix_bytes_to_os_str(bytes: &[u8]) -> Option<&std::ffi::OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(std::ffi::OsStr::new)
+    }
+}
+
+#[inline(always)]
+fn unix_bytes_to_path(bytes: &[u8]) -> Option<&Path> {
+    unix_bytes_to_os_str(bytes).map(Path::new)
+}
+
+/// Fast Unix `Path::starts_with` when both `path` and `base` have already been normalized
+/// (i.e. contain no `..` segments or leading `.`). Performs a single slice prefix comparison.
+#[inline]
+pub fn unix_normalized_path_starts_with(path: &Path, base: &Path) -> bool {
+    let p = path.as_os_str().as_encoded_bytes();
+    let b = trim_trailing_slashes_and_curdir(base.as_os_str().as_encoded_bytes());
+    if b.is_empty() {
+        return true;
+    }
+    if b == b"/" {
+        return p.starts_with(b"/");
+    }
+    if p.starts_with(b) {
+        return p.len() == b.len() || p[b.len()] == b'/';
+    }
+    if b.contains(&b'.') || b.windows(2).any(|w| w == b"//") {
+        return path.starts_with(base);
+    }
+    false
+}
+
+/// Fast Unix `Path::strip_prefix` when both `path` and `base` have already been normalized
+/// (i.e. contain no `..` segments or leading `.`). Performs a single slice prefix comparison.
+#[inline]
+pub fn unix_normalized_path_strip_prefix<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
+    let p = path.as_os_str().as_encoded_bytes();
+    let b = trim_trailing_slashes_and_curdir(base.as_os_str().as_encoded_bytes());
+    if b.is_empty() {
+        return Some(path);
+    }
+    if b == b"/" {
+        if !p.starts_with(b"/") {
+            return None;
+        }
+        let mut rem = strip_leading_slashes_and_curdir(&p[1..]);
+        if rem.ends_with(b"/") || rem.ends_with(b"/.") {
+            rem = trim_trailing_slashes_and_curdir(rem);
+            if rem == b"/" {
+                rem = b"";
+            }
+        }
+        if let Some(res) = unix_bytes_to_path(rem) {
+            return Some(res);
+        }
+    } else if p.starts_with(b) {
+        if p.len() == b.len() {
+            return Some(Path::new(""));
+        }
+        if p[b.len()] == b'/' {
+            let mut rem = strip_leading_slashes_and_curdir(&p[b.len() + 1..]);
+            if rem.ends_with(b"/") || rem.ends_with(b"/.") {
+                rem = trim_trailing_slashes_and_curdir(rem);
+                if rem == b"/" {
+                    rem = b"";
+                }
+            }
+            if let Some(res) = unix_bytes_to_path(rem) {
+                return Some(res);
+            }
+        }
+        return None;
+    }
+    if b.contains(&b'.') || b.windows(2).any(|w| w == b"//") {
+        return path.strip_prefix(base).ok();
+    }
+    None
+}
+
+/// Fast Unix `Path::parent` that slices at the last `/` via SIMD `memrchr` without scanning
+/// earlier path components.
+#[inline]
+pub fn unix_path_parent(path: &Path) -> Option<&Path> {
+    let p = path.as_os_str().as_encoded_bytes();
+    if p.is_empty() || p == b"/" {
+        return None;
+    }
+    if let Some(idx) = p.iter().rposition(|&b| b == b'/') {
+        if idx + 1 < p.len() {
+            let tail = &p[idx + 1..];
+            if tail != b"." && tail != b".." {
+                if idx == 0 {
+                    return Some(Path::new("/"));
+                }
+                if !(idx == 1 && p[0] == b'.') {
+                    let parent_bytes = trim_trailing_slashes_and_curdir(&p[..idx]);
+                    if let Some(res) = unix_bytes_to_path(parent_bytes) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    } else if p != b"." && p != b".." {
+        return Some(Path::new(""));
+    }
+    path.parent()
+}
+
+/// Splits a Unix `Path` into `(parent, file_name)` in a single reverse scan.
+#[inline]
+pub fn unix_split_parent_and_file_name(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
+    let p = path.as_os_str().as_encoded_bytes();
+    if p.is_empty() || p == b"/" {
+        return None;
+    }
+    if let Some(idx) = p.iter().rposition(|&b| b == b'/') {
+        if idx + 1 < p.len() {
+            let tail = &p[idx + 1..];
+            if tail != b"." && tail != b".." {
+                if idx == 0 {
+                    if let Some(tail_os) = unix_bytes_to_os_str(tail) {
+                        return Some((Path::new("/"), tail_os));
+                    }
+                } else if !(idx == 1 && p[0] == b'.') {
+                    let parent_bytes = trim_trailing_slashes_and_curdir(&p[..idx]);
+                    if let (Some(parent_p), Some(tail_os)) = (unix_bytes_to_path(parent_bytes), unix_bytes_to_os_str(tail)) {
+                        return Some((parent_p, tail_os));
+                    }
+                }
+            }
+        }
+    } else if p != b"."
+        && p != b".."
+        && let Some(tail_os) = unix_bytes_to_os_str(p)
+    {
+        return Some((Path::new(""), tail_os));
+    }
+    Some((path.parent()?, path.file_name()?))
+}
+
+/// Verifies that `path.parent() == Some(expected_parent)` and returns `path.file_name()` in one
+/// slice prefix check.
+#[inline]
+pub fn unix_direct_child_file_name<'a>(path: &'a Path, expected_parent: &Path) -> Option<&'a std::ffi::OsStr> {
+    let p = path.as_os_str().as_encoded_bytes();
+    let b = trim_trailing_slashes_and_curdir(expected_parent.as_os_str().as_encoded_bytes());
+    if !b.is_empty() && b != b"." && !b.starts_with(b"./") && !unix_path_has_dotdot_segment(b) {
+        if b == b"/" {
+            if p.starts_with(b"/") {
+                let rem = strip_leading_slashes_and_curdir(&p[1..]);
+                if !rem.is_empty()
+                    && rem != b"."
+                    && rem != b".."
+                    && !rem.contains(&b'/')
+                    && let Some(res) = unix_bytes_to_os_str(rem)
+                {
+                    return Some(res);
+                }
+            }
+        } else if p.starts_with(b) && p.len() > b.len() + 1 && p[b.len()] == b'/' {
+            let rem = strip_leading_slashes_and_curdir(&p[b.len() + 1..]);
+            if !rem.is_empty()
+                && rem != b"."
+                && rem != b".."
+                && !rem.contains(&b'/')
+                && let Some(res) = unix_bytes_to_os_str(rem)
+            {
+                return Some(res);
+            }
+        }
+    }
+    if path.parent() != Some(expected_parent) {
+        return None;
+    }
+    path.file_name()
 }
 
 /// Returns `true` if `path` contains a `..` component (parent directory traversal).
@@ -625,6 +1122,27 @@ mod tests {
     }
 
     #[test]
+    fn fold_object_name_path_separators_folds_backslash_only_as_separator() {
+        assert_eq!(fold_object_name_path_separators("a\\b\\c", true), "a/b/c");
+        assert_eq!(fold_object_name_path_separators("a/b\\c", true), "a/b/c");
+        // Empty segments collapse on disk, so these address `a/b` as well.
+        assert_eq!(fold_object_name_path_separators("a\\\\b", true), "a/b");
+        assert_eq!(fold_object_name_path_separators("a/\\b", true), "a/b");
+        assert_eq!(fold_object_name_path_separators("\\a\\b", true), "a/b");
+        assert_eq!(fold_object_name_path_separators("a\\b\\", true), "a/b");
+        assert_eq!(fold_object_name_path_separators("a\\b__XLDIR__", true), "a/b__XLDIR__");
+        assert!(matches!(fold_object_name_path_separators("a/b", true), Cow::Borrowed("a/b")));
+        assert!(matches!(fold_object_name_path_separators("a\\b", false), Cow::Borrowed("a\\b")));
+    }
+
+    #[test]
+    fn object_name_disk_identity_follows_platform_separator() {
+        let expected = if cfg!(target_os = "windows") { "a/b" } else { "a\\b" };
+        assert_eq!(object_name_disk_identity("a\\b"), expected);
+        assert!(matches!(object_name_disk_identity("a/b"), Cow::Borrowed("a/b")));
+    }
+
+    #[test]
     fn test_trim_etag() {
         // Test with quoted ETag
         assert_eq!(trim_etag("\"abc123\""), "abc123");
@@ -643,6 +1161,45 @@ mod tests {
 
         // Test with multipart ETag format
         assert_eq!(trim_etag("\"098f6bcd4621d373cade4e832627b4f6-2\""), "098f6bcd4621d373cade4e832627b4f6-2");
+    }
+
+    #[test]
+    fn test_swar_path_needs_clean_and_join_boundaries() {
+        for len in 8..=34 {
+            let clean_bytes: Vec<u8> = (0..len)
+                .map(|i| if i % 4 == 1 && i + 1 < len { b'/' } else { b'a' })
+                .collect();
+            assert!(!path_needs_clean(&clean_bytes), "clean path failed for len={len}");
+
+            for pos in 0..(len - 1) {
+                let mut doubled = vec![b'a'; len];
+                doubled[pos] = b'/';
+                doubled[pos + 1] = b'/';
+                assert!(path_needs_clean(&doubled), "missed '//' at len={len}, pos={pos}");
+
+                let mut dot_seg = vec![b'a'; len];
+                dot_seg[pos] = b'/';
+                dot_seg[pos + 1] = b'.';
+                if pos + 2 < len {
+                    dot_seg[pos + 2] = b'/';
+                }
+                assert!(path_needs_clean(&dot_seg), "missed '/.' at len={len}, pos={pos}");
+            }
+        }
+
+        assert!(!path_needs_clean(b"/data/rustfs0/bucket/.hidden/xl.meta"));
+        assert!(!path_needs_clean(b"/data/rustfs0/bucket/..hidden/xl.meta"));
+        assert!(path_needs_clean(b"/data/rustfs0/bucket/./xl.meta"));
+        assert!(path_needs_clean(b"/data/rustfs0/bucket/../xl.meta"));
+
+        assert_eq!(
+            path_join_buf(&["/data/rustfs0/", "bucket", "prefix/", "subdir/"]),
+            "/data/rustfs0/bucket/prefix/subdir/"
+        );
+        assert_eq!(
+            path_join_buf(&["/data/rustfs0/", "/bucket", "prefix/", "xl.meta"]),
+            "/data/rustfs0/bucket/prefix/xl.meta"
+        );
     }
 
     #[test]
@@ -1018,5 +1575,313 @@ mod tests {
         assert!(normalize_extract_entry_key("../escape.txt", None, false).is_err());
         assert!(normalize_extract_entry_key("file.txt", Some("../bad"), false).is_err());
         assert!(normalize_extract_entry_key("/absolute", None, false).is_err());
+    }
+
+    #[test]
+    fn unix_swar_path_helpers_match_std_path_across_boundaries() {
+        for pad in 1..=20 {
+            let prefix = "a".repeat(pad);
+            let clean_cases = [
+                format!("/{prefix}/bucket/object/xl.meta"),
+                format!("/{prefix}/.rustfs.sys/tmp/uuid/part.1"),
+                format!("/{prefix}/dir..name/..hidden/file...ext"),
+                format!("{prefix}/relative/object.tar.gz"),
+            ];
+            for case in &clean_cases {
+                let bytes = case.as_bytes();
+                assert!(!unix_path_has_dotdot_segment(bytes), "clean case flagged dotdot: {case}");
+                assert!(unix_is_canonical_ascii_path(bytes), "canonical case rejected: {case}");
+            }
+
+            let non_canonical_slash_cases = [
+                format!("//{prefix}/bucket/object/xl.meta"),
+                format!("/{prefix}//bucket/object/xl.meta"),
+                format!("/{prefix}/bucket/object/"),
+            ];
+            for case in &non_canonical_slash_cases {
+                assert!(
+                    !unix_is_canonical_ascii_path(case.as_bytes()),
+                    "non-canonical slash case accepted: {case}"
+                );
+            }
+
+            let dot_cases = [
+                format!("/{prefix}/./xl.meta"),
+                format!("/{prefix}/bucket/."),
+                format!("./{prefix}/bucket"),
+                ".".to_string(),
+            ];
+            for case in &dot_cases {
+                let bytes = case.as_bytes();
+                assert!(!unix_path_has_dotdot_segment(bytes), "dot-only case flagged as dotdot: {case}");
+                assert!(!unix_is_canonical_ascii_path(bytes), "dot case accepted as canonical: {case}");
+            }
+
+            let dotdot_cases = [
+                format!("/{prefix}/../xl.meta"),
+                format!("/{prefix}/bucket/.."),
+                format!("../{prefix}/bucket"),
+                "..".to_string(),
+            ];
+            for case in &dotdot_cases {
+                let bytes = case.as_bytes();
+                assert!(unix_path_has_dotdot_segment(bytes), "dotdot case missed by dotdot: {case}");
+                assert!(!unix_is_canonical_ascii_path(bytes), "dotdot case accepted as canonical: {case}");
+            }
+        }
+
+        let base = Path::new("/tmp/rustfs-disk1");
+        let child = Path::new("/tmp/rustfs-disk1/bucket/prefix/xl.meta");
+        let sibling = Path::new("/tmp/rustfs-disk10/bucket/prefix/xl.meta");
+        assert!(unix_normalized_path_starts_with(child, base));
+        assert!(!unix_normalized_path_starts_with(sibling, base));
+        assert_eq!(unix_normalized_path_strip_prefix(child, base), Some(Path::new("bucket/prefix/xl.meta")));
+        assert_eq!(unix_normalized_path_strip_prefix(base, base), Some(Path::new("")));
+        assert_eq!(unix_normalized_path_strip_prefix(sibling, base), None);
+        assert_eq!(unix_path_parent(child), Some(Path::new("/tmp/rustfs-disk1/bucket/prefix")));
+        assert_eq!(unix_path_parent(Path::new("/")), None);
+        assert_eq!(unix_path_parent(Path::new("/rootchild")), Some(Path::new("/")));
+        assert_eq!(unix_path_parent(Path::new("relative")), Some(Path::new("")));
+        assert_eq!(
+            unix_split_parent_and_file_name(child),
+            Some((Path::new("/tmp/rustfs-disk1/bucket/prefix"), std::ffi::OsStr::new("xl.meta")))
+        );
+        assert_eq!(
+            unix_direct_child_file_name(child, Path::new("/tmp/rustfs-disk1/bucket/prefix")),
+            Some(std::ffi::OsStr::new("xl.meta"))
+        );
+        assert_eq!(unix_direct_child_file_name(child, base), None);
+
+        let proc_root = Path::new("/proc/self/fd/12/.");
+        let proc_bucket = Path::new("/proc/self/fd/12/./bucket");
+        let proc_obj = Path::new("/proc/self/fd/12/./bucket/prefix/xl.meta");
+        assert!(unix_normalized_path_starts_with(proc_bucket, proc_root));
+        assert!(unix_normalized_path_starts_with(proc_obj, proc_bucket));
+        assert!(unix_normalized_path_starts_with(proc_obj, proc_root));
+        assert_eq!(
+            unix_normalized_path_strip_prefix(proc_obj, proc_root),
+            Some(Path::new("bucket/prefix/xl.meta"))
+        );
+        assert_eq!(
+            unix_normalized_path_strip_prefix(proc_obj, proc_bucket),
+            Some(Path::new("prefix/xl.meta"))
+        );
+        assert_eq!(unix_path_parent(proc_obj), Some(Path::new("/proc/self/fd/12/./bucket/prefix")));
+        assert_eq!(
+            unix_direct_child_file_name(proc_obj, Path::new("/proc/self/fd/12/./bucket/prefix")),
+            Some(std::ffi::OsStr::new("xl.meta"))
+        );
+
+        assert!(unix_is_canonical_ascii_path("bucket/对象-ключ-é/xl.meta".as_bytes()));
+        assert!(unix_normalized_path_starts_with(
+            Path::new("/data/rustfs/bucket/dir/xl.meta"),
+            Path::new("/data/rustfs/bucket//dir")
+        ));
+        assert_eq!(
+            unix_normalized_path_strip_prefix(Path::new("/a/b/"), Path::new("/a")),
+            Some(Path::new("b"))
+        );
+    }
+
+    #[test]
+    fn path_containment_invariants_hold_on_boundary_and_traversal_inputs() {
+        let dotdot_samples: &[&[u8]] = &[
+            b"",
+            b"/",
+            b".",
+            b"..",
+            b"../a",
+            b"a/..",
+            b"a/../b",
+            b"aaaaaaa/..",
+            b"aaaaaaaa/..",
+            b"aaaaaaa/../b",
+            b"a..b/c..d/..hidden",
+            b"/proc/self/fd/12/bucket/xl.meta",
+        ];
+        for sample in dotdot_samples {
+            super::path_verification::assert_unix_dotdot_matches_reference(sample);
+            super::path_verification::assert_canonical_ascii_path_invariants(sample);
+        }
+
+        let extract_samples = [
+            "",
+            "bucket/object.txt",
+            "a..b/file.bin",
+            "..",
+            "../escape",
+            "dir/../../escape",
+            "dir\\..\\escape",
+            "/etc/passwd",
+            "a/b/..",
+        ];
+        for sample in extract_samples {
+            super::path_verification::assert_validate_extract_relative_path_safety(sample);
+        }
+
+        let bases = ["/", "/a", "/a.b", "/data/bucket"];
+        let paths = [
+            "/",
+            "/a",
+            "/a/b",
+            "/ab",
+            "/a.b",
+            "/a.b/c",
+            "/a.bc",
+            "/data/bucket/key",
+            "/data/bucket2/key",
+        ];
+        for base in bases {
+            for path in paths {
+                super::path_verification::assert_normalized_path_starts_with_containment(path, base);
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_unix_swar_and_extract_path_containment_invariants(
+            raw in prop::collection::vec(prop_oneof![Just(b'a'), Just(b'b'), Just(b'.'), Just(b'/'), Just(b'\\'), Just(b':'), any::<u8>()], 0..=24),
+            ascii_path in "[a./\\\\:]{0,16}",
+        ) {
+            super::path_verification::assert_unix_dotdot_matches_reference(&raw);
+            super::path_verification::assert_canonical_ascii_path_invariants(&raw);
+            super::path_verification::assert_validate_extract_relative_path_safety(&ascii_path);
+        }
+    }
+}
+
+#[cfg(any(test, kani))]
+mod path_verification {
+    use super::*;
+
+    pub(super) fn assert_unix_dotdot_matches_reference(path: &[u8]) {
+        let swar = unix_path_has_dotdot_segment(path);
+        let reference = path.split(|&b| b == b'/').any(|segment| segment == b"..");
+        assert_eq!(swar, reference);
+    }
+
+    pub(super) fn assert_canonical_ascii_path_invariants(path: &[u8]) {
+        if unix_is_canonical_ascii_path(path) {
+            assert!(!path.is_empty());
+            assert!(!unix_path_has_dotdot_segment(path));
+            assert!(!path.split(|&b| b == b'/').any(|segment| segment == b"." || segment == b".."));
+            assert!(!path.windows(2).any(|window| window == b"//"));
+            if path.len() > 1 {
+                assert_ne!(path[path.len() - 1], b'/');
+            }
+        }
+    }
+
+    pub(super) fn assert_validate_extract_relative_path_safety(path: &str) {
+        if validate_extract_relative_path(path).is_ok() {
+            assert!(!path.starts_with('/'));
+            assert!(!path.split(['/', '\\']).any(|segment| segment == ".."));
+            assert!(!unix_path_has_dotdot_segment(path.as_bytes()));
+        }
+    }
+
+    pub(super) fn assert_normalized_path_starts_with_containment(path: &str, base: &str) {
+        let p = path.as_bytes();
+        let b = base.as_bytes();
+        if !p.starts_with(b"/") || !b.starts_with(b"/") {
+            return;
+        }
+        if !unix_is_canonical_ascii_path(p) || !unix_is_canonical_ascii_path(b) {
+            return;
+        }
+        if unix_normalized_path_starts_with(Path::new(path), Path::new(base)) {
+            assert!(b == b"/" || p == b || (p.len() > b.len() && &p[..b.len()] == b && p[b.len()] == b'/'));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::path_verification;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_unix_path_has_dotdot_segment_matches_reference() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        path_verification::assert_unix_dotdot_matches_reference(&buf[..len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_unix_is_canonical_ascii_path_forbids_traversal_and_empty_segments() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        path_verification::assert_canonical_ascii_path_invariants(&buf[..len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_validate_extract_relative_path_blocks_traversal_and_root() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let mut ascii = [b'a'; 6];
+        let mut i = 0;
+        while i < len {
+            ascii[i] = match raw[i] % 5 {
+                0 => b'a',
+                1 => b'.',
+                2 => b'/',
+                3 => b'\\',
+                _ => b':',
+            };
+            i += 1;
+        }
+        let Ok(path) = std::str::from_utf8(&ascii[..len]) else {
+            panic!("ASCII alphabet must be valid UTF-8");
+        };
+        path_verification::assert_validate_extract_relative_path_safety(path);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn verify_unix_normalized_path_starts_with_enforces_segment_boundary() {
+        let raw_base: [u8; 6] = kani::any();
+        let base_len: usize = kani::any();
+        kani::assume(base_len >= 1 && base_len <= raw_base.len());
+        let raw_path: [u8; 8] = kani::any();
+        let path_len: usize = kani::any();
+        kani::assume(path_len >= 1 && path_len <= raw_path.len());
+
+        let mut base = [b'/'; 6];
+        let mut i = 1;
+        while i < base_len {
+            base[i] = match raw_base[i] % 4 {
+                0 => b'a',
+                1 => b'b',
+                2 => b'/',
+                _ => b'.',
+            };
+            i += 1;
+        }
+
+        let mut path = [b'/'; 8];
+        let mut j = 1;
+        while j < path_len {
+            path[j] = match raw_path[j] % 4 {
+                0 => b'a',
+                1 => b'b',
+                2 => b'/',
+                _ => b'.',
+            };
+            j += 1;
+        }
+
+        let Ok(path_str) = std::str::from_utf8(&path[..path_len]) else {
+            panic!("ASCII path must be valid UTF-8");
+        };
+        let Ok(base_str) = std::str::from_utf8(&base[..base_len]) else {
+            panic!("ASCII base must be valid UTF-8");
+        };
+        path_verification::assert_normalized_path_starts_with_containment(path_str, base_str);
     }
 }

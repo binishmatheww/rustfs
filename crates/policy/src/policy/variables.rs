@@ -158,10 +158,16 @@ impl VariableResolver {
         self.context.username.clone()
     }
 
+    /// `parent` is the issuer-scoped identity RustFS authorizes and exposes through the
+    /// `aws:userid` condition key. A raw federated `sub` is unique only within its issuer,
+    /// so it must never shadow `parent`.
+    fn resolve_userid_values(&self) -> Option<Vec<String>> {
+        self.get_claim_as_strings("parent")
+            .or_else(|| self.get_claim_as_strings("sub"))
+    }
+
     fn resolve_userid(&self) -> Option<String> {
-        self.get_claim_as_strings("sub")
-            .or_else(|| self.get_claim_as_strings("parent"))
-            .and_then(|mut vec| vec.pop())
+        self.resolve_userid_values().and_then(|mut vec| vec.pop())
     }
 
     fn resolve_principal_type(&self) -> String {
@@ -238,9 +244,7 @@ impl PolicyVariableResolver for VariableResolver {
         match variable_name {
             "aws:username" => self.resolve_username().map(|s| vec![s]),
 
-            "aws:userid" => self
-                .get_claim_as_strings("sub")
-                .or_else(|| self.get_claim_as_strings("parent")),
+            "aws:userid" => self.resolve_userid_values(),
 
             _ => self.resolve(variable_name).await.map(|s| vec![s]),
         }
@@ -259,35 +263,11 @@ async fn resolve_aws_variables_with_depth(pattern: &str, resolver: &dyn PolicyVa
     if depth >= 10 {
         return vec![pattern.to_string()];
     }
-    let mut results = vec![pattern.to_string()];
-
-    let mut changed = true;
-    let max_iterations = 10; // Prevent infinite loops
-    let mut iteration = 0;
-
-    while changed && iteration < max_iterations {
-        changed = false;
-        iteration += 1;
-
-        let mut new_results = Vec::new();
-        for result in &results {
-            let resolved = resolve_single_pass(result, resolver, depth).await;
-            if resolved.len() > 1 || (resolved.len() == 1 && &resolved[0] != result) {
-                changed = true;
-            }
-            new_results.extend(resolved);
-        }
-
-        // Remove duplicates while preserving order
-        results.clear();
-        let mut seen = std::collections::HashSet::new();
-        for result in new_results {
-            if seen.insert(result.clone()) {
-                results.push(result);
-            }
-        }
-    }
-
+    // Values from credentials and claims are data, not policy source. Expanding
+    // substituted placeholders again allows attacker-controlled exponential growth.
+    let mut results = resolve_single_pass(pattern, resolver, depth).await;
+    let mut seen = std::collections::HashSet::new();
+    results.retain(|result| seen.insert(result.clone()));
     results
 }
 
@@ -370,8 +350,8 @@ async fn resolve_single_pass(pattern: &str, resolver: &dyn PolicyVariableResolve
                             let suffix = &results[i].0[end_pos + 1..];
 
                             for value in values {
-                                // Resume after the substitution; a generated placeholder
-                                // belongs to the next bounded pass, not this one.
+                                // Resume after the substitution; generated placeholders
+                                // are literal data and must never be expanded.
                                 new_results.push((format!("{prefix}{value}{suffix}"), actual_pos + value.len()));
                             }
 
@@ -445,8 +425,20 @@ mod tests {
             calls: AtomicUsize::new(0),
         };
         let result = resolve_aws_variables("${aws:AccountId}{aws:username}", &resolver).await;
-        assert!(resolver.calls.load(Ordering::Relaxed) <= 10);
-        assert_eq!(result, vec!["${aws:AccountId}{aws:username}".to_string()]);
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(result, vec!["$${aws:username}".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn substituted_account_id_placeholders_are_literal() {
+        let account = "${aws:AccountId}".repeat(2);
+        let resolver = VariableResolver::new(VariableContext {
+            account_id: Some(account.clone()),
+            username: Some("alice".to_string()),
+            ..Default::default()
+        });
+        let result = resolve_aws_variables("prefix/${aws:AccountId}/${aws:username}", &resolver).await;
+        assert_eq!(result, vec![format!("prefix/{account}/alice")]);
     }
 
     #[tokio::test]
@@ -491,6 +483,32 @@ mod tests {
         let resolver = VariableResolver::new(context);
         let result = resolve_aws_variables("${aws:userid}-bucket", &resolver).await;
         assert_eq!(result, vec!["AIDACKCEVSQ6C2EXAMPLE-bucket".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_aws_variables_userid_prefers_parent_over_sub() {
+        let mut claims = HashMap::new();
+        claims.insert("sub".to_string(), Value::String("1001".to_string()));
+        claims.insert("parent".to_string(), Value::String("issuer-scoped-parent".to_string()));
+
+        let mut context = VariableContext::new();
+        context.claims = Some(claims);
+
+        let resolver = VariableResolver::new(context.clone());
+        assert_eq!(resolver.resolve("aws:userid").await, Some("issuer-scoped-parent".to_string()));
+        assert_eq!(
+            resolver.resolve_multiple("aws:userid").await,
+            Some(vec!["issuer-scoped-parent".to_string()])
+        );
+        let result = resolve_aws_variables("homes/${aws:userid}/*", &resolver).await;
+        assert_eq!(result, vec!["homes/issuer-scoped-parent/*".to_string()]);
+
+        let cached = CachedAwsVariableResolver::new(context);
+        assert_eq!(cached.resolve("aws:userid").await, Some("issuer-scoped-parent".to_string()));
+        assert_eq!(
+            resolve_aws_variables("homes/${aws:userid}/*", &cached).await,
+            vec!["homes/issuer-scoped-parent/*".to_string()]
+        );
     }
 
     #[tokio::test]

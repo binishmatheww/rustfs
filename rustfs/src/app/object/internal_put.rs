@@ -22,6 +22,7 @@
 //! multipart handlers' policy steps against the same storage contract.
 
 use super::*;
+use rustfs_s3_types::{S3Error, S3ErrorCode};
 
 use crate::app::object_data_cache::invalidate_object_data_cache_after_complete_multipart_success;
 use crate::app::runtime_sources::current_app_context;
@@ -79,7 +80,8 @@ pub(crate) struct InternalPutContext {
 
 const INTERNAL_PUT_METHOD_NAME: &str = "PUT";
 
-fn api_error_from_s3(err: S3Error) -> ApiError {
+fn api_error_from_s3(err: impl Into<S3Error>) -> ApiError {
+    let err = err.into();
     ApiError {
         code: err.code().clone(),
         message: err.message().unwrap_or_default().to_string(),
@@ -98,7 +100,7 @@ fn not_initialized() -> ApiError {
 /// Build the header view of an internal write so header-driven policy
 /// (content-type detection, compressibility, standard metadata capture) runs
 /// unchanged.
-fn internal_put_headers(content_headers: &HashMap<String, String>) -> Result<HeaderMap, ApiError> {
+pub(super) fn internal_put_headers(content_headers: &HashMap<String, String>) -> Result<HeaderMap, ApiError> {
     let mut headers = HeaderMap::with_capacity(content_headers.len());
     for (name, value) in content_headers {
         let name = HeaderName::from_bytes(name.as_bytes())
@@ -114,7 +116,7 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)
 }
 
-fn internal_put_content_input(headers: &HeaderMap, tags: Option<String>) -> PutObjectContentInput {
+pub(super) fn internal_put_content_input(headers: &HeaderMap, tags: Option<String>) -> PutObjectContentInput {
     PutObjectContentInput {
         cache_control: header_string(headers, "cache-control"),
         content_disposition: header_string(headers, "content-disposition"),
@@ -129,7 +131,7 @@ fn internal_put_content_input(headers: &HeaderMap, tags: Option<String>) -> PutO
 }
 
 async fn validate_internal_write_target(key: &str, bucket: &str, headers: &HeaderMap) -> Result<(), ApiError> {
-    validate_object_key(key, INTERNAL_PUT_METHOD_NAME).map_err(api_error_from_s3)?;
+    validate_new_object_key(key, INTERNAL_PUT_METHOD_NAME).map_err(api_error_from_s3)?;
     validate_table_catalog_object_mutation(bucket, key)
         .await
         .map_err(api_error_from_s3)?;
@@ -186,6 +188,11 @@ impl InternalPutObjectEvent {
             .req_param("principalId", principal_id)
     }
 
+    pub(super) fn with_bucket_incarnation(mut self, incarnation_id: Option<Uuid>) -> Self {
+        self.builder = self.builder.bucket_incarnation_id(incarnation_id);
+        self
+    }
+
     pub(super) fn object(self, obj_info: ObjectInfo) -> Self {
         let Self {
             builder,
@@ -212,18 +219,14 @@ impl InternalPutObjectEvent {
         }
     }
 
-    /// Publish the event when `result` is a success; failures publish nothing.
-    pub(super) fn complete<T>(self, result: &S3Result<S3Response<T>>) {
-        let Ok(response) = result else {
-            return;
-        };
+    pub(super) fn publish(self, headers: &HeaderMap) {
         let Self {
             builder,
             notify,
             request_context,
         } = self;
         let event_args = builder
-            .resp_elements(build_event_resp_elements(response, &request_context.request_id))
+            .resp_elements(build_owned_event_resp_elements(headers, &request_context.request_id))
             .build();
         spawn_background_with_context(Some(request_context), async move {
             notify.notify(event_args).await;
@@ -243,10 +246,7 @@ impl DefaultObjectUsecase {
             .clone()
             .or_else(current_app_context)
             .ok_or_else(not_initialized)?;
-        let backend = EcStoreTableCatalogObjectBackend::new_with_strong_runtime(
-            context.object_store(),
-            context.table_catalog_strong_runtime(),
-        );
+        let backend = EcStoreTableCatalogObjectBackend::new(context.object_store());
         let guard = backend
             .acquire_read_lock(bucket, &default_table_bucket_publication_lock_path())
             .await
@@ -303,8 +303,11 @@ impl DefaultObjectUsecase {
             ciphertext_passthrough: false,
             inbound_replication_put: false,
             headers: &headers,
+            metadata_headers: &headers,
+            checksum_headers: &headers,
             query: None,
             trailing_headers: None,
+            max_content_length: None,
             version_id: None,
             sse: PutObjectSseInput {
                 server_side_encryption: None,
@@ -314,6 +317,7 @@ impl DefaultObjectUsecase {
                 sse_customer_key_md5: None,
             },
             user_metadata,
+            ec_block_size_hint: None,
             internal_metadata,
             content: internal_put_content_input(&headers, tags),
             object_lock: PutObjectLockInput {
@@ -328,17 +332,21 @@ impl DefaultObjectUsecase {
                 emit_events,
                 preserve_delete_marker,
                 expected_bucket_incarnation_id,
-                table_publication_guard,
+                table_publication_guard: table_publication_guard.map(Box::new),
             },
         };
         let committed = self
-            .put_object_core(write, StreamingBlob::wrap(body), start_time)
+            .put_object_core(write, super::native_body::from_io_stream(body), None, start_time)
             .await
-            .map_err(api_error_from_s3)?;
+            .map_err(|error| ApiError {
+                code: error.code().clone(),
+                message: error.message().unwrap_or_default().to_owned(),
+                source: None,
+            })?;
 
         let obj_info = committed.obj_info.clone();
-        let result: S3Result<S3Response<()>> = Ok(S3Response::new(()));
-        committed.finish(&result);
+        let result = Ok(());
+        committed.finish(&result, http::StatusCode::OK, &HeaderMap::new());
         Ok(obj_info)
     }
 
@@ -414,12 +422,16 @@ impl DefaultObjectUsecase {
             &mt2,
             "".to_string(),
             opts.delete_marker_replication_status(),
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         if dsc.replicate_any() {
             insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_TIMESTAMP, jiff::Zoned::now().to_string());
+            insert_str(
+                &mut opts.user_defined,
+                SUFFIX_REPLICATION_TIMESTAMP,
+                jiff::ZonedDateTime::now().to_string(),
+            );
             insert_str(
                 &mut opts.user_defined,
                 SUFFIX_REPLICATION_STATUS,
@@ -488,12 +500,20 @@ impl DefaultObjectUsecase {
                 counter!("rustfs.upload_part.foreground_admission.total", "result" => "admitted").increment(1);
                 Some(permit)
             }
-            ForegroundWriteAdmission::Rejected => {
-                counter!("rustfs.upload_part.foreground_admission.total", "result" => "rejected").increment(1);
+            ForegroundWriteAdmission::Rejected(reason) => {
+                counter!(
+                    "rustfs.upload_part.foreground_admission.total",
+                    "result" => "rejected",
+                    "reason" => reason.as_str()
+                )
+                .increment(1);
                 return Err(ApiError {
                     code: S3ErrorCode::SlowDown,
                     message: "foreground write concurrency limit reached, please reduce your request rate".to_string(),
-                    source: None,
+                    source: Some(Box::new(crate::error::ForegroundWriteAdmissionError {
+                        op: crate::error::ForegroundWriteAdmissionOp::MultipartPart,
+                        reason,
+                    })),
                 });
             }
         };
@@ -537,7 +557,7 @@ impl DefaultObjectUsecase {
                     WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_number)
                 }
             };
-            write_plan = write_plan.with_encryption(managed_write);
+            write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
         }
 
         reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
@@ -567,194 +587,209 @@ impl DefaultObjectUsecase {
         upload_id: &str,
         parts: Vec<CompletePart>,
     ) -> Result<ObjectInfo, ApiError> {
-        let bucket = ctx.bucket.clone();
-        let key = ctx.key.clone();
-        if parts.is_empty() {
-            return Err(ApiError::invalid_request("You must specify at least one part"));
-        }
-        if parts.windows(2).any(|pair| pair[0].part_num >= pair[1].part_num) {
-            return Err(ApiError::invalid_request("multipart parts must be listed in ascending part number order"));
-        }
-        validate_table_catalog_object_mutation(&bucket, &key)
-            .await
-            .map_err(api_error_from_s3)?;
-        let table_publication_guard = self.acquire_table_bucket_publication_guard(&bucket).await?;
-        let store = self.object_store().ok_or_else(not_initialized)?;
-
-        let mut headers = HeaderMap::new();
-        if ctx.if_absent {
-            headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
-        }
-        let mut opts =
-            get_complete_multipart_upload_opts_with_replication_authorization(&headers, false).map_err(ApiError::from)?;
-        opts.expected_bucket_incarnation_id = ctx.expected_bucket_incarnation_id;
-        if let Some(guard) = table_publication_guard.as_ref()
-            && let Some(signal) = guard.lock_lost_signal()
-        {
-            opts.add_namespace_lock_lost_signal(signal);
-        }
-        opts.preserve_etag = ctx.preserve_etag.clone();
-        opts.preserve_delete_marker = ctx.preserve_delete_marker;
-        let (versioned, version_suspended) = BucketVersioningSys::write_state(&bucket, &key)
-            .await
-            .map_err(ApiError::from)?;
-        opts.versioned = versioned;
-        opts.version_suspended = version_suspended;
-        let capacity_scope_token = Uuid::new_v4();
-        opts.capacity_scope_token = Some(capacity_scope_token);
-
-        let multipart_info = store
-            .get_multipart_info(&bucket, &key, upload_id, &opts)
-            .await
-            .map_err(ApiError::from)?;
-
-        let current_opts =
-            internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, &headers).await.map_err(ApiError::from)?);
-        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket)
-            .await
-            .map_err(api_error_from_s3)?;
-        let previous_current_sizes = match store.get_object_info(&bucket, &key, &current_opts).await {
-            Ok(existing_obj_info) => {
-                validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &current_opts)
-                    .map_err(api_error_from_s3)?;
-                let physical_size = existing_obj_info.size.max(0) as u64;
-                let logical_size = quota_object_size(&existing_obj_info);
-                Some((physical_size, logical_size))
+        async move {
+            let bucket = ctx.bucket.clone();
+            let key = ctx.key.clone();
+            if parts.is_empty() {
+                return Err(ApiError::invalid_request("You must specify at least one part"));
             }
-            Err(err) => {
-                if !is_err_object_not_found(&err) && !is_err_version_not_found(&err) {
-                    return Err(ApiError::from(err));
+            if parts.windows(2).any(|pair| pair[0].part_num >= pair[1].part_num) {
+                return Err(ApiError::invalid_request("multipart parts must be listed in ascending part number order"));
+            }
+            validate_table_catalog_object_mutation(&bucket, &key)
+                .await
+                .map_err(api_error_from_s3)?;
+            let table_publication_guard = self.acquire_table_bucket_publication_guard(&bucket).await?;
+            let store = self.object_store().ok_or_else(not_initialized)?;
+
+            let mut headers = HeaderMap::new();
+            if ctx.if_absent {
+                headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+            }
+            let mut opts =
+                get_complete_multipart_upload_opts_with_replication_authorization(&headers, false).map_err(ApiError::from)?;
+            opts.expected_bucket_incarnation_id = ctx.expected_bucket_incarnation_id;
+            if let Some(guard) = table_publication_guard.as_ref()
+                && let Some(signal) = guard.lock_lost_signal()
+            {
+                opts.add_namespace_lock_lost_signal(signal);
+            }
+            opts.preserve_etag = ctx.preserve_etag.clone();
+            opts.preserve_delete_marker = ctx.preserve_delete_marker;
+            let (versioned, version_suspended) = BucketVersioningSys::write_state(&bucket, &key)
+                .await
+                .map_err(ApiError::from)?;
+            opts.versioned = versioned;
+            opts.version_suspended = version_suspended;
+            let capacity_scope_token = Uuid::new_v4();
+            opts.capacity_scope_token = Some(capacity_scope_token);
+
+            let multipart_info = store
+                .get_multipart_info(&bucket, &key, upload_id, &opts)
+                .await
+                .map_err(ApiError::from)?;
+
+            let current_opts =
+                internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, &headers).await.map_err(ApiError::from)?);
+            let object_lock_config_state = load_bucket_object_lock_config_state(&bucket)
+                .await
+                .map_err(api_error_from_s3)?;
+            let previous_current_sizes = match store.get_object_info(&bucket, &key, &current_opts).await {
+                Ok(existing_obj_info) => {
+                    validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &current_opts)
+                        .map_err(api_error_from_s3)?;
+                    let physical_size = existing_obj_info.size.max(0) as u64;
+                    let logical_size = quota_object_size(&existing_obj_info);
+                    Some((physical_size, logical_size))
                 }
-                None
+                Err(err) => {
+                    if !is_err_object_not_found(&err) && !is_err_version_not_found(&err) {
+                        return Err(ApiError::from(err));
+                    }
+                    None
+                }
+            };
+
+            let cache_adapter = self.object_data_cache();
+            let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
+
+            let quota_metadata_sys = self.bucket_metadata_sys();
+            let quota_tracking = quota_metadata_sys.is_some();
+            let mut quota_enabled = false;
+            if let Some(metadata_sys) = quota_metadata_sys {
+                let quota_checker = QuotaChecker::new(metadata_sys);
+                let check_result =
+                    map_quota_check_outcome(&bucket, quota_checker.check_quota(&bucket, QuotaOperation::PutObject, 0).await)
+                        .map_err(api_error_from_s3)?;
+                quota_enabled = check_result.quota_limit.is_some();
+                apply_quota_admission(&mut opts, &check_result).map_err(api_error_from_s3)?;
             }
-        };
 
-        let cache_adapter = self.object_data_cache();
-        let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
+            let previous_current_size = match previous_current_sizes {
+                Some((_, Ok(logical_size))) if quota_enabled => Some(logical_size),
+                Some((_, Err(err))) if quota_enabled => return Err(ApiError::from(err)),
+                Some((physical_size, _)) => Some(physical_size),
+                None => None,
+            };
 
-        let quota_metadata_sys = self.bucket_metadata_sys();
-        let quota_tracking = quota_metadata_sys.is_some();
-        let mut quota_enabled = false;
-        if let Some(metadata_sys) = quota_metadata_sys {
-            let quota_checker = QuotaChecker::new(metadata_sys);
-            let check_result =
-                map_quota_check_outcome(&bucket, quota_checker.check_quota(&bucket, QuotaOperation::PutObject, 0).await)
-                    .map_err(api_error_from_s3)?;
-            quota_enabled = check_result.quota_limit.is_some();
-            apply_quota_admission(&mut opts, &check_result).map_err(api_error_from_s3)?;
-        }
-
-        let previous_current_size = match previous_current_sizes {
-            Some((_, Ok(logical_size))) if quota_enabled => Some(logical_size),
-            Some((_, Err(err))) if quota_enabled => return Err(ApiError::from(err)),
-            Some((physical_size, _)) => Some(physical_size),
-            None => None,
-        };
-
-        // Internal multipart writes use the same object-creation admission
-        // contract as the S3 completion path. Re-evaluate against the staged
-        // metadata immediately before commit, persist the exact generation and
-        // PENDING target set atomically with the object, and reuse that same
-        // immutable decision for scheduling below.
-        let mut completion_source_metadata = multipart_info.user_defined.clone();
-        remove_source_replication_bookkeeping(&mut completion_source_metadata);
-        let completion_replication_decision = must_replicate_object(
-            &bucket,
-            &key,
-            &completion_source_metadata,
-            "".to_string(),
-            opts.delete_marker_replication_status(),
-            opts.clone(),
-        )
-        .await;
-        let mut completion_replication_metadata = HashMap::new();
-        if completion_replication_decision.replicate_any() {
-            insert_str(
-                &mut completion_replication_metadata,
-                SUFFIX_REPLICATION_GENERATION,
-                Uuid::new_v4().to_string(),
-            );
-            insert_str(
-                &mut completion_replication_metadata,
-                SUFFIX_REPLICATION_TIMESTAMP,
-                jiff::Zoned::now().to_string(),
-            );
-            insert_str(
-                &mut completion_replication_metadata,
-                SUFFIX_REPLICATION_STATUS,
-                completion_replication_decision.pending_status().unwrap_or_default(),
-            );
-        }
-        // `Some(empty)` clears a stale create-time admission when replication
-        // was disabled or no rule matches at completion.
-        opts.eval_metadata = Some(completion_replication_metadata);
-
-        let event = ctx.emit_events.then(|| {
-            InternalPutObjectEvent::new(
-                current_notify_interface_for_context(self.context.as_deref()),
-                request_context::RequestContext::fallback(),
-                EventName::ObjectCreatedCompleteMultipartUpload,
+            // Internal multipart writes use the same object-creation admission
+            // contract as the S3 completion path. Re-evaluate against the staged
+            // metadata immediately before commit, persist the exact generation and
+            // PENDING target set atomically with the object, and reuse that same
+            // immutable decision for scheduling below.
+            let mut completion_source_metadata = multipart_info.user_defined.clone();
+            remove_source_replication_bookkeeping(&mut completion_source_metadata);
+            let completion_replication_decision = must_replicate_object(
                 &bucket,
                 &key,
-                ctx.principal_id,
+                &completion_source_metadata,
+                "".to_string(),
+                opts.delete_marker_replication_status(),
+                opts.replication_request,
             )
-        });
+            .await;
+            let mut completion_replication_metadata = HashMap::new();
+            if completion_replication_decision.replicate_any() {
+                insert_str(
+                    &mut completion_replication_metadata,
+                    SUFFIX_REPLICATION_GENERATION,
+                    Uuid::new_v4().to_string(),
+                );
+                insert_str(
+                    &mut completion_replication_metadata,
+                    SUFFIX_REPLICATION_TIMESTAMP,
+                    jiff::ZonedDateTime::now().to_string(),
+                );
+                insert_str(
+                    &mut completion_replication_metadata,
+                    SUFFIX_REPLICATION_STATUS,
+                    completion_replication_decision.pending_status().unwrap_or_default(),
+                );
+            }
+            // `Some(empty)` clears a stale create-time admission when replication
+            // was disabled or no rule matches at completion.
+            opts.eval_metadata = Some(completion_replication_metadata);
 
-        // The spawned task owns the commit so a cancelled caller cannot leave
-        // the bookkeeping half done.
-        let complete_commit = spawn_traced_join({
-            let store = Arc::clone(&store);
-            let bucket = bucket.clone();
-            let key = key.clone();
-            let upload_id = upload_id.to_string();
-            let opts = opts.clone();
-            let table_publication_guard = table_publication_guard;
-            async move {
-                let _table_publication_guard = table_publication_guard;
-                let obj_info = store
-                    .clone()
-                    .complete_multipart_upload(&bucket, &key, &upload_id, parts, &opts)
-                    .await
-                    .map_err(ApiError::from)?;
-                let _ = invalidate_object_data_cache_after_complete_multipart_success(&cache_adapter, &bucket, &key).await;
-                record_capacity_write(Some(capacity_scope_token)).await;
-
-                if quota_tracking {
-                    let committed_size = quota_accounting_object_size(&obj_info, quota_enabled).map_err(api_error_from_s3)?;
-                    if versioned {
-                        record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size).await;
-                    } else {
-                        record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                    }
-                }
-
-                enqueue_transition_immediate(&obj_info, LcEventSrc::S3CompleteMultipartUpload).await;
-
-                if completion_replication_decision.replicate_any() {
-                    schedule_object_replication(obj_info.clone(), store, completion_replication_decision).await;
-                }
-
-                rustfs_scanner::record_dirty_usage_object_from_producer(
+            let event = ctx.emit_events.then(|| {
+                InternalPutObjectEvent::new(
+                    current_notify_interface_for_context(self.context.as_deref()),
+                    request_context::RequestContext::fallback(),
+                    EventName::ObjectCreatedCompleteMultipartUpload,
                     &bucket,
                     &key,
-                    rustfs_scanner::SegmentInvalidationProducerIdentity::CompleteMultipartUpload,
-                );
-                Ok::<_, ApiError>(obj_info)
-            }
-        });
-        let obj_info = complete_commit.await.map_err(|err| {
-            ApiError::other(io::Error::other(format!("complete multipart upload commit owner task failed: {err}")))
-        })??;
+                    ctx.principal_id,
+                )
+                .map(|event| event.with_bucket_incarnation(opts.expected_bucket_incarnation_id))
+            });
 
-        if let Some(event) = event.flatten() {
-            let mut event = event.object(obj_info.clone());
-            if versioned && let Some(version_id) = obj_info.version_id {
-                event = event.version_id(version_id.to_string());
+            // The spawned task owns the commit so a cancelled caller cannot leave
+            // the bookkeeping half done.
+            let complete_commit = spawn_traced_join({
+                let store = Arc::clone(&store);
+                let bucket = bucket.clone();
+                let key = key.clone();
+                let upload_id = upload_id.to_string();
+                let opts = opts.clone();
+                let table_publication_guard = table_publication_guard;
+                async move {
+                    let _table_publication_guard = table_publication_guard;
+                    let obj_info = store
+                        .clone()
+                        .complete_multipart_upload(&bucket, &key, &upload_id, parts, &opts)
+                        .await
+                        .map_err(ApiError::from)?;
+                    let _ = invalidate_object_data_cache_after_complete_multipart_success(&cache_adapter, &bucket, &key).await;
+                    record_capacity_write(Some(capacity_scope_token)).await;
+
+                    if quota_tracking {
+                        let committed_size = quota_accounting_object_size(&obj_info, quota_enabled).map_err(api_error_from_s3)?;
+                        if versioned {
+                            record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size).await;
+                        } else {
+                            record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
+                        }
+                    }
+
+                    enqueue_transition_immediate(
+                        &obj_info,
+                        LcEventSrc::S3CompleteMultipartUpload,
+                        opts.expected_bucket_incarnation_id,
+                    )
+                    .await;
+
+                    if completion_replication_decision.replicate_any() {
+                        schedule_object_replication(
+                            obj_info.clone(),
+                            store,
+                            completion_replication_decision,
+                            opts.expected_bucket_incarnation_id,
+                        )
+                        .await;
+                    }
+
+                    rustfs_scanner::record_dirty_usage_object_from_producer(
+                        &bucket,
+                        &key,
+                        rustfs_scanner::SegmentInvalidationProducerIdentity::CompleteMultipartUpload,
+                    );
+                    Ok::<_, ApiError>(obj_info)
+                }
+            });
+            let obj_info = complete_commit.await.map_err(|err| {
+                ApiError::other(io::Error::other(format!("complete multipart upload commit owner task failed: {err}")))
+            })??;
+
+            if let Some(event) = event.flatten() {
+                let mut event = event.object(obj_info.clone());
+                if versioned && let Some(version_id) = obj_info.version_id {
+                    event = event.version_id(version_id.to_string());
+                }
+                event.publish(&HeaderMap::new());
             }
-            let result: S3Result<S3Response<()>> = Ok(S3Response::new(()));
-            event.complete(&result);
+            Ok(obj_info)
         }
-        Ok(obj_info)
+        .boxed()
+        .await
     }
 
     /// Discard an internal multipart upload and its staged parts.
@@ -790,12 +825,13 @@ impl DefaultObjectUsecase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::storage_api::s3::{
-        BucketVersioningStatus, DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination, ReplicationConfiguration,
-        ReplicationRule, ReplicationRuleFilter, ReplicationRuleStatus, Tag, VersioningConfiguration,
-    };
     use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
     use crate::app::storage_api::test::{get_global_bucket_metadata_sys, set_bucket_metadata};
+    use rustfs_gateway_types::dto::Status;
+    use rustfs_gateway_types::persistence::{
+        PersistedOptionalReplicationStatus, PersistedReplicationConfiguration, PersistedReplicationDestination,
+        PersistedReplicationFilter, PersistedReplicationRule, PersistedReplicationTag,
+    };
     use rustfs_utils::http::{
         MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX, SUFFIX_ODM_PULLED_AT, SUFFIX_ODM_SOURCE, SUFFIX_ODM_SOURCE_ETAG,
         SUFFIX_ODM_SOURCE_LAST_MODIFIED, SUFFIX_ODM_SOURCE_VERSION_ID, contains_key_str, get_consistent_str, get_str,
@@ -883,27 +919,27 @@ mod tests {
         };
         let mut metadata = (*metadata).clone();
         metadata.versioning_config_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
-        metadata.versioning_config = Some(VersioningConfiguration {
-            status: Some(BucketVersioningStatus::from_static(BucketVersioningStatus::ENABLED)),
+        metadata.versioning_config = Some(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+            status: Some("Enabled".to_owned()),
             ..Default::default()
         });
 
         if let Some(target) = target {
-            let filter = required_tag.map(|(key, value)| ReplicationRuleFilter {
-                tag: Some(Tag {
+            let filter = required_tag.map(|(key, value)| PersistedReplicationFilter {
+                tag: Some(PersistedReplicationTag {
                     key: Some(key.to_string()),
                     value: Some(value.to_string()),
                 }),
                 ..Default::default()
             });
-            let config = ReplicationConfiguration {
+            let config = PersistedReplicationConfiguration {
                 role: String::new(),
-                rules: vec![ReplicationRule {
-                    delete_marker_replication: Some(DeleteMarkerReplication {
-                        status: Some(DeleteMarkerReplicationStatus::from_static(DeleteMarkerReplicationStatus::DISABLED)),
+                rules: vec![PersistedReplicationRule {
+                    delete_marker_replication: Some(PersistedOptionalReplicationStatus {
+                        status: Some(Status::DISABLED.to_string()),
                     }),
                     delete_replication: None,
-                    destination: Destination {
+                    destination: PersistedReplicationDestination {
                         bucket: target.to_string(),
                         ..Default::default()
                     },
@@ -913,7 +949,7 @@ mod tests {
                     prefix: Some(String::new()),
                     priority: Some(1),
                     source_selection_criteria: None,
-                    status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+                    status: Status::ENABLED.to_string(),
                 }],
             };
             metadata.replication_config_xml = serialize(&config).expect("replication test config should serialize");
@@ -949,7 +985,7 @@ mod tests {
         let metadata = &stored.user_defined;
         assert_eq!(metadata.get("content-type").map(String::as_str), Some("text/plain"));
         assert_eq!(metadata.get("cache-control").map(String::as_str), Some("max-age=60"));
-        assert_eq!(metadata.get("origin").map(String::as_str), Some("unit-test"));
+        assert_eq!(visible_user_metadata(metadata, "origin").as_deref(), Some("unit-test"));
         assert_eq!(stored.user_tags.as_str(), "team=storage", "tags must be committed as object tags");
         for suffix in [
             SUFFIX_ODM_SOURCE,
@@ -1008,7 +1044,7 @@ mod tests {
             &stored.user_defined,
             "replicate=yes".to_string(),
             stored.replication_status.clone(),
-            ObjectOptions::default(),
+            false,
         )
         .await;
         assert!(
@@ -1200,7 +1236,7 @@ mod tests {
             .await
             .expect("completed multipart object must be readable");
         assert_eq!(stored.user_defined.get("content-type").map(String::as_str), Some("text/plain"));
-        assert_eq!(stored.user_defined.get("origin").map(String::as_str), Some("unit-test"));
+        assert_eq!(visible_user_metadata(&stored.user_defined, "origin").as_deref(), Some("unit-test"));
         assert!(contains_key_str(&stored.user_defined, SUFFIX_ODM_SOURCE));
 
         let aborted_upload_id = Box::pin(usecase.internal_create_multipart_upload(&ctx))

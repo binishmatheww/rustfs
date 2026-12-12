@@ -13,24 +13,29 @@
 // limitations under the License.
 
 use crate::query::{Context, Query, ast::JsonSource};
+use crate::request::CompressionType;
 use crate::{
     QueryError, QueryResult, SelectInputMetrics, SelectObjectSnapshot,
     object_store::{EcObjectStore, is_json_document_input, legacy_json_source_from_input},
 };
+#[cfg(any(test, feature = "parquet"))]
+use datafusion::arrow::array::StringArray;
+#[cfg(feature = "parquet")]
 use datafusion::{
     arrow::{
-        array::{Int32Array, StringArray},
+        array::Int32Array,
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     },
+    parquet::arrow::ArrowWriter,
+};
+use datafusion::{
     common::DataFusionError,
     execution::{SessionStateBuilder, config::SessionConfig, context::SessionState, runtime_env::RuntimeEnvBuilder},
     object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path},
-    parquet::arrow::ArrowWriter,
     prelude::SessionContext,
 };
 use parking_lot::Mutex;
-use s3s::dto::CompressionType;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU8, Ordering},
@@ -194,7 +199,9 @@ impl QueryExecutionTracker {
         }
     }
 
-    pub(crate) fn query_guard(&self) -> Option<QueryExecutionGuard> {
+    /// Retains admission for queued or running work that can outlive its request.
+    /// Returns `None` once the execution has finished or reached its deadline.
+    pub fn query_guard(&self) -> Option<QueryExecutionGuard> {
         let query_guard = self.inner.query_guard.lock();
         if Instant::now() >= self.inner.deadline || self.status() != QueryExecutionStatus::Active {
             return None;
@@ -296,6 +303,9 @@ pub struct SessionCtxFactory {
 }
 
 pub const DEFAULT_S3SELECT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum inferred fields and explicit projection expressions for S3 Select.
+pub const MAX_SELECT_COLUMNS: usize = 1024;
 
 impl Default for SessionCtxFactory {
     fn default() -> Self {
@@ -436,6 +446,34 @@ impl SessionCtxFactory {
         };
         let rt = RuntimeEnvBuilder::new().with_memory_limit(memory_limit_bytes, 1.0).build()?;
         let config = SessionConfig::new().with_target_partitions(self.target_partitions);
+        // Bound decoder batch rows for CSV and JSON Lines to match the configured
+        // query budget, and disable batch coalescing across S3 Select formats so
+        // downstream operators cannot re-buffer unbounded batches outside the pool.
+        let config = if context.input.request.input_serialization.csv.is_some()
+            || (context.input.request.input_serialization.json.is_some() && !is_json_document_input(&context.input))
+        {
+            let batch_rows = (memory_limit_bytes / 16 / (MAX_SELECT_COLUMNS * 2 * size_of::<usize>())).clamp(1, 256);
+            let mut config = config.with_batch_size(batch_rows);
+            config.options_mut().execution.coalesce_batches = false;
+            config
+        } else if is_json_document_input(&context.input) {
+            let mut config = config;
+            config.options_mut().execution.coalesce_batches = false;
+            config
+        } else {
+            config
+        };
+        // Parquet's dictionary views can expand during an explicit SQL cast.
+        // Keep every downstream operator (including FilterExec's internal
+        // coalescer) at one row, and disable the separate coalesce optimizer.
+        let config = if context.input.request.input_serialization.parquet.is_some() {
+            let mut config = config.with_batch_size(1).with_target_partitions(1);
+            config.options_mut().execution.coalesce_batches = false;
+            config.options_mut().optimizer.repartition_file_scans = false;
+            config
+        } else {
+            config
+        };
         let custom_two_byte_record_delimiter = context
             .input
             .request
@@ -453,7 +491,7 @@ impl SessionCtxFactory {
             .input_serialization
             .compression_type
             .as_ref()
-            .is_some_and(|compression| compression.as_str() != CompressionType::NONE);
+            .is_some_and(|compression| *compression != CompressionType::NONE);
         let metered_input_requires_single_file_scan =
             input_metrics.is_some() && context.input.request.input_serialization.parquet.is_none();
         let normalized_csv_requires_single_file_scan =
@@ -486,7 +524,14 @@ impl SessionCtxFactory {
 
             // Choose test data format based on what the request serialization specifies.
             let data_bytes: Vec<u8> = if context.input.request.input_serialization.parquet.is_some() {
-                test_parquet_bytes()?
+                #[cfg(feature = "parquet")]
+                {
+                    test_parquet_bytes()?
+                }
+                #[cfg(not(feature = "parquet"))]
+                {
+                    return Err(crate::SelectError::InvalidDataSource.into());
+                }
             } else if context.input.request.input_serialization.json.is_some() {
                 // NDJSON: one JSON object per line — usable for both LINES and DOCUMENT
                 // requests (DOCUMENT inputs are converted to NDJSON by EcObjectStore, but
@@ -555,6 +600,7 @@ impl SessionCtxFactory {
     }
 }
 
+#[cfg(feature = "parquet")]
 fn test_parquet_bytes() -> QueryResult<Vec<u8>> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -585,6 +631,7 @@ fn test_parquet_bytes() -> QueryResult<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "parquet")]
 fn test_parquet_batch(
     schema: Arc<Schema>,
     ids: &[i32],
@@ -610,6 +657,10 @@ fn test_parquet_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::{
+        CsvInput, CsvOutput, ExpressionType, InputSerialization, JsonInput, JsonType, OutputSerialization, ParquetInput,
+        ScanRange, SelectObjectContentInput, SelectObjectContentRequest,
+    };
     use crate::storage_api::SelectPutObjReader;
     use crate::storage_api::object_store::ObjectIO as _;
     use datafusion::{
@@ -620,10 +671,6 @@ mod tests {
         execution::memory_pool::MemoryLimit,
     };
     use http::HeaderMap;
-    use s3s::dto::{
-        CSVInput, CSVOutput, ExpressionType, InputSerialization, JSONInput, JSONType, OutputSerialization, ParquetInput,
-        ScanRange, SelectObjectContentInput, SelectObjectContentRequest,
-    };
     use std::io::Write as _;
 
     fn test_context() -> Context {
@@ -637,13 +684,13 @@ mod tests {
                 sse_customer_key_md5: None,
                 request: SelectObjectContentRequest {
                     expression: "SELECT * FROM S3Object".to_string(),
-                    expression_type: ExpressionType::from_static("SQL"),
+                    expression_type: ExpressionType::from("SQL"),
                     input_serialization: InputSerialization {
-                        csv: Some(CSVInput::default()),
+                        csv: Some(CsvInput::default()),
                         ..Default::default()
                     },
                     output_serialization: OutputSerialization {
-                        csv: Some(CSVOutput::default()),
+                        csv: Some(CsvOutput::default()),
                         ..Default::default()
                     },
                     request_progress: None,
@@ -687,8 +734,8 @@ mod tests {
             input.key = OBJECT.to_string();
             input.request.expression = expression.to_string();
             input.request.input_serialization.csv = None;
-            input.request.input_serialization.json = Some(JSONInput {
-                type_: Some(JSONType::from_static(JSONType::DOCUMENT)),
+            input.request.input_serialization.json = Some(JsonInput {
+                r#type: Some(JsonType::DOCUMENT),
             });
         }
         env.make_bucket(bucket, false).await;
@@ -790,7 +837,7 @@ mod tests {
         let mut json_context = test_context();
         let json_request = &mut Arc::make_mut(&mut json_context.input).request;
         json_request.input_serialization.csv = None;
-        json_request.input_serialization.json = Some(JSONInput::default());
+        json_request.input_serialization.json = Some(JsonInput::default());
 
         for context in [&csv_context, &json_context] {
             let session = factory
@@ -810,7 +857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parquet_scan_range_keeps_file_repartitioning() {
+    async fn parquet_scan_range_keeps_single_partition_decode() {
         let mut context = test_context();
         let request = &mut Arc::make_mut(&mut context.input).request;
         request.scan_range = Some(ScanRange {
@@ -826,7 +873,9 @@ mod tests {
             .await
             .expect("Parquet ScanRange session should be created");
 
-        assert!(session.inner().config().options().optimizer.repartition_file_scans);
+        assert!(!session.inner().config().options().optimizer.repartition_file_scans);
+        assert_eq!(session.inner().config().batch_size(), 1);
+        assert_eq!(session.inner().config().target_partitions(), 1);
     }
 
     #[tokio::test]
@@ -838,7 +887,7 @@ mod tests {
             end: Some(0),
         });
         request.input_serialization.csv = None;
-        request.input_serialization.json = Some(JSONInput::default());
+        request.input_serialization.json = Some(JsonInput::default());
 
         let session = SessionCtxFactory::new(true)
             .with_target_partitions(2)
@@ -854,7 +903,7 @@ mod tests {
         let mut context = test_context();
         let request = &mut Arc::make_mut(&mut context.input).request;
         request.input_serialization.csv = None;
-        request.input_serialization.json = Some(JSONInput::default());
+        request.input_serialization.json = Some(JsonInput::default());
 
         let session = SessionCtxFactory::new(true)
             .with_target_partitions(2)
@@ -868,8 +917,7 @@ mod tests {
     #[tokio::test]
     async fn compressed_input_disables_file_repartitioning_without_metrics() {
         let mut context = test_context();
-        Arc::make_mut(&mut context.input).request.input_serialization.compression_type =
-            Some(CompressionType::from_static(CompressionType::GZIP));
+        Arc::make_mut(&mut context.input).request.input_serialization.compression_type = Some(CompressionType::GZIP);
 
         let session = SessionCtxFactory::new(true)
             .with_target_partitions(2)
@@ -885,8 +933,8 @@ mod tests {
         let mut context = test_context();
         let request = &mut Arc::make_mut(&mut context.input).request;
         request.input_serialization.csv = None;
-        request.input_serialization.json = Some(JSONInput {
-            type_: Some(JSONType::from_static(JSONType::DOCUMENT)),
+        request.input_serialization.json = Some(JsonInput {
+            r#type: Some(JsonType::DOCUMENT),
         });
 
         let session = SessionCtxFactory::new(true)
@@ -1004,6 +1052,53 @@ mod tests {
             .expect("session should be created with default target partitions");
 
         assert_eq!(session.inner().config().target_partitions(), SessionConfig::new().target_partitions());
+    }
+
+    #[tokio::test]
+    async fn decoder_batch_budgets_keep_parquet_downstream_execution_single_row() {
+        let factory = SessionCtxFactory::new(true);
+        for json_lines in [false, true] {
+            let mut context = test_context();
+            if json_lines {
+                let input = Arc::make_mut(&mut context.input);
+                input.request.input_serialization.csv = None;
+                input.request.input_serialization.json = Some(JsonInput {
+                    r#type: Some(JsonType::LINES),
+                });
+            }
+            for (budget, expected) in [(64 * 1024 * 1024, 256), (8 * 1024 * 1024, 32), (1024, 1)] {
+                let session = factory
+                    .create_session_ctx_inner(&context, None, JsonSource::default(), None, None, budget)
+                    .await
+                    .expect("delimited session");
+                assert_eq!(session.inner().config().batch_size(), expected, "json_lines={json_lines}");
+                assert!(
+                    !session.inner().config().options().execution.coalesce_batches,
+                    "coalesce_batches must be disabled for json_lines={json_lines}"
+                );
+            }
+        }
+        for parquet in [false, true] {
+            let mut context = test_context();
+            let input = Arc::make_mut(&mut context.input);
+            input.request.input_serialization.csv = None;
+            if parquet {
+                input.request.input_serialization.parquet = Some(ParquetInput::default());
+            } else {
+                input.request.input_serialization.json = Some(JsonInput {
+                    r#type: Some(JsonType::DOCUMENT),
+                });
+            }
+            let session = factory.create_session_ctx(&context).await.expect("non-delimited session");
+            assert_eq!(
+                session.inner().config().batch_size(),
+                if parquet { 1 } else { SessionConfig::new().batch_size() }
+            );
+            assert!(!session.inner().config().options().execution.coalesce_batches);
+            if parquet {
+                assert_eq!(session.inner().config().target_partitions(), 1);
+            }
+        }
     }
 
     #[tokio::test]

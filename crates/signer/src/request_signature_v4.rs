@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bytes::BytesMut;
 use http::HeaderMap;
 use http::Uri;
 use http::request;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 use std::sync::LazyLock;
 use time::{OffsetDateTime, macros::format_description};
 use tracing::warn;
@@ -26,10 +24,9 @@ use super::constants::UNSIGNED_PAYLOAD;
 use super::request_signature_streaming_unsigned_trailer::streaming_unsigned_v4;
 use super::utils::{HostAddrError, sign_v4_trim_all, try_get_host_addr};
 use rustfs_utils::crypto::{hex, hex_sha256, hmac_sha256};
-use s3s::Body;
 
 const SIGNING_KEY_CACHE_CAPACITY: usize = 1024;
-type SigningKeyCacheKey = ([u8; 32], String, String, String);
+type SigningKeyCacheKey = ([u8; 32], String, [u8; 8], String);
 
 // Keep the cache bounded and avoid retaining raw secret access keys.
 static SIGNING_KEY_CACHE: LazyLock<std::sync::Mutex<HashMap<SigningKeyCacheKey, [u8; 32]>>> =
@@ -62,12 +59,12 @@ pub enum SignV4Error {
 pub type SignResult<T> = std::result::Result<T, SignV4Error>;
 
 #[derive(Debug)]
-struct SignFailure {
-    request: request::Request<Body>,
+struct SignFailure<B> {
+    request: request::Request<B>,
     error: SignV4Error,
 }
 
-type SignOutcome = std::result::Result<request::Request<Body>, Box<SignFailure>>;
+type SignOutcome<B> = std::result::Result<request::Request<B>, Box<SignFailure<B>>>;
 
 static V4_IGNORED_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     let mut s = HashSet::new();
@@ -77,15 +74,30 @@ static V4_IGNORED_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     s
 });
 
-fn fail(request: request::Request<Body>, error: SignV4Error) -> SignOutcome {
+fn fail<B>(request: request::Request<B>, error: SignV4Error) -> SignOutcome<B> {
     Err(Box::new(SignFailure { request, error }))
 }
 
+#[inline]
+fn format_yyyymmdd_bytes(t: OffsetDateTime) -> [u8; 8] {
+    let year = t.year().unsigned_abs();
+    let month = u8::from(t.month());
+    let day = t.day();
+    [
+        b'0' + ((year / 1000) % 10) as u8,
+        b'0' + ((year / 100) % 10) as u8,
+        b'0' + ((year / 10) % 10) as u8,
+        b'0' + (year % 10) as u8,
+        b'0' + (month / 10) % 10,
+        b'0' + month % 10,
+        b'0' + (day / 10) % 10,
+        b'0' + day % 10,
+    ]
+}
+
+#[cfg(test)]
 fn format_yyyymmdd(t: OffsetDateTime) -> String {
-    let mut value = String::with_capacity(8);
-    // Build YYYYMMDD directly from date components to avoid formatter fallbacks.
-    let _ = write!(value, "{:04}{:02}{:02}", t.year(), u8::from(t.month()), t.day());
-    value
+    String::from_utf8(format_yyyymmdd_bytes(t).to_vec()).expect("ASCII date digits are valid UTF-8")
 }
 
 fn format_amz_datetime(t: OffsetDateTime) -> SignResult<String> {
@@ -95,11 +107,11 @@ fn format_amz_datetime(t: OffsetDateTime) -> SignResult<String> {
 }
 
 pub fn get_signing_key(secret: &str, loc: &str, t: OffsetDateTime, service_type: &str) -> [u8; 32] {
-    let date_value = format_yyyymmdd(t);
+    let date_bytes = format_yyyymmdd_bytes(t);
     let cache_key = (
         hmac_sha256(b"rustfs-signing-key-cache", secret),
         loc.to_string(),
-        date_value.clone(),
+        date_bytes,
         service_type.to_string(),
     );
 
@@ -111,9 +123,10 @@ pub fn get_signing_key(secret: &str, loc: &str, t: OffsetDateTime, service_type:
     }
 
     // Cache miss: compute signing key
-    let mut s = "AWS4".to_string();
+    let mut s = String::with_capacity(4 + secret.len());
+    s.push_str("AWS4");
     s.push_str(secret);
-    let date = hmac_sha256(s.into_bytes(), date_value.into_bytes());
+    let date = hmac_sha256(s.as_bytes(), date_bytes);
     let location = hmac_sha256(date, loc);
     let service = hmac_sha256(location, service_type);
     let signing_key = hmac_sha256(service, "aws4_request");
@@ -136,8 +149,10 @@ pub fn get_signature(signing_key: [u8; 32], string_to_sign: &str) -> String {
 }
 
 pub fn get_scope(location: &str, t: OffsetDateTime, service_type: &str) -> String {
-    let mut ans = String::from("");
-    ans.push_str(format_yyyymmdd(t).as_str());
+    let date_bytes = format_yyyymmdd_bytes(t);
+    let date_str = std::str::from_utf8(&date_bytes).expect("ASCII date digits are valid UTF-8");
+    let mut ans = String::with_capacity(8 + 1 + location.len() + 1 + service_type.len() + "/aws4_request".len());
+    ans.push_str(date_str);
     ans.push('/');
     ans.push_str(location);
     ans.push('/');
@@ -147,14 +162,22 @@ pub fn get_scope(location: &str, t: OffsetDateTime, service_type: &str) -> Strin
 }
 
 fn get_credential(access_key_id: &str, location: &str, t: OffsetDateTime, service_type: &str) -> String {
-    let scope = get_scope(location, t, service_type);
-    let mut s = access_key_id.to_string();
+    let date_bytes = format_yyyymmdd_bytes(t);
+    let date_str = std::str::from_utf8(&date_bytes).expect("ASCII date digits are valid UTF-8");
+    let mut s =
+        String::with_capacity(access_key_id.len() + 1 + 8 + 1 + location.len() + 1 + service_type.len() + "/aws4_request".len());
+    s.push_str(access_key_id);
     s.push('/');
-    s.push_str(&scope);
+    s.push_str(date_str);
+    s.push('/');
+    s.push_str(location);
+    s.push('/');
+    s.push_str(service_type);
+    s.push_str("/aws4_request");
     s
 }
 
-fn try_get_hashed_payload(req: &request::Request<Body>) -> SignResult<String> {
+fn try_get_hashed_payload<B>(req: &request::Request<B>) -> SignResult<String> {
     let headers = req.headers();
     let mut hashed_payload = "";
     if let Some(payload) = headers.get("X-Amz-Content-Sha256") {
@@ -170,41 +193,39 @@ fn try_get_hashed_payload(req: &request::Request<Body>) -> SignResult<String> {
 
 /// The headers signed here carry credential material (`x-amz-security-token`, SSE-C keys),
 /// so neither the names nor the values may be written to any log sink.
-fn try_get_canonical_headers(req: &request::Request<Body>, ignored_headers: &HashSet<&'static str>) -> SignResult<String> {
-    let mut headers = Vec::<String>::new();
-    let mut vals = HashMap::<String, Vec<String>>::new();
-    for k in req.headers().keys() {
+fn try_get_canonical_headers<B>(req: &request::Request<B>, ignored_headers: &HashSet<&'static str>) -> SignResult<String> {
+    let req_headers = req.headers();
+    let mut headers = Vec::<String>::with_capacity(req_headers.keys_len() + 1);
+    let mut vals = HashMap::<String, Vec<String>>::with_capacity(req_headers.keys_len());
+    for k in req_headers.keys() {
         if ignored_headers.contains(k.as_str()) {
             continue;
         }
-        headers.push(k.as_str().to_lowercase());
-        let vv = req
-            .headers()
+        let key_lower = k.as_str().to_lowercase();
+        let vv = req_headers
             .get_all(k)
             .iter()
             .map(|e| {
-                let value = std::str::from_utf8(e.as_bytes()).map_err(|_| SignV4Error::InvalidHeaderValue {
-                    name: k.as_str().to_lowercase(),
-                })?;
+                let value =
+                    std::str::from_utf8(e.as_bytes()).map_err(|_| SignV4Error::InvalidHeaderValue { name: key_lower.clone() })?;
                 if value.chars().any(|ch| !ch.is_ascii() && ch.is_whitespace()) {
-                    return Err(SignV4Error::InvalidHeaderValue {
-                        name: k.as_str().to_lowercase(),
-                    });
+                    return Err(SignV4Error::InvalidHeaderValue { name: key_lower.clone() });
                 }
                 Ok(value.to_string())
             })
             .collect::<SignResult<Vec<String>>>()?;
-        vals.insert(k.as_str().to_lowercase(), vv);
+        headers.push(key_lower.clone());
+        vals.insert(key_lower, vv);
     }
-    if !header_exists("host", &headers) {
+    if !vals.contains_key("host") {
         headers.push("host".to_string());
     }
     headers.sort();
 
-    let mut buf = BytesMut::new();
+    let mut buf = String::with_capacity(headers.len() * 32);
     for k in headers {
-        let _ = buf.write_str(&k);
-        let _ = buf.write_char(':');
+        buf.push_str(&k);
+        buf.push(':');
         let k: &str = &k;
         match k {
             "host" => {
@@ -216,8 +237,8 @@ fn try_get_canonical_headers(req: &request::Request<Body>, ignored_headers: &Has
                         reason: "request uri has no host".to_string(),
                     },
                 })?;
-                let _ = buf.write_str(&host_addr);
-                let _ = buf.write_char('\n');
+                buf.push_str(&host_addr);
+                buf.push('\n');
             }
             _ => {
                 let Some(values) = vals.get(k) else {
@@ -225,15 +246,15 @@ fn try_get_canonical_headers(req: &request::Request<Body>, ignored_headers: &Has
                 };
                 for (idx, v) in values.iter().enumerate() {
                     if idx > 0 {
-                        let _ = buf.write_char(',');
+                        buf.push(',');
                     }
-                    let _ = buf.write_str(&sign_v4_trim_all(v));
+                    buf.push_str(&sign_v4_trim_all(v));
                 }
-                let _ = buf.write_char('\n');
+                buf.push('\n');
             }
         }
     }
-    String::from_utf8(buf.to_vec()).map_err(|err| SignV4Error::CanonicalUtf8 { reason: err.to_string() })
+    Ok(buf)
 }
 
 fn header_exists(key: &str, headers: &[String]) -> bool {
@@ -245,7 +266,7 @@ fn header_exists(key: &str, headers: &[String]) -> bool {
     false
 }
 
-fn get_signed_headers(req: &request::Request<Body>, ignored_headers: &HashSet<&'static str>) -> String {
+fn get_signed_headers<B>(req: &request::Request<B>, ignored_headers: &HashSet<&'static str>) -> String {
     let mut headers = Vec::<String>::new();
     let headers_ref = req.headers();
     for (k, _) in headers_ref {
@@ -261,8 +282,8 @@ fn get_signed_headers(req: &request::Request<Body>, ignored_headers: &HashSet<&'
     headers.join(";")
 }
 
-fn try_get_canonical_request(
-    req: &request::Request<Body>,
+fn try_get_canonical_request<B>(
+    req: &request::Request<B>,
     ignored_headers: &HashSet<&'static str>,
     hashed_payload: &str,
 ) -> SignResult<String> {
@@ -327,15 +348,15 @@ fn try_get_string_to_sign_v4(
     Ok(string_to_sign)
 }
 
-fn pre_sign_v4_inner(
-    req: request::Request<Body>,
+fn pre_sign_v4_inner<B>(
+    req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     expires: i64,
     t: OffsetDateTime,
-) -> SignOutcome {
+) -> SignOutcome<B> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
         return Ok(req);
     }
@@ -425,27 +446,27 @@ fn pre_sign_v4_inner(
     Ok(req)
 }
 
-pub fn try_pre_sign_v4(
-    req: request::Request<Body>,
+pub fn try_pre_sign_v4<B>(
+    req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     expires: i64,
     t: OffsetDateTime,
-) -> SignResult<request::Request<Body>> {
+) -> SignResult<request::Request<B>> {
     pre_sign_v4_inner(req, access_key_id, secret_access_key, session_token, location, expires, t).map_err(|f| f.error)
 }
 
-pub fn pre_sign_v4(
-    req: request::Request<Body>,
+pub fn pre_sign_v4<B>(
+    req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     expires: i64,
     t: OffsetDateTime,
-) -> request::Request<Body> {
+) -> request::Request<B> {
     match pre_sign_v4_inner(req, access_key_id, secret_access_key, session_token, location, expires, t) {
         Ok(request) => request,
         Err(failure) => {
@@ -461,12 +482,12 @@ fn _post_pre_sign_signature_v4(policy_base64: &str, t: OffsetDateTime, secret_ac
     get_signature(signing_key, policy_base64)
 }
 
-fn _sign_v4_sts(
-    req: request::Request<Body>,
+fn _sign_v4_sts<B>(
+    req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     location: &str,
-) -> request::Request<Body> {
+) -> request::Request<B> {
     match sign_v4_inner(req, 0, access_key_id, secret_access_key, "", location, SERVICE_TYPE_STS, HeaderMap::new()) {
         Ok(request) => request,
         Err(failure) => {
@@ -477,8 +498,8 @@ fn _sign_v4_sts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sign_v4_inner(
-    mut req: request::Request<Body>,
+fn sign_v4_inner<B>(
+    mut req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
@@ -486,7 +507,7 @@ fn sign_v4_inner(
     location: &str,
     service_type: &str,
     trailer: HeaderMap,
-) -> SignOutcome {
+) -> SignOutcome<B> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
         return Ok(req);
     }
@@ -632,14 +653,14 @@ fn sign_v4_inner(
     Ok(req)
 }
 
-pub fn sign_v4(
-    req: request::Request<Body>,
+pub fn sign_v4<B>(
+    req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
-) -> request::Request<Body> {
+) -> request::Request<B> {
     match sign_v4_inner(
         req,
         content_len,
@@ -658,14 +679,14 @@ pub fn sign_v4(
     }
 }
 
-pub fn try_sign_v4(
-    req: request::Request<Body>,
+pub fn try_sign_v4<B>(
+    req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
-) -> SignResult<request::Request<Body>> {
+) -> SignResult<request::Request<B>> {
     sign_v4_inner(
         req,
         content_len,
@@ -687,19 +708,19 @@ pub fn try_sign_v4_headers(
     session_token: &str,
     location: &str,
 ) -> SignResult<HeaderMap> {
-    let request = request::Request::from_parts(parts, Body::empty());
+    let request = request::Request::from_parts(parts, ());
     try_sign_v4(request, content_len, access_key_id, secret_access_key, session_token, location)
         .map(|request| request.into_parts().0.headers)
 }
 
-pub fn sign_v4_trailer(
-    req: request::Request<Body>,
+pub fn sign_v4_trailer<B>(
+    req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     trailer: HeaderMap,
-) -> request::Request<Body> {
+) -> request::Request<B> {
     match sign_v4_inner(
         req,
         0,
@@ -718,14 +739,14 @@ pub fn sign_v4_trailer(
     }
 }
 
-pub fn try_sign_v4_trailer(
-    req: request::Request<Body>,
+pub fn try_sign_v4_trailer<B>(
+    req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     trailer: HeaderMap,
-) -> SignResult<request::Request<Body>> {
+) -> SignResult<request::Request<B>> {
     sign_v4_inner(
         req,
         0,
@@ -744,6 +765,7 @@ pub fn try_sign_v4_trailer(
 mod tests {
     use http::HeaderValue;
     use http::request;
+    use rustfs_s3_types::Body;
     use time::macros::datetime;
 
     use super::*;
@@ -1154,6 +1176,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sign_v4_trailer_sends_the_signed_amz_date() {
+        let mut req = request::Request::builder()
+            .method(http::Method::PUT)
+            .uri("http://examplebucket.s3.amazonaws.com/object")
+            .body(Body::empty())
+            .unwrap();
+        let headers = req.headers_mut();
+        headers.insert("host", HeaderValue::from_static("examplebucket.s3.amazonaws.com"));
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static(crate::constants::UNSIGNED_PAYLOAD_TRAILER),
+        );
+        let mut trailer = HeaderMap::new();
+        trailer.insert("x-amz-checksum-crc32", HeaderValue::from_static("AAAAAA=="));
+
+        let signed = try_sign_v4_trailer(req, "rustfsadmin", "rustfsadmin", "", "us-east-1", trailer).unwrap();
+
+        let amz_date = signed.headers().get("X-Amz-Date").unwrap().to_str().unwrap();
+        time::PrimitiveDateTime::parse(amz_date, format_description!("[year][month][day]T[hour][minute][second]Z"))
+            .expect("X-Amz-Date must use the SigV4 basic format");
+        let authorization = signed.headers().get(http::header::AUTHORIZATION).unwrap().to_str().unwrap();
+        let scope_date = format!("/{}/us-east-1/s3/aws4_request", &amz_date[..8]);
+        assert!(authorization.contains(&scope_date), "{authorization} must be scoped to {amz_date}");
+    }
+
     fn build_request_with_invalid_header_value(uri: &str) -> request::Request<Body> {
         let mut req = request::Request::builder()
             .method(http::Method::GET)
@@ -1346,5 +1394,147 @@ mod tests {
         let output = logs.output();
         assert!(!output.contains(MARKER), "signed header value leaked into logs: {output}");
         assert!(!output.contains("x-amz-security-token"), "signed header name leaked into logs: {output}");
+    }
+
+    fn collect_in_memory_body(body: Body) -> Vec<u8> {
+        use http_body::Body as _;
+        let mut body = std::pin::pin!(body);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut bytes = Vec::new();
+        loop {
+            match body.as_mut().poll_frame(&mut cx) {
+                std::task::Poll::Ready(None) => return bytes,
+                std::task::Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        bytes.extend_from_slice(&data);
+                    }
+                }
+                std::task::Poll::Ready(Some(Err(err))) => panic!("an in-memory body cannot fail: {err}"),
+                std::task::Poll::Pending => panic!("an in-memory body is always ready"),
+            }
+        }
+    }
+
+    /// The known-answer tests above commit to the empty payload through the
+    /// `x-amz-content-sha256` header alone, because signing never reads the
+    /// body. This pins the other half of that contract: the signed request still
+    /// carries the body it was given, and an empty body hashes to exactly the
+    /// digest the signature commits to, so the wire cannot disagree with it.
+    #[test]
+    fn sign_v4_keeps_an_empty_body_that_matches_the_signed_empty_payload_hash() {
+        let req = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("http://examplebucket.s3.amazonaws.com/test.txt")
+            .header("host", "examplebucket.s3.amazonaws.com")
+            .header("x-amz-content-sha256", rustfs_utils::hash::EMPTY_STRING_SHA256_HASH)
+            .body(Body::empty())
+            .expect("request should build");
+
+        let signed = sign_v4(
+            req,
+            0,
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "",
+            "us-east-1",
+        );
+
+        let committed = signed.headers()["x-amz-content-sha256"]
+            .to_str()
+            .expect("the payload hash header is ASCII")
+            .to_owned();
+        assert_eq!(http_body::Body::size_hint(signed.body()).exact(), Some(0));
+        let sent = collect_in_memory_body(signed.into_body());
+        assert_eq!(hex_sha256(&sent, str::to_owned), committed);
+    }
+
+    #[test]
+    fn try_sign_and_presign_v4_handle_corpus_valid_duplicate_and_malformed_inputs() {
+        let fixed_time = datetime!(2026-09-01 00:00:00 UTC);
+        let access_key = "FUZZTESTACCESSKEY0001";
+        let secret_key = "FUZZTESTSECRETKEY_DO_NOT_LEAK_0001";
+
+        // Valid minimal + duplicate/encoding-equivalent query parameters.
+        let req = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://bucket.example.com/object?a=1&a=2&space=hello+world&space2=hello%20world")
+            .header("host", "bucket.example.com")
+            .header("x-amz-content-sha256", UNSIGNED_PAYLOAD)
+            .body(())
+            .expect("valid request should build");
+        let presigned = try_pre_sign_v4(req, access_key, secret_key, "", "us-east-1", 900, fixed_time)
+            .expect("valid request with duplicate query keys should presign");
+        let query = presigned.uri().query().expect("presigned URI must have query");
+        assert!(query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(query.contains("X-Amz-Signature="));
+        assert!(!query.contains(secret_key), "presigned URI must never leak secret key");
+
+        // Invalid percent-encoding in query must not panic and must not leak secret key.
+        let bad_pct = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://bucket.example.com/object?bad=%ZZ&truncated=%2")
+            .header("host", "bucket.example.com")
+            .body(())
+            .expect("bad percent-encoding URI builds in http::Uri");
+        let bad_pct_signed = try_pre_sign_v4(bad_pct, access_key, secret_key, "", "us-east-1", 900, fixed_time)
+            .expect("presign handles malformed query encoding without panicking");
+        assert!(!bad_pct_signed.uri().to_string().contains(secret_key));
+
+        // Oversized header value stays well-behaved without panicking.
+        let oversized = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://bucket.example.com/object?k=v")
+            .header("host", "bucket.example.com")
+            .header("x-amz-meta-large", "a".repeat(4096))
+            .body(())
+            .expect("oversized header request should build");
+        let signed_oversized = try_sign_v4(oversized, 0, access_key, secret_key, "", "us-east-1")
+            .expect("oversized ASCII header should sign cleanly");
+        let auth = signed_oversized.headers()["authorization"]
+            .to_str()
+            .expect("authorization header is ASCII");
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 "));
+        assert!(!auth.contains(secret_key));
+    }
+
+    #[test]
+    fn try_sign_and_presign_v4_reject_missing_host_and_invalid_header_bytes() {
+        let fixed_time = datetime!(2026-09-01 00:00:00 UTC);
+        let access_key = "FUZZTESTACCESSKEY0001";
+        let secret_key = "FUZZTESTSECRETKEY_DO_NOT_LEAK_0001";
+
+        let missing_host_presign = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("/relative/no-host?prefix=logs")
+            .body(())
+            .expect("relative URI request should build");
+        assert!(matches!(
+            try_pre_sign_v4(missing_host_presign, access_key, secret_key, "", "us-east-1", 900, fixed_time),
+            Err(SignV4Error::InvalidUri { .. })
+        ));
+
+        let missing_host_sign = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("/relative/no-host?prefix=logs")
+            .body(())
+            .expect("relative URI request should build");
+        assert!(matches!(
+            try_sign_v4(missing_host_sign, 0, access_key, secret_key, "", "us-east-1"),
+            Err(SignV4Error::InvalidUri { .. })
+        ));
+
+        let mut bad_header_req = request::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://bucket.example.com/object")
+            .header("host", "bucket.example.com")
+            .body(())
+            .expect("request should build");
+        bad_header_req
+            .headers_mut()
+            .insert("x-amz-meta-bin", HeaderValue::from_bytes(b"val\xff\xfe").expect("opaque bytes"));
+        assert!(matches!(
+            try_sign_v4(bad_header_req, 0, access_key, secret_key, "", "us-east-1"),
+            Err(SignV4Error::InvalidHeaderValue { ref name }) if name == "x-amz-meta-bin"
+        ));
     }
 }

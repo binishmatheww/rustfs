@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::runtime_sources::{AppContext, app_context_from_req, default_admin_usecase};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, default_admin_usecase};
 use crate::admin::service::config::{
     preflight_dynamic_config_reload_for_context, signal_dynamic_config_reload_checked_for_context,
 };
 use crate::admin::{
-    auth::authorize_admin_request,
+    auth::authorize_admin_envelope,
     handlers::supervise_admin_mutation,
-    router::{AdminOperation, Operation, S3Router},
+    router::{AdminOperation, S3Router},
 };
 use crate::server::{
     ADMIN_PREFIX, MODULE_SWITCHES_SIGNAL_SUBSYSTEM, ModuleSwitchSnapshot, ModuleSwitchSource, PersistedModuleSwitches,
@@ -28,12 +29,14 @@ use crate::server::{
     refresh_persisted_module_switches_from, refresh_persisted_module_switches_from_store, save_persisted_module_switches_to,
     validate_module_switch_update, with_notify_runtime_reconcile_lock,
 };
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode};
 use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::{Body, S3Request, S3Response, S3Result, header::CONTENT_TYPE, s3_error};
+use rustfs_s3_types::{Body, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -99,123 +102,125 @@ impl From<ModuleSwitchSnapshot> for ModuleSwitchesResponse {
     }
 }
 
-fn build_response<T: Serialize>(
-    status: StatusCode,
-    body: &T,
-    request_id: Option<&http::HeaderValue>,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
+fn build_response<T: Serialize>(status: StatusCode, body: &T, request_id: Option<&http::HeaderValue>) -> S3Result<AdminResponse> {
     let data = serde_json::to_vec(body).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
     let mut header = HeaderMap::new();
     header.insert(CONTENT_TYPE, "application/json".parse().unwrap());
     if let Some(v) = request_id {
         header.insert("x-request-id", v.clone());
     }
-    Ok(S3Response::with_headers((status, Body::from(data)), header))
+    Ok(AdminResponse::with_headers(status, Body::from(data), header))
 }
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_module_switch_request(req: &S3Request<Body>, action: AdminAction) -> S3Result<()> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
-
-    authorize_admin_request(req, vec![Action::AdminAction(action)]).await?;
-    Ok(())
-}
-
-async fn refresh_module_switch_snapshot() -> S3Result<ModuleSwitchSnapshot> {
-    // Re-read persisted values before every console read/write so the current
-    // node reflects the latest cluster-wide state instead of stale atomics.
-    refresh_persisted_module_switches_from_store()
-        .await
-        .map_err(|e| s3_error!(InternalError, "failed to reload persisted module switches: {}", e))?;
-    refresh_notify_module_enabled();
-    refresh_audit_module_enabled();
-    Ok(current_module_switch_snapshot())
-}
-
-async fn apply_module_switch_update(context: Arc<AppContext>, switches: PersistedModuleSwitches) -> S3Result<()> {
-    preflight_dynamic_config_reload_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await?;
-    let store = context.object_store();
-    let mut failures = with_notify_runtime_reconcile_lock(async {
-        mark_event_notifier_unreconciled();
-        let notification_system = rustfs_notify::ensure_live_events();
-        if switches.notify_enabled {
-            notification_system
-                .reload_persisted_config_from_store(store.clone())
-                .await
-                .map_err(|err| {
-                    tracing::warn!(error = %err, "Failed to load notification config for module switch update");
-                    s3_error!(InternalError, "failed to load notification config")
-                })?;
+fn authorize_module_switch_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        let transition_system = notification_system.clone();
-        let notify_transition = save_persisted_module_switches_to(store.clone(), switches, move || {
-            let enabled = refresh_notify_module_enabled();
-            transition_system.publish_targets_enabled(enabled, None)
-        })
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "Failed to save module switches");
-            s3_error!(InternalError, "failed to save module switches")
-        })?;
-
-        let mut failures = Vec::new();
-        let mut notify_converged = true;
-        if let Err(err) = notify_transition.wait().await {
-            tracing::warn!(error = %err, "Local notification runtime failed to apply module switch update");
-            notify_converged = false;
-            failures.push("local notify");
-        }
-        if !switches.notify_enabled
-            && let Err(err) = notification_system.reload_persisted_config_from_store(store).await
-        {
-            tracing::warn!(error = %err, "Local notification config cache failed to reload after module disable");
-            notify_converged = false;
-            failures.push("local notify config cache");
-        }
-        if notify_converged && notification_system.runtime_lifecycle_is_converged() {
-            mark_event_notifier_reconciled();
-        } else if notify_converged {
-            failures.push("local notify convergence");
-        }
-
-        Ok::<_, s3s::S3Error>(failures)
-    })
-    .await?;
-
-    if apply_audit_module_switch_for_context(Some(context.as_ref())).await.is_err() {
-        tracing::warn!(reason = "apply_failed", "Local audit runtime failed to apply module switch update");
-        failures.push("local audit");
-    }
-    if let Err(err) =
-        signal_dynamic_config_reload_checked_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await
-    {
-        tracing::warn!(error = %err, "Peer nodes failed to apply module switch update");
-        failures.push("peer module switches");
-    }
-
-    if failures.is_empty() {
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
         Ok(())
-    } else {
-        Err(s3_error!(
-            InternalError,
-            "module switches persisted but runtime convergence failed: {}",
-            failures.join("; ")
-        ))
-    }
+    })
+}
+
+fn refresh_module_switch_snapshot() -> BoxFuture<'static, S3Result<ModuleSwitchSnapshot>> {
+    Box::pin(async move {
+        // Re-read persisted values before every console read/write so the current
+        // node reflects the latest cluster-wide state instead of stale atomics.
+        refresh_persisted_module_switches_from_store()
+            .await
+            .map_err(|e| s3_error!(InternalError, "failed to reload persisted module switches: {}", e))?;
+        refresh_notify_module_enabled();
+        refresh_audit_module_enabled();
+        Ok(current_module_switch_snapshot())
+    })
+}
+
+fn apply_module_switch_update(context: Arc<AppContext>, switches: PersistedModuleSwitches) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        preflight_dynamic_config_reload_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await?;
+        let store = context.object_store();
+        let mut failures = with_notify_runtime_reconcile_lock(async {
+            mark_event_notifier_unreconciled();
+            let notification_system = rustfs_notify::ensure_live_events();
+            if switches.notify_enabled {
+                notification_system
+                    .reload_persisted_config_from_store(store.clone())
+                    .await
+                    .map_err(|err| {
+                        tracing::warn!(error = %err, "Failed to load notification config for module switch update");
+                        s3_error!(InternalError, "failed to load notification config")
+                    })?;
+            }
+
+            let transition_system = notification_system.clone();
+            let notify_transition = save_persisted_module_switches_to(store.clone(), switches, move || {
+                let enabled = refresh_notify_module_enabled();
+                transition_system.publish_targets_enabled(enabled, None)
+            })
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "Failed to save module switches");
+                s3_error!(InternalError, "failed to save module switches")
+            })?;
+
+            let mut failures = Vec::new();
+            let mut notify_converged = true;
+            if let Err(err) = notify_transition.wait().await {
+                tracing::warn!(error = %err, "Local notification runtime failed to apply module switch update");
+                notify_converged = false;
+                failures.push("local notify");
+            }
+            if !switches.notify_enabled
+                && let Err(err) = notification_system.reload_persisted_config_from_store(store).await
+            {
+                tracing::warn!(error = %err, "Local notification config cache failed to reload after module disable");
+                notify_converged = false;
+                failures.push("local notify config cache");
+            }
+            if notify_converged && notification_system.runtime_lifecycle_is_converged() {
+                mark_event_notifier_reconciled();
+            } else if notify_converged {
+                failures.push("local notify convergence");
+            }
+
+            Ok::<_, rustfs_s3_types::S3Error>(failures)
+        })
+        .await?;
+
+        if apply_audit_module_switch_for_context(Some(context.as_ref())).await.is_err() {
+            tracing::warn!(reason = "apply_failed", "Local audit runtime failed to apply module switch update");
+            failures.push("local audit");
+        }
+        if let Err(err) =
+            signal_dynamic_config_reload_checked_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await
+        {
+            tracing::warn!(error = %err, "Peer nodes failed to apply module switch update");
+            failures.push("peer module switches");
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(s3_error!(
+                InternalError,
+                "module switches persisted but runtime convergence failed: {}",
+                failures.join("; ")
+            ))
+        }
+    })
 }
 
 pub struct GetModuleSwitchesHandler {}
 
 #[async_trait::async_trait]
 impl Operation for GetModuleSwitchesHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_module_switch_request(&req, AdminAction::ServerInfoAdminAction).await?;
         let snapshot = refresh_module_switch_snapshot().await?;
-        build_response(StatusCode::OK, &ModuleSwitchesResponse::from(snapshot), req.headers.get("x-request-id"))
+        build_response(StatusCode::OK, &ModuleSwitchesResponse::from(snapshot), req.headers().get("x-request-id"))
     }
 }
 
@@ -223,16 +228,17 @@ pub struct UpdateModuleSwitchesHandler {}
 
 #[async_trait::async_trait]
 impl Operation for UpdateModuleSwitchesHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_module_switch_request(&req, AdminAction::ConfigUpdateAdminAction).await?;
-        let context = app_context_from_req(&req).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
+        let context =
+            app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
         let store = context.object_store();
         refresh_persisted_module_switches_from(store.clone())
             .await
             .map_err(|e| s3_error!(InternalError, "failed to reload persisted module switches: {}", e))?;
 
         let body = req
-            .input
+            .take_body()
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
@@ -257,35 +263,30 @@ impl Operation for UpdateModuleSwitchesHandler {
         supervise_admin_mutation("module switch update", apply_module_switch_update(context, switches)).await?;
 
         let snapshot = current_module_switch_snapshot();
-        build_response(StatusCode::OK, &ModuleSwitchesResponse::from(snapshot), req.headers.get("x-request-id"))
+        build_response(StatusCode::OK, &ModuleSwitchesResponse::from(snapshot), req.headers().get("x-request-id"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ModuleSwitchDiscovery, ModuleSwitchSource, ModuleSwitchesResponse};
+    use rustfs_s3_types::Body;
 
     /// These endpoints authorize through the shared admin gate, which reports
     /// "get cred failed" for a credential-less request. The pre-check keeps the
     /// message they have always returned (rustfs/backlog#1829).
     #[tokio::test]
     async fn module_switch_gate_keeps_its_missing_credentials_message() {
-        let req = s3s::S3Request {
-            input: s3s::Body::from(String::new()),
-            method: http::Method::GET,
-            uri: http::Uri::from_static("/rustfs/admin/v3/module-switches"),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let req = crate::admin::operation::test_support::TestRequest::new(http::Method::GET, "/rustfs/admin/v3/module-switches")
+            .headers(http::HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::from(String::new()))
+            .build();
 
         let err = super::authorize_module_switch_request(&req, rustfs_policy::policy::action::AdminAction::ServerInfoAdminAction)
             .await
             .expect_err("a request without credentials must be rejected");
-        assert_eq!(err.code(), &s3s::S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("authentication required"));
     }
 

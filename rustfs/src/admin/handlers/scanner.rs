@@ -12,27 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::authorize_admin_request;
+use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::handlers::supervise_admin_mutation;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    app_context_from_req, current_object_store_handle_for_context, current_scanner_metrics_report,
+    app_context_from_envelope, current_object_store_handle_for_context, current_scanner_metrics_report,
 };
 use crate::admin::storage_api::ScannerDataMovementPauseStatus;
 use crate::module_switches::{ENV_SCANNER_ENABLED, scanner_enabled_from_env};
 use crate::server::ADMIN_PREFIX;
 use chrono::Utc;
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_credentials::Credentials;
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 #[cfg(test)]
 use rustfs_scanner_metrics::metrics::ScannerLifecycleTransitionSnapshot;
 use rustfs_scanner_metrics::metrics::{ScannerLifecycleExpirySnapshot, ScannerMaintenanceControlSnapshot, ScannerMetricsReport};
-use s3s::header::CONTENT_TYPE;
-use s3s::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -47,9 +49,12 @@ struct ScannerStatusResponse {
     cycle_schedule: rustfs_scanner::ScannerCycleScheduleStatus,
     runtime_config: rustfs_scanner::runtime_config::ScannerRuntimeConfigStatus,
     cycle_recovery: rustfs_scanner::ScannerCycleRecoveryStatus,
+    bitrot: rustfs_scanner::ScannerBitrotStatus,
+    disk_io_budget: Vec<rustfs_scanner::ScannerDiskIoBudgetStatus>,
     data_movement_pause: ScannerDataMovementPauseStatus,
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
     catch_up_estimate: ScannerCatchUpEstimate,
+    heal_observation: rustfs_scanner::ScannerHealObservationStatus,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,8 +131,10 @@ fn scanner_catch_up_estimate(
     backlog: &rustfs_scanner::ScannerPauseBacklogStatus,
     metrics: &ScannerMetricsReport,
 ) -> ScannerCatchUpEstimate {
+    // A confirmed missing ledger is empty; a failed read does not establish that.
+    let backlog_observed = backlog.error.is_none() && (backlog.durable || backlog.persistence_state == "missing");
     ScannerCatchUpEstimate {
-        estimated: pause.paused || backlog.phase != rustfs_scanner::ScannerPauseBacklogPhase::Idle,
+        estimated: !backlog_observed || pause.paused || backlog.phase != rustfs_scanner::ScannerPauseBacklogPhase::Idle,
         movement_work_items: pause.movement_backlog_work_items.max(backlog.movement_work_items),
         dirty_usage_buckets: metrics.usage_freshness.dirty_pending_buckets.max(backlog.dirty_usage_buckets),
         discovered_expiry_items: metrics
@@ -142,7 +149,7 @@ fn scanner_catch_up_estimate(
             .saturating_add(metrics.lifecycle_transition.compensation_pending)
             .saturating_add(metrics.lifecycle_transition.compensation_running)
             .max(backlog.discovered_transition_items),
-        undiscovered_ilm_items_known: !pause.paused && !backlog.pending_full_scan,
+        undiscovered_ilm_items_known: backlog_observed && !pause.paused && !backlog.pending_full_scan,
         usage_baseline_unix_secs: metrics.usage_freshness.last_durable_success_unix_secs,
     }
 }
@@ -202,6 +209,26 @@ fn scanner_freshness_status(
     }
 }
 
+fn effective_scanner_freshness_interval_seconds(
+    cycle_schedule: &rustfs_scanner::ScannerCycleScheduleStatus,
+    pause_backlog: &rustfs_scanner::ScannerPauseBacklogStatus,
+) -> u64 {
+    let mut effective = cycle_schedule.effective_interval_seconds();
+    // Follower nodes do not populate the process-local leader cycle schedule,
+    // so reflect the durable catch-up pacing interval while healthy post-pause
+    // catch-up is actively pacing cycles (never widening stale windows when
+    // catch-up is rate-limited, retry-exhausted, or degraded).
+    if pause_backlog.error.is_none()
+        && pause_backlog.durable
+        && pause_backlog.phase == rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp
+        && !pause_backlog.rate_limited
+        && !pause_backlog.retry_exhausted
+    {
+        effective = effective.max(pause_backlog.thresholds.catch_up_min_interval_seconds);
+    }
+    effective
+}
+
 fn scanner_status_response(
     enabled: bool,
     metrics: ScannerMetricsReport,
@@ -210,7 +237,8 @@ fn scanner_status_response(
     data_movement_pause: ScannerDataMovementPauseStatus,
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
 ) -> ScannerStatusResponse {
-    let freshness = scanner_freshness_status(&metrics, &runtime_config, cycle_schedule.effective_interval_seconds());
+    let effective_interval_seconds = effective_scanner_freshness_interval_seconds(&cycle_schedule, &pause_backlog);
+    let freshness = scanner_freshness_status(&metrics, &runtime_config, effective_interval_seconds);
     let catch_up_estimate = scanner_catch_up_estimate(&data_movement_pause, &pause_backlog, &metrics);
     ScannerStatusResponse {
         enabled,
@@ -220,9 +248,12 @@ fn scanner_status_response(
         cycle_schedule,
         runtime_config,
         cycle_recovery: rustfs_scanner::scanner::scanner_cycle_recovery_status(),
+        bitrot: rustfs_scanner::scanner_bitrot_status(),
+        disk_io_budget: rustfs_scanner::scanner_disk_io_budget_status(),
         data_movement_pause,
         pause_backlog,
         catch_up_estimate,
+        heal_observation: rustfs_scanner::scanner_heal_observation_status(),
     }
 }
 
@@ -234,7 +265,8 @@ fn ilm_expiry_status_response(
     data_movement_pause: ScannerDataMovementPauseStatus,
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
 ) -> IlmExpiryStatusResponse {
-    let freshness = scanner_freshness_status(&metrics, &runtime_config, cycle_schedule.effective_interval_seconds());
+    let effective_interval_seconds = effective_scanner_freshness_interval_seconds(&cycle_schedule, &pause_backlog);
+    let freshness = scanner_freshness_status(&metrics, &runtime_config, effective_interval_seconds);
     let catch_up_estimate = scanner_catch_up_estimate(&data_movement_pause, &pause_backlog, &metrics);
     IlmExpiryStatusResponse {
         enabled,
@@ -282,31 +314,35 @@ pub fn register_scanner_route(r: &mut S3Router<AdminOperation>) -> std::io::Resu
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn validate_scanner_status_request(req: &S3Request<Body>) -> S3Result<Credentials> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
+fn validate_scanner_status_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<Credentials>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
 
-    authorize_admin_request(req, vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await
+    })
 }
 
-async fn validate_scanner_reset_request(req: &S3Request<Body>) -> S3Result<Credentials> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
-    authorize_admin_request(req, vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)]).await
+fn validate_scanner_reset_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<Credentials>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)]).await
+    })
 }
 
-fn json_response(body: Vec<u8>) -> S3Result<S3Response<(StatusCode, Body)>> {
+fn json_response(body: Vec<u8>) -> S3Result<AdminResponse> {
     json_response_with_status(StatusCode::OK, body)
 }
 
-fn json_response_with_status(status: StatusCode, body: Vec<u8>) -> S3Result<S3Response<(StatusCode, Body)>> {
+fn json_response_with_status(status: StatusCode, body: Vec<u8>) -> S3Result<AdminResponse> {
     let mut headers = HeaderMap::new();
     let content_type = HeaderValue::from_str(JSON_CONTENT_TYPE)
         .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid content type: {err}")))?;
     headers.insert(CONTENT_TYPE, content_type);
-    Ok(S3Response::with_headers((status, Body::from(body)), headers))
+    Ok(AdminResponse::with_headers(status, Body::from(body), headers))
 }
 
 fn scanner_recovery_intent_error(err: rustfs_scanner::ScannerError) -> S3Error {
@@ -329,7 +365,7 @@ fn scanner_recovery_intent_record_response(
     status_code: StatusCode,
     status: &'static str,
     record: rustfs_scanner::ScannerRecoveryIntentRecord,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
+) -> S3Result<AdminResponse> {
     let response = ScannerRecoveryIntentResponse {
         status,
         action: record.action,
@@ -350,9 +386,7 @@ fn scanner_recovery_intent_record_response(
     json_response_with_status(status_code, body)
 }
 
-fn scanner_recovery_intent_accept_response(
-    result: rustfs_scanner::ScannerRecoveryIntentAcceptResult,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
+fn scanner_recovery_intent_accept_response(result: rustfs_scanner::ScannerRecoveryIntentAcceptResult) -> S3Result<AdminResponse> {
     match result {
         rustfs_scanner::ScannerRecoveryIntentAcceptResult::Accepted { record } => {
             scanner_recovery_intent_record_response(StatusCode::ACCEPTED, "accepted", record)
@@ -386,28 +420,159 @@ fn scanner_recovery_intent_executor_id(result: &rustfs_scanner::ScannerRecoveryI
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CachedDurableUsageCycle {
+    scanner_epoch: Option<u64>,
+    scanner_cycle: Option<u64>,
+    last_update_unix_secs: u64,
+}
+
+fn system_time_unix_secs(ts: Option<std::time::SystemTime>) -> u64 {
+    ts.and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_secs())
+}
+
+fn summarize_durable_usage_cycle(
+    authoritative: Option<&rustfs_data_usage::DataUsageInfo>,
+    observed: Option<&rustfs_data_usage::DataUsageInfo>,
+    cycle_completed_unix_secs: Option<u64>,
+) -> Option<CachedDurableUsageCycle> {
+    if authoritative.is_none() && observed.is_none() && cycle_completed_unix_secs.is_none() {
+        return None;
+    }
+    let authoritative_last_update = system_time_unix_secs(authoritative.and_then(|info| info.last_update));
+    let observed_last_update = system_time_unix_secs(observed.and_then(|info| info.last_update));
+    let cycle_last_update = cycle_completed_unix_secs.unwrap_or(0);
+    Some(CachedDurableUsageCycle {
+        scanner_epoch: authoritative.and_then(|info| info.scanner_epoch),
+        scanner_cycle: authoritative.and_then(|info| info.scanner_cycle),
+        last_update_unix_secs: authoritative_last_update.max(observed_last_update).max(cycle_last_update),
+    })
+}
+
+fn durable_usage_position_is_newer(
+    current_epoch: Option<u64>,
+    current_cycle: Option<u64>,
+    durable_epoch: Option<u64>,
+    durable_cycle: u64,
+) -> bool {
+    let Some(current_cycle) = current_cycle else {
+        return true;
+    };
+    match (durable_epoch, current_epoch) {
+        (Some(durable_epoch), Some(current_epoch)) => (durable_epoch, durable_cycle) > (current_epoch, current_cycle),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => durable_cycle > current_cycle,
+    }
+}
+
+fn merge_durable_usage_cycle_into_metrics(metrics: &mut ScannerMetricsReport, durable: CachedDurableUsageCycle) {
+    if let Some(cycle) = durable.scanner_cycle {
+        metrics.cycles_completed = metrics.cycles_completed.max(cycle.saturating_add(1));
+        if !metrics.leader_lock_held_by_this_process
+            && durable_usage_position_is_newer(
+                metrics.usage_publication.scanner_epoch,
+                metrics.usage_publication.cycle,
+                durable.scanner_epoch,
+                cycle,
+            )
+        {
+            metrics.usage_publication.scanner_epoch = durable.scanner_epoch;
+            metrics.usage_publication.cycle = Some(cycle);
+        }
+    }
+    metrics.last_cycle_end_unix_secs = metrics.last_cycle_end_unix_secs.max(durable.last_update_unix_secs);
+}
+
+fn load_cluster_durable_usage_cycle(
+    store: &std::sync::Arc<crate::storage::storage_api::ECStore>,
+) -> BoxFuture<'_, Option<CachedDurableUsageCycle>> {
+    Box::pin(async move {
+        use std::time::{Duration, Instant};
+
+        const FOLLOWER_STATUS_CACHE_TTL: Duration = Duration::from_millis(800);
+        static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(Instant, CachedDurableUsageCycle)>>> =
+            std::sync::OnceLock::new();
+
+        let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+        {
+            let guard = cache.lock().await;
+            if let Some((loaded_at, summary)) = *guard
+                && loaded_at.elapsed() < FOLLOWER_STATUS_CACHE_TTL
+            {
+                return Some(summary);
+            }
+        }
+
+        let timeout_window = Duration::from_secs(2);
+        let (authoritative, observed, fence) = tokio::join!(
+            tokio::time::timeout(
+                timeout_window,
+                crate::admin::storage_api::data_usage::load_data_usage_from_backend(std::sync::Arc::clone(store)),
+            ),
+            tokio::time::timeout(
+                timeout_window,
+                rustfs_scanner::scanner::read_scanner_observed_data_usage(std::sync::Arc::clone(store)),
+            ),
+            tokio::time::timeout(
+                timeout_window,
+                rustfs_scanner::scanner::read_scanner_status_fence(std::sync::Arc::clone(store)),
+            ),
+        );
+
+        let authoritative = authoritative.ok().and_then(Result::ok);
+        let observed = observed.ok().and_then(Result::ok).flatten();
+        let cycle_completed_unix_secs = fence
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|(_, cycle)| cycle.last_success_at())
+            .and_then(|ts| u64::try_from(ts.as_second()).ok())
+            .filter(|secs| *secs > 0);
+
+        let summary = summarize_durable_usage_cycle(authoritative.as_ref(), observed.as_ref(), cycle_completed_unix_secs)?;
+        *cache.lock().await = Some((Instant::now(), summary));
+        Some(summary)
+    })
+}
+
 pub struct ScannerStatusHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ScannerStatusHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_status_request(&req).await?;
         let enabled = scanner_enabled_from_env();
-        let metrics = current_scanner_metrics_report().await;
+        let mut metrics = current_scanner_metrics_report().await;
         let runtime_config = rustfs_scanner::scanner_runtime_config_status();
         let cycle_schedule = rustfs_scanner::scanner_cycle_schedule_status();
-        let store =
-            app_context_from_req(&req).and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
+        let store = app_context_from_envelope(req.envelope())
+            .and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
+        let has_store = store.is_some();
         let (data_movement_pause, pause_backlog) = match store {
-            Some(store) => (
-                store.scanner_data_movement_pause_status().await,
-                rustfs_scanner::scanner_pause_backlog_status(store).await,
-            ),
+            Some(store) => {
+                if let Some(durable) = load_cluster_durable_usage_cycle(&store).await {
+                    merge_durable_usage_cycle_into_metrics(&mut metrics, durable);
+                }
+                (
+                    store.scanner_data_movement_pause_status().await,
+                    rustfs_scanner::scanner_pause_backlog_status(store).await,
+                )
+            }
             None => (
                 ScannerDataMovementPauseStatus::default(),
                 unavailable_pause_backlog("storage layer not initialized"),
             ),
         };
+        if enabled && has_store && !data_movement_pause.paused {
+            let count_budget_serial =
+                runtime_config.cycle_max_objects.value.is_some() || runtime_config.cycle_max_directories.value.is_some();
+            if !count_budget_serial {
+                let parallel_budget = (runtime_config.max_concurrent_set_scans.value as u64)
+                    .max(runtime_config.max_concurrent_disk_scans.value as u64);
+                metrics.current_set_scan_concurrency_limit = metrics.current_set_scan_concurrency_limit.max(parallel_budget);
+            }
+        }
         let response =
             scanner_status_response(enabled, metrics, runtime_config, cycle_schedule, data_movement_pause, pause_backlog);
         let body = serde_json::to_vec(&response).map_err(|err| {
@@ -428,10 +593,10 @@ pub struct ScannerUsageStateRecoveryIntentStatusHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ScannerCycleStateResetHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_reset_request(&req).await?;
         let body = req
-            .input
+            .take_body()
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid reset request body: {err}")))?;
@@ -440,7 +605,7 @@ impl Operation for ScannerCycleStateResetHandler {
         if reset.mode != "full-rescan" {
             return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, "reset mode must be full-rescan"));
         }
-        let context = app_context_from_req(&req)
+        let context = app_context_from_envelope(req.envelope())
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "storage layer not initialized"))?;
         let store = current_object_store_handle_for_context(Some(context.as_ref()))
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "storage layer not initialized"))?;
@@ -457,10 +622,10 @@ impl Operation for ScannerCycleStateResetHandler {
 
 #[async_trait::async_trait]
 impl Operation for ScannerUsageStateResetHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_reset_request(&req).await?;
         let body = req
-            .input
+            .take_body()
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid reset request body: {err}")))?;
@@ -469,7 +634,7 @@ impl Operation for ScannerUsageStateResetHandler {
         if reset.mode != "full-rebuild" {
             return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, "reset mode must be full-rebuild"));
         }
-        let context = app_context_from_req(&req)
+        let context = app_context_from_envelope(req.envelope())
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "storage layer not initialized"))?;
         let store = current_object_store_handle_for_context(Some(context.as_ref()))
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "storage layer not initialized"))?;
@@ -520,10 +685,10 @@ impl Operation for ScannerUsageStateResetHandler {
 
 #[async_trait::async_trait]
 impl Operation for ScannerUsageStateRecoveryIntentStatusHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_reset_request(&req).await?;
         let intent_id = params.get("intent_id").unwrap_or("");
-        let context = app_context_from_req(&req)
+        let context = app_context_from_envelope(req.envelope())
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "storage layer not initialized"))?;
         let store = current_object_store_handle_for_context(Some(context.as_ref()))
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "storage layer not initialized"))?;
@@ -541,14 +706,14 @@ impl Operation for ScannerUsageStateRecoveryIntentStatusHandler {
 
 #[async_trait::async_trait]
 impl Operation for IlmExpiryStatusHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_status_request(&req).await?;
         let enabled = scanner_enabled_from_env();
         let metrics = current_scanner_metrics_report().await;
         let runtime_config = rustfs_scanner::scanner_runtime_config_status();
         let cycle_schedule = rustfs_scanner::scanner_cycle_schedule_status();
-        let store =
-            app_context_from_req(&req).and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
+        let store = app_context_from_envelope(req.envelope())
+            .and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
         let (data_movement_pause, pause_backlog) = match store {
             Some(store) => (
                 store.scanner_data_movement_pause_status().await,
@@ -578,17 +743,11 @@ mod tests {
     /// message they have always returned (rustfs/backlog#1829).
     #[tokio::test]
     async fn scanner_status_gate_keeps_its_missing_credentials_message() {
-        let req = S3Request {
-            input: Body::from(String::new()),
-            method: Method::GET,
-            uri: http::Uri::from_static("/rustfs/admin/v3/scanner/status"),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let req = crate::admin::operation::test_support::TestRequest::new(Method::GET, "/rustfs/admin/v3/scanner/status")
+            .headers(HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::from(String::new()))
+            .build();
 
         let err = validate_scanner_status_request(&req)
             .await
@@ -599,17 +758,12 @@ mod tests {
 
     #[tokio::test]
     async fn scanner_reset_gate_rejects_missing_credentials() {
-        let req = S3Request {
-            input: Body::from(String::new()),
-            method: Method::POST,
-            uri: http::Uri::from_static("/rustfs/admin/v3/scanner/cycle-state/reset"),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let req =
+            crate::admin::operation::test_support::TestRequest::new(Method::POST, "/rustfs/admin/v3/scanner/cycle-state/reset")
+                .headers(HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(Body::from(String::new()))
+                .build();
 
         let err = validate_scanner_reset_request(&req)
             .await
@@ -674,7 +828,7 @@ mod tests {
             scanner_recovery_intent_accept_response(rustfs_scanner::ScannerRecoveryIntentAcceptResult::Accepted { record })
                 .expect("accepted intent response");
 
-        assert_eq!(response.output.0, StatusCode::ACCEPTED);
+        assert_eq!(response.into_parts().0, StatusCode::ACCEPTED);
     }
 
     #[test]
@@ -743,7 +897,7 @@ mod tests {
         })
         .expect("conflict intent response");
 
-        assert_eq!(response.output.0, StatusCode::CONFLICT);
+        assert_eq!(response.into_parts().0, StatusCode::CONFLICT);
     }
 
     #[test]
@@ -816,14 +970,29 @@ mod tests {
     fn scanner_status_serializes_cycle_schedule_contract() {
         let response = scanner_status_response(
             true,
-            ScannerMetricsReport::default(),
+            ScannerMetricsReport {
+                startup: rustfs_scanner_metrics::startup::ScannerStartupStatus {
+                    runtime_active: true,
+                    phase: rustfs_scanner_metrics::startup::ScannerStartupPhase::Waiting,
+                    planned_attempt_at_unix_secs: Some(123),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             rustfs_scanner::scanner_runtime_config_status(),
             rustfs_scanner::ScannerCycleScheduleStatus::default(),
             ScannerDataMovementPauseStatus::default(),
-            rustfs_scanner::ScannerPauseBacklogStatus::default(),
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                persistence_state: "missing".to_string(),
+                ..Default::default()
+            },
         );
 
         let encoded = serde_json::to_value(response).expect("scanner status should serialize");
+        assert_eq!(encoded["metrics"]["startup"]["phase"], "waiting");
+        assert_eq!(encoded["metrics"]["startup"]["runtime_active"], true);
+        assert_eq!(encoded["metrics"]["startup"]["planned_attempt_at_unix_secs"], 123);
+        assert!(encoded["metrics"]["startup"]["first_attempt_at_unix_secs"].is_null());
         assert_eq!(encoded["cycle_schedule"]["execution_role"], "unknown");
         assert_eq!(encoded["cycle_schedule"]["effective_interval_available"], false);
         assert_eq!(encoded["cycle_schedule"]["effective_interval_seconds"], 0);
@@ -839,6 +1008,70 @@ mod tests {
         assert_eq!(encoded["data_movement_pause"]["paused"], false);
         assert_eq!(encoded["catch_up_estimate"]["estimated"], false);
         assert_eq!(encoded["catch_up_estimate"]["undiscovered_ilm_items_known"], true);
+        assert!(
+            ["none", "memory", "persisted"].contains(&encoded["bitrot"]["bitrot_start_source"].as_str().unwrap_or("")),
+            "bitrot start source must name where the Deep cadence start came from: {}",
+            encoded["bitrot"]
+        );
+        assert!(encoded["bitrot"]["deep_scan_supported"].is_boolean());
+        assert!(encoded["bitrot"]["bitrot_start_cycle"].is_u64());
+        assert!(encoded["bitrot"]["bitrot_start_unix_secs"].is_u64());
+        assert!(encoded["disk_io_budget"].is_array());
+        assert_eq!(encoded["metrics"]["usage_publication"]["class"], "unknown");
+        assert!(encoded["metrics"]["usage_publication"]["pending_bucket_count"].is_null());
+        assert_eq!(encoded["heal_observation"]["integrity_state"], "unknown");
+    }
+
+    #[test]
+    fn scanner_status_serializes_snapshot_pending_and_terminal_unknown_separately() {
+        use rustfs_scanner_metrics::metrics::{
+            ScannerUsagePublicationClass, ScannerUsagePublicationOutcome, ScannerUsagePublicationStatus,
+        };
+
+        let mut response = scanner_status_response(
+            true,
+            ScannerMetricsReport {
+                usage_publication: ScannerUsagePublicationStatus {
+                    scanner_epoch: Some(8),
+                    cycle: Some(12),
+                    class: ScannerUsagePublicationClass::CompletePending,
+                    outcome: ScannerUsagePublicationOutcome::PriorCycleDurable,
+                    pending_bucket_count: Some(7),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            rustfs_scanner::scanner_runtime_config_status(),
+            rustfs_scanner::ScannerCycleScheduleStatus::default(),
+            ScannerDataMovementPauseStatus::default(),
+            rustfs_scanner::ScannerPauseBacklogStatus::default(),
+        );
+        response.heal_observation = rustfs_scanner::ScannerHealObservationStatus {
+            state: "active",
+            retained_pending_tasks: Some(0),
+            terminal_task_observations_total: Some(1),
+            terminal_candidates: vec![rustfs_scanner::ScannerHealTerminalObservation {
+                execution: "completed",
+                disposition: "deferred",
+                scope: "content_and_leader_unknown",
+                scan_mode: "deep",
+                count: 1,
+            }],
+            unknown_candidates: vec![rustfs_scanner::ScannerHealUnknownObservation {
+                reason: "content_and_leader_unknown",
+                count: 1,
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(response).expect("serialize scanner status");
+        assert_eq!(json["metrics"]["usage_publication"]["cycle"], 12);
+        assert_eq!(json["metrics"]["usage_publication"]["pending_bucket_count"], 7);
+        assert_eq!(json["metrics"]["usage_publication"]["class"], "complete_pending");
+        assert_eq!(json["heal_observation"]["retained_pending_tasks"], 0);
+        assert_eq!(json["heal_observation"]["terminal_candidates"][0]["execution"], "completed");
+        assert_eq!(json["heal_observation"]["terminal_candidates"][0]["disposition"], "deferred");
+        assert_eq!(json["heal_observation"]["unknown_candidates"][0]["count"], 1);
+        assert_eq!(json["heal_observation"]["integrity_state"], "unknown");
     }
 
     #[test]
@@ -852,6 +1085,70 @@ mod tests {
             vec![rustfs_scanner::ScannerPauseBacklogAlertReason::PersistenceUnavailable]
         );
         assert_eq!(backlog.error.as_deref(), Some("storage layer not initialized"));
+
+        let scanner = scanner_status_response(
+            true,
+            ScannerMetricsReport::default(),
+            rustfs_scanner::scanner_runtime_config_status(),
+            rustfs_scanner::ScannerCycleScheduleStatus::default(),
+            ScannerDataMovementPauseStatus::default(),
+            backlog.clone(),
+        );
+        let ilm = ilm_expiry_status_response(
+            true,
+            ScannerMetricsReport::default(),
+            rustfs_scanner::scanner_runtime_config_status(),
+            rustfs_scanner::ScannerCycleScheduleStatus::default(),
+            ScannerDataMovementPauseStatus::default(),
+            backlog,
+        );
+        for encoded in [
+            serde_json::to_value(scanner).expect("scanner status should serialize"),
+            serde_json::to_value(ilm).expect("ILM status should serialize"),
+        ] {
+            assert_eq!(encoded["catch_up_estimate"]["estimated"], true);
+            assert_eq!(encoded["catch_up_estimate"]["undiscovered_ilm_items_known"], false);
+        }
+    }
+
+    #[test]
+    fn scanner_catch_up_estimate_requires_an_observed_pause_ledger() {
+        for (state, durable, error, observed) in [
+            ("missing", false, None, true),
+            ("healthy", true, None, true),
+            ("membership_repair_pending", true, None, true),
+            ("committed_pending_stabilization", true, None, true),
+            ("rolled_back_partial_commit", true, None, true),
+            ("rolled_forward_partial_commit", true, None, true),
+            ("", false, None, false),
+            ("unavailable", false, Some("no readable ledger"), false),
+            ("degraded", false, Some("ledger claim failed"), false),
+            ("degraded", true, Some("ledger update failed"), false),
+        ] {
+            let backlog = rustfs_scanner::ScannerPauseBacklogStatus {
+                persistence_state: state.to_string(),
+                durable,
+                error: error.map(str::to_string),
+                discovered_expiry_items: 5,
+                ..Default::default()
+            };
+            let metrics = ScannerMetricsReport {
+                lifecycle_expiry: ScannerLifecycleExpirySnapshot {
+                    current_queued: 7,
+                    current_active: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let estimate = scanner_catch_up_estimate(&ScannerDataMovementPauseStatus::default(), &backlog, &metrics);
+
+            assert_eq!(estimate.estimated, !observed, "ledger state {state:?}, durable={durable}");
+            assert_eq!(
+                estimate.undiscovered_ilm_items_known, observed,
+                "ledger state {state:?}, durable={durable}"
+            );
+            assert_eq!(estimate.discovered_expiry_items, 9, "keep the independently observed queue count");
+        }
     }
 
     #[test]
@@ -917,5 +1214,261 @@ mod tests {
         assert_eq!(encoded["catch_up_estimate"]["discovered_expiry_items"].as_u64(), Some(9));
         assert_eq!(encoded["catch_up_estimate"]["discovered_transition_items"].as_u64(), Some(17));
         assert_eq!(encoded["catch_up_estimate"]["undiscovered_ilm_items_known"], false);
+    }
+
+    #[test]
+    fn durable_usage_merge_advances_ex_leader_last_cycle_end_monotonically() {
+        use rustfs_scanner_metrics::metrics::ScannerUsagePublicationStatus;
+
+        let mut metrics = ScannerMetricsReport {
+            leader_lock_held_by_this_process: false,
+            cycles_completed: 5,
+            last_cycle_end_unix_secs: 1_000,
+            usage_publication: ScannerUsagePublicationStatus {
+                scanner_epoch: Some(1),
+                cycle: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut metrics,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(2),
+                scanner_cycle: Some(6),
+                last_update_unix_secs: 1_120,
+            },
+        );
+        assert_eq!(metrics.last_cycle_end_unix_secs, 1_120);
+        assert_eq!(metrics.cycles_completed, 7);
+        assert_eq!(metrics.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(metrics.usage_publication.cycle, Some(6));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut metrics,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                last_update_unix_secs: 900,
+            },
+        );
+        assert_eq!(metrics.last_cycle_end_unix_secs, 1_120);
+        assert_eq!(metrics.cycles_completed, 7);
+        assert_eq!(metrics.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(metrics.usage_publication.cycle, Some(6));
+    }
+
+    #[test]
+    fn durable_usage_merge_updates_follower_publication_only_when_strictly_newer() {
+        use rustfs_scanner_metrics::metrics::ScannerUsagePublicationStatus;
+
+        let mut follower = ScannerMetricsReport {
+            leader_lock_held_by_this_process: false,
+            ..Default::default()
+        };
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(2),
+                last_update_unix_secs: 500,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(1));
+        assert_eq!(follower.usage_publication.cycle, Some(2));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                last_update_unix_secs: 510,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(1));
+        assert_eq!(follower.usage_publication.cycle, Some(3));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(2),
+                scanner_cycle: Some(0),
+                last_update_unix_secs: 520,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(follower.usage_publication.cycle, Some(0));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(99),
+                last_update_unix_secs: 515,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(follower.usage_publication.cycle, Some(0));
+        assert_eq!(follower.last_cycle_end_unix_secs, 520);
+
+        let mut active_leader = ScannerMetricsReport {
+            leader_lock_held_by_this_process: true,
+            last_cycle_end_unix_secs: 500,
+            usage_publication: ScannerUsagePublicationStatus {
+                scanner_epoch: Some(2),
+                cycle: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        merge_durable_usage_cycle_into_metrics(
+            &mut active_leader,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(2),
+                scanner_cycle: Some(5),
+                last_update_unix_secs: 600,
+            },
+        );
+        assert_eq!(active_leader.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(active_leader.usage_publication.cycle, Some(1));
+        assert_eq!(active_leader.last_cycle_end_unix_secs, 600);
+    }
+
+    #[test]
+    fn durable_usage_summary_takes_max_timestamp_across_sources_and_keeps_authoritative_publication() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let authoritative = rustfs_data_usage::DataUsageInfo {
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(5),
+            last_update: Some(UNIX_EPOCH + Duration::from_secs(1_000)),
+            ..Default::default()
+        };
+        let observed = rustfs_data_usage::DataUsageInfo {
+            scanner_epoch: Some(2),
+            scanner_cycle: Some(7),
+            last_update: Some(UNIX_EPOCH + Duration::from_secs(1_080)),
+            ..Default::default()
+        };
+
+        let from_observed =
+            summarize_durable_usage_cycle(Some(&authoritative), Some(&observed), Some(1_050)).expect("summary should exist");
+        assert_eq!(from_observed.scanner_epoch, Some(1));
+        assert_eq!(from_observed.scanner_cycle, Some(5));
+        assert_eq!(from_observed.last_update_unix_secs, 1_080);
+
+        let from_cycle_state =
+            summarize_durable_usage_cycle(Some(&authoritative), Some(&observed), Some(1_150)).expect("summary should exist");
+        assert_eq!(from_cycle_state.scanner_epoch, Some(1));
+        assert_eq!(from_cycle_state.scanner_cycle, Some(5));
+        assert_eq!(from_cycle_state.last_update_unix_secs, 1_150);
+
+        let observed_only = summarize_durable_usage_cycle(None, Some(&observed), None).expect("observed-only summary");
+        assert_eq!(observed_only.scanner_epoch, None);
+        assert_eq!(observed_only.scanner_cycle, None);
+        assert_eq!(observed_only.last_update_unix_secs, 1_080);
+
+        assert_eq!(summarize_durable_usage_cycle(None, None, None), None);
+    }
+
+    #[test]
+    fn scanner_freshness_uses_durable_catch_up_interval_on_followers() {
+        let now = u64::try_from(Utc::now().timestamp().max(0)).expect("non-negative timestamp should fit in u64");
+        let metrics = ScannerMetricsReport {
+            last_cycle_end_unix_secs: now.saturating_sub(255),
+            ..Default::default()
+        };
+        let mut runtime_config = rustfs_scanner::scanner_runtime_config_status();
+        runtime_config.cycle_interval_seconds.value = 60;
+        let follower_schedule = rustfs_scanner::ScannerCycleScheduleStatus::default();
+        let catching_up = rustfs_scanner::ScannerPauseBacklogStatus {
+            durable: true,
+            phase: rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp,
+            thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                catch_up_min_interval_seconds: 300,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let response = scanner_status_response(
+            true,
+            metrics.clone(),
+            runtime_config.clone(),
+            follower_schedule,
+            ScannerDataMovementPauseStatus::default(),
+            catching_up.clone(),
+        );
+        assert_eq!(response.freshness.state, "fresh");
+        assert_eq!(response.freshness.max_expected_age_seconds, 600);
+        assert_eq!(response.freshness.reason, None);
+
+        let ilm_response = ilm_expiry_status_response(
+            true,
+            metrics,
+            runtime_config,
+            follower_schedule,
+            ScannerDataMovementPauseStatus::default(),
+            catching_up,
+        );
+        assert_eq!(ilm_response.freshness.state, "fresh");
+        assert_eq!(ilm_response.freshness.max_expected_age_seconds, 600);
+    }
+
+    #[test]
+    fn scanner_freshness_keeps_retry_exhausted_and_rate_limited_stale_on_followers() {
+        let now = u64::try_from(Utc::now().timestamp().max(0)).expect("non-negative timestamp should fit in u64");
+        let metrics = ScannerMetricsReport {
+            last_cycle_end_unix_secs: now.saturating_sub(255),
+            ..Default::default()
+        };
+        let mut runtime_config = rustfs_scanner::scanner_runtime_config_status();
+        runtime_config.cycle_interval_seconds.value = 60;
+        let follower_schedule = rustfs_scanner::ScannerCycleScheduleStatus::default();
+
+        for backlog in [
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                durable: true,
+                phase: rustfs_scanner::ScannerPauseBacklogPhase::RetryExhausted,
+                retry_exhausted: true,
+                thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                    catch_up_min_interval_seconds: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                durable: true,
+                phase: rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp,
+                rate_limited: true,
+                thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                    catch_up_min_interval_seconds: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                durable: false,
+                phase: rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp,
+                error: Some("ledger read failed".to_string()),
+                thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                    catch_up_min_interval_seconds: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let response = scanner_status_response(
+                true,
+                metrics.clone(),
+                runtime_config.clone(),
+                follower_schedule,
+                ScannerDataMovementPauseStatus::default(),
+                backlog,
+            );
+            assert_eq!(response.freshness.state, "stale");
+            assert_eq!(response.freshness.max_expected_age_seconds, 120);
+        }
     }
 }

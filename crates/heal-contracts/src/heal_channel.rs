@@ -15,7 +15,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Display},
+    io,
     sync::OnceLock,
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -207,6 +209,7 @@ impl<'de> Deserialize<'de> for HealScanMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HealOpts {
     pub recursive: bool,
     #[serde(rename = "dryRun")]
@@ -217,7 +220,7 @@ pub struct HealOpts {
     pub scan_mode: HealScanMode,
     #[serde(rename = "updateParity")]
     pub update_parity: bool,
-    #[serde(rename = "nolock")]
+    #[serde(rename = "nolock", default)]
     pub no_lock: bool,
     #[serde(rename = "readRepair", default)]
     pub read_repair: bool,
@@ -447,7 +450,23 @@ pub struct HealReceiptCommand {
 /// Canonical-receipt command receiver.
 pub type HealReceiptReceiver = mpsc::UnboundedReceiver<HealReceiptCommand>;
 
+/// Background repair work with an optional admission reply.
+#[derive(Debug)]
+pub struct BestEffortHealCommand {
+    /// Repair request to admit.
+    pub request: HealChannelRequest,
+    /// Admission result for callers that wait for a reply.
+    pub response_tx: Option<oneshot::Sender<io::Result<HealAdmissionResult>>>,
+}
+
+/// Receiver for the bounded background repair queue.
+pub type BestEffortHealReceiver = mpsc::Receiver<BestEffortHealCommand>;
+
+// The processor handles one admission at a time outside this buffer.
+const BEST_EFFORT_HEAL_QUEUE_CAPACITY: usize = 127;
+
 struct HealChannelSenders {
+    best_effort: Option<mpsc::Sender<BestEffortHealCommand>>,
     command: HealChannelSender,
     receipt: mpsc::UnboundedSender<HealReceiptCommand>,
 }
@@ -469,10 +488,31 @@ pub fn init_heal_channel() -> Result<HealChannelReceiver, &'static str> {
 
 /// Initialize the legacy command and canonical-receipt channels atomically.
 pub fn init_heal_channels() -> Result<(HealChannelReceiver, HealReceiptReceiver), &'static str> {
+    init_heal_channels_with_sender(None)
+}
+
+/// Initialize all heal queues for the runtime processor.
+///
+/// # Errors
+/// Returns an error if the process-wide heal channels were already initialized.
+pub fn init_heal_channels_with_best_effort()
+-> Result<(HealChannelReceiver, HealReceiptReceiver, BestEffortHealReceiver), &'static str> {
+    let (sender, receiver) = mpsc::channel(BEST_EFFORT_HEAL_QUEUE_CAPACITY);
+    let (commands, receipts) = init_heal_channels_with_sender(Some(sender))?;
+    Ok((commands, receipts, receiver))
+}
+
+fn init_heal_channels_with_sender(
+    best_effort: Option<mpsc::Sender<BestEffortHealCommand>>,
+) -> Result<(HealChannelReceiver, HealReceiptReceiver), &'static str> {
     let (command, command_receiver) = mpsc::unbounded_channel();
     let (receipt, receipt_receiver) = mpsc::unbounded_channel();
     GLOBAL_HEAL_CHANNEL_SENDERS
-        .set(HealChannelSenders { command, receipt })
+        .set(HealChannelSenders {
+            command,
+            receipt,
+            best_effort,
+        })
         .map_err(|_| "Heal channel sender already initialized")?;
     Ok((command_receiver, receipt_receiver))
 }
@@ -544,6 +584,52 @@ pub async fn send_heal_request(request: HealChannelRequest) -> Result<(), String
         HealAdmissionResult::Full => Err("Heal request queue is full".to_string()),
         HealAdmissionResult::Dropped(reason) => Err(format!("Heal request dropped: {}", reason.as_str())),
     }
+}
+
+/// Enqueue best-effort repair without waiting for an admission result.
+///
+/// # Errors
+/// Returns `WouldBlock` when the queue is full or a channel error when its
+/// receiver is unavailable.
+pub fn enqueue_best_effort_heal_request(request: HealChannelRequest) -> io::Result<()> {
+    reserve_best_effort_heal()?.send(BestEffortHealCommand {
+        request,
+        response_tx: None,
+    });
+    Ok(())
+}
+
+/// Enqueue best-effort repair and wait up to one second for its admission.
+///
+/// Cancelling the wait leaves the queued request with the heal processor.
+///
+/// # Errors
+/// Returns a queue, channel, manager or timeout error.
+///
+/// # Panics
+/// The admission deadline requires a Tokio runtime with time enabled.
+pub async fn send_best_effort_heal_request(request: HealChannelRequest) -> io::Result<HealAdmissionResult> {
+    let slot = reserve_best_effort_heal()?;
+    let (response_tx, response_rx) = oneshot::channel();
+    slot.send(BestEffortHealCommand {
+        request,
+        response_tx: Some(response_tx),
+    });
+    tokio::time::timeout(Duration::from_secs(1), response_rx)
+        .await
+        .map_err(|err| io::Error::new(io::ErrorKind::TimedOut, err))?
+        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?
+}
+
+fn reserve_best_effort_heal() -> io::Result<mpsc::Permit<'static, BestEffortHealCommand>> {
+    let sender = GLOBAL_HEAL_CHANNEL_SENDERS
+        .get()
+        .and_then(|senders| senders.best_effort.as_ref())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "best-effort heal channel is not initialized"))?;
+    sender.try_reserve().map_err(|err| match err {
+        mpsc::error::TrySendError::Full(_) => io::Error::new(io::ErrorKind::WouldBlock, "best-effort heal queue is full"),
+        mpsc::error::TrySendError::Closed(_) => io::Error::new(io::ErrorKind::BrokenPipe, "best-effort heal channel closed"),
+    })
 }
 
 async fn receive_heal_channel_response(
@@ -683,14 +769,17 @@ fn create_auto_heal_disk_request(set_disk_id: String, priority: Option<HealChann
     }
 }
 
-fn create_auto_replacement_disk_request(
+/// Build one automatic replacement request for the verified targets of a set.
+pub fn create_auto_replacement_disks_request(
     pool_index: usize,
     set_index: usize,
-    replacement_endpoint: String,
+    mut replacement_endpoints: Vec<String>,
     priority: Option<HealChannelPriority>,
 ) -> HealChannelRequest {
+    replacement_endpoints.sort_unstable();
+    replacement_endpoints.dedup();
     let mut request = create_auto_heal_disk_request(format!("pool_{pool_index}_set_{set_index}"), priority);
-    request.heal_endpoints = vec![replacement_endpoint];
+    request.heal_endpoints = replacement_endpoints;
     request.pool_index = Some(pool_index);
     request.set_index = Some(set_index);
     request
@@ -711,10 +800,10 @@ pub async fn send_heal_replacement_disk(
     replacement_endpoint: String,
     priority: Option<HealChannelPriority>,
 ) -> Result<(), String> {
-    send_heal_request(create_auto_replacement_disk_request(
+    send_heal_request(create_auto_replacement_disks_request(
         pool_index,
         set_index,
-        replacement_endpoint,
+        vec![replacement_endpoint],
         priority,
     ))
     .await
@@ -726,13 +815,34 @@ mod auto_heal_disk_request_tests {
 
     #[test]
     fn replacement_disk_request_carries_its_exact_endpoint() {
-        let request =
-            create_auto_replacement_disk_request(2, 3, "http://node2:9000/drive3".to_string(), Some(HealChannelPriority::Normal));
+        let request = create_auto_replacement_disks_request(
+            2,
+            3,
+            vec!["http://node2:9000/drive3".to_string()],
+            Some(HealChannelPriority::Normal),
+        );
 
         assert_eq!(request.disk.as_deref(), Some("pool_2_set_3"));
         assert_eq!(request.heal_endpoints, ["http://node2:9000/drive3"]);
         assert_eq!(request.pool_index, Some(2));
         assert_eq!(request.set_index, Some(3));
+        assert_eq!(request.source, HealRequestSource::AutoHeal);
+    }
+
+    #[test]
+    fn replacement_disk_request_keeps_every_distinct_target() {
+        let request = create_auto_replacement_disks_request(
+            2,
+            3,
+            vec!["drive-b".to_string(), "drive-a".to_string(), "drive-b".to_string()],
+            Some(HealChannelPriority::Normal),
+        );
+
+        assert_eq!(request.disk.as_deref(), Some("pool_2_set_3"));
+        assert_eq!(request.heal_endpoints, ["drive-a", "drive-b"]);
+        assert_eq!(request.pool_index, Some(2));
+        assert_eq!(request.set_index, Some(3));
+        assert_eq!(request.priority, HealChannelPriority::Normal);
         assert_eq!(request.source, HealRequestSource::AutoHeal);
     }
 
@@ -750,6 +860,42 @@ mod auto_heal_disk_request_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn best_effort_heal_queue_bounds_work_even_after_cancellation() {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        let (_legacy, _canonical, mut receiver) = init_heal_channels_with_best_effort().expect("own the heal queues");
+        let mut admission = std::pin::pin!(send_best_effort_heal_request(HealChannelRequest::default()));
+        assert!(poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx).is_pending())).await);
+
+        for _ in 1..BEST_EFFORT_HEAL_QUEUE_CAPACITY {
+            enqueue_best_effort_heal_request(HealChannelRequest::default()).expect("queue repair without a receipt");
+        }
+        let error = enqueue_best_effort_heal_request(HealChannelRequest::default()).expect_err("reject at capacity");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let first = receiver.try_recv().expect("receive the first repair");
+        first
+            .response_tx
+            .expect("first repair has a receipt")
+            .send(Ok(HealAdmissionResult::Accepted))
+            .expect("admit repair");
+        assert_eq!(admission.await.expect("receive admission"), HealAdmissionResult::Accepted);
+
+        // Abandon a waiter after it enqueues a repair. The queued work still
+        // occupies its slot until the processor takes it.
+        {
+            let mut abandoned = std::pin::pin!(send_best_effort_heal_request(HealChannelRequest::default()));
+            assert!(poll_fn(|cx| Poll::Ready(abandoned.as_mut().poll(cx).is_pending())).await);
+        }
+        let error =
+            enqueue_best_effort_heal_request(HealChannelRequest::default()).expect_err("cancelled caller leaves a queued repair");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(receiver.try_recv().expect("receive a cleanup repair").response_tx.is_none());
+        enqueue_best_effort_heal_request(HealChannelRequest::default()).expect("consuming work frees a slot");
+    }
 
     #[test]
     fn heal_request_source_labels_are_stable() {
@@ -779,6 +925,61 @@ mod tests {
         .expect("old heal options without readRepair should decode");
 
         assert!(!opts.read_repair);
+    }
+
+    #[test]
+    fn heal_opts_defaults_missing_nolock_to_locked_heal() {
+        let mut body = serde_json::json!({
+            "recursive": true,
+            "dryRun": false,
+            "remove": false,
+            "recreate": false,
+            "scanMode": "deep",
+            "updateParity": false
+        });
+        let opts: HealOpts = serde_json::from_value(body.clone()).expect("older heal clients may omit nolock");
+        assert!(!opts.no_lock);
+        assert!(opts.recursive);
+        assert_eq!(opts.scan_mode, HealScanMode::Deep);
+
+        body["nolock"] = serde_json::json!(true);
+        let explicit: HealOpts = serde_json::from_value(body.clone()).expect("an explicit boolean should decode");
+        assert!(explicit.no_lock);
+
+        body["nolock"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<HealOpts>(body).is_err());
+    }
+
+    #[test]
+    fn heal_opts_rejects_unknown_json_fields() {
+        let err = serde_json::from_str::<HealOpts>(
+            r#"{
+                "recursive": true,
+                "unknownField": true
+            }"#,
+        )
+        .expect_err("unknown JSON fields in HealOpts must fail to decode");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error for unknown HealOpts field: {err}"
+        );
+
+        let envelope_like = serde_json::from_str::<HealOpts>(
+            r#"{
+                "options": {"recursive": true},
+                "fencedPools": [0]
+            }"#,
+        )
+        .expect_err("envelope payloads must not silently decode as default HealOpts");
+        assert!(
+            envelope_like.to_string().contains("unknown field"),
+            "unexpected error for envelope-like payload: {envelope_like}"
+        );
+
+        let empty: HealOpts = serde_json::from_str("{}").expect("empty object must still decode using defaults");
+        assert!(!empty.recursive);
+        assert!(!empty.dry_run);
+        assert_eq!(empty.scan_mode, HealScanMode::Normal);
     }
 
     #[test]

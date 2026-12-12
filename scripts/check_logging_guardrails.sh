@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 checked_files=(
+  "crates/ecstore/src/diagnostics/batch_read_diagnostics.rs"
   "rustfs/src/main.rs"
   "rustfs/src/startup_entrypoint.rs"
   "rustfs/src/init.rs"
@@ -23,21 +24,38 @@ checked_files=(
   "rustfs/src/admin/handlers/table_catalog/table.rs"
   "rustfs/src/admin/handlers/table_catalog/tests.rs"
   "rustfs/src/admin/handlers/table_catalog/view.rs"
+  "rustfs/src/app/table_usecase/bucket_config.rs"
+  "rustfs/src/app/table_usecase/control_plane.rs"
+  "rustfs/src/app/table_usecase/credentials.rs"
+  "rustfs/src/app/table_usecase/idempotency.rs"
+  "rustfs/src/app/table_usecase/metadata_updates.rs"
+  "rustfs/src/app/table_usecase/mod.rs"
+  "rustfs/src/app/table_usecase/namespace.rs"
+  "rustfs/src/app/table_usecase/publication.rs"
+  "rustfs/src/app/table_usecase/table_ops.rs"
+  "rustfs/src/app/table_usecase/tests.rs"
+  "rustfs/src/server/s3tables.rs"
   "rustfs/src/admin/handlers/service_account.rs"
   "rustfs/src/admin/handlers/kms_audit.rs"
   "rustfs/src/admin/handlers/kms_dynamic.rs"
   "rustfs/src/admin/handlers/kms_keys.rs"
   "rustfs/src/admin/handlers/kms_key_lifecycle.rs"
   "rustfs/src/admin/handlers/site_replication.rs"
-  "rustfs/src/site_replication/mod.rs"
-  "rustfs/src/site_replication/identity.rs"
-  "rustfs/src/site_replication/state_lock.rs"
-  "rustfs/src/site_replication/state.rs"
-  "rustfs/src/site_replication/transport.rs"
-  "rustfs/src/site_replication/retry.rs"
-  "rustfs/src/site_replication/repair.rs"
-  "rustfs/src/site_replication/hooks.rs"
-  "rustfs/src/site_replication/tests.rs"
+  "rustfs/src/admin/handlers/site_replication/removal.rs"
+  "rustfs/src/site_replication.rs"
+  "crates/site-replication/src/lib.rs"
+  "crates/site-replication/src/host.rs"
+  "crates/site-replication/src/target.rs"
+  "crates/site-replication/src/xml.rs"
+  "crates/site-replication/src/identity.rs"
+  "crates/site-replication/src/state_lock.rs"
+  "crates/site-replication/src/state.rs"
+  "crates/site-replication/src/transport.rs"
+  "crates/site-replication/src/removal.rs"
+  "crates/site-replication/src/retry.rs"
+  "crates/site-replication/src/repair.rs"
+  "crates/site-replication/src/hooks.rs"
+  "crates/site-replication/src/tests.rs"
   "rustfs/src/admin/handlers/group.rs"
   "rustfs/src/admin/handlers/quota.rs"
   "rustfs/src/admin/handlers/rebalance.rs"
@@ -85,6 +103,8 @@ checked_files=(
   "crates/scanner/src/scanner.rs"
   "crates/scanner/src/scanner_io.rs"
   "crates/scanner/src/scanner_folder.rs"
+  "crates/scanner/src/scanner_folder/heal_walk.rs"
+  "crates/scanner/src/scanner_folder/queue_walk.rs"
   "crates/concurrency/src/workers.rs"
   "crates/concurrency/src/deadlock.rs"
   "crates/trusted-proxies/src/global.rs"
@@ -1087,18 +1107,35 @@ trace_hot_spans=(
   "crates/ecstore/src/store/mod.rs:list_objects_v2"
   # The ECStore handle_list_objects_v2 forwarder was folded into the trait impl
   # above, so store/mod.rs now carries this hot path's TRACE requirement
-  # directly (backlog#1821).
-  "crates/ecstore/src/core/sets.rs:list_objects_v2"
-  "crates/ecstore/src/set_disk/ops/list.rs:list_objects_v2"
+  # directly (backlog#1821). Sets and SetDisks no longer paginate; ECStore is
+  # the only listing entry point.
   "rustfs/src/app/bucket_usecase.rs:execute_list_objects_v2"
   "rustfs/src/app/object:execute_get_object"
 )
 
+# A hot span in a file that is due for a mechanical split (rustfs/backlog#2765)
+# is also looked up in the directory the split moves its functions into; the
+# named file itself stays required.
+# shellcheck source=scripts/guard_source_set.sh
+source "${repo_root}/scripts/guard_source_set.sh"
+
 for hot_span in "${trace_hot_spans[@]}"; do
   file="${hot_span%%:*}"
   function="${hot_span##*:}"
+  hot_span_sources=("$file")
+  split_dir=""
+  case "$file" in
+    rustfs/src/app/bucket_usecase.rs) split_dir="rustfs/src/app/bucket_usecase" ;;
+  esac
+  if [[ -n "$split_dir" ]]; then
+    if ! guard_source_set "$repo_root" "$file" "$split_dir"; then
+      echo "❌ logging guardrail violation: $file::$function guard source is missing" >&2
+      exit 1
+    fi
+    hot_span_sources=("${GUARD_SOURCES[@]}")
+  fi
   trace_span_pattern="#\\[(tracing::)?instrument\\([^]]*level = \\\"trace\\\"[^]]*\\)\\]([[:space:]]+#\\[[^]]+\\])*[[:space:]]+(pub(\\([^)]*\\))?[[:space:]]+)?(super[[:space:]]+)?async fn ${function}\\b"
-  if ! rg -U "$trace_span_pattern" "$file" >/dev/null; then
+  if ! rg -U "$trace_span_pattern" "${hot_span_sources[@]}" >/dev/null; then
     echo "❌ logging guardrail violation: $file::$function must remain TRACE-only" >&2
     exit 1
   fi

@@ -85,12 +85,25 @@ impl ActionSet {
     /// `NotAction` always uses plain wildcard matching, so `NotAction: "s3:*"`
     /// still excludes force-delete. An Allow grants force-delete only when its
     /// `Action` list names it: an Allow built from `NotAction` alone never does.
+    ///
+    /// An Allow built from `NotAction` stays within the action families named in
+    /// `not_actions`: excluding S3 actions never implies `admin:*`, `sts:*`, or
+    /// `kms:*` grants even when the statement carries a wildcard resource, while
+    /// an explicit admin `NotAction` keeps covering sibling admin actions. A Deny
+    /// keeps its full reach across every action family.
     pub fn statement_covers(&self, not_actions: &ActionSet, action: &Action, deny: bool) -> bool {
         if not_actions.is_match_for_effect(action, true) {
             return false;
         }
         if self.is_empty() {
-            return deny || !action_requires_explicit_grant(action);
+            if not_actions.is_empty() {
+                return false;
+            }
+            if deny {
+                return true;
+            }
+            return !action_requires_explicit_grant(action)
+                && not_actions.iter().any(|excluded| same_action_family(excluded, action));
         }
         self.is_match_for_effect(action, deny)
     }
@@ -165,14 +178,28 @@ impl<'de> Deserialize<'de> for ActionSet {
     }
 }
 
-#[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, Debug, Copy)]
+#[derive(Deserialize, Hash, PartialEq, Eq, Clone, Debug, Copy)]
 #[serde(try_from = "&str", untagged)]
 pub enum Action {
+    All,
     S3Action(S3Action),
+    S3VectorsAction(S3VectorsAction),
     AdminAction(AdminAction),
     StsAction(StsAction),
     KmsAction(KmsAction),
     None,
+}
+
+impl Serialize for Action {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::None => serializer.serialize_unit(),
+            _ => serializer.serialize_str(self.into()),
+        }
+    }
 }
 
 impl Action {
@@ -181,6 +208,11 @@ impl Action {
     }
 
     pub fn is_match_for_effect(&self, action: &Action, deny: bool) -> bool {
+        if matches!(self, Self::All) {
+            // Preserve the historical S3-only Allow while allowing deny-all and
+            // NotAction exclusions to cover every action family.
+            return deny || Self::S3Action(S3Action::AllActions).is_match_for_effect(action, false);
+        }
         // Force-delete bypasses emptiness and version checks. A blanket `s3:*`
         // / `*` Allow (including canned consoleAdmin) must not confer it; the
         // statement has to name `s3:ForceDeleteBucket` or `s3:ForceDeleteObject`.
@@ -199,10 +231,23 @@ fn action_requires_explicit_grant(action: &Action) -> bool {
     )
 }
 
+fn same_action_family(left: &Action, right: &Action) -> bool {
+    matches!(
+        (left, right),
+        (Action::S3Action(_), Action::S3Action(_))
+            | (Action::S3VectorsAction(_), Action::S3VectorsAction(_))
+            | (Action::AdminAction(_), Action::AdminAction(_))
+            | (Action::StsAction(_), Action::StsAction(_))
+            | (Action::KmsAction(_), Action::KmsAction(_))
+    )
+}
+
 impl From<&Action> for &str {
     fn from(value: &Action) -> &'static str {
         match value {
+            Action::All => "*",
             Action::S3Action(s) => s.into(),
+            Action::S3VectorsAction(s) => s.into(),
             Action::AdminAction(s) => s.into(),
             Action::StsAction(s) => s.into(),
             Action::KmsAction(s) => s.into(),
@@ -213,6 +258,7 @@ impl From<&Action> for &str {
 
 impl Action {
     const S3_PREFIX: &'static str = "s3:";
+    const S3_VECTORS_PREFIX: &'static str = "s3vectors:";
     const ADMIN_PREFIX: &'static str = "admin:";
     const STS_PREFIX: &'static str = "sts:";
     const KMS_PREFIX: &'static str = "kms:";
@@ -221,13 +267,16 @@ impl Action {
 impl TryFrom<&str> for Action {
     type Error = Error;
     fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
-        // Support wildcard "*" which matches all S3 actions (AWS S3 standard)
         if value == "*" {
-            return Ok(Self::S3Action(S3Action::AllActions));
+            return Ok(Self::All);
         }
         if value.starts_with(Self::S3_PREFIX) {
             Ok(Self::S3Action(
                 S3Action::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
+            ))
+        } else if value.starts_with(Self::S3_VECTORS_PREFIX) {
+            Ok(Self::S3VectorsAction(
+                S3VectorsAction::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
             ))
         } else if value.starts_with(Self::ADMIN_PREFIX) {
             Ok(Self::AdminAction(
@@ -245,6 +294,56 @@ impl TryFrom<&str> for Action {
             Err(IamError::InvalidAction(value.into()).into())
         }
     }
+}
+
+/// S3 Vectors actions from the fixed 2025-07-15 service model.
+#[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
+#[serde(try_from = "&str", into = "&str")]
+pub enum S3VectorsAction {
+    #[strum(serialize = "s3vectors:*")]
+    AllActions,
+    #[strum(serialize = "s3vectors:CreateIndex")]
+    CreateIndexAction,
+    #[strum(serialize = "s3vectors:CreateVectorBucket")]
+    CreateVectorBucketAction,
+    #[strum(serialize = "s3vectors:DeleteIndex")]
+    DeleteIndexAction,
+    #[strum(serialize = "s3vectors:DeleteVectorBucket")]
+    DeleteVectorBucketAction,
+    #[strum(serialize = "s3vectors:DeleteVectorBucketPolicy")]
+    DeleteVectorBucketPolicyAction,
+    #[strum(serialize = "s3vectors:DeleteVectors")]
+    DeleteVectorsAction,
+    #[strum(serialize = "s3vectors:GetIndex")]
+    GetIndexAction,
+    #[strum(serialize = "s3vectors:GetVectorBucket")]
+    GetVectorBucketAction,
+    #[strum(serialize = "s3vectors:GetVectorBucketPolicy")]
+    GetVectorBucketPolicyAction,
+    #[strum(serialize = "s3vectors:GetVectors")]
+    GetVectorsAction,
+    #[strum(serialize = "s3vectors:ListIndexes")]
+    ListIndexesAction,
+    #[strum(serialize = "s3vectors:ListTagsForResource")]
+    ListTagsForResourceAction,
+    #[strum(serialize = "s3vectors:ListVectorBuckets")]
+    ListVectorBucketsAction,
+    #[strum(serialize = "s3vectors:ListVectors")]
+    ListVectorsAction,
+    #[strum(serialize = "s3vectors:PutVectorBucketDefaultIndexMode")]
+    PutVectorBucketDefaultIndexModeAction,
+    #[strum(serialize = "s3vectors:PutVectorBucketPolicy")]
+    PutVectorBucketPolicyAction,
+    #[strum(serialize = "s3vectors:PutVectors")]
+    PutVectorsAction,
+    #[strum(serialize = "s3vectors:QueryVectors")]
+    QueryVectorsAction,
+    #[strum(serialize = "s3vectors:TagResource")]
+    TagResourceAction,
+    #[strum(serialize = "s3vectors:UntagResource")]
+    UntagResourceAction,
+    #[strum(serialize = "s3vectors:UpdateIndexMode")]
+    UpdateIndexModeAction,
 }
 
 #[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
@@ -314,9 +413,9 @@ pub enum S3Action {
     ListenBucketNotificationAction,
     #[strum(serialize = "s3:ListMultipartUploadParts")]
     ListMultipartUploadPartsAction,
-    #[strum(serialize = "s3:PutBucketLifecycle")]
+    #[strum(to_string = "s3:PutBucketLifecycle", serialize = "s3:PutLifecycleConfiguration")]
     PutBucketLifecycleAction,
-    #[strum(serialize = "s3:GetBucketLifecycle")]
+    #[strum(to_string = "s3:GetBucketLifecycle", serialize = "s3:GetLifecycleConfiguration")]
     GetBucketLifecycleAction,
     #[strum(serialize = "s3:PutBucketLogging")]
     PutBucketLoggingAction,
@@ -447,12 +546,18 @@ pub enum AdminAction {
     ServiceFreezeAdminAction,
     #[strum(serialize = "admin:ConfigUpdate")]
     ConfigUpdateAdminAction,
+    #[strum(serialize = "admin:ManageOpenIDConfig")]
+    ManageOpenIDConfigAdminAction,
     #[strum(serialize = "admin:TLSCertificatePublish")]
     TLSCertificatePublishAdminAction,
     #[strum(serialize = "admin:TLSCertificateStatus")]
     TLSCertificateStatusAdminAction,
     #[strum(serialize = "admin:CreateUser")]
     CreateUserAdminAction,
+    #[strum(serialize = "admin:ChangeOwnPassword")]
+    ChangeOwnPasswordAdminAction,
+    #[strum(serialize = "admin:ManageOwnMFA")]
+    ManageOwnMFAAdminAction,
     #[strum(serialize = "admin:DeleteUser")]
     DeleteUserAdminAction,
     #[strum(serialize = "admin:ListUsers")]
@@ -477,6 +582,8 @@ pub enum AdminAction {
     SiteReplicationOperationAction,
     #[strum(serialize = "admin:CreateServiceAccount")]
     CreateServiceAccountAdminAction,
+    #[strum(serialize = "admin:CreateServiceAccountForUser")]
+    CreateServiceAccountForUserAdminAction,
     #[strum(serialize = "admin:UpdateServiceAccount")]
     UpdateServiceAccountAdminAction,
     #[strum(serialize = "admin:RemoveServiceAccount")]
@@ -525,6 +632,8 @@ pub enum AdminAction {
     GetMetricsAction,
     #[strum(serialize = "admin:ReplicationDiff")]
     ReplicationDiff,
+    #[strum(serialize = "admin:RepairReplicationMetadata")]
+    RepairReplicationMetadata,
     #[strum(serialize = "admin:GetReplicationMetrics")]
     GetReplicationMetricsAction,
     #[strum(serialize = "admin:ImportBucketMetadata")]
@@ -556,6 +665,8 @@ pub enum AdminAction {
     SetTableAction,
     #[strum(serialize = "admin:CreateTable")]
     CreateTableAction,
+    #[strum(serialize = "admin:ClaimTableLocation")]
+    ClaimTableLocationAction,
     #[strum(serialize = "admin:RegisterTable")]
     RegisterTableAction,
     #[strum(serialize = "admin:CommitTable")]
@@ -566,6 +677,24 @@ pub enum AdminAction {
     GetTableLifecycleAction,
     #[strum(serialize = "admin:SetTableLifecycle")]
     SetTableLifecycleAction,
+    #[strum(serialize = "admin:CreatePluginDelegation")]
+    CreatePluginDelegationAction,
+    #[strum(serialize = "admin:IssuePluginAttempt")]
+    IssuePluginAttemptAction,
+    #[strum(serialize = "admin:SubmitPluginJob")]
+    SubmitPluginJobAction,
+    #[strum(serialize = "admin:GetPluginRun")]
+    GetPluginRunAction,
+    #[strum(serialize = "admin:CancelPluginRun")]
+    CancelPluginRunAction,
+    #[strum(serialize = "admin:ListPluginRuns")]
+    ListPluginRunsAction,
+    #[strum(serialize = "admin:ReplayPluginRun")]
+    ReplayPluginRunAction,
+    #[strum(serialize = "admin:GetPluginDelegation")]
+    GetPluginDelegationAction,
+    #[strum(serialize = "admin:RevokePluginDelegation")]
+    RevokePluginDelegationAction,
     #[strum(serialize = "admin:GetTableCredentials")]
     GetTableCredentialsAction,
     #[strum(serialize = "admin:RunTableMaintenance")]
@@ -599,11 +728,23 @@ pub enum AdminAction {
 }
 
 impl AdminAction {
+    pub(crate) fn is_resource_scoped(&self) -> bool {
+        self.is_table_resource_scoped()
+            || matches!(
+                self,
+                AdminAction::SetBucketQuotaAdminAction
+                    | AdminAction::SetBucketTargetAction
+                    | AdminAction::GetBucketTargetAction
+                    | AdminAction::InspectDataAction
+            )
+    }
+
     pub(crate) fn is_table_resource_scoped(&self) -> bool {
         matches!(
             self,
             AdminAction::GetTableBucketAction
                 | AdminAction::SetTableBucketAction
+                | AdminAction::MigrateTableCatalogAction
                 | AdminAction::GetTableNamespaceAction
                 | AdminAction::SetTableNamespaceAction
                 | AdminAction::UpdateTableNamespacePropertiesAction
@@ -611,6 +752,7 @@ impl AdminAction {
                 | AdminAction::GetTableAction
                 | AdminAction::SetTableAction
                 | AdminAction::CreateTableAction
+                | AdminAction::ClaimTableLocationAction
                 | AdminAction::RegisterTableAction
                 | AdminAction::CommitTableAction
                 | AdminAction::DeleteTableAction
@@ -625,105 +767,120 @@ impl AdminAction {
         )
     }
 
-    // IsValid - checks if action is valid or not.
+    /// Whether the admin action is admitted for use in policy.
     pub fn is_valid(&self) -> bool {
-        matches!(
-            self,
+        // Require an explicit admission decision when adding an action.
+        match self {
             AdminAction::HealAdminAction
-                | AdminAction::DecommissionAdminAction
-                | AdminAction::RebalanceAdminAction
-                | AdminAction::StorageInfoAdminAction
-                | AdminAction::PrometheusAdminAction
-                | AdminAction::DataUsageInfoAdminAction
-                | AdminAction::ForceUnlockAdminAction
-                | AdminAction::TopLocksAdminAction
-                | AdminAction::ProfilingAdminAction
-                | AdminAction::TraceAdminAction
-                | AdminAction::ConsoleLogAdminAction
-                | AdminAction::ServerInfoAdminAction
-                | AdminAction::HealthInfoAdminAction
-                | AdminAction::LicenseInfoAdminAction
-                | AdminAction::BandwidthMonitorAction
-                | AdminAction::InspectDataAction
-                | AdminAction::ServerUpdateAdminAction
-                | AdminAction::ServiceRestartAdminAction
-                | AdminAction::ServiceStopAdminAction
-                | AdminAction::ServiceFreezeAdminAction
-                | AdminAction::ConfigUpdateAdminAction
-                | AdminAction::TLSCertificatePublishAdminAction
-                | AdminAction::TLSCertificateStatusAdminAction
-                | AdminAction::CreateUserAdminAction
-                | AdminAction::DeleteUserAdminAction
-                | AdminAction::ListUsersAdminAction
-                | AdminAction::EnableUserAdminAction
-                | AdminAction::DisableUserAdminAction
-                | AdminAction::GetUserAdminAction
-                | AdminAction::SiteReplicationAddAction
-                | AdminAction::SiteReplicationDisableAction
-                | AdminAction::SiteReplicationRemoveAction
-                | AdminAction::SiteReplicationResyncAction
-                | AdminAction::SiteReplicationInfoAction
-                | AdminAction::SiteReplicationOperationAction
-                | AdminAction::CreateServiceAccountAdminAction
-                | AdminAction::UpdateServiceAccountAdminAction
-                | AdminAction::RemoveServiceAccountAdminAction
-                | AdminAction::ListServiceAccountsAdminAction
-                | AdminAction::ListTemporaryAccountsAdminAction
-                | AdminAction::AddUserToGroupAdminAction
-                | AdminAction::RemoveUserFromGroupAdminAction
-                | AdminAction::GetGroupAdminAction
-                | AdminAction::ListGroupsAdminAction
-                | AdminAction::EnableGroupAdminAction
-                | AdminAction::DisableGroupAdminAction
-                | AdminAction::CreatePolicyAdminAction
-                | AdminAction::DeletePolicyAdminAction
-                | AdminAction::GetPolicyAdminAction
-                | AdminAction::AttachPolicyAdminAction
-                | AdminAction::UpdatePolicyAssociationAction
-                | AdminAction::ListUserPoliciesAdminAction
-                | AdminAction::SetBucketQuotaAdminAction
-                | AdminAction::SetBucketTargetAction
-                | AdminAction::GetBucketTargetAction
-                | AdminAction::SetBucketOnDemandMigrationAction
-                | AdminAction::GetBucketOnDemandMigrationAction
-                | AdminAction::GetMetricsAction
-                | AdminAction::ReplicationDiff
-                | AdminAction::GetReplicationMetricsAction
-                | AdminAction::ImportBucketMetadataAction
-                | AdminAction::ExportBucketMetadataAction
-                | AdminAction::RecoverOrphanedBucketAction
-                | AdminAction::GetTableCatalogAction
-                | AdminAction::MigrateTableCatalogAction
-                | AdminAction::GetTableBucketAction
-                | AdminAction::SetTableBucketAction
-                | AdminAction::GetTableNamespaceAction
-                | AdminAction::SetTableNamespaceAction
-                | AdminAction::UpdateTableNamespacePropertiesAction
-                | AdminAction::DeleteTableNamespaceAction
-                | AdminAction::GetTableAction
-                | AdminAction::SetTableAction
-                | AdminAction::CreateTableAction
-                | AdminAction::RegisterTableAction
-                | AdminAction::CommitTableAction
-                | AdminAction::DeleteTableAction
-                | AdminAction::GetTableLifecycleAction
-                | AdminAction::SetTableLifecycleAction
-                | AdminAction::GetTableCredentialsAction
-                | AdminAction::RunTableMaintenanceAction
-                | AdminAction::GetTableMetadataLocationAction
-                | AdminAction::SetTableMetadataLocationAction
-                | AdminAction::GetTableMetadataAction
-                | AdminAction::SetTableMetadataAction
-                | AdminAction::SetTierAction
-                | AdminAction::ListTierAction
-                | AdminAction::ExportIAMAction
-                | AdminAction::ImportIAMAction
-                | AdminAction::ListBatchJobsAction
-                | AdminAction::DescribeBatchJobAction
-                | AdminAction::StartBatchJobAction
-                | AdminAction::CancelBatchJobAction
-                | AdminAction::AllAdminActions
-        )
+            | AdminAction::DecommissionAdminAction
+            | AdminAction::RebalanceAdminAction
+            | AdminAction::StorageInfoAdminAction
+            | AdminAction::PrometheusAdminAction
+            | AdminAction::DataUsageInfoAdminAction
+            | AdminAction::ForceUnlockAdminAction
+            | AdminAction::TopLocksAdminAction
+            | AdminAction::ProfilingAdminAction
+            | AdminAction::TraceAdminAction
+            | AdminAction::ConsoleLogAdminAction
+            | AdminAction::ServerInfoAdminAction
+            | AdminAction::HealthInfoAdminAction
+            | AdminAction::LicenseInfoAdminAction
+            | AdminAction::BandwidthMonitorAction
+            | AdminAction::InspectDataAction
+            | AdminAction::ServerUpdateAdminAction
+            | AdminAction::ServiceRestartAdminAction
+            | AdminAction::ServiceStopAdminAction
+            | AdminAction::ServiceFreezeAdminAction
+            | AdminAction::ConfigUpdateAdminAction
+            | AdminAction::ManageOpenIDConfigAdminAction
+            | AdminAction::TLSCertificatePublishAdminAction
+            | AdminAction::TLSCertificateStatusAdminAction
+            | AdminAction::CreateUserAdminAction
+            | AdminAction::ChangeOwnPasswordAdminAction
+            | AdminAction::ManageOwnMFAAdminAction
+            | AdminAction::DeleteUserAdminAction
+            | AdminAction::ListUsersAdminAction
+            | AdminAction::EnableUserAdminAction
+            | AdminAction::DisableUserAdminAction
+            | AdminAction::GetUserAdminAction
+            | AdminAction::SiteReplicationAddAction
+            | AdminAction::SiteReplicationDisableAction
+            | AdminAction::SiteReplicationRemoveAction
+            | AdminAction::SiteReplicationResyncAction
+            | AdminAction::SiteReplicationInfoAction
+            | AdminAction::SiteReplicationOperationAction
+            | AdminAction::CreateServiceAccountAdminAction
+            | AdminAction::CreateServiceAccountForUserAdminAction
+            | AdminAction::UpdateServiceAccountAdminAction
+            | AdminAction::RemoveServiceAccountAdminAction
+            | AdminAction::ListServiceAccountsAdminAction
+            | AdminAction::ListTemporaryAccountsAdminAction
+            | AdminAction::AddUserToGroupAdminAction
+            | AdminAction::RemoveUserFromGroupAdminAction
+            | AdminAction::GetGroupAdminAction
+            | AdminAction::ListGroupsAdminAction
+            | AdminAction::EnableGroupAdminAction
+            | AdminAction::DisableGroupAdminAction
+            | AdminAction::CreatePolicyAdminAction
+            | AdminAction::DeletePolicyAdminAction
+            | AdminAction::GetPolicyAdminAction
+            | AdminAction::AttachPolicyAdminAction
+            | AdminAction::UpdatePolicyAssociationAction
+            | AdminAction::ListUserPoliciesAdminAction
+            | AdminAction::SetBucketQuotaAdminAction
+            | AdminAction::SetBucketTargetAction
+            | AdminAction::GetBucketTargetAction
+            | AdminAction::SetBucketOnDemandMigrationAction
+            | AdminAction::GetBucketOnDemandMigrationAction
+            | AdminAction::GetMetricsAction
+            | AdminAction::ReplicationDiff
+            | AdminAction::RepairReplicationMetadata
+            | AdminAction::GetReplicationMetricsAction
+            | AdminAction::ImportBucketMetadataAction
+            | AdminAction::ExportBucketMetadataAction
+            | AdminAction::RecoverOrphanedBucketAction
+            | AdminAction::GetTableCatalogAction
+            | AdminAction::MigrateTableCatalogAction
+            | AdminAction::GetTableBucketAction
+            | AdminAction::SetTableBucketAction
+            | AdminAction::GetTableNamespaceAction
+            | AdminAction::SetTableNamespaceAction
+            | AdminAction::UpdateTableNamespacePropertiesAction
+            | AdminAction::DeleteTableNamespaceAction
+            | AdminAction::GetTableAction
+            | AdminAction::SetTableAction
+            | AdminAction::CreateTableAction
+            | AdminAction::ClaimTableLocationAction
+            | AdminAction::RegisterTableAction
+            | AdminAction::CommitTableAction
+            | AdminAction::DeleteTableAction
+            | AdminAction::GetTableLifecycleAction
+            | AdminAction::SetTableLifecycleAction
+            | AdminAction::GetTableCredentialsAction
+            | AdminAction::IssuePluginAttemptAction
+            | AdminAction::SubmitPluginJobAction
+            | AdminAction::GetPluginRunAction
+            | AdminAction::CancelPluginRunAction
+            | AdminAction::ListPluginRunsAction
+            | AdminAction::ReplayPluginRunAction
+            | AdminAction::GetPluginDelegationAction
+            | AdminAction::CreatePluginDelegationAction
+            | AdminAction::RevokePluginDelegationAction
+            | AdminAction::RunTableMaintenanceAction
+            | AdminAction::GetTableMetadataLocationAction
+            | AdminAction::SetTableMetadataLocationAction
+            | AdminAction::GetTableMetadataAction
+            | AdminAction::SetTableMetadataAction
+            | AdminAction::SetTierAction
+            | AdminAction::ListTierAction
+            | AdminAction::ExportIAMAction
+            | AdminAction::ImportIAMAction
+            | AdminAction::ListBatchJobsAction
+            | AdminAction::DescribeBatchJobAction
+            | AdminAction::StartBatchJobAction
+            | AdminAction::CancelBatchJobAction
+            | AdminAction::AllAdminActions => true,
+        }
     }
 }
 
@@ -791,7 +948,7 @@ mod tests {
     #[test]
     fn blanket_s3_wildcard_does_not_grant_force_delete() {
         let wildcard = Action::try_from("s3:*").expect("s3:* parses");
-        let star = Action::try_from("*").expect("* parses as s3:*");
+        let star = Action::try_from("*").expect("* parses");
         let force_bucket = Action::try_from("s3:ForceDeleteBucket").expect("force bucket action parses");
         let force_object = Action::try_from("s3:ForceDeleteObject").expect("force object action parses");
         let delete_object = Action::try_from("s3:DeleteObject").expect("delete object parses");
@@ -810,9 +967,10 @@ mod tests {
 
     #[test]
     fn test_action_wildcard_parsing() {
-        // Test that "*" parses to S3Action::AllActions
+        // Preserve the bare wildcard through serialization.
         let action = Action::try_from("*").expect("Should parse wildcard");
-        assert!(matches!(action, Action::S3Action(S3Action::AllActions)));
+        assert!(matches!(action, Action::All));
+        assert_eq!(serde_json::to_string(&action).expect("serialize wildcard"), r#""*""#);
     }
 
     #[test]
@@ -898,20 +1056,59 @@ mod tests {
 
     #[test]
     fn test_actionset_wildcard_serialization() {
-        // Wildcard action should serialize as array for S3 specification compliance
-        let actionset = ActionSet(vec![Action::try_from("*").expect("Should parse wildcard")]);
+        for wildcard in ["*", "s3:*"] {
+            let actionset = ActionSet(vec![Action::try_from(wildcard).expect("parse wildcard")]);
+            let json = serde_json::to_string(&actionset).expect("serialize action set");
+            assert_eq!(json, format!(r#"["{wildcard}"]"#));
+            let round_trip: ActionSet = serde_json::from_str(&json).expect("deserialize action set");
+            assert_eq!(round_trip, actionset);
+        }
+    }
 
-        let json = serde_json::to_string(&actionset).expect("Should serialize");
-        let parsed: serde_json::Value = serde_json::from_str(&json).expect("Should parse");
-        assert!(parsed.is_array(), "Should serialize as array");
-        let arr = parsed.as_array().expect("Should be array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0].as_str().unwrap(), "s3:*");
+    #[test]
+    fn plugin_delegation_actions_are_explicit_and_unscoped() {
+        for (name, expected) in [
+            ("admin:GetPluginDelegation", AdminAction::GetPluginDelegationAction),
+            ("admin:CreatePluginDelegation", AdminAction::CreatePluginDelegationAction),
+            ("admin:RevokePluginDelegation", AdminAction::RevokePluginDelegationAction),
+            ("admin:SubmitPluginJob", AdminAction::SubmitPluginJobAction),
+            ("admin:GetPluginRun", AdminAction::GetPluginRunAction),
+            ("admin:CancelPluginRun", AdminAction::CancelPluginRunAction),
+            ("admin:ListPluginRuns", AdminAction::ListPluginRunsAction),
+            ("admin:ReplayPluginRun", AdminAction::ReplayPluginRunAction),
+        ] {
+            assert_eq!(AdminAction::try_from(name).unwrap(), expected);
+            assert!(expected.is_valid());
+            assert!(!expected.is_table_resource_scoped());
+        }
+        assert_eq!(
+            AdminAction::try_from("admin:IssuePluginAttempt").unwrap(),
+            AdminAction::IssuePluginAttemptAction
+        );
+        assert!(AdminAction::IssuePluginAttemptAction.is_valid());
+        assert!(AdminAction::SubmitPluginJobAction.is_valid());
+        assert!(AdminAction::GetPluginRunAction.is_valid());
+        assert!(AdminAction::CancelPluginRunAction.is_valid());
+        assert!(AdminAction::ListPluginRunsAction.is_valid());
+        assert!(AdminAction::ReplayPluginRunAction.is_valid());
+        assert!(AdminAction::try_from("admin:IssuePluginCredentials").is_err());
     }
 
     #[test]
     fn test_get_replication_metrics_admin_action_is_valid() {
         assert!(AdminAction::GetReplicationMetricsAction.is_valid());
+    }
+
+    #[test]
+    fn repair_replication_metadata_is_a_valid_admin_action() {
+        let name = "admin:RepairReplicationMetadata";
+        let repair = Action::try_from(name).expect("parse replica repair action");
+        assert!(matches!(
+            repair,
+            Action::AdminAction(action @ AdminAction::RepairReplicationMetadata) if action.is_valid()
+        ));
+        assert_eq!(serde_json::to_string(&repair).expect("serialize repair action"), format!("\"{name}\""));
+        assert!(!Action::AdminAction(AdminAction::ReplicationDiff).is_match(&repair));
     }
 
     #[test]
@@ -945,6 +1142,14 @@ mod tests {
         assert!(all_admin.is_match(&Action::AdminAction(set_action)));
         assert!(all_admin.is_match(&Action::AdminAction(get_action)));
         assert!(!Action::AdminAction(get_action).is_match(&Action::AdminAction(set_action)));
+    }
+
+    #[test]
+    fn oidc_config_action_is_separate_from_general_config_writes() {
+        let oidc = Action::try_from("admin:ManageOpenIDConfig").expect("parse OIDC management permission");
+        assert!(!Action::AdminAction(AdminAction::ConfigUpdateAdminAction).is_match(&oidc));
+        assert!(Action::AdminAction(AdminAction::AllAdminActions).is_match(&oidc));
+        assert!(AdminAction::ManageOpenIDConfigAdminAction.is_valid());
     }
 
     #[test]

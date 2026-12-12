@@ -29,6 +29,7 @@ pub mod fast_lock;
 
 // Core Modules
 pub mod error;
+pub mod sys;
 pub mod types;
 
 // ============================================================================
@@ -36,10 +37,21 @@ pub mod types;
 // ============================================================================
 
 // Re-export main types for easy access
+#[cfg(feature = "dst")]
+pub use crate::{
+    client::dst_sim::{DstSimLockRpcHandler, DstSimRemoteLockClient},
+    sys::DstLockClock,
+};
 pub use crate::{
     // Client interfaces
-    client::{LockClient, local::LocalClient},
-    distributed_lock::DistributedLockGuard,
+    client::{
+        BatchAcquireOutcome, LockCleanupOutcome, LockClient,
+        local::{
+            LocalClient, reclaim_all_local_guards_for_owner_incarnation, reclaim_all_local_guards_for_owner_without_incarnation,
+            retire_local_owner_incarnation,
+        },
+    },
+    distributed_lock::{DistributedLockGuard, wait_for_pending_lock_releases},
     // Error types
     error::{LockError, Result},
     // Fast Lock System exports
@@ -51,8 +63,9 @@ pub use crate::{
     namespace::{NamespaceLock, NamespaceLockGuard, NamespaceLockWrapper},
     // Core types
     types::{
-        HealthInfo, HealthStatus, LockId, LockInfo, LockLeaseInfo, LockMetadata, LockPriority, LockRequest, LockResponse,
-        LockStats, LockStatus, LockType,
+        CACHE_FENCE_SHARD_COUNT, CacheFenceProof, CacheFenceStamp, CacheFenceStampDecodeError, HealthInfo, HealthStatus,
+        LockAcquireStats, LockId, LockInfo, LockLeaseInfo, LockMetadata, LockPriority, LockRequest, LockResponse, LockStats,
+        LockStatus, LockType,
     },
 };
 
@@ -154,6 +167,25 @@ impl GlobalLockManager {
         Self::Enabled(Arc::new(FastObjectLockManager::with_config(config)))
     }
 
+    /// Create an enabled lock manager bound to a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(clock: crate::sys::DstLockClock) -> Self {
+        Self::Enabled(Arc::new(FastObjectLockManager::with_dst_clock(clock)))
+    }
+
+    /// Create an enabled lock manager with custom config and a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_config_and_dst_clock(config: fast_lock::LockConfig, clock: crate::sys::DstLockClock) -> Self {
+        Self::Enabled(Arc::new(FastObjectLockManager::with_config_and_dst_clock(config, clock)))
+    }
+
+    pub(crate) fn runtime(&self) -> crate::sys::LockRuntime {
+        match self {
+            Self::Enabled(manager) => manager.runtime().clone(),
+            Self::Disabled(_) => crate::sys::LockRuntime::default(),
+        }
+    }
+
     /// Check if the lock manager is disabled
     pub fn is_disabled(&self) -> bool {
         matches!(self, Self::Disabled(_))
@@ -166,15 +198,28 @@ impl GlobalLockManager {
             Self::Disabled(_) => None,
         }
     }
+
+    /// Acquire a single object lock without `async_trait` future boxing.
+    pub(crate) async fn acquire_lock_fast(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
+        match self {
+            Self::Enabled(manager) => manager.acquire_lock(request).await,
+            Self::Disabled(manager) => manager.acquire_lock(request).await,
+        }
+    }
+
+    /// Acquire a batch of object locks without `async_trait` future boxing.
+    pub(crate) async fn acquire_locks_batch_fast(&self, batch_request: BatchLockRequest) -> BatchLockResult {
+        match self {
+            Self::Enabled(manager) => manager.acquire_locks_batch(batch_request).await,
+            Self::Disabled(manager) => manager.acquire_locks_batch(batch_request).await,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl LockManager for GlobalLockManager {
     async fn acquire_lock(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
-        match self {
-            Self::Enabled(manager) => manager.acquire_lock(request).await,
-            Self::Disabled(manager) => manager.acquire_lock(request).await,
-        }
+        self.acquire_lock_fast(request).await
     }
 
     async fn acquire_read_lock(
@@ -195,15 +240,12 @@ impl LockManager for GlobalLockManager {
     ) -> std::result::Result<FastLockGuard, LockResult> {
         match self {
             Self::Enabled(manager) => manager.acquire_write_lock(key, owner).await,
-            Self::Disabled(manager) => manager.acquire_write_lock(key, owner).await,
+            Self::Disabled(manager) => <DisabledLockManager as LockManager>::acquire_write_lock(manager, key, owner).await,
         }
     }
 
     async fn acquire_locks_batch(&self, batch_request: BatchLockRequest) -> BatchLockResult {
-        match self {
-            Self::Enabled(manager) => manager.acquire_locks_batch(batch_request).await,
-            Self::Disabled(manager) => manager.acquire_locks_batch(batch_request).await,
-        }
+        self.acquire_locks_batch_fast(batch_request).await
     }
 
     fn get_lock_info(&self, key: &ObjectKey) -> Option<ObjectLockInfo> {

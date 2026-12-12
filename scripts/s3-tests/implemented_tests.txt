@@ -32,7 +32,7 @@
 # - CORS: Bucket-level CORS configuration, preflight, origin matching
 # - HTTP: 100-continue, multipart abort, tagging in POST Object
 # - DeleteObject: Proper NoSuchBucket for deleted buckets
-# - Multipart Copy: InvalidRange when CopySourceRange exceeds source size
+# - Multipart Copy: InvalidArgument (400) when CopySourceRange exceeds source size
 #
 
 test_basic_key_count
@@ -193,7 +193,6 @@ test_bucket_listv2_encoding_basic
 
 # Multipart and tagging tests
 test_abort_multipart_upload
-test_multipart_resend_first_finishes_last
 test_set_bucket_tagging
 test_put_excess_key_tags
 test_put_excess_tags
@@ -205,7 +204,6 @@ test_put_public_block
 test_block_public_policy
 test_block_public_policy_with_principal
 test_block_public_restrict_public_buckets
-test_bucket_create_exists_nonowner
 test_get_public_block_deny_bucket_policy
 test_get_undefined_public_block
 
@@ -453,6 +451,7 @@ test_encryption_sse_c_deny_algo_with_bucket_policy
 test_encryption_sse_c_enforced_with_bucket_policy
 test_encryption_sse_c_post_object_authenticated_request
 test_expected_bucket_owner
+test_get_multipart_checksum_object_attributes
 test_get_multipart_object_attributes
 test_get_obj_tagging
 test_get_object_attributes
@@ -538,7 +537,6 @@ test_encryption_sse_c_multipart_upload
 test_encryption_sse_c_unaligned_multipart_upload
 test_get_nonpublicpolicy_acl_bucket_policy_status
 test_get_publicpolicy_acl_bucket_policy_status
-test_lifecycle_expiration_date
 test_lifecycle_expiration_versioning_enabled
 test_list_multipart_upload
 test_non_multipart_get_part

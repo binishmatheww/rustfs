@@ -27,41 +27,41 @@
 # running baseline, while superseded PR attempts can still be cancelled.
 #
 # The group below deliberately does NOT cancel in progress; see the comment on
-# it for how that bounds concurrency and why it is scoped by event.
+# it for how that bounds concurrency and why manual dispatch is isolated from
+# automatic push/schedule runs.
 #
 # Each job below owns exactly one shared-key and is the only place that sets
 # cache-save-if to anything but 'false' for it; every lane in ci.yml reads.
 # scripts/security/check_cache_save_if.sh keeps the declarations explicit.
 #
-# The builds are supersets of what the reading lanes compile, because a reader
-# restores only what the writer saved. Feature resolution matters here: a lane
-# built with e2e-test-hooks resolves dependency features differently, which
-# changes -Cmetadata, so the plain build does not cover it. See
-# rustfs/backlog#1600.
+# A reader restores only what the writer saved, and Cargo reuses a dependency
+# only when it resolves the same features for it. Every package selection and
+# feature set resolves differently and changes -Cmetadata, so each job builds
+# its readers' own invocations, not a superset (rustfs/backlog#1600).
+#
+# Rust-cache never replaces an entry restored from an exact key match: the key
+# hashes the lockfile, toolchain and compiler environment, not the commit. A
+# job whose restore was an exact hit therefore skips its builds; they could
+# only produce what is already stored.
 
 name: Cache Warm
 
 on:
+  schedule:
+    # Writes a key that no push created, such as one for a new stable
+    # toolchain or a key evicted under the 10 GB repo cache cap; runs once
+    # nightly right before ci.yml's 00:11 UTC run instead of 4x/day, while
+    # push below still re-warms immediately on lockfile/toolchain changes.
+    - cron: "41 22 * * *"
   push:
     branches: [ main ]
-    # Mirrors ci.yml's push paths-ignore: if a commit cannot change what ci.yml
-    # compiles, it cannot change what ci.yml needs restored either.
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "deploy/**"
-      - "scripts/dev_*.sh"
-      - "scripts/probe.sh"
-      - "LICENSE*"
-      - ".gitignore"
-      - ".dockerignore"
-      - "README*"
-      - "**/*.png"
-      - "**/*.jpg"
-      - "**/*.svg"
-      - ".github/workflows/build.yml"
-      - ".github/workflows/docker.yml"
-      - ".github/workflows/audit.yml"
+    # A toolchain or lockfile change invalidates most of every key; those
+    # re-warm at once instead of waiting for the next slot.
+    paths:
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/actions/setup/**"
+      - ".github/workflows/cache-warm.yml"
   workflow_dispatch:
     inputs:
       emit_timings:
@@ -75,21 +75,13 @@ on:
 permissions:
   contents: read
 
-# Scoped by event. A push run and a dispatch run do not compete: GitHub keeps
-# one running plus one pending per group, so with a single shared group a
-# manually dispatched run was displaced as pending by the next merge and
-# cancelled — observed three times in a row, which made the --timings gate in
-# rustfs/backlog#1601 effectively impossible to trigger while main was busy.
-#
-# Still no cancel-in-progress: a burst of merges collapses into "current run
-# finishes, newest queued run follows" rather than a pile-up, which is what
-# bounds this workflow to one self-hosted runner per event type.
-#
-# The two paths can now overlap and race to save the same key. That is benign:
-# the loser finds the key already present and skips, and both builds produce the
-# same artifacts from the same commit.
+# Isolate manual workflow_dispatch (e.g. emit_timings for rustfs/backlog#1601)
+# from automatic runs so merges never displace a dispatched run. Push and
+# schedule share the `auto` group with cancel-in-progress: false so a scheduled
+# run queues behind an in-flight push warm-up and hits its freshly saved cache
+# instead of racing it in parallel for 1-2h of duplicate sm-standard-4 builds.
 concurrency:
-  group: cache-warm-${{ github.event_name }}
+  group: cache-warm-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || 'auto' }}
   cancel-in-progress: false
 
 env:
@@ -99,8 +91,8 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # Readers: test-and-lint (workspace and ILM), build-rustfs-debug-binary,
-  # e2e-tests, e2e-full.
+  # Readers: workspace-clippy, workspace-lint-and-build, build-rustfs-debug-binary,
+  # connect-feature-boundaries (nightly) and reference-parity.yml.
   warm-ci-dev:
     name: Warm ci-dev
     runs-on: sm-standard-4
@@ -114,12 +106,16 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust environment
+        id: setup
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-dev
+          # Digest of the build steps below; scripts/ci_gate.py --check-workflow
+          # names the new key when they change, and every reader must follow.
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'true'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       # rustfs/backlog#1601 gate. sccache can only cache compilation units whose
       # --emit includes link, so it covers workspace rlibs and nothing else:
@@ -133,9 +129,11 @@ jobs:
       # 50% and 25% respectively; if linking dominates instead, the answer is
       # mold/lld plus split-debuginfo, which is exactly the part sccache cannot
       # touch. Off by default — this doubles the ci-dev build.
-      - name: Build ci-dev superset (with --timings)
+      - name: Build the workspace with --timings
         if: inputs.emit_timings
         env:
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
           CARGO_BUILD_JOBS: "2"
         run: cargo build --workspace --all-targets --timings
 
@@ -148,19 +146,31 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      # --all-targets covers the test binaries nextest builds, including
-      # e2e_test, which test-and-lint's own run excludes. The second build adds
-      # the e2e-test-hooks feature resolution that build-rustfs-debug-binary uses
-      # and that no lint lane enables.
-      - name: Build ci-dev superset
+      # The workspace and E2E test archives of workspace-lint-and-build and
+      # build-rustfs-debug-binary, then that job's hooks server.
+      - name: Build ci-dev reader selections
+        if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Same limit ci.yml puts on its nextest step: this builds the same
-          # ~100 workspace test binaries, and three concurrent links saturate the
-          # self-hosted runner's overlay I/O and can wedge Cargo (#5394).
+          # Same limit ci.yml puts on its archive steps: >2 concurrent rustc
+          # workspace test builds exceed the 28 GiB sm-standard-4 pod memory
+          # limit (Swap: 0) and thrash or OOM even with lld --threads=2.
           CARGO_BUILD_JOBS: "2"
         run: |
-          cargo build --workspace --all-targets
+          python3 scripts/ci_test_artifact.py cargo warm --configuration workspace
+          python3 scripts/ci_test_artifact.py cargo warm --configuration e2e
           cargo build -p rustfs --bins --features e2e-test-hooks
+
+      # ci.yml runs Clippy on every pull request. Clippy's check-mode artifacts
+      # are separate from the build above, so warm them with the exact
+      # invocation ci.yml uses; a pull request then re-checks only what its diff
+      # touches. A lint failure on main must not stop the warm-up: the cache is
+      # still saved (cache-on-failure), and the failure belongs to ci.yml.
+      - name: Warm Clippy check artifacts
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: |
+          if ! python3 scripts/ci_test_artifact.py cargo lint --configuration workspace; then
+            echo "::warning::cargo clippy reports findings on this commit; check artifacts are still cached"
+          fi
 
       # Runs before rust-cache's post step, so these are the sizes it is about
       # to archive. Reported so the cache-all-crates decision stays evidence-led:
@@ -185,40 +195,6 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Readers: test-and-lint-rio-v2 (per-PR), build-rustfs-debug-binary-rio-v2
-  # (weekly schedule / manual dispatch only — dormant rio-v2 variant, see
-  # rustfs/backlog#1835 and docs/architecture/minio-file-format-compat.md).
-  # The second build below stays despite the reduced cadence: it warms the
-  # rio-v2,e2e-test-hooks feature resolution the scheduled build restores,
-  # which keeps that lane inside its 30-minute timeout.
-  warm-ci-feat-rio:
-    name: Warm ci-feat-rio
-    runs-on: sm-standard-4
-    timeout-minutes: 120
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust environment
-        uses: ./.github/actions/setup
-        with:
-          rust-version: stable
-          cache-shared-key: ci-feat-rio
-          cache-save-if: 'true'
-          install-build-packaging-tools: 'false'
-
-      - name: Build ci-feat-rio superset
-        env:
-          # --all-targets links the same test binaries as the reader lane.
-          CARGO_BUILD_JOBS: "2"
-        run: |
-          cargo build -p rustfs -p rustfs-ecstore --all-targets --features rio-v2
-          cargo build -p rustfs --bins --features rio-v2,e2e-test-hooks
-
   # Readers: the swift and sftp legs of test-and-lint-protocols. Built in
   # sequence rather than as `--features swift,sftp`, which is a combination no
   # lane actually compiles; running both leaves the union in target/.
@@ -235,16 +211,20 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust environment
+        id: setup
         uses: ./.github/actions/setup
         with:
           rust-version: stable
           cache-shared-key: ci-feat-proto
           cache-save-if: 'true'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build ci-feat-proto superset
+        if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Avoid an unbounded burst of concurrent test-binary links (#5394).
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
           CARGO_BUILD_JOBS: "2"
         run: |
           cargo build -p rustfs -p rustfs-protocols --all-targets --features swift
@@ -265,6 +245,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust environment
+        id: setup
         uses: ./.github/actions/setup
         with:
           rust-version: stable
@@ -273,7 +254,47 @@ jobs:
           install-build-packaging-tools: 'false'
 
       - name: Install build dependencies
+        if: steps.setup.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Build ci-uring superset
+        if: steps.setup.outputs.cache-hit != 'true'
         run: cargo build -p rustfs-ecstore --all-targets
+
+  # Reader: production-dst. Runs on ubuntu-latest to match it so rust-cache
+  # never mixes VM and ARC pod target/ artifacts, and keeps its own key so
+  # ci-dev and ci-uring stay unchanged.
+  warm-ci-dst:
+    name: Warm ci-dst
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        id: setup
+        uses: ./.github/actions/setup
+        with:
+          rust-version: stable
+          cache-shared-key: ci-dst-hosted
+          cache-save-if: 'true'
+          install-build-packaging-tools: 'false'
+
+      - name: Build ci-dst test binary
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: cargo test --locked --no-run -p rustfs-ecstore --features dst --test dst_production_ecstore
+
+      - name: Warm ci-dst Clippy check artifacts
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: |
+          if ! cargo clippy --locked -p rustfs-ecstore --features dst --lib --test dst_production_ecstore -- -D warnings; then
+            echo "::warning::cargo clippy reports findings on this commit; check artifacts are still cached"
+          fi

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::runtime_sources::object_store_from_extensions;
-use crate::admin::storage_api::contract::admin::StorageAdminApi;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::rebalance::{
@@ -23,33 +23,32 @@ use crate::admin::storage_api::runtime::{ECStore, NotificationSys};
 use crate::{
     admin::runtime_sources::current_notification_system,
     admin::{
-        auth::authorize_admin_request,
-        router::{AdminOperation, Operation, S3Router},
+        auth::authorize_admin_envelope,
+        router::{AdminOperation, S3Router},
     },
-    server::{ADMIN_PREFIX, RemoteAddr},
+    server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use hyper::Method;
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::{
     MaskedAccessKey,
     http::{AMZ_REQUEST_ID, REQUEST_ID_HEADER},
-};
-use s3s::{
-    Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
-    header::{CONTENT_LENGTH, CONTENT_TYPE},
-    s3_error,
 };
 use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use tokio::time::Instant;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_REBALANCE: &str = "rebalance";
 const EVENT_ADMIN_REBALANCE_STATE: &str = "admin_rebalance_state";
+const REBALANCE_NOT_STARTED_MESSAGE: &str = "pool rebalance is not started";
 const REBALANCE_START_FLEET_PROOF_MARKER: &str = "pool activation requires a live fleet capability proof";
 const REBALANCE_START_FLEET_PROOF_RETRY_BUDGET: Duration = Duration::from_secs(30);
 const REBALANCE_START_FLEET_PROOF_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -62,10 +61,8 @@ fn admin_request_id(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-fn admin_remote_addr(req: &S3Request<Body>) -> Option<String> {
-    req.extensions
-        .get::<Option<RemoteAddr>>()
-        .and_then(|opt| opt.map(|addr| addr.0.to_string()))
+fn admin_remote_addr(req: &AdminRequest) -> Option<String> {
+    req.remote_addr().map(|addr| addr.to_string())
 }
 
 fn log_rebalance_request_rejected(action: &str, reason: &str, request_id: &str, actor: &str, remote_addr: &str) {
@@ -120,6 +117,17 @@ fn rebalance_fleet_proof_unavailable_error() -> S3Error {
     err
 }
 
+fn rebalance_activation_lock_busy_error(err: &StorageError) -> S3Error {
+    let mut response = S3Error::with_message(
+        S3ErrorCode::ServiceUnavailable,
+        format!("rebalance start is temporarily busy waiting for pool metadata lock; retry later: {err}"),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::RETRY_AFTER, HeaderValue::from_static(REBALANCE_START_RETRY_AFTER_SECS));
+    response.set_headers(headers);
+    response
+}
+
 fn is_rebalance_start_fleet_proof_retryable(err: &StorageError) -> bool {
     crate::storage_api::capacity::is_pool_activation_fleet_proof_error(err)
         && err.to_string().contains(REBALANCE_START_FLEET_PROOF_MARKER)
@@ -128,6 +136,9 @@ fn is_rebalance_start_fleet_proof_retryable(err: &StorageError) -> bool {
 fn rebalance_init_failure_error(err: &StorageError) -> S3Error {
     if is_rebalance_start_fleet_proof_retryable(err) {
         return rebalance_fleet_proof_unavailable_error();
+    }
+    if crate::storage_api::capacity::is_pool_activation_lock_timeout(err) {
+        return rebalance_activation_lock_busy_error(err);
     }
     s3_error!(InternalError, "failed to initialize rebalance: {}", err)
 }
@@ -143,51 +154,55 @@ fn rebalance_start_failure_error(start_err: &StorageError, rollback_result: &Res
     rebalance_internal_error(rebalance_start_rollback_error(&start_err.to_string(), rollback_result))
 }
 
-async fn retry_rebalance_start_operation<T, F, Fut>(
+fn retry_rebalance_start_operation<'a, T, F, Fut>(
     operation: &'static str,
-    rebalance_id: &str,
-    request_id: &str,
-    actor: &str,
-    remote_addr: &str,
+    rebalance_id: &'a str,
+    request_id: &'a str,
+    actor: &'a str,
+    remote_addr: &'a str,
     deadline: Instant,
-    mut operation_fn: F,
-) -> Result<T, StorageError>
+    operation_fn: F,
+) -> BoxFuture<'a, Result<T, StorageError>>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, StorageError>>,
+    T: Send + 'a,
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = Result<T, StorageError>> + Send + 'a,
 {
-    let mut attempt = 1_u32;
-    loop {
-        match operation_fn().await {
-            Ok(value) => return Ok(value),
-            Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(err);
+    Box::pin(async move {
+        let mut operation_fn = operation_fn;
+        let mut attempt = 1_u32;
+        loop {
+            match operation_fn().await {
+                Ok(value) => return Ok(value),
+                Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    let delay = REBALANCE_START_FLEET_PROOF_RETRY_DELAY.min(deadline.saturating_duration_since(now));
+                    warn!(
+                        event = EVENT_ADMIN_REBALANCE_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_REBALANCE,
+                        action = "start",
+                        state = "fleet_proof_retry_scheduled",
+                        result = "retrying",
+                        operation,
+                        attempt,
+                        retry_delay_ms = delay.as_millis(),
+                        request_id = %request_id,
+                        actor = %actor,
+                        remote_addr = %remote_addr,
+                        rebalance_id = %rebalance_id,
+                        "admin rebalance state"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt = attempt.saturating_add(1);
                 }
-                let delay = REBALANCE_START_FLEET_PROOF_RETRY_DELAY.min(deadline.saturating_duration_since(now));
-                warn!(
-                    event = EVENT_ADMIN_REBALANCE_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_REBALANCE,
-                    action = "start",
-                    state = "fleet_proof_retry_scheduled",
-                    result = "retrying",
-                    operation,
-                    attempt,
-                    retry_delay_ms = delay.as_millis(),
-                    request_id = %request_id,
-                    actor = %actor,
-                    remote_addr = %remote_addr,
-                    rebalance_id = %rebalance_id,
-                    "admin rebalance state"
-                );
-                tokio::time::sleep(delay).await;
-                attempt = attempt.saturating_add(1);
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
-    }
+    })
 }
 
 fn rebalance_rollback_stop_failure_message(rebalance_id: &str, failures: &[String]) -> String {
@@ -238,96 +253,100 @@ fn rebalance_start_steps(has_notification_sys: bool) -> &'static [RebalanceStart
     }
 }
 
-async fn rollback_cluster_rebalance_start(
-    store: &Arc<ECStore>,
-    notification_sys: Option<&NotificationSys>,
-    rebalance_id: &str,
-) -> Result<(), String> {
-    let stop_attempt_at = OffsetDateTime::now_utc();
-    if let Some(notification_sys) = notification_sys {
-        let stop_failures = notification_sys
-            .stop_rebalance_failures(Some(rebalance_id))
-            .await
-            .map_err(|err| format!("cluster stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
-        let terminal_reload_attempt_at = OffsetDateTime::now_utc();
-        let terminal_reload_failures = match notification_sys.load_rebalance_meta_failures(false).await {
-            Ok(failures) => failures,
-            Err(err) => vec![format!("terminal rebalance reload rollback for {rebalance_id} failed: {err}")],
-        };
-        if !stop_failures.is_empty() || !terminal_reload_failures.is_empty() {
-            let record = RebalanceStopPropagationRecord {
-                stop_attempt_at: Some(stop_attempt_at),
-                stop_failures: stop_failures.clone(),
-                terminal_reload_attempt_at: Some(terminal_reload_attempt_at),
-                terminal_reload_failures: terminal_reload_failures.clone(),
-            };
-            store
-                .record_rebalance_stop_propagation(rebalance_id, record)
+fn rollback_cluster_rebalance_start<'a>(
+    store: &'a Arc<ECStore>,
+    notification_sys: Option<&'a NotificationSys>,
+    rebalance_id: &'a str,
+) -> BoxFuture<'a, Result<(), String>> {
+    Box::pin(async move {
+        let stop_attempt_at = OffsetDateTime::now_utc();
+        if let Some(notification_sys) = notification_sys {
+            let stop_failures = notification_sys
+                .stop_rebalance_failures(Some(rebalance_id))
                 .await
-                .map_err(|err| {
-                    format!(
-                        "cluster rebalance rollback for {rebalance_id} partial; failed to persist stop propagation: {err}; {}",
-                        rebalance_rollback_failure_message(rebalance_id, &stop_failures, &terminal_reload_failures)
-                    )
-                })?;
-            return Err(rebalance_rollback_failure_message(
-                rebalance_id,
-                &stop_failures,
-                &terminal_reload_failures,
-            ));
+                .map_err(|err| format!("cluster stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
+            let terminal_reload_attempt_at = OffsetDateTime::now_utc();
+            let terminal_reload_failures = match notification_sys.load_rebalance_meta_failures(false).await {
+                Ok(failures) => failures,
+                Err(err) => vec![format!("terminal rebalance reload rollback for {rebalance_id} failed: {err}")],
+            };
+            if !stop_failures.is_empty() || !terminal_reload_failures.is_empty() {
+                let record = RebalanceStopPropagationRecord {
+                    stop_attempt_at: Some(stop_attempt_at),
+                    stop_failures: stop_failures.clone(),
+                    terminal_reload_attempt_at: Some(terminal_reload_attempt_at),
+                    terminal_reload_failures: terminal_reload_failures.clone(),
+                };
+                store
+                    .record_rebalance_stop_propagation(rebalance_id, record)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "cluster rebalance rollback for {rebalance_id} partial; failed to persist stop propagation: {err}; {}",
+                            rebalance_rollback_failure_message(rebalance_id, &stop_failures, &terminal_reload_failures)
+                        )
+                    })?;
+                return Err(rebalance_rollback_failure_message(
+                    rebalance_id,
+                    &stop_failures,
+                    &terminal_reload_failures,
+                ));
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
 
-    store
-        .stop_rebalance_for_id(Some(rebalance_id))
-        .await
-        .map_err(|err| format!("local stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
-    Ok(())
+        store
+            .stop_rebalance_for_id(Some(rebalance_id))
+            .await
+            .map_err(|err| format!("local stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
+        Ok(())
+    })
 }
 
-async fn rollback_rebalance_start_for_admin(
-    store: &Arc<ECStore>,
-    notification_sys: Option<&NotificationSys>,
-    rebalance_id: &str,
-    start_err: &StorageError,
-    request_id: &str,
-    actor: &str,
-    remote_addr: &str,
-) -> S3Result<()> {
-    let rollback_result = rollback_cluster_rebalance_start(store, notification_sys, rebalance_id).await;
-    let rollback_label = rollback_result_label(&rollback_result);
-    match &rollback_result {
-        Ok(_) => info!(
-            event = EVENT_ADMIN_REBALANCE_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REBALANCE,
-            action = "start",
-            result = rollback_label,
-            request_id = %request_id,
-            actor = %actor,
-            remote_addr = %remote_addr,
-            rebalance_id = %rebalance_id,
-            propagation_error = %start_err,
-            "admin rebalance state"
-        ),
-        Err(rollback_err) => error!(
-            event = EVENT_ADMIN_REBALANCE_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REBALANCE,
-            action = "start",
-            result = rollback_label,
-            request_id = %request_id,
-            actor = %actor,
-            remote_addr = %remote_addr,
-            rebalance_id = %rebalance_id,
-            propagation_error = %start_err,
-            rollback_error = %rollback_err,
-            "admin rebalance state"
-        ),
-    }
+fn rollback_rebalance_start_for_admin<'a>(
+    store: &'a Arc<ECStore>,
+    notification_sys: Option<&'a NotificationSys>,
+    rebalance_id: &'a str,
+    start_err: &'a StorageError,
+    request_id: &'a str,
+    actor: &'a str,
+    remote_addr: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let rollback_result = rollback_cluster_rebalance_start(store, notification_sys, rebalance_id).await;
+        let rollback_label = rollback_result_label(&rollback_result);
+        match &rollback_result {
+            Ok(_) => info!(
+                event = EVENT_ADMIN_REBALANCE_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REBALANCE,
+                action = "start",
+                result = rollback_label,
+                request_id = %request_id,
+                actor = %actor,
+                remote_addr = %remote_addr,
+                rebalance_id = %rebalance_id,
+                propagation_error = %start_err,
+                "admin rebalance state"
+            ),
+            Err(rollback_err) => error!(
+                event = EVENT_ADMIN_REBALANCE_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REBALANCE,
+                action = "start",
+                result = rollback_label,
+                request_id = %request_id,
+                actor = %actor,
+                remote_addr = %remote_addr,
+                rebalance_id = %rebalance_id,
+                propagation_error = %start_err,
+                rollback_error = %rollback_err,
+                "admin rebalance state"
+            ),
+        }
 
-    Err(rebalance_start_failure_error(start_err, &rollback_result))
+        Err(rebalance_start_failure_error(start_err, &rollback_result))
+    })
 }
 
 pub fn register_rebalance_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
@@ -563,8 +582,8 @@ pub struct RebalanceStart {}
 #[async_trait::async_trait]
 impl Operation for RebalanceStart {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let request_id = admin_request_id(&req.headers).unwrap_or_default().to_string();
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
         let remote_addr = admin_remote_addr(&req).unwrap_or_default();
         info!(
             event = EVENT_ADMIN_REBALANCE_STATE,
@@ -577,21 +596,30 @@ impl Operation for RebalanceStart {
             "admin rebalance state"
         );
 
-        let Some(input_cred) = req.credentials.as_ref() else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
-        let actor = MaskedAccessKey(&input_cred.access_key).to_string();
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::RebalanceAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::RebalanceAdminAction)]).await?;
 
-        if rebalance_query_present(&req.uri) {
+        if rebalance_query_present(req.uri()) {
             log_rebalance_request_rejected("start", "invalid_query_parameters", &request_id, &actor, &remote_addr);
             return Err(s3_error!(InvalidArgument, "rebalance start does not accept query parameters"));
         }
 
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object layer is not initialized"));
         };
+
+        if let Some(mode) = crate::pool_reload::active_maintenance_mode_reconciled(req.envelope().server_context()).await {
+            log_rebalance_request_rejected("start", "pool_maintenance_active", &request_id, &actor, &remote_addr);
+            return Err(s3_error!(
+                OperationAborted,
+                "cannot start rebalance while cluster pool maintenance mode ({}) is active",
+                mode.as_str()
+            ));
+        }
 
         if store.pools.len() == 1 {
             log_rebalance_request_rejected("start", "single_pool_not_supported", &request_id, &actor, &remote_addr);
@@ -869,7 +897,7 @@ impl Operation for RebalanceStart {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -879,8 +907,8 @@ pub struct RebalanceStatus {}
 #[async_trait::async_trait]
 impl Operation for RebalanceStatus {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let request_id = admin_request_id(&req.headers).unwrap_or_default().to_string();
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
         let remote_addr = admin_remote_addr(&req).unwrap_or_default();
         info!(
             event = EVENT_ADMIN_REBALANCE_STATE,
@@ -893,14 +921,14 @@ impl Operation for RebalanceStatus {
             "admin rebalance state"
         );
 
-        let Some(input_cred) = req.credentials.as_ref() else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
-        let actor = MaskedAccessKey(&input_cred.access_key).to_string();
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::RebalanceAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::RebalanceAdminAction)]).await?;
 
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object layer is not initialized"));
         };
 
@@ -917,24 +945,48 @@ impl Operation for RebalanceStatus {
         let mut meta = RebalanceMeta::new();
         if let Err(err) = meta.load(first_pool).await {
             if err == StorageError::ConfigNotFound {
-                log_rebalance_request_rejected("status", "rebalance_not_started", &request_id, &actor, &remote_addr);
-                return Err(s3_error!(NoSuchResource, "pool rebalance is not started"));
+                debug!(
+                    event = EVENT_ADMIN_REBALANCE_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    state = "not_started",
+                    action = "status",
+                    request_id = %request_id,
+                    actor = %actor,
+                    remote_addr = %remote_addr,
+                    "admin rebalance state"
+                );
+                // Preserve the idle 404 contract without triggering the custom-route error logger.
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchResource</Code><Message>{REBALANCE_NOT_STARTED_MESSAGE}</Message></Error>"#
+                );
+                let headers = HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/xml"))]);
+                return Ok(AdminResponse::with_headers(StatusCode::NOT_FOUND, Body::from(body), headers));
             }
 
+            error!(
+                event = EVENT_ADMIN_REBALANCE_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REBALANCE,
+                action = "status",
+                result = "metadata_load_failed",
+                request_id = %request_id,
+                actor = %actor,
+                remote_addr = %remote_addr,
+                error = %err,
+                "custom route returns error: admin rebalance state"
+            );
             return Err(s3_error!(InternalError, "failed to load rebalance metadata from pool 0: {}", err));
         }
 
-        // Compute disk usage percentage
-        let si = StorageAdminApi::storage_info(store.as_ref()).await;
-        let mut disk_stats = vec![DiskStat::default(); store.pools.len()];
-
-        for disk in si.disks.iter() {
-            if disk.pool_index < 0 || disk_stats.len() <= disk.pool_index as usize {
-                continue;
-            }
-            disk_stats[disk.pool_index as usize].available_space += disk.available_space;
-            disk_stats[disk.pool_index as usize].total_space += disk.total_space;
+        // Compute RustFS-owned physical pool usage & normalized capacity
+        let mut status_buckets = std::collections::BTreeSet::new();
+        for stat in &meta.pool_stats {
+            status_buckets.extend(stat.buckets.iter().cloned());
+            status_buckets.extend(stat.rebalanced_buckets.iter().cloned());
         }
+        let status_buckets = status_buckets.into_iter().collect::<Vec<_>>();
+        let disk_stats = store.rebalance_pool_disk_stats(&status_buckets).await;
 
         let now = OffsetDateTime::now_utc();
         let admin_status = build_rebalance_admin_status(now, &disk_stats, &meta);
@@ -958,15 +1010,17 @@ impl Operation for RebalanceStatus {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
-async fn rebalance_stop_target_id(store: &Arc<ECStore>) -> S3Result<Option<String>> {
-    store
-        .prepare_rebalance_stop()
-        .await
-        .map_err(|e| s3_error!(InternalError, "failed to prepare rebalance metadata for stop: {}", e))
+fn rebalance_stop_target_id(store: &Arc<ECStore>) -> BoxFuture<'_, S3Result<Option<String>>> {
+    Box::pin(async move {
+        store
+            .prepare_rebalance_stop()
+            .await
+            .map_err(|e| s3_error!(InternalError, "failed to prepare rebalance metadata for stop: {}", e))
+    })
 }
 
 #[cfg(test)]
@@ -975,35 +1029,37 @@ tokio::task_local! {
     static REBALANCE_STOP_TEST_PHASE: std::sync::Arc<std::sync::atomic::AtomicU8>;
 }
 
-async fn stop_rebalance_admission_first(
-    store: &Arc<ECStore>,
-    notification_sys: Option<&NotificationSys>,
-    expected_rebalance_id: &str,
-) -> S3Result<Vec<String>> {
-    // prepare_rebalance_stop already closed admission for this exact run.
+fn stop_rebalance_admission_first<'a>(
+    store: &'a Arc<ECStore>,
+    notification_sys: Option<&'a NotificationSys>,
+    expected_rebalance_id: &'a str,
+) -> BoxFuture<'a, S3Result<Vec<String>>> {
+    Box::pin(async move {
+        // prepare_rebalance_stop already closed admission for this exact run.
 
-    if let Some(notification_sys) = notification_sys {
-        return notification_sys
-            .stop_rebalance_failures(Some(expected_rebalance_id))
+        if let Some(notification_sys) = notification_sys {
+            return notification_sys
+                .stop_rebalance_failures(Some(expected_rebalance_id))
+                .await
+                .map_err(|e| s3_error!(InternalError, "failed to stop rebalance via notification system: {}", e));
+        }
+
+        #[cfg(test)]
+        let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(1, std::sync::atomic::Ordering::Relaxed));
+        store
+            .stop_rebalance_for_id(Some(expected_rebalance_id))
             .await
-            .map_err(|e| s3_error!(InternalError, "failed to stop rebalance via notification system: {}", e));
-    }
-
-    #[cfg(test)]
-    let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(1, std::sync::atomic::Ordering::Relaxed));
-    store
-        .stop_rebalance_for_id(Some(expected_rebalance_id))
-        .await
-        .map_err(|e| s3_error!(InternalError, "failed to stop rebalance: {}", e))?;
-    // `stop_rebalance_for_id` waits for the activation fence, marks every
-    // participating pool stopped, and durably saves that terminal snapshot.
-    // Saving `StoppedAt` again would acquire the same rebalance metadata lock a
-    // second time after the stop has already completed. In-flight worker cleanup
-    // can still be releasing that lock, turning a successful stop into an
-    // unrelated lock-retry delay on the admin request path.
-    #[cfg(test)]
-    let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(3, std::sync::atomic::Ordering::Relaxed));
-    Ok(Vec::new())
+            .map_err(|e| s3_error!(InternalError, "failed to stop rebalance: {}", e))?;
+        // `stop_rebalance_for_id` waits for the activation fence, marks every
+        // participating pool stopped, and durably saves that terminal snapshot.
+        // Saving `StoppedAt` again would acquire the same rebalance metadata lock a
+        // second time after the stop has already completed. In-flight worker cleanup
+        // can still be releasing that lock, turning a successful stop into an
+        // unrelated lock-retry delay on the admin request path.
+        #[cfg(test)]
+        let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(3, std::sync::atomic::Ordering::Relaxed));
+        Ok(Vec::new())
+    })
 }
 
 // RebalanceStop
@@ -1012,8 +1068,8 @@ pub struct RebalanceStop {}
 #[async_trait::async_trait]
 impl Operation for RebalanceStop {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let request_id = admin_request_id(&req.headers).unwrap_or_default().to_string();
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
         let remote_addr = admin_remote_addr(&req).unwrap_or_default();
         info!(
             event = EVENT_ADMIN_REBALANCE_STATE,
@@ -1026,25 +1082,25 @@ impl Operation for RebalanceStop {
             "admin rebalance state"
         );
 
-        let Some(input_cred) = req.credentials.as_ref() else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
-        let actor = MaskedAccessKey(&input_cred.access_key).to_string();
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::RebalanceAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::RebalanceAdminAction)]).await?;
 
-        if rebalance_query_present(&req.uri) {
+        if rebalance_query_present(req.uri()) {
             log_rebalance_request_rejected("stop", "invalid_query_parameters", &request_id, &actor, &remote_addr);
             return Err(s3_error!(InvalidArgument, "rebalance stop does not accept query parameters"));
         }
 
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object layer is not initialized"));
         };
 
         let Some(expected_rebalance_id) = rebalance_stop_target_id(&store).await? else {
             log_rebalance_request_rejected("stop", "rebalance_not_started", &request_id, &actor, &remote_addr);
-            return Err(s3_error!(NoSuchResource, "pool rebalance is not started"));
+            return Err(S3Error::with_message(S3ErrorCode::NoSuchResource, REBALANCE_NOT_STARTED_MESSAGE));
         };
 
         let notification_sys = current_notification_system();
@@ -1142,7 +1198,7 @@ impl Operation for RebalanceStop {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         header.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
@@ -1184,13 +1240,14 @@ mod rebalance_handler_tests {
     use super::calculate_rebalance_progress;
     use super::{
         Body, HeaderMap, Method, Operation, Params, RebalPoolProgress, RebalanceAdminStatus, RebalancePoolStatus, RebalanceStart,
-        RebalanceStartStep, RebalanceStatus, RebalanceStop, RebalanceStopPropagationStatus, S3ErrorCode, S3Request, StatusCode,
-        Uri, build_rebalance_admin_status, build_rebalance_pool_statuses, build_rebalance_stop_propagation_status,
+        RebalanceStartStep, RebalanceStatus, RebalanceStop, RebalanceStopPropagationStatus, S3ErrorCode, StatusCode, Uri,
+        build_rebalance_admin_status, build_rebalance_pool_statuses, build_rebalance_stop_propagation_status,
         is_rebalance_start_fleet_proof_retryable, rebalance_init_failure_error, rebalance_pool_used, rebalance_query_present,
         rebalance_remaining_buckets, rebalance_rollback_failure_message, rebalance_rollback_stop_failure_message,
         rebalance_start_failure_error, rebalance_start_rollback_error, rebalance_start_steps, rebalance_stop_target_id,
         rebalance_used_pct, retry_rebalance_start_operation, rollback_result_label, stop_rebalance_admission_first,
     };
+    use crate::admin::operation::AdminRequest;
     use crate::admin::storage_api::error::StorageError;
     use crate::admin::storage_api::rebalance::{
         DiskStat, RebalSaveOpt, RebalStatus, RebalanceCleanupWarningEntry, RebalanceCleanupWarnings, RebalanceInfo,
@@ -1198,18 +1255,12 @@ mod rebalance_handler_tests {
     };
     use time::OffsetDateTime;
 
-    fn credential_less_request(method: Method, uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn credential_less_request(method: Method, uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     async fn assert_missing_credentials(operation: &dyn Operation, method: Method, uri: &'static str) {
@@ -1656,6 +1707,23 @@ mod rebalance_handler_tests {
                 assert!(response.message().is_some_and(|message| message.contains(&original)));
             }
         }
+    }
+
+    #[test]
+    fn test_rebalance_init_lock_timeout_returns_503_with_retry_after() {
+        let err = StorageError::Lock(rustfs_lock::LockError::timeout(
+            ".rustfs.sys/pool.bin@latest",
+            std::time::Duration::from_secs(5),
+        ));
+        let response = rebalance_init_failure_error(&err);
+        assert_eq!(response.status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            response
+                .headers()
+                .and_then(|headers| headers.get(http::header::RETRY_AFTER))
+                .and_then(|value| value.to_str().ok()),
+            Some(super::REBALANCE_START_RETRY_AFTER_SECS)
+        );
     }
 
     #[test]
@@ -2292,7 +2360,7 @@ mod rebalance_handler_tests {
         for handler in ["RebalanceStart", "RebalanceStatus", "RebalanceStop"] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert_eq!(
-                block.matches("authorize_admin_request(").count(),
+                block.matches("authorize_admin_envelope(").count(),
                 1,
                 "{handler} must use exactly one shared gate"
             );
@@ -2306,11 +2374,11 @@ mod rebalance_handler_tests {
                 "{handler} must authorize with RebalanceAdminAction"
             );
             assert!(
-                !block.contains("let cred = authorize_admin_request("),
+                !block.contains("let cred = authorize_admin_envelope("),
                 "{handler} does not consume the authenticated credentials"
             );
             assert!(
-                block.contains("let actor = MaskedAccessKey(&input_cred.access_key).to_string();"),
+                block.contains("let actor = MaskedAccessKey(input_cred.access_key()).to_string();"),
                 "{handler} must keep masking the caller access key for its audit trail"
             );
         }

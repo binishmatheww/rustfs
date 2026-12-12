@@ -16,7 +16,6 @@ use crate::target::REDACTED_SECRET;
 use hashbrown::HashMap;
 use hyper::HeaderMap;
 use regex::Regex;
-use s3s::{S3Request, S3Response};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::Path;
@@ -31,6 +30,11 @@ use url::Url;
 /// defensively so this stays correct for any caller.
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
+    "proxy-authorization",
+    "x-auth-token",
+    "x-subject-token",
+    "x-storage-token",
+    "x-amz-request-token",
     "x-amz-security-token",
     "x-amz-content-sha256",
     "x-amz-server-side-encryption-customer-key",
@@ -80,7 +84,7 @@ impl Host {
     }
 
     pub fn equal(&self, other: &Host) -> bool {
-        self.to_string() == other.to_string()
+        self == other
     }
 }
 
@@ -91,11 +95,6 @@ impl std::fmt::Display for Host {
             None => write!(f, "{}", self.name),
         }
     }
-}
-
-/// Extract request parameters from S3Request, mainly header information.
-pub fn extract_req_params<T>(req: &S3Request<T>) -> HashMap<String, String> {
-    extract_params_header(&req.headers)
 }
 
 /// Extract request parameters from hyper::HeaderMap, mainly header information.
@@ -112,7 +111,7 @@ pub fn extract_req_params_header(head: &HeaderMap) -> HashMap<String, String> {
 /// [`REDACTED_SECRET`] so secrets never reach downstream audit/notification
 /// sinks. Non-sensitive headers keep their existing behavior.
 pub fn extract_params_header(head: &HeaderMap) -> HashMap<String, String> {
-    let mut params = HashMap::new();
+    let mut params = HashMap::with_capacity(head.keys_len());
     for (key, value) in head.iter() {
         let name = key.as_str();
         if is_sensitive_header(name) {
@@ -122,11 +121,6 @@ pub fn extract_params_header(head: &HeaderMap) -> HashMap<String, String> {
         }
     }
     params
-}
-
-/// Extract response elements from S3Response, mainly header information.
-pub fn extract_resp_elements<T>(resp: &S3Response<T>) -> HashMap<String, String> {
-    extract_params_header(&resp.headers)
 }
 
 /// Get host from header information.
@@ -227,10 +221,11 @@ pub fn parse_host(s: &str) -> Result<Host, NetError> {
         if !(1..=253).contains(&host.len()) {
             return false;
         }
-        for (i, label) in host.split('.').enumerate() {
-            if i + 1 == host.split('.').count() && label.is_empty() {
-                continue;
-            }
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() {
+            return false;
+        }
+        for label in trimmed.split('.') {
             if !(1..=63).contains(&label.len()) || !HOST_LABEL_REGEX.is_match(label) {
                 return false;
             }
@@ -464,6 +459,11 @@ mod tests {
     fn extract_params_header_redacts_credential_headers() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", HeaderValue::from_static("AWS4-HMAC-SHA256 Credential=AKIA.../secret"));
+        headers.insert("proxy-authorization", HeaderValue::from_static("proxy-credential"));
+        headers.insert("x-auth-token", HeaderValue::from_static("identity-token"));
+        headers.insert("x-subject-token", HeaderValue::from_static("identity-token"));
+        headers.insert("x-storage-token", HeaderValue::from_static("storage-token"));
+        headers.insert("x-amz-request-token", HeaderValue::from_static("object-lambda-token"));
         headers.insert("x-amz-security-token", HeaderValue::from_static("FQoGZXIvYXdzE.../session-token"));
         headers.insert("x-amz-content-sha256", HeaderValue::from_static("e3b0c44298fc1c149afbf4c8996fb924"));
         headers.insert("x-amz-server-side-encryption-customer-key", HeaderValue::from_static("destination-key"));
@@ -488,6 +488,11 @@ mod tests {
         // Sensitive headers keep their name for correlation but never leak the value.
         for name in [
             "authorization",
+            "proxy-authorization",
+            "x-auth-token",
+            "x-subject-token",
+            "x-storage-token",
+            "x-amz-request-token",
             "x-amz-security-token",
             "x-amz-content-sha256",
             "x-amz-server-side-encryption-customer-key",
@@ -582,6 +587,13 @@ mod tests {
         let host = result.expect("operation should succeed");
         assert_eq!(host.name, "example.com");
         assert_eq!(host.port, Some(443));
+
+        let fqdn = parse_host("example.com.:443").expect("FQDN with trailing dot should succeed");
+        assert_eq!(fqdn.name, "example.com.");
+        assert_eq!(fqdn.port, Some(443));
+
+        assert!(matches!(parse_host("."), Err(NetError::InvalidHost)));
+        assert!(matches!(parse_host(".:80"), Err(NetError::InvalidHost)));
     }
 
     #[test]

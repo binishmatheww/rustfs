@@ -39,12 +39,13 @@
 use crate::cleaner::types::FileMatchMode;
 use crate::config::OtelConfig;
 use crate::global::set_observability_metric_enabled;
-use crate::telemetry::filter::{build_env_filter, pyroscope_log_filter};
+use crate::telemetry::filter::{build_env_filter, pyroscope_log_filter, s3_dependency_log_filter};
 use crate::telemetry::guard::{OtelGuard, ProfilingAgent};
-use crate::telemetry::local::{build_json_log_layer, spawn_cleanup_task};
+use crate::telemetry::local::{build_json_log_layer, open_rolling_appender, spawn_cleanup_task};
+use crate::telemetry::rate_limit::{FileSinkRateLimitFilter, RateLimitedLayer};
 use crate::telemetry::recorder::{Recorder, install_process_global_recorder};
 use crate::telemetry::resource::build_resource;
-use crate::telemetry::rolling::{RollingAppender, Rotation};
+use crate::telemetry::rolling::Rotation;
 // Import helper functions from local.rs (sibling module)
 use crate::TelemetryError;
 use metrics::counter;
@@ -58,7 +59,7 @@ use opentelemetry_sdk::{
     trace::{RandomIdGenerator, Sampler, SdkTracerProvider},
 };
 use percent_encoding::percent_decode_str;
-use rustfs_config::observability::{DEFAULT_OBS_LOG_MATCH_MODE, DEFAULT_OBS_LOG_MAX_SINGLE_FILE_SIZE_BYTES};
+use rustfs_config::observability::DEFAULT_OBS_LOG_MATCH_MODE;
 use rustfs_config::{
     APP_NAME, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_ROTATION_TIME, DEFAULT_OBS_LOGS_EXPORT_ENABLED,
     DEFAULT_OBS_METRICS_EXPORT_ENABLED, DEFAULT_OBS_TRACES_EXPORT_ENABLED, METER_INTERVAL, SAMPLE_RATIO,
@@ -81,6 +82,53 @@ const GET_OBJECT_DURATION_HISTOGRAM_METRICS: &[&str] = &[
 const GET_OBJECT_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
     0.0001, 0.00025, 0.0005, 0.00075, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075,
     0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+// Keep millisecond resolution for fast requests and coarser buckets for long streams.
+const HTTP_SERVER_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.0001, 0.001, 0.002, 0.003, 0.005, 0.01, 0.025, 0.05, 0.25, 1.0, 5.0, 25.0, 120.0, 600.0, 2500.0, 10000.0,
+];
+
+const LOCAL_BATCH_DURATION_HISTOGRAM_METRICS: &[&str] = &[
+    "rustfs_io_get_object_local_batch_prepare_seconds",
+    "rustfs_io_get_object_local_batch_stage_seconds",
+];
+
+const LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.0000001, 0.00000025, 0.0000005, 0.000001, 0.0000025, 0.000005, 0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
+    0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+const OBJECT_LOCK_DURATION_HISTOGRAM_METRICS: &[&str] = &[
+    "rustfs_object_lock_diag_acquire_duration_seconds",
+    "rustfs_object_lock_diag_hold_duration_seconds",
+    "rustfs_commit_lock_hold_seconds",
+    "rustfs_commit_lock_wait_seconds",
+    "rustfs_commit_lock_held_rename_seconds",
+];
+
+// Resolve millisecond acquisitions without losing long-held delete and recovery locks.
+const OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.00075, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075,
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0,
+];
+
+// Default sub-second boundaries (50 us .. 60 s) for any `rustfs_*_seconds` histogram
+// not listed in a specialized family above, preventing fallback to OpenTelemetry SDK's
+// millisecond-oriented `[0.0, 5.0, 10.0, 25.0, ...]` default buckets.
+const DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+const INTERNODE_DURATION_HISTOGRAM_METRICS: &[&str] = &[
+    "rustfs_system_network_internode_operation_duration_ms",
+    "rustfs_system_network_internode_operation_server_duration_ms",
+    "rustfs_system_network_internode_bulk_body_wait_duration_ms",
+];
+// Internode instruments record milliseconds, including sub-millisecond control RPCs.
+const INTERNODE_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 50.0, 75.0, 100.0, 250.0,
+    500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
 ];
 
 const DEFAULT_OTLP_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -223,17 +271,15 @@ pub(super) fn init_observability_http(
                 "daily" => Rotation::Daily,
                 _ => Rotation::Daily,
             };
-            let max_single_file_size = config
-                .log_max_single_file_size_bytes
-                .unwrap_or(DEFAULT_OBS_LOG_MAX_SINGLE_FILE_SIZE_BYTES);
-
-            let file_appender =
-                RollingAppender::new(log_directory, log_filename.to_string(), rotation, max_single_file_size, match_mode)?;
+            let (file_appender, roll_signal) = open_rolling_appender(config, log_directory, log_filename, rotation, match_mode)?;
             crate::telemetry::local::validate_stdout_sink(&file_appender)?;
 
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-            let file_layer = build_json_log_layer(non_blocking, false, span_events.clone(), span_list);
-            let cleanup_handle = spawn_cleanup_task(config, log_directory, log_filename, keep_files);
+            let file_layer = RateLimitedLayer::new(
+                build_json_log_layer(non_blocking, false, span_events.clone(), span_list),
+                FileSinkRateLimitFilter::from_config(config),
+            );
+            let cleanup_handle = spawn_cleanup_task(config, log_directory, log_filename, keep_files, roll_signal);
             Ok((file_layer, guard, cleanup_handle, rotation_str))
         })();
 
@@ -285,7 +331,9 @@ pub(super) fn init_observability_http(
     let filter = build_env_filter(logger_level, None);
     tracing_subscriber::registry()
         .with(filter)
+        .with(super::http2_ping_timeout_layer())
         .with(pyroscope_log_filter())
+        .with(s3_dependency_log_filter())
         .with(ErrorLayer::default())
         .with(file_layer_opt)
         .with(stdout_layer_opt)
@@ -296,11 +344,14 @@ pub(super) fn init_observability_http(
         .map_err(|err| TelemetryError::SubscriberInit(err.to_string()))?;
 
     counter!("rustfs_start_total").increment(1);
+    let redacted_trace_ep = sanitize_otlp_endpoint_for_log(&trace_ep);
+    let redacted_metric_ep = sanitize_otlp_endpoint_for_log(&metric_ep);
+    let redacted_log_ep = sanitize_otlp_endpoint_for_log(&log_ep);
     info!(
         backend = "otlp_http",
-        trace_endpoint = %trace_ep,
-        metric_endpoint = %metric_ep,
-        log_endpoint = %log_ep,
+        trace_endpoint = %redacted_trace_ep,
+        metric_endpoint = %redacted_metric_ep,
+        log_endpoint = %redacted_log_ep,
         local_file_fallback_enabled,
         stdout_mirror_enabled,
         output_format = "json",
@@ -403,6 +454,25 @@ fn normalize_otlp_root_endpoint(root_ep: &str) -> &str {
     root_ep.trim_end_matches('/')
 }
 
+/// Strip userinfo, query parameters, and fragments from OTLP endpoint URLs
+/// before emitting them in structured startup logs.
+fn sanitize_otlp_endpoint_for_log(endpoint: &str) -> String {
+    if endpoint.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(endpoint) else {
+        return "[redacted]".to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "[redacted]".to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
 fn resolve_signal_endpoint(signal_endpoint: Option<&str>, root_ep: &str, suffix: &str) -> String {
     signal_endpoint
         .filter(|s| !s.is_empty())
@@ -465,7 +535,7 @@ fn build_meter_provider(
                         .with_interval(Duration::from_secs(meter_interval))
                         .build(),
                 )
-                .with_view(get_object_duration_histogram_view);
+                .with_view(duration_histogram_view);
             if use_stdout {
                 b.with_reader(create_periodic_reader(meter_interval))
             } else {
@@ -480,22 +550,33 @@ fn build_meter_provider(
     Ok(Some(provider))
 }
 
-fn get_object_duration_histogram_view(instrument: &Instrument) -> Option<Stream> {
-    if !is_get_object_duration_histogram_metric(instrument.name()) {
+fn duration_histogram_view(instrument: &Instrument) -> Option<Stream> {
+    if !matches!(instrument.kind(), opentelemetry_sdk::metrics::InstrumentKind::Histogram) {
         return None;
     }
+    let boundaries = duration_histogram_buckets(instrument.name())?;
 
     Stream::builder()
         .with_aggregation(Aggregation::ExplicitBucketHistogram {
-            boundaries: GET_OBJECT_DURATION_HISTOGRAM_BUCKETS.to_vec(),
+            boundaries: boundaries.to_vec(),
             record_min_max: true,
         })
         .build()
         .ok()
 }
 
-fn is_get_object_duration_histogram_metric(name: &str) -> bool {
-    GET_OBJECT_DURATION_HISTOGRAM_METRICS.contains(&name)
+fn duration_histogram_buckets(name: &str) -> Option<&'static [f64]> {
+    match name {
+        "rustfs_http_server_request_duration_seconds"
+        | "rustfs_http_server_response_body_chunk_latency_seconds"
+        | "rustfs_http_server_response_body_stream_duration_seconds" => Some(HTTP_SERVER_DURATION_HISTOGRAM_BUCKETS),
+        _ if LOCAL_BATCH_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS),
+        _ if GET_OBJECT_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS),
+        _ if OBJECT_LOCK_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS),
+        _ if INTERNODE_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(INTERNODE_DURATION_HISTOGRAM_BUCKETS),
+        _ if name.starts_with("rustfs_") && name.ends_with("_seconds") => Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS),
+        _ => None,
+    }
 }
 
 /// Build an optional [`SdkLoggerProvider`] for the given log endpoint.
@@ -1097,11 +1178,173 @@ mod tests {
     }
 
     #[test]
-    fn test_get_object_duration_histogram_metric_match_is_scoped() {
-        assert!(is_get_object_duration_histogram_metric("rustfs_io_get_object_stage_duration_seconds"));
-        assert!(is_get_object_duration_histogram_metric("rustfs_io_get_object_request_duration_seconds"));
-        assert!(!is_get_object_duration_histogram_metric("rustfs_io_put_object_request_duration_seconds"));
-        assert!(!is_get_object_duration_histogram_metric("rustfs_io_get_object_response_size_bytes"));
+    fn test_duration_histogram_metric_match_is_scoped() {
+        for name in [
+            "rustfs_io_get_object_stage_duration_seconds",
+            "rustfs_io_get_object_request_duration_seconds",
+        ] {
+            assert_eq!(duration_histogram_buckets(name), Some(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS));
+        }
+        for name in LOCAL_BATCH_DURATION_HISTOGRAM_METRICS {
+            assert_eq!(duration_histogram_buckets(name), Some(LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS));
+        }
+        for name in OBJECT_LOCK_DURATION_HISTOGRAM_METRICS {
+            assert_eq!(duration_histogram_buckets(name), Some(OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS));
+        }
+        for name in INTERNODE_DURATION_HISTOGRAM_METRICS {
+            assert_eq!(duration_histogram_buckets(name), Some(INTERNODE_DURATION_HISTOGRAM_BUCKETS));
+        }
+        for name in [
+            "rustfs_io_put_object_request_duration_seconds",
+            "rustfs_io_disk_permit_wait_duration_seconds",
+            "rustfs_s3_http_entry_to_dispatch_duration_seconds",
+            "rustfs_io_get_object_shard_read_duration_seconds",
+            "rustfs_io_get_object_shard_bitrot_verify_duration_seconds",
+            "rustfs_delete_tail_activity_duration_seconds",
+            "rustfs_local_walk_duration_seconds",
+            "rustfs_scanner_cache_save_duration_seconds",
+        ] {
+            assert_eq!(duration_histogram_buckets(name), Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS));
+        }
+        for name in [
+            "rustfs_io_get_object_response_size_bytes",
+            "rustfs_io_get_object_local_batch_shards",
+            "rustfs_object_lock_diag_slow_acquire_total",
+            "rustfs_object_lock_diag_acquire_duration_seconds_bucket",
+            "rustfs_http_server_response_body_chunk_size_bytes",
+            "process_cpu_seconds",
+        ] {
+            assert!(duration_histogram_buckets(name).is_none());
+        }
+    }
+
+    #[test]
+    fn http_server_duration_histograms_export_seconds_buckets() {
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter,
+            data::{AggregatedMetrics, MetricData},
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone())
+            .with_interval(Duration::from_secs(60))
+            .build();
+        let (provider, recorder) = Recorder::builder("http-server-duration-test")
+            .with_meter_provider(|builder| builder.with_reader(reader).with_view(duration_histogram_view))
+            .build();
+        let instruments = [
+            "rustfs_http_server_request_duration_seconds",
+            "rustfs_http_server_response_body_chunk_latency_seconds",
+            "rustfs_http_server_response_body_stream_duration_seconds",
+        ];
+        let observations = [
+            (0.00008, 0.0001),
+            (0.0024, 0.003),
+            (0.037, 0.05),
+            (42.0, 120.0),
+            (4000.0, 10000.0),
+            (12000.0, f64::INFINITY),
+        ];
+        metrics::with_local_recorder(&recorder, || {
+            for name in instruments {
+                let histogram = metrics::histogram!(name);
+                for (seconds, _) in observations {
+                    histogram.record(seconds);
+                }
+            }
+        });
+
+        provider.force_flush().expect("export HTTP duration observations");
+        let exported = exporter.get_finished_metrics().expect("read exported HTTP histograms");
+        let expected_sum = observations.iter().map(|(seconds, _)| seconds).sum::<f64>();
+        let expected_buckets = observations.map(|(_, bound)| (bound, 1));
+        for name in instruments {
+            let metric = exported
+                .iter()
+                .flat_map(|resource| resource.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .find(|metric| metric.name() == name)
+                .unwrap_or_else(|| panic!("{name} must be exported"));
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("{name} must export as an f64 histogram");
+            };
+            let mut points = histogram.data_points();
+            let point = points.next().unwrap_or_else(|| panic!("{name} must export a point"));
+            assert!(points.next().is_none(), "{name} must export one point");
+            assert_eq!(point.count(), 6, "{name} must retain every observation");
+            assert!((point.sum() - expected_sum).abs() < 1e-9, "{name} must retain the sum in seconds");
+            assert_eq!(point.bucket_counts().count(), 17, "{name} must have 16 finite buckets and overflow");
+            let occupied: Vec<_> = point
+                .bounds()
+                .chain([f64::INFINITY])
+                .zip(point.bucket_counts())
+                .filter(|(_, count)| *count != 0)
+                .collect();
+            assert_eq!(occupied, expected_buckets, "{name}");
+        }
+        provider.shutdown().expect("stop HTTP histogram test provider");
+    }
+
+    #[test]
+    fn object_lock_histograms_export_millisecond_and_long_hold_buckets() {
+        use metrics::Recorder as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter,
+            data::{AggregatedMetrics, MetricData},
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone())
+            .with_interval(Duration::from_secs(60))
+            .build();
+        let (provider, recorder) = Recorder::builder("lock-histogram-test")
+            .with_meter_provider(|builder| builder.with_reader(reader).with_view(duration_histogram_view))
+            .build();
+        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+
+        for (name, observations) in [
+            (OBJECT_LOCK_DURATION_HISTOGRAM_METRICS[0], [0.002, 0.004, 0.012]),
+            (OBJECT_LOCK_DURATION_HISTOGRAM_METRICS[1], [0.002, 12.9, 31.0]),
+            (INTERNODE_DURATION_HISTOGRAM_METRICS[0], [0.04, 3.2, 31000.0]),
+            (INTERNODE_DURATION_HISTOGRAM_METRICS[1], [0.02, 1.2, 1300.0]),
+            (INTERNODE_DURATION_HISTOGRAM_METRICS[2], [0.01, 4.2, 1200.0]),
+        ] {
+            let histogram = recorder.register_histogram(&metrics::Key::from_name(name), &metadata);
+            for seconds in observations {
+                histogram.record(seconds);
+            }
+        }
+        provider.force_flush().expect("export lock duration observations");
+        let exported = exporter.get_finished_metrics().expect("read exported lock histograms");
+        let mut checked = 0;
+        for metric in exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+        {
+            let expected = match metric.name() {
+                "rustfs_object_lock_diag_acquire_duration_seconds" => [(0.002, 1), (0.004, 1), (0.015, 1)],
+                "rustfs_object_lock_diag_hold_duration_seconds" => [(0.002, 1), (15.0, 1), (60.0, 1)],
+                "rustfs_system_network_internode_operation_duration_ms" => [(0.05, 1), (4.0, 1), (60000.0, 1)],
+                "rustfs_system_network_internode_operation_server_duration_ms" => [(0.025, 1), (1.5, 1), (2500.0, 1)],
+                "rustfs_system_network_internode_bulk_body_wait_duration_ms" => [(0.01, 1), (5.0, 1), (2500.0, 1)],
+                _ => continue,
+            };
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("lock duration must export as an f64 histogram");
+            };
+            let points: Vec<_> = histogram.data_points().collect();
+            assert_eq!(points.len(), 1, "one time series for each lock duration instrument");
+            let point = points[0];
+            assert_eq!(point.count(), 3, "all observations reach the exporter");
+            let counts: Vec<_> = point.bucket_counts().collect();
+            assert_eq!(counts.last(), Some(&0), "observations do not fall into the overflow bucket");
+            let occupied: Vec<_> = point.bounds().zip(counts).filter(|(_, count)| *count != 0).collect();
+            assert_eq!(occupied, expected, "seconds remain distinct at millisecond and long-hold scales");
+            checked += 1;
+        }
+        assert_eq!(checked, 5, "lock and internode duration histograms were exported");
+        provider.shutdown().expect("stop lock histogram test provider");
     }
 
     #[test]
@@ -1109,6 +1352,17 @@ mod tests {
         assert!(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS.first(), Some(&0.0001));
         assert_eq!(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS.last(), Some(&10.0));
+    }
+
+    #[test]
+    fn local_batch_duration_buckets_resolve_sub_microsecond_operations() {
+        assert!(
+            LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert_eq!(LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS.first(), Some(&0.0000001));
+        assert_eq!(LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS.last(), Some(&10.0));
     }
 
     #[cfg(all(
@@ -1159,6 +1413,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(env_filter)
             .with(pyroscope_log_filter())
+            .with(s3_dependency_log_filter())
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
@@ -1182,6 +1437,7 @@ mod tests {
             tracing_subscriber::registry()
                 .with(build_env_filter("info", None))
                 .with(pyroscope_log_filter())
+                .with(s3_dependency_log_filter())
                 .with(tracing_subscriber::fmt::layer().with_ansi(false).without_time())
                 .try_init()
                 .expect("install isolated LogTracer subscriber");
@@ -1212,5 +1468,453 @@ mod tests {
         ] {
             assert!(!rendered.contains(leaked), "LogTracer path leaked {leaked}: {rendered}");
         }
+    }
+
+    const FAKE_OTLP_CHILD_ENV: &str = "RUSTFS_OBS_FAKE_OTLP_CHILD";
+    const FAKE_OTLP_ENDPOINT_ENV: &str = "RUSTFS_OBS_FAKE_OTLP_ENDPOINT";
+    const FAKE_OTLP_TIMEOUT_MS_ENV: &str = "RUSTFS_OBS_FAKE_OTLP_TIMEOUT_MS";
+    const FAKE_OTLP_SCENARIO_ENV: &str = "RUSTFS_OBS_FAKE_OTLP_SCENARIO";
+    const SENTINEL_OTLP_BEARER: &str = "SENTINEL_OTLP_BEARER_TOKEN_98765";
+    const SENTINEL_OTLP_URL_PASS: &str = "SENTINEL_OTLP_URL_PASS_54321";
+    const SENTINEL_OTLP_URL_QUERY: &str = "SENTINEL_OTLP_QUERY_KEY_24680";
+
+    #[derive(Clone, Debug)]
+    struct RecordedOtlpRequest {
+        path: String,
+        headers: Vec<(String, String)>,
+        body_len: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FakeOtlpBehavior {
+        Status(u16),
+        DelayThenStatus(Duration, u16),
+    }
+
+    struct FakeOtlpCollector {
+        addr: std::net::SocketAddr,
+        behavior: Arc<Mutex<FakeOtlpBehavior>>,
+        requests: Arc<Mutex<Vec<RecordedOtlpRequest>>>,
+        shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl FakeOtlpCollector {
+        async fn start(initial: FakeOtlpBehavior) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake OTLP collector");
+            let addr = listener.local_addr().expect("fake OTLP collector local addr");
+            let behavior = Arc::new(Mutex::new(initial));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let behavior_bg = Arc::clone(&behavior);
+            let requests_bg = Arc::clone(&requests);
+
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accept_res = listener.accept() => {
+                            let Ok((mut stream, _)) = accept_res else { break };
+                            let behavior_conn = Arc::clone(&behavior_bg);
+                            let requests_conn = Arc::clone(&requests_bg);
+                            tokio::spawn(async move {
+                                let mut raw = Vec::new();
+                                let mut buf = [0_u8; 4096];
+                                let header_end = loop {
+                                    let Ok(read) = stream.read(&mut buf).await else { return };
+                                    if read == 0 {
+                                        return;
+                                    }
+                                    raw.extend_from_slice(&buf[..read]);
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break pos + 4;
+                                    }
+                                    if raw.len() > 64 * 1024 {
+                                        return;
+                                    }
+                                };
+                                let head = String::from_utf8_lossy(&raw[..header_end]);
+                                let mut lines = head.split("\r\n");
+                                let path = lines
+                                    .next()
+                                    .and_then(|line| line.split_whitespace().nth(1))
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let mut headers = Vec::new();
+                                let mut content_length: usize = 0;
+                                for line in lines {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        let key = k.trim().to_ascii_lowercase();
+                                        let val = v.trim().to_string();
+                                        if key == "content-length" {
+                                            content_length = val.parse().unwrap_or(0);
+                                        }
+                                        headers.push((key, val));
+                                    }
+                                }
+                                while raw.len().saturating_sub(header_end) < content_length {
+                                    let Ok(read) = stream.read(&mut buf).await else { break };
+                                    if read == 0 {
+                                        break;
+                                    }
+                                    raw.extend_from_slice(&buf[..read]);
+                                }
+                                let body_len = raw.len().saturating_sub(header_end);
+                                requests_conn.lock().expect("lock recorded OTLP requests").push(RecordedOtlpRequest {
+                                    path,
+                                    headers,
+                                    body_len,
+                                });
+
+                                let mode = *behavior_conn.lock().expect("lock fake OTLP behavior");
+                                let status = match mode {
+                                    FakeOtlpBehavior::Status(code) => code,
+                                    FakeOtlpBehavior::DelayThenStatus(delay, code) => {
+                                        tokio::time::sleep(delay).await;
+                                        code
+                                    }
+                                };
+                                let reason = match status {
+                                    200 => "OK",
+                                    401 => "Unauthorized",
+                                    500 => "Internal Server Error",
+                                    _ => "Error",
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                behavior,
+                requests,
+                shutdown_tx: Some(shutdown_tx),
+                task: Some(task),
+            }
+        }
+
+        fn set_behavior(&self, mode: FakeOtlpBehavior) {
+            *self.behavior.lock().expect("lock fake OTLP behavior") = mode;
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn credentialed_url(&self) -> String {
+            format!(
+                "http://otel-user:{SENTINEL_OTLP_URL_PASS}@{}?api_key={SENTINEL_OTLP_URL_QUERY}",
+                self.addr
+            )
+        }
+
+        fn recorded_requests(&self) -> Vec<RecordedOtlpRequest> {
+            self.requests.lock().expect("lock recorded OTLP requests").clone()
+        }
+
+        async fn stop(mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.task.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
+    async fn run_isolated_otlp_child(test_name: &str, scenario: &str, endpoint: &str, timeout_ms: u64) -> std::process::Output {
+        let test_name = test_name.to_string();
+        let scenario = scenario.to_string();
+        let endpoint = endpoint.to_string();
+        tokio::task::spawn_blocking(move || {
+            Command::new(env::current_exe().expect("resolve test executable"))
+                .args(["--exact", &test_name, "--nocapture"])
+                // Exercise the configured logger level even when the parent filters out INFO.
+                .env_remove("RUST_LOG")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("ALL_PROXY")
+                .env_remove("all_proxy")
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost")
+                .env(FAKE_OTLP_CHILD_ENV, "1")
+                .env(FAKE_OTLP_SCENARIO_ENV, &scenario)
+                .env(FAKE_OTLP_ENDPOINT_ENV, &endpoint)
+                .env(FAKE_OTLP_TIMEOUT_MS_ENV, timeout_ms.to_string())
+                .output()
+                .expect("spawn isolated OTLP fault test child")
+        })
+        .await
+        .expect("join isolated OTLP fault test child")
+    }
+
+    fn assert_no_otlp_sentinels(label: &str, text: &str) {
+        for sentinel in [SENTINEL_OTLP_BEARER, SENTINEL_OTLP_URL_PASS, SENTINEL_OTLP_URL_QUERY] {
+            assert!(!text.contains(sentinel), "{label} leaked secret sentinel `{sentinel}`:\n{text}");
+        }
+    }
+
+    #[test]
+    fn test_sanitize_otlp_endpoint_for_log_strips_userinfo_and_query() {
+        assert_eq!(sanitize_otlp_endpoint_for_log(""), "");
+        assert_eq!(
+            sanitize_otlp_endpoint_for_log("http://otel-user:secret-pass@127.0.0.1:4318/v1/traces?api_key=query-secret#frag"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            sanitize_otlp_endpoint_for_log("http://127.0.0.1:4318/v1/metrics"),
+            "http://127.0.0.1:4318/v1/metrics"
+        );
+        assert_eq!(sanitize_otlp_endpoint_for_log("not-a-valid-url://user:secret@bad"), "[redacted]");
+        assert_eq!(sanitize_otlp_endpoint_for_log("://user:secret@bad:port"), "[redacted]");
+    }
+
+    #[tokio::test]
+    async fn test_otlp_export_handles_401_500_connection_refused_and_recovers() {
+        use opentelemetry::trace::Tracer as _;
+
+        if env::var_os(FAKE_OTLP_CHILD_ENV).is_some() {
+            let endpoint = env::var(FAKE_OTLP_ENDPOINT_ENV).expect("child endpoint env");
+            let timeout_ms: u64 = env::var(FAKE_OTLP_TIMEOUT_MS_ENV)
+                .expect("child timeout env")
+                .parse()
+                .expect("valid timeout_ms");
+            let scenario = env::var(FAKE_OTLP_SCENARIO_ENV).expect("child scenario env");
+
+            let config = OtelConfig {
+                endpoint: endpoint.clone(),
+                endpoint_headers: Some(format!("Authorization=Bearer%20{SENTINEL_OTLP_BEARER}")),
+                endpoint_timeout_millis: Some(timeout_ms),
+                traces_export_enabled: Some(true),
+                metrics_export_enabled: Some(false),
+                logs_export_enabled: Some(false),
+                use_stdout: Some(false),
+                ..OtelConfig::default()
+            };
+            let res = build_resource(&config);
+            let trace_ep = resolve_signal_endpoint(None, normalize_otlp_root_endpoint(&config.endpoint), "/v1/traces");
+            let provider = build_tracer_provider(&trace_ep, &config, None, res, Sampler::AlwaysOn, false)
+                .expect("build tracer provider")
+                .expect("tracer provider should be enabled");
+
+            let emit_and_flush = |provider: &SdkTracerProvider, span_name: &'static str| {
+                let tracer = provider.tracer("rustfs-obs-fault-test");
+                tracer.in_span(span_name, |_cx| {});
+                provider.force_flush()
+            };
+
+            let flush_result = tokio::task::spawn_blocking({
+                let provider = provider.clone();
+                move || emit_and_flush(&provider, "fault-span")
+            })
+            .await
+            .expect("flush task");
+
+            match scenario.as_str() {
+                "status_401" | "status_500" | "conn_refused" => {
+                    let err = flush_result.expect_err("faulty OTLP export must return an observable error");
+                    assert_no_otlp_sentinels("force_flush error", &err.to_string());
+                }
+                "status_200" => {
+                    flush_result.expect("healthy OTLP export must succeed");
+                }
+                other => panic!("unexpected scenario: {other}"),
+            }
+
+            let _ = tokio::task::spawn_blocking(move || provider.shutdown())
+                .await
+                .expect("shutdown task");
+            return;
+        }
+
+        let test_name = "telemetry::otel::tests::test_otlp_export_handles_401_500_connection_refused_and_recovers";
+
+        // 1. HTTP 401 Unauthorized
+        let collector = FakeOtlpCollector::start(FakeOtlpBehavior::Status(401)).await;
+        let out_401 = run_isolated_otlp_child(test_name, "status_401", &collector.base_url(), 1_000).await;
+        let combined_401 = format!("{}{}", String::from_utf8_lossy(&out_401.stdout), String::from_utf8_lossy(&out_401.stderr));
+        assert!(out_401.status.success(), "401 child failed:\n{combined_401}");
+        assert_no_otlp_sentinels("401 child output", &combined_401);
+        let reqs_401 = collector.recorded_requests();
+        assert!(!reqs_401.is_empty(), "401 collector must receive at least one OTLP POST");
+        assert!(
+            reqs_401.iter().any(|r| {
+                r.path == "/v1/traces"
+                    && r.body_len > 0
+                    && r.headers
+                        .iter()
+                        .any(|(k, v)| k == "authorization" && v == &format!("Bearer {SENTINEL_OTLP_BEARER}"))
+            }),
+            "401 OTLP export must carry non-empty body and configured Authorization header to /v1/traces: {reqs_401:?}"
+        );
+
+        // 2. HTTP 500 Internal Server Error
+        collector.set_behavior(FakeOtlpBehavior::Status(500));
+        let before_500 = collector.recorded_requests().len();
+        let out_500 = run_isolated_otlp_child(test_name, "status_500", &collector.base_url(), 1_000).await;
+        let combined_500 = format!("{}{}", String::from_utf8_lossy(&out_500.stdout), String::from_utf8_lossy(&out_500.stderr));
+        assert!(out_500.status.success(), "500 child failed:\n{combined_500}");
+        assert_no_otlp_sentinels("500 child output", &combined_500);
+        assert!(
+            collector.recorded_requests().len() > before_500,
+            "500 collector must observe export attempt"
+        );
+
+        // 3. Recovery to HTTP 200 OK
+        collector.set_behavior(FakeOtlpBehavior::Status(200));
+        let before_200 = collector.recorded_requests().len();
+        let out_200 = run_isolated_otlp_child(test_name, "status_200", &collector.base_url(), 1_000).await;
+        let combined_200 = format!("{}{}", String::from_utf8_lossy(&out_200.stdout), String::from_utf8_lossy(&out_200.stderr));
+        assert!(out_200.status.success(), "200 recovery child failed:\n{combined_200}");
+        assert_no_otlp_sentinels("200 recovery child output", &combined_200);
+        assert!(
+            collector.recorded_requests().len() > before_200,
+            "recovered collector must receive subsequent OTLP export"
+        );
+        collector.stop().await;
+
+        // 4. Connection refused (unbound local port)
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
+        let closed_addr = closed_listener.local_addr().expect("ephemeral port addr");
+        drop(closed_listener);
+        let started = std::time::Instant::now();
+        let out_refused = run_isolated_otlp_child(test_name, "conn_refused", &format!("http://{closed_addr}"), 1_000).await;
+        let combined_refused = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_refused.stdout),
+            String::from_utf8_lossy(&out_refused.stderr)
+        );
+        assert!(out_refused.status.success(), "connection-refused child failed:\n{combined_refused}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "connection-refused export must terminate promptly"
+        );
+        assert_no_otlp_sentinels("connection-refused child output", &combined_refused);
+    }
+
+    #[tokio::test]
+    async fn test_otlp_export_enforces_configured_timeout_on_stalled_collector() {
+        use opentelemetry::trace::Tracer as _;
+
+        if env::var_os(FAKE_OTLP_CHILD_ENV).is_some() {
+            let endpoint = env::var(FAKE_OTLP_ENDPOINT_ENV).expect("child endpoint env");
+            let timeout_ms: u64 = env::var(FAKE_OTLP_TIMEOUT_MS_ENV)
+                .expect("child timeout env")
+                .parse()
+                .expect("valid timeout_ms");
+            let config = OtelConfig {
+                endpoint,
+                endpoint_headers: Some(format!("Authorization=Bearer%20{SENTINEL_OTLP_BEARER}")),
+                endpoint_timeout_millis: Some(timeout_ms),
+                traces_export_enabled: Some(true),
+                metrics_export_enabled: Some(false),
+                logs_export_enabled: Some(false),
+                use_stdout: Some(false),
+                ..OtelConfig::default()
+            };
+            let res = build_resource(&config);
+            let trace_ep = resolve_signal_endpoint(None, normalize_otlp_root_endpoint(&config.endpoint), "/v1/traces");
+            let provider = build_tracer_provider(&trace_ep, &config, None, res, Sampler::AlwaysOn, false)
+                .expect("build tracer provider")
+                .expect("tracer provider should be enabled");
+
+            let started = std::time::Instant::now();
+            let flush_result = tokio::task::spawn_blocking({
+                let provider = provider.clone();
+                move || {
+                    let tracer = provider.tracer("rustfs-obs-timeout-test");
+                    tracer.in_span("stalled-span", |_cx| {});
+                    provider.force_flush()
+                }
+            })
+            .await
+            .expect("flush task");
+            let elapsed = started.elapsed();
+
+            let err = flush_result.expect_err("stalled collector must fail with timeout");
+            assert_no_otlp_sentinels("timeout error", &err.to_string());
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "export waited {elapsed:?} instead of respecting 1000ms timeout against 5s stalled collector"
+            );
+
+            let _ = tokio::task::spawn_blocking(move || provider.shutdown())
+                .await
+                .expect("shutdown task");
+            return;
+        }
+
+        let collector = FakeOtlpCollector::start(FakeOtlpBehavior::DelayThenStatus(Duration::from_secs(5), 200)).await;
+        let test_name = "telemetry::otel::tests::test_otlp_export_enforces_configured_timeout_on_stalled_collector";
+        let out = run_isolated_otlp_child(test_name, "timeout", &collector.base_url(), 1_000).await;
+        let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "timeout child failed:\n{combined}");
+        assert_no_otlp_sentinels("timeout child output", &combined);
+        assert!(
+            !collector.recorded_requests().is_empty(),
+            "stalled collector must have received the OTLP request before client timeout"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_init_observability_http_redacts_secrets_across_export_faults_and_shutdown() {
+        if env::var_os(FAKE_OTLP_CHILD_ENV).is_some() {
+            let endpoint = env::var(FAKE_OTLP_ENDPOINT_ENV).expect("child endpoint env");
+            let timeout_ms: u64 = env::var(FAKE_OTLP_TIMEOUT_MS_ENV)
+                .expect("child timeout env")
+                .parse()
+                .expect("valid timeout_ms");
+            let config = OtelConfig {
+                endpoint,
+                endpoint_headers: Some(format!("Authorization=Bearer%20{SENTINEL_OTLP_BEARER}")),
+                endpoint_timeout_millis: Some(timeout_ms),
+                traces_export_enabled: Some(true),
+                metrics_export_enabled: Some(true),
+                logs_export_enabled: Some(true),
+                meter_interval: Some(1),
+                use_stdout: Some(false),
+                log_stdout_enabled: Some(true),
+                ..OtelConfig::default()
+            };
+            let guard = init_observability_http(&config, "info", false).expect("init_observability_http should succeed");
+            let span = tracing::info_span!("fault_isolated_span");
+            {
+                let _enter = span.enter();
+                tracing::info!("observability fault probe");
+                counter!("rustfs_obs_fault_probe_total").increment(1);
+            }
+            tokio::task::spawn_blocking(move || drop(guard))
+                .await
+                .expect("drop OtelGuard cleanly");
+            return;
+        }
+
+        let collector = FakeOtlpCollector::start(FakeOtlpBehavior::Status(401)).await;
+        let test_name = "telemetry::otel::tests::test_init_observability_http_redacts_secrets_across_export_faults_and_shutdown";
+        let out = run_isolated_otlp_child(test_name, "full_init_401", &collector.credentialed_url(), 1_000).await;
+        let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "isolated init_observability_http child failed:\n{combined}");
+        assert!(
+            combined.contains("Initialized observability"),
+            "startup log should still be emitted after endpoint redaction:\n{combined}"
+        );
+        assert!(
+            !collector.recorded_requests().is_empty(),
+            "fake OTLP collector must receive export attempt(s) during full init + shutdown"
+        );
+        assert_no_otlp_sentinels("init_observability_http stdout/stderr", &combined);
+        collector.stop().await;
     }
 }

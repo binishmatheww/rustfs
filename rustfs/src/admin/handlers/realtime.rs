@@ -18,25 +18,24 @@
 //! keeping the response format explicitly NDJSON. It is not a Prometheus text
 //! exposition endpoint.
 
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::router::Operation;
+mod cluster_scanner;
+
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::access::spawn_traced;
 use crate::admin::storage_api::metrics::{CollectMetricsOpts, MetricType, collect_local_metrics};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Uri};
 use hyper::StatusCode;
 use matchit::Params;
 use rustfs_madmin::metrics::RealtimeMetrics;
 use rustfs_madmin::utils::parse_duration;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::header::CONTENT_TYPE;
-use s3s::stream::{ByteStream, DynByteStream};
-use s3s::{Body, S3Request, S3Response, S3Result, StdError, s3_error};
+use rustfs_s3_types::{Body, S3Result, StdError, s3_error};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration as StdDuration;
 use tokio::select;
 use tokio::sync::mpsc;
@@ -66,6 +65,8 @@ struct MetricsParams {
     by_dep_id: String,
     #[serde(skip)]
     n_set: bool,
+    scope: String,
+    valid_cluster_count: bool,
 }
 
 impl Default for MetricsParams {
@@ -81,7 +82,22 @@ impl Default for MetricsParams {
             by_job_id: Default::default(),
             by_dep_id: Default::default(),
             n_set: false,
+            scope: String::new(),
+            valid_cluster_count: true,
         }
+    }
+}
+
+impl MetricsParams {
+    fn is_single_cluster_scanner_sample(&self) -> bool {
+        self.valid_cluster_count
+            && self.types == 1
+            && self.hosts.is_empty()
+            && self.disks.is_empty()
+            && self.by_job_id.is_empty()
+            && self.by_dep_id.is_empty()
+            && self.by_host != "true"
+            && self.by_disk != "true"
     }
 }
 
@@ -92,6 +108,11 @@ fn extract_metrics_init_params(uri: &Uri) -> MetricsParams {
         for param in params {
             let mut parts = param.split('=');
             if let Some(key) = parts.next() {
+                if key == "scope"
+                    && let Some(value) = parts.next()
+                {
+                    mp.scope = value.to_owned();
+                }
                 if key == "disks"
                     && let Some(value) = parts.next()
                 {
@@ -111,7 +132,9 @@ fn extract_metrics_init_params(uri: &Uri) -> MetricsParams {
                     && let Some(value) = parts.next()
                 {
                     mp.n_set = true;
-                    mp.n = value.parse::<u64>().unwrap_or(DEFAULT_METRICS_SAMPLES);
+                    let count = value.parse::<u64>();
+                    mp.valid_cluster_count = count == Ok(1);
+                    mp.n = count.unwrap_or(DEFAULT_METRICS_SAMPLES);
                 }
                 if key == "types"
                     && let Some(value) = parts.next()
@@ -163,43 +186,56 @@ fn resolve_sample_count(mp: &MetricsParams) -> u64 {
     requested
 }
 
-struct MetricsStream {
-    inner: ReceiverStream<Result<Bytes, StdError>>,
-}
-
-impl Stream for MetricsStream {
-    type Item = Result<Bytes, StdError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = Pin::into_inner(self);
-        this.inner.poll_next_unpin(cx)
-    }
-}
-
-impl ByteStream for MetricsStream {}
-
 pub struct MetricsHandler {}
 
 /// The pre-check keeps this endpoint's historical `AccessDenied` missing-credentials
 /// response; the shared gate reports `InvalidRequest` "get cred failed".
-async fn authorize_metrics_request(req: &S3Request<Body>) -> S3Result<()> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    }
+fn authorize_metrics_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
 
-    authorize_admin_request(req, vec![Action::AdminAction(AdminAction::GetMetricsAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetMetricsAction)]).await?;
+        Ok(())
+    })
 }
 
 #[async_trait::async_trait]
 impl Operation for MetricsHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        debug!("handle MetricsHandler, uri: {:?}, params: {:?}", req.uri, params);
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        debug!("handle MetricsHandler, uri: {:?}, params: {:?}", req.uri(), params);
         authorize_metrics_request(&req).await?;
         debug!("validated console metrics admin authorization");
 
-        let mp = extract_metrics_init_params(&req.uri);
+        let mp = extract_metrics_init_params(req.uri());
         debug!("mp: {:?}", mp);
+
+        if mp.scope == "cluster" {
+            if !mp.is_single_cluster_scanner_sample() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "cluster scanner summaries require n=1, types=1 and no node filters"
+                ));
+            }
+            let cluster_scanner =
+                cluster_scanner::read(crate::admin::runtime_sources::app_context_from_envelope(req.envelope())).await;
+            #[derive(Serialize)]
+            struct ClusterFrame {
+                cluster_scanner: cluster_scanner::Summary,
+                #[serde(rename = "final")]
+                finished: bool,
+            }
+            let mut encoded = serde_json::to_vec(&ClusterFrame {
+                cluster_scanner,
+                finished: true,
+            })
+            .map_err(|_| s3_error!(InternalError, "could not encode cluster scanner status"))?;
+            encoded.push(b'\n');
+            let mut header = HeaderMap::new();
+            header.insert(CONTENT_TYPE, HeaderValue::from_static(CONSOLE_METRICS_CONTENT_TYPE));
+            return Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(encoded), header));
+        }
 
         let tick = parse_duration(&mp.tick).unwrap_or_else(|_| StdDuration::from_secs(3));
         let mut n = resolve_sample_count(&mp);
@@ -223,11 +259,8 @@ impl Operation for MetricsHandler {
             job_id: mp.by_job_id,
             dep_id: mp.by_dep_id,
         };
-        let (tx, rx) = mpsc::channel(10);
-        let in_stream: DynByteStream = Box::pin(MetricsStream {
-            inner: ReceiverStream::new(rx),
-        });
-        let body = Body::from(in_stream);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(10);
+        let body = Body::from_stream(ReceiverStream::new(rx));
 
         spawn_traced(async move {
             while n > 0 {
@@ -270,7 +303,7 @@ impl Operation for MetricsHandler {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static(CONSOLE_METRICS_CONTENT_TYPE));
 
-        Ok(S3Response::with_headers((StatusCode::OK, body), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, body, header))
     }
 }
 
@@ -280,23 +313,41 @@ mod tests {
         CONSOLE_METRICS_CONTENT_TYPE, DEFAULT_METRICS_SAMPLES, MAX_METRICS_SAMPLES, MetricsHandler, extract_metrics_init_params,
         resolve_sample_count,
     };
-    use crate::admin::router::Operation;
+    use crate::admin::operation::AdminRequest;
+    use crate::admin::operation::Operation;
     use http::{Extensions, HeaderMap, Uri};
     use hyper::Method;
     use matchit::Params;
-    use s3s::{Body, S3ErrorCode, S3Request};
+    use rustfs_s3_types::Body;
+    use rustfs_s3_types::S3ErrorCode;
 
-    fn build_metrics_request(uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method: Method::GET,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
+    fn build_metrics_request(uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(Method::GET, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(Extensions::new())
+            .body(Body::empty())
+            .build()
+    }
+
+    #[test]
+    fn cluster_scanner_scope_only_accepts_one_unfiltered_scanner_sample() {
+        fn params(query: &str) -> super::MetricsParams {
+            let uri = format!("/rustfs/admin/v3/realtime?scope=cluster&{query}")
+                .parse()
+                .expect("test URI");
+            extract_metrics_init_params(&uri)
+        }
+        let valid = params("n=1&types=1");
+        assert_eq!(valid.scope, "cluster");
+        assert!(valid.is_single_cluster_scanner_sample());
+        for query in [
+            "types=1&n=5",
+            "types=1&n=bad",
+            "types=3&n=1",
+            "types=1&n=1&hosts=only-one",
+            "types=1&by-host=true",
+        ] {
+            assert!(!params(query).is_single_cluster_scanner_sample(), "{query}");
         }
     }
 
@@ -331,15 +382,18 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_handler_rejects_missing_credentials() {
-        let result = MetricsHandler {}
-            .call(build_metrics_request("/rustfs/admin/v3/realtime"), Params::new())
-            .await;
-        let err = match result {
-            Ok(_) => panic!("metrics handler must reject unauthenticated requests"),
-            Err(err) => err,
-        };
+        for uri in [
+            "/rustfs/admin/v3/realtime",
+            "/rustfs/admin/v3/realtime?scope=cluster&types=1&n=1",
+        ] {
+            let result = MetricsHandler {}.call(build_metrics_request(uri), Params::new()).await;
+            let err = match result {
+                Ok(_) => panic!("metrics handler must reject unauthenticated requests"),
+                Err(err) => err,
+            };
 
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
-        assert_eq!(err.message(), Some("Signature is required"));
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(err.message(), Some("Signature is required"));
+        }
     }
 }

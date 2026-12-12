@@ -27,11 +27,12 @@ documentation = "https://docs.rs/rustfs-obs/latest/rustfs_obs/"
 
 [features]
 default = []
+# Default-off JSON isolation for sampled local-batch diagnostic root events.
+diagnostic-local-batch = []
+# Exact HTTP/2 PING ACK timeout observation. The root feature also enables
+# Hyper's unstable tracing event in rustfs-protos.
+diagnostic-internode-http2-ping = ["rustfs-io-metrics/diagnostic-internode-http2-ping"]
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
-    "hotpath/crossbeam",
     "rustfs-audit/hotpath",
     "rustfs-common/hotpath",
     "rustfs-config/hotpath",
@@ -45,7 +46,6 @@ hotpath = [
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-audit/hotpath-alloc",
     "rustfs-common/hotpath-alloc",
     "rustfs-config/hotpath-alloc",
@@ -59,7 +59,6 @@ hotpath-alloc = [
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-audit/hotpath-cpu",
     "rustfs-common/hotpath-cpu",
     "rustfs-config/hotpath-cpu",
@@ -102,12 +101,12 @@ required-features = ["dial9"]
 workspace = true
 
 [dependencies]
-hotpath.workspace = true
 rustfs-audit = { workspace = true }
 rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
 rustfs-scanner-metrics = { workspace = true }
 rustfs-config = { workspace = true, features = ["observability"] }
+rustfs-data-usage = { workspace = true }
 # NOTE: This dependency on rustfs-ecstore is a known architectural limitation.
 # The obs crate imports types from ecstore for metrics collection.
 # Breaking this dependency would require defining traits in obs and
@@ -122,7 +121,6 @@ rustfs-security-governance = { workspace = true }
 rustfs-storage-api = { workspace = true }
 rustfs-utils = { workspace = true, features = ["ip"] }
 rustix = { workspace = true, features = ["fs", "stdio"] }
-chrono = { workspace = true, features = ["serde"] }
 flate2 = { workspace = true }
 glob = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
@@ -139,7 +137,7 @@ opentelemetry-stdout = { workspace = true }
 opentelemetry-otlp = { workspace = true, features = ["gzip-http", "reqwest-rustls"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
 percent-encoding = { workspace = true }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls", "http2", "blocking", "system-proxy"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
@@ -153,7 +151,7 @@ url.workspace = true
 dial9 = { workspace = true, optional = true, features = ["tokio", "process-resource"] }
 thiserror = { workspace = true }
 zstd = { workspace = true, features = ["zstdmt"] }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["system", "network"] }
 nvml-wrapper = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")))'.dependencies]
@@ -164,6 +162,7 @@ libc = { workspace = true }
 
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 temp-env = { workspace = true }
 log.workspace = true
@@ -173,3 +172,6 @@ rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", 
 rustls-pki-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-rustls = { workspace = true, default-features = false, features = ["aws-lc-rs"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+rustfs-common = { workspace = true, features = ["test-util"] }

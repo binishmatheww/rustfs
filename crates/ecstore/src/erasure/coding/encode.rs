@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::adaptive_queue::{AdaptiveQueue, EncodeStream, QueuePressure, node_queue_bytes};
 use crate::disk::error::Error;
 use crate::disk::error_reduce::{
     OBJECT_OP_IGNORED_ERRS, WriteQuorumFailureSummary, build_write_quorum_failure_summary, reduce_write_quorum_errs,
@@ -20,13 +21,19 @@ use crate::erasure::coding::BitrotWriterWrapper;
 use crate::erasure::coding::Erasure;
 use crate::erasure::coding::erasure::EncodedBlock;
 use crate::io_support::shard_integrity::{IntegrityBuilder, PreparedIntegrity};
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::runtime::sources as runtime_sources;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use rustfs_utils::HashAlgorithm;
-use std::pin::Pin;
-use std::sync::Arc;
+use rustfs_config::{
+    DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE, ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, ENV_ERASURE_ENCODE_AUTO_BUFFER_MS,
+    ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS, ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC,
+};
+use rustfs_object_data_cache::{EffectiveMemory, resolve_effective_memory};
+use rustfs_utils::{EnvParseOutcome, HashAlgorithm};
+use smallvec::SmallVec;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::vec;
 use tokio::io::AsyncRead;
@@ -41,9 +48,16 @@ const ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: &str = "RUSTFS_ERASURE_ENCOD
 const ENV_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: &str = "RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS";
 const ENV_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: &str = "RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST";
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
+const SMALL_MEMORY_ENCODE_QUEUE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const SMALL_MEMORY_ENCODE_QUEUE_MIN_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS: usize = 32;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: usize = 4;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: bool = true;
+const ENCODE_QUEUE_BLOCK_TIERS: [usize; 8] = [1, 2, 4, 8, 12, 16, 24, DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS];
+const EVENT_EC_ENCODE_QUEUE_BUDGET: &str = "ec_encode_queue_budget";
+const EVENT_EC_ENCODE_QUEUE_CAPACITY: &str = "ec_encode_queue_capacity";
+const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+const LOG_SUBSYSTEM_ERASURE_ENCODE: &str = "erasure_encode";
 
 pub(crate) enum IntegrityEncodeMode {
     Inline(usize),
@@ -52,11 +66,110 @@ pub(crate) enum IntegrityEncodeMode {
     Batched,
 }
 
-/// Cached value of `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` env var.
-/// Read once at first use via `OnceLock` to avoid per-encode syscall.
-static CACHED_MAX_INFLIGHT_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static CACHED_BATCH_BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static CACHED_BYTESMUT_INGEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ENCODE_QUEUE_BUDGET: OnceLock<EncodeQueueBudget> = OnceLock::new();
+static ADAPTIVE_QUEUE: OnceLock<AdaptiveQueue> = OnceLock::new();
+static FIXED_ENCODE_QUEUE_BYTES: OnceLock<EnvParseOutcome<usize>> = OnceLock::new();
+static CACHED_BATCH_BLOCKS: OnceLock<usize> = OnceLock::new();
+static CACHED_BYTESMUT_INGEST: OnceLock<bool> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum EncodeQueueBudget {
+    Fixed(usize),
+    Auto {
+        target_logical_bytes: u64,
+        memory: EffectiveMemory,
+        peak_streams: u64,
+    },
+}
+
+impl EncodeQueueBudget {
+    fn resolve(fixed: EnvParseOutcome<usize>, auto: impl FnOnce() -> Option<Self>) -> Self {
+        Self::resolve_with_fallback(fixed, auto, || DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+    }
+
+    fn resolve_with_fallback(
+        fixed: EnvParseOutcome<usize>,
+        auto: impl FnOnce() -> Option<Self>,
+        absent_fallback_bytes: impl FnOnce() -> usize,
+    ) -> Self {
+        match fixed {
+            EnvParseOutcome::Parsed(bytes) => Self::Fixed(bytes),
+            EnvParseOutcome::Invalid => Self::Fixed(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES),
+            EnvParseOutcome::Absent => auto().unwrap_or_else(|| Self::Fixed(absent_fallback_bytes())),
+        }
+    }
+
+    fn auto(
+        stream_mib_per_sec: u64,
+        buffer_ms: u64,
+        peak_streams: u64,
+        memory: impl FnOnce() -> EffectiveMemory,
+    ) -> Option<Self> {
+        if stream_mib_per_sec == 0 || buffer_ms == 0 || peak_streams == 0 {
+            return None;
+        }
+        let target_logical_bytes = stream_mib_per_sec
+            .checked_mul(buffer_ms)?
+            .checked_mul(1024 * 1024)?
+            .div_ceil(1000);
+        let memory = memory();
+        if memory.total_bytes == 0 {
+            return None;
+        }
+        Some(Self::Auto {
+            target_logical_bytes,
+            memory,
+            peak_streams,
+        })
+    }
+
+    fn capacity(
+        self,
+        block_size: usize,
+        expanded_block_bytes: usize,
+        batch_blocks: usize,
+        stream: Option<&EncodeStream>,
+    ) -> usize {
+        match self {
+            Self::Fixed(bytes) => encode_channel_capacity(expanded_block_bytes, bytes),
+            Self::Auto {
+                mut target_logical_bytes,
+                memory,
+                peak_streams,
+            } => {
+                let mut node_bytes = node_queue_bytes(memory);
+                let mut streams = peak_streams;
+                if let Some(stream) = stream {
+                    match stream.pressure {
+                        QueuePressure::Clear => {}
+                        QueuePressure::Writer => target_logical_bytes /= 2,
+                        QueuePressure::Memory => return 1,
+                    }
+                    node_bytes = stream.node_bytes;
+                    streams = streams.max(stream.active);
+                }
+                let per_stream_bytes = node_bytes / streams;
+                let target_blocks = u128::from(target_logical_bytes).div_ceil(block_size as u128);
+                let top_tier = ENCODE_QUEUE_BLOCK_TIERS
+                    .iter()
+                    .position(|&blocks| blocks as u128 >= target_blocks)
+                    .unwrap_or(ENCODE_QUEUE_BLOCK_TIERS.len() - 1);
+                ENCODE_QUEUE_BLOCK_TIERS[..=top_tier]
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&blocks| {
+                        let batch = batch_blocks.min(blocks);
+                        let queued = blocks.div_ceil(batch) * batch;
+                        // Reserve one producer batch, one writer batch, and an ingest block.
+                        let buffered = queued + 2 * batch + 1;
+                        buffered as u128 * expanded_block_bytes as u128 <= u128::from(per_stream_bytes)
+                    })
+                    .unwrap_or(1)
+            }
+        }
+    }
+}
 
 #[inline(always)]
 fn stage_timer_if_enabled() -> Option<Instant> {
@@ -87,13 +200,113 @@ fn encode_batch_block_count() -> usize {
     })
 }
 
-fn erasure_encode_max_inflight_bytes() -> usize {
-    *CACHED_MAX_INFLIGHT_BYTES.get_or_init(|| {
-        rustfs_utils::get_env_usize(
-            ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES,
-            DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES,
-        )
+fn fixed_encode_queue_bytes() -> EnvParseOutcome<usize> {
+    FIXED_ENCODE_QUEUE_BYTES
+        .get_or_init(|| {
+            let key = ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES;
+            let outcome = rustfs_utils::get_env_parse_outcome(key);
+            if matches!(outcome, EnvParseOutcome::Absent) && std::env::var_os(key).is_some() {
+                // The shared parser also reports a non-Unicode value as absent.
+                return EnvParseOutcome::Invalid;
+            }
+            outcome
+        })
+        .clone()
+}
+
+fn encode_queue_budget() -> EncodeQueueBudget {
+    ENCODE_QUEUE_BUDGET
+        .get()
+        .copied()
+        .unwrap_or_else(|| EncodeQueueBudget::resolve(fixed_encode_queue_bytes(), || None))
+}
+
+fn start_encode_queue(block_size: usize, expanded_block_bytes: usize, batch_blocks: usize) -> (usize, Option<EncodeStream>) {
+    let budget = encode_queue_budget();
+    let stream = match budget {
+        EncodeQueueBudget::Auto { .. } => ADAPTIVE_QUEUE.get().map(AdaptiveQueue::start_stream),
+        EncodeQueueBudget::Fixed(_) => None,
+    };
+    let capacity = budget.capacity(block_size, expanded_block_bytes, batch_blocks, stream.as_ref());
+    if let Some(stream) = &stream {
+        tracing::debug!(
+            event = EVENT_EC_ENCODE_QUEUE_CAPACITY,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_ERASURE_ENCODE,
+            state = stream.pressure.as_str(),
+            capacity_blocks = capacity,
+            active_streams = stream.active,
+            node_bytes = stream.node_bytes,
+            expanded_block_bytes,
+            "Selected adaptive encode queue capacity"
+        );
+    }
+    (capacity, stream)
+}
+
+fn default_encode_queue_bytes_for_memory(total_bytes: u64) -> usize {
+    if total_bytes == 0 || total_bytes > SMALL_MEMORY_ENCODE_QUEUE_THRESHOLD_BYTES {
+        return DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES;
+    }
+    // On small-memory hosts (<= 8 GiB), an uncapped 32 MiB per-PUT channel lets
+    // concurrent large PUTs pin 200+ MiB in heap and starve Linux Page Cache.
+    // Scaling to ~total_bytes / 1024 (4 MiB on 4 GiB nodes -> 2 queued + 1
+    // encoding + 1 writing = 4 blocks pipelined) preserves producer/writer
+    // overlap while capping peak per-PUT memory.
+    usize::try_from(total_bytes / 1024)
+        .unwrap_or(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+        .clamp(SMALL_MEMORY_ENCODE_QUEUE_MIN_BYTES, DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+}
+
+pub(crate) async fn init_encode_queue_budget() {
+    if ENCODE_QUEUE_BUDGET.get().is_some() {
+        return;
+    }
+    // Standalone encoders and an interrupted startup probe use the fixed policy.
+    let _ = tokio::task::spawn_blocking(|| {
+        ENCODE_QUEUE_BUDGET.get_or_init(|| {
+            let fixed = fixed_encode_queue_bytes();
+            let auto_stream = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC);
+            let auto_buffer = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS);
+            let auto_streams = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS);
+            let any_auto_env = auto_stream.is_some() || auto_buffer.is_some() || auto_streams.is_some();
+            let budget = EncodeQueueBudget::resolve_with_fallback(
+                fixed,
+                || EncodeQueueBudget::auto(auto_stream?, auto_buffer?, auto_streams?, resolve_effective_memory),
+                || {
+                    if any_auto_env {
+                        DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES
+                    } else {
+                        default_encode_queue_bytes_for_memory(resolve_effective_memory().total_bytes)
+                    }
+                },
+            );
+            if let EncodeQueueBudget::Auto {
+                target_logical_bytes,
+                memory,
+                peak_streams,
+            } = budget
+            {
+                let adaptive = rustfs_utils::get_env_bool(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE);
+                if adaptive {
+                    let _ = ADAPTIVE_QUEUE.set(AdaptiveQueue::new(memory));
+                }
+                let per_stream_bytes = node_queue_bytes(memory) / peak_streams;
+                tracing::info!(
+                    event = EVENT_EC_ENCODE_QUEUE_BUDGET,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_ERASURE_ENCODE,
+                    state = "auto",
+                    target_logical_bytes,
+                    per_stream_bytes,
+                    adaptive,
+                    "Initialized encode queue budget"
+                );
+            }
+            budget
+        });
     })
+    .await;
 }
 
 fn use_bytesmut_ingest() -> bool {
@@ -103,8 +316,23 @@ fn use_bytesmut_ingest() -> bool {
 }
 
 fn small_ingest_capacity(erasure: &Erasure, size_hint: usize) -> usize {
-    let data_len = size_hint.min(erasure.block_size);
-    erasure.encoded_capacity_for_data_len(data_len).min(erasure.block_size)
+    if size_hint <= erasure.block_size {
+        erasure.encoded_capacity_for_data_len(size_hint)
+    } else {
+        erasure.block_size
+    }
+}
+
+fn inline_ingest_capacity(erasure: &Erasure, size_hint: usize) -> std::io::Result<usize> {
+    let capacity = small_ingest_capacity(erasure, size_hint);
+    if capacity == 0 {
+        return Ok(0);
+    }
+    erasure
+        .total_shard_count()
+        .checked_mul(HashAlgorithm::HighwayHash256S.size())
+        .and_then(|hash_bytes| capacity.checked_add(hash_bytes))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "inline ingest capacity exceeds usize"))
 }
 
 /// Keeps the encoder producer scoped to its parent future. Tokio detaches a
@@ -254,7 +482,17 @@ async fn send_queued<T>(
     entry: T,
     bytes: usize,
 ) -> Result<(), mpsc::error::SendError<InflightEntry<T>>> {
-    sender.send(InflightEntry::new(entry, bytes)).await
+    let wait = ADAPTIVE_QUEUE
+        .get()
+        .filter(|_| sender.capacity() == 0)
+        .map(|adaptive| (adaptive, Instant::now()));
+    let result = sender.send(InflightEntry::new(entry, bytes)).await;
+    if let Some((adaptive, started)) = wait
+        && result.is_ok()
+    {
+        adaptive.observe_send_wait(started.elapsed());
+    }
+    result
 }
 
 fn queued_batch_bytes(batch: &[EncodedBlock]) -> usize {
@@ -326,43 +564,84 @@ impl Default for WriteProgressPolicy {
     }
 }
 
+/// Caller-specific completion behavior for an erasure write.
+///
+/// A multipart upload must not discard a different healthy shard from each
+/// part merely because another quorum finished first: the final object needs
+/// a quorum of disks carrying every part. Pending writers still obey the
+/// existing progress and absolute deadlines and never count as completed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShardWritePolicy {
+    quorum: usize,
+    post_quorum: PostQuorumPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostQuorumPolicy {
+    Grace,
+    ExistingBudget,
+}
+
+impl ShardWritePolicy {
+    pub(crate) fn object(quorum: usize) -> Self {
+        Self {
+            quorum,
+            post_quorum: PostQuorumPolicy::Grace,
+        }
+    }
+
+    pub(crate) fn multipart(quorum: usize) -> Self {
+        Self {
+            quorum,
+            post_quorum: PostQuorumPolicy::ExistingBudget,
+        }
+    }
+}
+
 /// After write quorum is already in hand, how long a slower shard may still
 /// finish before it is dropped. The per-shard stall budget (30s by default)
 /// is what a black-hole peer is allowed to consume *before* quorum exists.
 /// Once quorum exists, waiting out that whole budget pins the caller for as
 /// long as the client request timeout, so the client gives up on a write the
 /// remaining disks have already accepted.
-const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+///
+/// 1500ms remains 20x shorter than the 30s stall budget so truly hung peers are
+/// dropped promptly, while giving healthy cloud/NVMe disks enough headroom for
+/// normal 250-800ms write/fdatasync tail latency spikes without triggering
+/// false degraded writes and metastable background heal storms.
+const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn post_quorum_straggler_grace(stall_timeout: Option<std::time::Duration>) -> Option<std::time::Duration> {
     stall_timeout.map(|stall| stall.min(WRITE_QUORUM_STRAGGLER_GRACE))
 }
 
-/// Drive shard ops until write quorum has succeeded and stragglers have had
-/// [`post_quorum_straggler_grace`] to finish. Returns `true` for each slot
-/// whose future completed; `false` means the caller must fail that slot.
+/// Drive shard operations within their existing deadlines. Ordinary object
+/// writes additionally stop after the post-quorum grace; multipart writes keep
+/// polling all candidates within the same operation budget. A `false` slot
+/// never completed and must be excluded from commit.
 async fn await_write_quorum<F>(
     write_quorum: usize,
     stall_timeout: Option<std::time::Duration>,
     slot_count: usize,
+    post_quorum: PostQuorumPolicy,
     mut futures: FuturesUnordered<F>,
-) -> Vec<bool>
+) -> SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>
 where
     F: std::future::Future<Output = (usize, bool)>,
 {
-    let mut saw = vec![false; slot_count];
+    let mut saw = smallvec::smallvec![false; slot_count];
     let mut successes = 0usize;
-    let mut grace: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut grace = std::pin::pin!(None::<tokio::time::Sleep>);
     loop {
         if futures.is_empty() {
             break;
         }
-        let completed = match grace.as_mut() {
+        let completed = match grace.as_mut().as_pin_mut() {
             Some(sleep) => {
                 tokio::select! {
                     biased;
                     item = futures.next() => item,
-                    () = sleep.as_mut() => break,
+                    () = sleep => break,
                 }
             }
             None => futures.next().await,
@@ -376,10 +655,11 @@ where
         if succeeded {
             successes = successes.saturating_add(1);
             if successes >= write_quorum
+                && post_quorum == PostQuorumPolicy::Grace
                 && grace.is_none()
                 && let Some(delay) = post_quorum_straggler_grace(stall_timeout)
             {
-                grace = Some(Box::pin(tokio::time::sleep(delay)));
+                grace.set(Some(tokio::time::sleep(delay)));
             }
         }
     }
@@ -404,6 +684,7 @@ pub(crate) struct MultiWriter<'a> {
     writers: &'a mut [Option<BitrotWriterWrapper>],
     integrity: Option<&'a mut IntegrityBuilder>,
     write_quorum: usize,
+    post_quorum: PostQuorumPolicy,
     errs: Vec<Option<Error>>,
     policy: WriteProgressPolicy,
     /// Absolute deadline for the whole object, armed lazily on the first
@@ -412,16 +693,21 @@ pub(crate) struct MultiWriter<'a> {
 }
 
 impl<'a> MultiWriter<'a> {
-    pub fn new(writers: &'a mut [Option<BitrotWriterWrapper>], write_quorum: usize) -> Self {
-        Self::with_policy(writers, write_quorum, WriteProgressPolicy::default())
+    pub fn new(writers: &'a mut [Option<BitrotWriterWrapper>], write_policy: ShardWritePolicy) -> Self {
+        Self::with_policy(writers, write_policy, WriteProgressPolicy::default())
     }
 
-    pub fn with_policy(writers: &'a mut [Option<BitrotWriterWrapper>], write_quorum: usize, policy: WriteProgressPolicy) -> Self {
+    pub fn with_policy(
+        writers: &'a mut [Option<BitrotWriterWrapper>],
+        write_policy: ShardWritePolicy,
+        policy: WriteProgressPolicy,
+    ) -> Self {
         let length = writers.len();
         MultiWriter {
             writers,
             integrity: None,
-            write_quorum,
+            write_quorum: write_policy.quorum,
+            post_quorum: write_policy.post_quorum,
             errs: vec![None; length],
             policy,
             absolute_deadline: None,
@@ -453,24 +739,32 @@ impl<'a> MultiWriter<'a> {
         }
     }
 
-    async fn write_shard(writer_opt: &mut Option<BitrotWriterWrapper>, err: &mut Option<Error>, shard: &[u8]) {
+    async fn write_shard_bytes(
+        writer_opt: &mut Option<BitrotWriterWrapper>,
+        err: &mut Option<Error>,
+        digest_slot: Option<&mut Option<[u8; 32]>>,
+        shard: Bytes,
+        integrity_spec: Option<(rustfs_filemeta::shard_integrity::PartIntegrity, u32, usize)>,
+    ) {
+        let shard_len = shard.len();
         match writer_opt {
-            Some(writer) => {
-                match writer.write(shard).await {
-                    Ok(n) => {
-                        if n < shard.len() {
-                            *err = Some(Error::ShortWrite);
-                            *writer_opt = None; // Mark as failed
-                        } else {
-                            *err = None;
-                        }
+            Some(writer) => match writer.write_shard_bytes(shard, integrity_spec).await {
+                Ok((n, digest)) => {
+                    if let Some(slot) = digest_slot {
+                        *slot = digest;
                     }
-                    Err(e) => {
-                        *err = Some(Error::from(e));
-                        *writer_opt = None; // Mark as failed so the caller drops this disk before commit
+                    if n < shard_len {
+                        *err = Some(Error::ShortWrite);
+                        *writer_opt = None; // Mark as failed
+                    } else {
+                        *err = None;
                     }
                 }
-            }
+                Err(e) => {
+                    *err = Some(Error::from(e));
+                    *writer_opt = None; // Mark as failed so the caller drops this disk before commit
+                }
+            },
             None => {
                 *err = Some(Error::DiskNotFound);
             }
@@ -478,19 +772,42 @@ impl<'a> MultiWriter<'a> {
     }
 
     pub async fn write(&mut self, data: Vec<Bytes>) -> std::io::Result<()> {
-        self.write_shards(data.iter().map(Bytes::as_ref)).await
+        self.write_shards_bytes(data.into_iter(), (0..self.writers.len()).map(|_| None), None)
+            .await
     }
 
     async fn write_block(&mut self, block: &EncodedBlock) -> std::io::Result<()> {
+        let Some(integrity_part) = self.integrity.as_ref().map(|builder| builder.part().clone()) else {
+            return self
+                .write_shards_bytes(block.shards_bytes(), (0..self.writers.len()).map(|_| None), None)
+                .await;
+        };
+        if block.shards().len() != integrity_part.layout.shards() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shard integrity verification failed",
+            ));
+        }
+
+        let mut digests = vec![None; self.writers.len()];
+        let write_res = self
+            .write_shards_bytes(block.shards_bytes(), digests.iter_mut().map(Some), Some(&integrity_part))
+            .await;
         if let Some(integrity) = &mut self.integrity {
             // Commit every coding index, including disks absent from the write.
-            integrity.push(block.shards()).await?;
+            integrity.push_with_precomputed(block.shards(), &digests).await?;
         }
-        self.write_shards(block.shards()).await
+        write_res
     }
 
-    async fn write_shards<'b>(&mut self, shards: impl ExactSizeIterator<Item = &'b [u8]>) -> std::io::Result<()> {
+    async fn write_shards_bytes<'digest>(
+        &mut self,
+        shards: impl ExactSizeIterator<Item = Bytes>,
+        digest_slots: impl ExactSizeIterator<Item = Option<&'digest mut Option<[u8; 32]>>>,
+        integrity_part: Option<&rustfs_filemeta::shard_integrity::PartIntegrity>,
+    ) -> std::io::Result<()> {
         assert_eq!(shards.len(), self.writers.len());
+        assert_eq!(digest_slots.len(), self.writers.len());
 
         let budget = self.next_progress_budget();
         let stall_timeout = self.policy.stall_timeout;
@@ -498,33 +815,47 @@ impl<'a> MultiWriter<'a> {
         let slot_count = self.writers.len();
         let saw = {
             let futures = FuturesUnordered::new();
-            for (index, ((writer_opt, err), shard)) in self.writers.iter_mut().zip(self.errs.iter_mut()).zip(shards).enumerate() {
+            for (index, (((writer_opt, err), digest_slot), shard)) in self
+                .writers
+                .iter_mut()
+                .zip(self.errs.iter_mut())
+                .zip(digest_slots)
+                .zip(shards)
+                .enumerate()
+            {
                 if err.is_some() {
                     continue; // Skip if we already have an error for this writer
                 }
+                let integrity_spec = integrity_part.map(|part| (part.clone(), part.stripes, index));
                 // A shard write that makes no forward progress within `budget` is
                 // failed and its disk dropped, so a stalled peer cannot pin an
                 // otherwise-healthy write quorum (rustfs/backlog#1319). `budget`
                 // is recomputed per block, so it bounds a stall — not the total
-                // transfer time — and a slow-but-honest writer is never killed
-                // while quorum is still open. Once quorum has succeeded, a
-                // straggler only gets `WRITE_QUORUM_STRAGGLER_GRACE` more time.
+                // transfer time. Only ordinary object writes add the shorter
+                // post-quorum grace; multipart preserves this operation budget.
                 futures.push(async move {
                     match budget {
-                        Some(budget) => match tokio::time::timeout(budget, Self::write_shard(writer_opt, err, shard)).await {
-                            Ok(()) => {}
-                            Err(_elapsed) => {
-                                *err = Some(Error::Timeout);
-                                *writer_opt = None;
+                        Some(budget) => {
+                            match tokio::time::timeout(
+                                budget,
+                                Self::write_shard_bytes(writer_opt, err, digest_slot, shard, integrity_spec),
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(_elapsed) => {
+                                    *err = Some(Error::Timeout);
+                                    *writer_opt = None;
+                                }
                             }
-                        },
-                        None => Self::write_shard(writer_opt, err, shard).await,
+                        }
+                        None => Self::write_shard_bytes(writer_opt, err, digest_slot, shard, integrity_spec).await,
                     }
                     let succeeded = err.is_none() && writer_opt.is_some();
                     (index, succeeded)
                 });
             }
-            await_write_quorum(write_quorum, stall_timeout, slot_count, futures).await
+            await_write_quorum(write_quorum, stall_timeout, slot_count, self.post_quorum, futures).await
         };
         abandon_unfinished_writers(self.writers, &mut self.errs, &saw);
 
@@ -570,6 +901,36 @@ impl<'a> MultiWriter<'a> {
         }
     }
 
+    pub(crate) async fn finish_and_shutdown(&mut self, total: usize) -> std::io::Result<()> {
+        let mut prewritten = Vec::new();
+        if let Some(integrity) = self.integrity.as_deref_mut() {
+            let prepared = integrity.prepare(total).await?;
+            if let Some(idx_bytes) = prepared.memory_bytes() {
+                let idx_name = prepared.part.file_name();
+                prewritten.resize(self.writers.len(), false);
+                for (index, (writer_opt, err)) in self.writers.iter_mut().zip(self.errs.iter()).enumerate() {
+                    if err.is_none()
+                        && let Some(writer) = writer_opt.as_mut()
+                    {
+                        prewritten[index] = writer.set_pending_integrity_index(&idx_name, idx_bytes.clone());
+                    }
+                }
+            }
+        }
+        self.shutdown().await?;
+        if let Some(integrity) = self.integrity.take()
+            && !prewritten.is_empty()
+        {
+            for (index, slot) in prewritten.iter_mut().enumerate() {
+                if self.errs[index].is_some() || self.writers[index].is_none() {
+                    *slot = false;
+                }
+            }
+            integrity.set_prewritten_disks(prewritten);
+        }
+        Ok(())
+    }
+
     pub async fn shutdown(&mut self) -> std::io::Result<()> {
         crate::hp_guard!("MultiWriter::shutdown");
         let budget = self.next_progress_budget();
@@ -587,8 +948,8 @@ impl<'a> MultiWriter<'a> {
                 // here forever for a small object whose bytes were fully buffered
                 // (so `write` never blocked). Bound it with the same progress
                 // budget and drop the stalled writer before the quorum check.
-                // After quorum has shut down, do not keep waiting out the rest of
-                // that budget for a peer that has stopped answering.
+                // Ordinary object writes also apply their post-quorum grace;
+                // multipart waits for all candidates within this same budget.
                 futures.push(async move {
                     match budget {
                         Some(budget) => match tokio::time::timeout(budget, Self::shutdown_writer(writer_opt, err)).await {
@@ -604,7 +965,7 @@ impl<'a> MultiWriter<'a> {
                     (index, succeeded)
                 });
             }
-            await_write_quorum(write_quorum, stall_timeout, slot_count, futures).await
+            await_write_quorum(write_quorum, stall_timeout, slot_count, self.post_quorum, futures).await
         };
         abandon_unfinished_writers(self.writers, &mut self.errs, &saw);
 
@@ -639,7 +1000,7 @@ impl Erasure {
         self: Arc<Self>,
         reader: R,
         writers: &mut [Option<BitrotWriterWrapper>],
-        quorum: usize,
+        write_policy: ShardWritePolicy,
         part_number: usize,
         mode: IntegrityEncodeMode,
         protected: bool,
@@ -668,19 +1029,19 @@ impl Erasure {
             }
             IntegrityEncodeMode::SingleBlock(hint) => {
                 let (reader, size) = self
-                    .encode_small_direct(reader, writers, quorum, true, hint, integrity.as_mut())
+                    .encode_small_direct(reader, writers, write_policy, true, hint, integrity.as_mut())
                     .await?;
                 (reader, size, None)
             }
             IntegrityEncodeMode::Streaming => {
                 let (reader, size) = self
-                    .encode_with_ingest_mode(reader, writers, quorum, use_bytesmut_ingest(), integrity.as_mut())
+                    .encode_with_ingest_mode(reader, writers, write_policy, use_bytesmut_ingest(), integrity.as_mut())
                     .await?;
                 (reader, size, None)
             }
             IntegrityEncodeMode::Batched => {
                 let (reader, size) = self
-                    .encode_batched_with_integrity(reader, writers, quorum, integrity.as_mut())
+                    .encode_batched_with_integrity(reader, writers, write_policy, integrity.as_mut())
                     .await?;
                 (reader, size, None)
             }
@@ -745,7 +1106,7 @@ impl Erasure {
         self: Arc<Self>,
         mut reader: R,
         writers: &mut [Option<BitrotWriterWrapper>],
-        quorum: usize,
+        write_policy: ShardWritePolicy,
         require_single_block: bool,
         size_hint: usize,
         integrity: Option<&mut IntegrityBuilder>,
@@ -780,10 +1141,10 @@ impl Erasure {
         }
 
         let block = self.encode_data_owned_block(buf)?;
-        let mut mw = MultiWriter::new(writers, quorum);
+        let mut mw = MultiWriter::new(writers, write_policy);
         mw.integrity = integrity;
         mw.write_block(&block).await?;
-        mw.shutdown().await?;
+        mw.finish_and_shutdown(total).await?;
         Ok((reader, total))
     }
 
@@ -814,24 +1175,27 @@ impl Erasure {
     {
         use tokio::io::AsyncReadExt;
 
-        let mut buf = Vec::with_capacity(small_ingest_capacity(&self, size_hint));
-        let total = reader.read_to_end(&mut buf).await?;
+        // Match read_to_end's minimum allocation; a zero-capacity BytesMut
+        // otherwise grows to 64 bytes even when its first read reaches EOF.
+        let mut buf = BytesMut::with_capacity(inline_ingest_capacity(&self, size_hint)?.max(32));
+        loop {
+            match reader.read_buf(&mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let total = buf.len();
         if total == 0 {
             return Ok((reader, 0, Vec::new()));
         }
 
-        let block = self.encode_data_owned_block(buf)?;
+        let block = self.encode_buffer_mut(buf, total)?;
         if let Some(integrity) = integrity {
             integrity.push(block.shards()).await?;
         }
-        let mut inline_shards = Vec::with_capacity(block.shards().len());
-        for shard in block.shards() {
-            let hash = HashAlgorithm::HighwayHash256S.hash_encode(shard);
-            let mut encoded = BytesMut::with_capacity(hash.as_ref().len() + shard.len());
-            encoded.extend_from_slice(hash.as_ref());
-            encoded.extend_from_slice(shard);
-            inline_shards.push(encoded.freeze());
-        }
+        let inline_shards = block.into_inline_shards()?;
 
         Ok((reader, total, inline_shards))
     }
@@ -847,7 +1211,7 @@ impl Erasure {
         R: AsyncRead + Send + Sync + Unpin + 'static,
     {
         let use_bytesmut_ingest = use_bytesmut_ingest();
-        self.encode_with_ingest_mode(reader, writers, quorum, use_bytesmut_ingest, None)
+        self.encode_with_ingest_mode(reader, writers, ShardWritePolicy::object(quorum), use_bytesmut_ingest, None)
             .await
     }
 
@@ -859,7 +1223,7 @@ impl Erasure {
         self: Arc<Self>,
         mut reader: R,
         writers: &mut [Option<BitrotWriterWrapper>],
-        quorum: usize,
+        write_policy: ShardWritePolicy,
         use_bytesmut_ingest: bool,
         integrity: Option<&mut IntegrityBuilder>,
     ) -> std::io::Result<(R, usize)>
@@ -876,8 +1240,7 @@ impl Erasure {
         // Bound queued encoded blocks by a queue budget; this does not bound
         // reader, encoder, writer, allocator, or process-RSS memory.
         let expanded_block_bytes = self.shard_size().saturating_mul(self.total_shard_count());
-        let max_inflight_bytes = erasure_encode_max_inflight_bytes();
-        let inflight_blocks = encode_channel_capacity(expanded_block_bytes, max_inflight_bytes);
+        let (inflight_blocks, _stream) = start_encode_queue(self.block_size, expanded_block_bytes, 1);
         let (tx, mut rx) = mpsc::channel::<InflightEntry<EncodedBlock>>(inflight_blocks);
 
         let mut task = AbortOnDropTask::new(tokio::spawn(async move {
@@ -961,7 +1324,7 @@ impl Erasure {
             Ok((reader, total))
         }));
 
-        let mut writers = MultiWriter::new(writers, quorum);
+        let mut writers = MultiWriter::new(writers, write_policy);
         writers.integrity = integrity;
 
         let mut write_err = None;
@@ -1002,7 +1365,7 @@ impl Erasure {
 
         let (reader, total) = task.join().await??;
         let shutdown_stage_start = stage_timer_if_enabled();
-        writers.shutdown().await?;
+        writers.finish_and_shutdown(total).await?;
         record_internal_stage_if_enabled("erasure_encode_shutdown", shutdown_stage_start);
         Ok((reader, total))
     }
@@ -1017,14 +1380,15 @@ impl Erasure {
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
     {
-        self.encode_batched_with_integrity(reader, writers, quorum, None).await
+        self.encode_batched_with_integrity(reader, writers, ShardWritePolicy::object(quorum), None)
+            .await
     }
 
     async fn encode_batched_with_integrity<R>(
         self: Arc<Self>,
         mut reader: R,
         writers: &mut [Option<BitrotWriterWrapper>],
-        quorum: usize,
+        write_policy: ShardWritePolicy,
         integrity: Option<&mut IntegrityBuilder>,
     ) -> std::io::Result<(R, usize)>
     where
@@ -1038,9 +1402,9 @@ impl Erasure {
         }
 
         let expanded_block_bytes = self.shard_size().saturating_mul(self.total_shard_count());
-        let max_inflight_bytes = erasure_encode_max_inflight_bytes();
-        let inflight_blocks = encode_channel_capacity(expanded_block_bytes, max_inflight_bytes);
-        let batch_blocks = encode_batch_block_count().min(inflight_blocks);
+        let batch_blocks = encode_batch_block_count();
+        let (inflight_blocks, _stream) = start_encode_queue(self.block_size, expanded_block_bytes, batch_blocks);
+        let batch_blocks = batch_blocks.min(inflight_blocks);
         let channel_capacity = inflight_blocks.div_ceil(batch_blocks).max(1);
         let (tx, mut rx) = mpsc::channel::<InflightEntry<Vec<EncodedBlock>>>(channel_capacity);
 
@@ -1105,7 +1469,7 @@ impl Erasure {
             Ok((reader, total))
         }));
 
-        let mut writers = MultiWriter::new(writers, quorum);
+        let mut writers = MultiWriter::new(writers, write_policy);
         writers.integrity = integrity;
         let mut write_err = None;
 
@@ -1147,7 +1511,7 @@ impl Erasure {
 
         let (reader, total) = task.join().await??;
         let shutdown_stage_start = stage_timer_if_enabled();
-        writers.shutdown().await?;
+        writers.finish_and_shutdown(total).await?;
         record_internal_stage_if_enabled("erasure_encode_batched_shutdown", shutdown_stage_start);
         Ok((reader, total))
     }
@@ -1165,7 +1529,7 @@ impl Erasure {
         R: AsyncRead + Send + Sync + Unpin,
     {
         let size_hint = self.block_size;
-        self.encode_small_direct(reader, writers, quorum, false, size_hint, None)
+        self.encode_small_direct(reader, writers, ShardWritePolicy::object(quorum), false, size_hint, None)
             .await
     }
 
@@ -1182,7 +1546,7 @@ impl Erasure {
     where
         R: AsyncRead + Send + Sync + Unpin,
     {
-        self.encode_small_direct(reader, writers, quorum, false, size_hint, None)
+        self.encode_small_direct(reader, writers, ShardWritePolicy::object(quorum), false, size_hint, None)
             .await
     }
 
@@ -1199,7 +1563,8 @@ impl Erasure {
         R: AsyncRead + Send + Sync + Unpin,
     {
         let size_hint = self.block_size;
-        self.encode_small_direct(reader, writers, quorum, true, size_hint, None).await
+        self.encode_small_direct(reader, writers, ShardWritePolicy::object(quorum), true, size_hint, None)
+            .await
     }
 
     /// Size-aware single-block fast path. `size_hint` only controls the bounded
@@ -1215,7 +1580,8 @@ impl Erasure {
     where
         R: AsyncRead + Send + Sync + Unpin,
     {
-        self.encode_small_direct(reader, writers, quorum, true, size_hint, None).await
+        self.encode_small_direct(reader, writers, ShardWritePolicy::object(quorum), true, size_hint, None)
+            .await
     }
 }
 
@@ -1632,6 +1998,219 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum DelayedPhase {
+        Write,
+        Flush,
+        Shutdown,
+    }
+
+    struct PhaseDelayedWriter {
+        inner: DeferredCommitWriter,
+        phase: DelayedPhase,
+        delay: Duration,
+        timer: Option<Pin<Box<tokio::time::Sleep>>>,
+        ready: bool,
+    }
+
+    impl PhaseDelayedWriter {
+        fn poll_delay(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+            if self.ready {
+                return Poll::Ready(());
+            }
+            let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(self.delay)));
+            match timer.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    self.ready = true;
+                    Poll::Ready(())
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for PhaseDelayedWriter {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<std::io::Result<usize>> {
+            if matches!(self.phase, DelayedPhase::Write) && self.poll_delay(cx).is_pending() {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if matches!(self.phase, DelayedPhase::Flush) && self.poll_delay(cx).is_pending() {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if matches!(self.phase, DelayedPhase::Shutdown) && self.poll_delay(cx).is_pending() {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multipart_budget_keeps_slow_writers_in_every_encode_mode() {
+        const BLOCK: usize = 64;
+        for make_mode in [
+            || IntegrityEncodeMode::SingleBlock(BLOCK),
+            || IntegrityEncodeMode::Streaming,
+            || IntegrityEncodeMode::Batched,
+        ] {
+            for phase in [DelayedPhase::Write, DelayedPhase::Flush, DelayedPhase::Shutdown] {
+                for delay in [Duration::from_secs(2), Duration::from_secs(5)] {
+                    let committed: Vec<_> = (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+                    let mut writers = committed
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, data)| {
+                            if slot == 0 {
+                                Some(bitrot_writer(
+                                    PhaseDelayedWriter {
+                                        inner: DeferredCommitWriter::new(data.clone()),
+                                        phase,
+                                        delay,
+                                        timer: None,
+                                        ready: false,
+                                    },
+                                    BLOCK / 2,
+                                ))
+                            } else {
+                                Some(bitrot_writer(DeferredCommitWriter::new(data.clone()), BLOCK / 2))
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let payload = vec![0x5a; BLOCK];
+                    let erasure = Arc::new(Erasure::new(2, 2, BLOCK));
+                    let started = tokio::time::Instant::now();
+                    erasure
+                        .encode_with_shard_integrity(
+                            Cursor::new(payload.clone()),
+                            &mut writers,
+                            ShardWritePolicy::multipart(3),
+                            1,
+                            make_mode(),
+                            false,
+                        )
+                        .await
+                        .expect("multipart must keep finite slow writers within the existing budget");
+                    assert!(started.elapsed() >= delay, "must await the slow phase: {phase:?}");
+                    assert!(writers.iter().all(Option::is_some), "all four completed shards must survive");
+                    for data in &committed {
+                        let bytes = data.lock().expect("committed bytes").clone();
+                        crate::erasure::coding::bitrot_verify(
+                            Cursor::new(bytes.clone()),
+                            bytes.len(),
+                            BLOCK / 2,
+                            HashAlgorithm::HighwayHash256S,
+                            BLOCK / 2,
+                        )
+                        .await
+                        .expect("each completed shard must retain valid bitrot framing");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multipart_budget_expires_blackholes_without_restarting_deadlines() {
+        for shutdown in [false, true] {
+            for blackholes in [1, 2] {
+                for absolute in [Duration::ZERO, Duration::from_secs(3)] {
+                    let mut writers = (0..4)
+                        .map(|slot| {
+                            if slot < blackholes {
+                                Some(bitrot_writer_plain(
+                                    if shutdown {
+                                        StallingWriter::stalls_on_shutdown()
+                                    } else {
+                                        StallingWriter::stalls_on_write(0)
+                                    },
+                                    64,
+                                ))
+                            } else {
+                                Some(bitrot_writer_plain(DeferredCommitWriter::new(Arc::new(Mutex::new(Vec::new()))), 64))
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let started = tokio::time::Instant::now();
+                    let result = {
+                        let mut writer = MultiWriter::with_policy(
+                            &mut writers,
+                            ShardWritePolicy::multipart(3),
+                            WriteProgressPolicy::new(Duration::from_secs(7), absolute),
+                        );
+                        if shutdown {
+                            writer.write(four_shards()).await.expect("buffered writes should complete");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            writer.shutdown().await
+                        } else {
+                            writer.write(four_shards()).await
+                        }
+                    };
+                    assert_eq!(result.is_ok(), blackholes == 1, "only a confirmed quorum may succeed");
+                    let expected = if absolute.is_zero() {
+                        Duration::from_secs(7 + u64::from(shutdown))
+                    } else {
+                        absolute
+                    };
+                    assert_eq!(started.elapsed(), expected, "budget must not restart at quorum or shutdown");
+                    assert!(writers[..blackholes].iter().all(Option::is_none));
+                    assert!(writers[blackholes..].iter().all(Option::is_some));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multipart_budget_cancellation_drops_pending_writers() {
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl AsyncWrite for DropSignal {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        let (entered_tx, entered) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut writers = vec![Some(bitrot_writer_plain(DropSignal(Some(tx)), 64))];
+            writers.extend(
+                (0..3).map(|_| Some(bitrot_writer_plain(DeferredCommitWriter::new(Arc::new(Mutex::new(Vec::new()))), 64))),
+            );
+            let mut writer = MultiWriter::new(&mut writers, ShardWritePolicy::multipart(3));
+            writer.write(four_shards()).await.expect("buffered writes should succeed");
+            let _ = entered_tx.send(());
+            writer.shutdown().await
+        });
+        entered.await.expect("write must reach shutdown");
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        task.abort();
+        assert!(
+            task.await
+                .expect_err("caller cancellation should cancel the task")
+                .is_cancelled()
+        );
+        rx.await.expect("pending writer must be dropped with its owning task");
+    }
+
     /// A writer that always makes forward progress but each `poll_write` first
     /// waits `delay` (on the runtime timer). Under a paused virtual clock this
     /// deterministically models a slow-but-honest peer: it must never be killed
@@ -1704,12 +2283,16 @@ mod tests {
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
 
         let encode = match pipeline {
-            EncodePipeline::Vec => {
-                tokio::spawn(async move { erasure.encode_with_ingest_mode(reader, &mut writers, 1, false, None).await })
-            }
-            EncodePipeline::BytesMut => {
-                tokio::spawn(async move { erasure.encode_with_ingest_mode(reader, &mut writers, 1, true, None).await })
-            }
+            EncodePipeline::Vec => tokio::spawn(async move {
+                erasure
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), false, None)
+                    .await
+            }),
+            EncodePipeline::BytesMut => tokio::spawn(async move {
+                erasure
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), true, None)
+                    .await
+            }),
             EncodePipeline::Batched => tokio::spawn(async move { erasure.encode_batched(reader, &mut writers, 1).await }),
         };
 
@@ -1747,9 +2330,12 @@ mod tests {
         };
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
         let erasure = Arc::new(Erasure::new(1, 0, block_size));
-        let batch_blocks = encode_batch_block_count().min(encode_channel_capacity(
+        let configured_batch_blocks = encode_batch_block_count();
+        let batch_blocks = configured_batch_blocks.min(encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            configured_batch_blocks,
+            None,
         ));
         let blocks_before_pending = match pipeline {
             EncodePipeline::Batched => batch_blocks,
@@ -1767,8 +2353,16 @@ mod tests {
         ))];
 
         let result = match pipeline {
-            EncodePipeline::Vec => erasure.encode_with_ingest_mode(reader, &mut writers, 1, false, None).await,
-            EncodePipeline::BytesMut => erasure.encode_with_ingest_mode(reader, &mut writers, 1, true, None).await,
+            EncodePipeline::Vec => {
+                erasure
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), false, None)
+                    .await
+            }
+            EncodePipeline::BytesMut => {
+                erasure
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), true, None)
+                    .await
+            }
             EncodePipeline::Batched => erasure.encode_batched(reader, &mut writers, 1).await,
         };
 
@@ -1829,9 +2423,12 @@ mod tests {
         const BLOCK_SIZE: usize = 16;
 
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
-        let batch_blocks = encode_batch_block_count().min(encode_channel_capacity(
+        let configured_batch_blocks = encode_batch_block_count();
+        let batch_blocks = configured_batch_blocks.min(encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            configured_batch_blocks,
+            None,
         ));
         let blocks_before_error = match pipeline {
             EncodePipeline::Batched => batch_blocks,
@@ -1841,8 +2438,16 @@ mod tests {
         let mut writers = vec![Some(bitrot_writer(FailAfterReaderErrorWriter { reader_failed }, BLOCK_SIZE))];
 
         let result = match pipeline {
-            EncodePipeline::Vec => erasure.encode_with_ingest_mode(reader, &mut writers, 1, false, None).await,
-            EncodePipeline::BytesMut => erasure.encode_with_ingest_mode(reader, &mut writers, 1, true, None).await,
+            EncodePipeline::Vec => {
+                erasure
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), false, None)
+                    .await
+            }
+            EncodePipeline::BytesMut => {
+                erasure
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), true, None)
+                    .await
+            }
             EncodePipeline::Batched => erasure.encode_batched(reader, &mut writers, 1).await,
         };
 
@@ -1861,9 +2466,11 @@ mod tests {
         let writer_baseline = rustfs_io_metrics::current_ec_encode_writer_bytes();
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
-        let inflight_blocks = encode_channel_capacity(
+        let inflight_blocks = encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            1,
+            None,
         );
         let (reader, _reader_blocked, reader_dropped, final_block) =
             BlocksThenPendingReader::new(inflight_blocks + 2, BLOCK_SIZE);
@@ -1879,7 +2486,7 @@ mod tests {
         let erasure_for_task = erasure.clone();
         let encode = tokio::spawn(async move {
             erasure_for_task
-                .encode_with_ingest_mode(reader, &mut writers, 1, false, None)
+                .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), false, None)
                 .await
         });
 
@@ -2048,8 +2655,16 @@ mod tests {
             let erasure = Arc::new(Erasure::new(2, 2, 64));
             let result = match path {
                 "direct" => erasure.encode_single_block_non_inline(reader, &mut writers, 2).await,
-                "vec" => erasure.encode_with_ingest_mode(reader, &mut writers, 2, false, None).await,
-                "bytesmut" => erasure.encode_with_ingest_mode(reader, &mut writers, 2, true, None).await,
+                "vec" => {
+                    erasure
+                        .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(2), false, None)
+                        .await
+                }
+                "bytesmut" => {
+                    erasure
+                        .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(2), true, None)
+                        .await
+                }
                 "batched" => erasure.encode_batched(reader, &mut writers, 2).await,
                 _ => unreachable!(),
             };
@@ -2094,7 +2709,7 @@ mod tests {
     async fn multi_writer_short_write_fails_before_shutdown() {
         let mut writers = vec![Some(bitrot_writer(ShortWriteWriter, 32))];
         let err = {
-            let mut writer = MultiWriter::new(&mut writers, 1);
+            let mut writer = MultiWriter::new(&mut writers, ShardWritePolicy::object(1));
             writer
                 .write(vec![Bytes::from_static(b"short-write payload")])
                 .await
@@ -2111,7 +2726,7 @@ mod tests {
     async fn multi_writer_reports_fallback_summary_when_only_offline_writers_remain() {
         let mut writers = vec![None, None];
         let (err, summary) = {
-            let mut writer = MultiWriter::new(&mut writers, 1);
+            let mut writer = MultiWriter::new(&mut writers, ShardWritePolicy::object(1));
             let err = writer
                 .write(vec![Bytes::from_static(b"offline-a"), Bytes::from_static(b"offline-b")])
                 .await
@@ -2131,7 +2746,7 @@ mod tests {
         assert!(summary.contains("required=1"));
 
         let (shutdown_err, summary) = {
-            let mut writer = MultiWriter::new(&mut writers, 1);
+            let mut writer = MultiWriter::new(&mut writers, ShardWritePolicy::object(1));
             let err = writer
                 .shutdown()
                 .await
@@ -2155,7 +2770,7 @@ mod tests {
     async fn multi_writer_reports_quorum_failure_when_quorum_exceeds_writer_count() {
         let committed = Arc::new(Mutex::new(Vec::new()));
         let mut writers = vec![Some(bitrot_writer(DeferredCommitWriter::new(committed), 32))];
-        let mut writer = MultiWriter::new(&mut writers, 2);
+        let mut writer = MultiWriter::new(&mut writers, ShardWritePolicy::object(2));
 
         let err = writer
             .write(vec![Bytes::from_static(b"quorum impossible")])
@@ -2244,7 +2859,7 @@ mod tests {
 
         {
             let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-            let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
             mw.write(four_shards())
                 .await
                 .expect("one stalled writer must still satisfy a 3/4 write quorum without hanging");
@@ -2271,7 +2886,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         {
             let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-            let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
             mw.write(four_shards())
                 .await
                 .expect("quorum must succeed without waiting out the black-hole stall");
@@ -2304,7 +2919,7 @@ mod tests {
 
         {
             let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-            let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
             mw.write(four_shards())
                 .await
                 .expect("a straggler inside the grace window must still satisfy the write");
@@ -2313,6 +2928,44 @@ mod tests {
         assert!(
             writers.iter().all(Option::is_some),
             "a shard that finishes within the grace window must not be dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_writer_quorum_keeps_cloud_disk_tail_straggler_at_600ms() {
+        let committed: Vec<Arc<Mutex<Vec<u8>>>> = (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+        let mut writers = vec![
+            Some(bitrot_writer_plain(SlowWriter::new(Duration::from_millis(600)), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[1].clone()), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[2].clone()), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[3].clone()), 64)),
+        ];
+
+        {
+            let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
+            mw.write(four_shards())
+                .await
+                .expect("a healthy disk experiencing a 600ms tail spike must finish within grace");
+        }
+
+        assert!(
+            writers.iter().all(Option::is_some),
+            "healthy disk with 600ms tail latency must not be dropped into a degraded write"
+        );
+    }
+
+    #[test]
+    fn default_encode_queue_bytes_for_memory_bounds_small_hosts_and_preserves_large_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(default_encode_queue_bytes_for_memory(0), DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES);
+        assert_eq!(default_encode_queue_bytes_for_memory(2 * GIB), 4 * MIB);
+        assert_eq!(default_encode_queue_bytes_for_memory(4 * GIB), 4 * MIB);
+        assert_eq!(default_encode_queue_bytes_for_memory(8 * GIB), 8 * MIB);
+        assert_eq!(
+            default_encode_queue_bytes_for_memory(16 * GIB),
+            DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES
         );
     }
 
@@ -2329,7 +2982,7 @@ mod tests {
         ];
 
         let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-        let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+        let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
         let err = mw
             .write(four_shards())
             .await
@@ -2358,7 +3011,7 @@ mod tests {
 
         {
             let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-            let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
             mw.write(four_shards()).await.expect("all writers accept the buffered shard");
             mw.shutdown()
                 .await
@@ -2379,7 +3032,7 @@ mod tests {
         ];
 
         let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-        let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+        let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
         mw.write(four_shards()).await.expect("all writers accept the buffered shard");
         let err = mw
             .shutdown()
@@ -2408,7 +3061,7 @@ mod tests {
 
         {
             let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
-            let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
             for _ in 0..8 {
                 mw.write(four_full_shards(64))
                     .await
@@ -2438,7 +3091,7 @@ mod tests {
             // stall (10s) never fires for an 8s-per-block writer, but the 15s
             // absolute cap does once its aggregate engagement crosses the cap.
             let policy = WriteProgressPolicy::new(Duration::from_secs(10), Duration::from_secs(15));
-            let mut mw = MultiWriter::with_policy(&mut writers, 3, policy);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
             for _ in 0..4 {
                 mw.write(four_full_shards(64))
                     .await
@@ -2583,7 +3236,7 @@ mod tests {
         let erasure = Arc::new(Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE));
         let reader = tokio::io::BufReader::new(Cursor::new(payload.clone()));
         let (_reader, written) = erasure
-            .encode_with_ingest_mode(reader, &mut writers, DATA_SHARDS, true, None)
+            .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(DATA_SHARDS), true, None)
             .await
             .expect("BytesMut ingest path should encode the streaming payload");
 
@@ -2612,7 +3265,9 @@ mod tests {
         let reader = tokio::io::BufReader::new(Cursor::new(vec![0x5a; block_size * 2]));
 
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
-        let result = erasure.encode_with_ingest_mode(reader, &mut writers, 1, true, None).await;
+        let result = erasure
+            .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(1), true, None)
+            .await;
         rustfs_io_metrics::set_put_stage_metrics_enabled(false);
 
         let (_reader, written) = result.expect("bytesmut streaming encode should complete");
@@ -3017,34 +3672,151 @@ mod tests {
 
     #[tokio::test]
     async fn encode_inline_shards_matches_writer_bitrot_layout() {
-        const DATA_SHARDS: usize = 2;
-        const PARITY_SHARDS: usize = 2;
         const BLOCK_SIZE: usize = 64;
         let checksum_algo = HashAlgorithm::HighwayHash256S;
         for uses_legacy in [false, true] {
-            let erasure = Arc::new(Erasure::new_with_options(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE, uses_legacy));
-            for payload in [Vec::new(), vec![0xA5], vec![0x5A; BLOCK_SIZE - 1], vec![0xC3; BLOCK_SIZE]] {
-                let reader = tokio::io::BufReader::new(Cursor::new(payload.clone()));
-                let (_reader, total, inline_shards) = erasure
-                    .clone()
-                    .encode_inline_shards_with_size_hint(reader, payload.len())
-                    .await
-                    .expect("inline shards should encode");
+            for (data_shards, parity_shards) in [(1, 0), (2, 2), (4, 2), (12, 4)] {
+                let erasure = Arc::new(Erasure::new_with_options(data_shards, parity_shards, BLOCK_SIZE, uses_legacy));
+                for payload in [
+                    Vec::new(),
+                    vec![0xA5],
+                    (0_u8..63).collect(),
+                    (0_u8..64).collect(),
+                    vec![0x5A; BLOCK_SIZE - 1],
+                    vec![0xC3; BLOCK_SIZE],
+                ] {
+                    for hint in [0, payload.len(), BLOCK_SIZE * 2] {
+                        let reader = tokio::io::BufReader::new(Cursor::new(payload.clone()));
+                        let (_reader, total, inline_shards) = erasure
+                            .clone()
+                            .encode_inline_shards_with_size_hint(reader, hint)
+                            .await
+                            .expect("inline shards should encode");
 
-                assert_eq!(total, payload.len());
-                if payload.is_empty() {
-                    assert!(inline_shards.is_empty());
-                    continue;
+                        assert_eq!(total, payload.len());
+                        if payload.is_empty() {
+                            assert!(inline_shards.is_empty());
+                            continue;
+                        }
+
+                        let raw_shards = erasure.encode_data(&payload).expect("reference shards should encode");
+                        assert_eq!(inline_shards.len(), data_shards + parity_shards);
+                        for (inline, raw) in inline_shards.iter().zip(raw_shards) {
+                            let mut writer =
+                                BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), raw.len(), checksum_algo.clone());
+                            writer.write(&raw).await.expect("reference writer should accept shard");
+                            writer.shutdown().await.expect("reference writer should shutdown");
+                            assert_eq!(inline.as_ref(), writer.into_inline_data().expect("reference writer should retain bytes"));
+                        }
+                    }
                 }
+            }
+        }
+    }
 
-                let raw_shards = erasure.encode_data(&payload).expect("reference shards should encode");
-                assert_eq!(inline_shards.len(), DATA_SHARDS + PARITY_SHARDS);
-                for (inline, raw) in inline_shards.iter().zip(raw_shards) {
-                    let mut writer =
-                        BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), raw.len(), checksum_algo.clone());
-                    writer.write(&raw).await.expect("reference writer should accept shard");
-                    writer.shutdown().await.expect("reference writer should shutdown");
-                    assert_eq!(inline.as_ref(), writer.into_inline_data().expect("reference writer should retain bytes"));
+    #[tokio::test]
+    async fn inline_framing_keeps_integrity_over_raw_shards() {
+        use rustfs_filemeta::shard_integrity::IntegrityLayout;
+
+        for uses_legacy in [false, true] {
+            let erasure = Arc::new(Erasure::new_with_options(2, 2, 128 * 1024, uses_legacy));
+            let payload: Vec<_> = (0_u8..=250).cycle().take(128 * 1024).collect();
+            let raw_shards = erasure.encode_data(&payload).expect("reference data must encode");
+            let layout = IntegrityLayout::new(2, 2, erasure.block_size, uses_legacy).expect("valid layout");
+
+            let (_, total, inline, proof) = Arc::clone(&erasure)
+                .encode_with_shard_integrity(
+                    Cursor::new(payload.clone()),
+                    &mut [],
+                    ShardWritePolicy::object(3),
+                    1,
+                    IntegrityEncodeMode::Inline(payload.len()),
+                    true,
+                )
+                .await
+                .expect("protected inline data must encode");
+            let proof = proof.expect("protected encode must retain its proof");
+
+            assert_eq!(total, payload.len());
+            assert_eq!(inline.expect("inline payload").len(), 4);
+            proof.part.validate().expect("the prepared part must be valid");
+            assert_eq!(proof.part.layout, layout);
+            assert_eq!(proof.part.size, u64::try_from(payload.len()).expect("payload length fits u64"));
+            assert_eq!(proof.part.stripes, 1);
+            let index = proof.inline_bytes().expect("inline proof");
+            assert_eq!(index.len(), proof.part.index_size().expect("valid proof length"));
+            assert!(index.starts_with(&proof.part.index_header()));
+            let offset = proof.part.record_offset(0).expect("first stripe exists");
+            let record = &index[offset..offset + proof.part.record_size()];
+            for (coding_index, raw_shard) in raw_shards.iter().enumerate() {
+                proof
+                    .part
+                    .verify_shard(0, coding_index, raw_shard, record)
+                    .expect("the authenticated proof must cover the raw shard without its bitrot prefix");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_framing_preserves_eof_digest_validation() {
+        use crate::io_support::rio::HashReader;
+
+        let erasure = Arc::new(Erasure::new(2, 2, 64));
+        let payload = vec![0xA5; 64];
+        for (md5, sha256) in [(Some("0".repeat(32)), None), (None, Some("0".repeat(64)))] {
+            let reader = HashReader::from_stream(Cursor::new(payload.clone()), 64, 64, md5, sha256, false)
+                .expect("valid digest input shape");
+            let err = Arc::clone(&erasure)
+                .encode_inline_shards_with_size_hint(reader, payload.len())
+                .await
+                .err()
+                .expect("a failed EOF digest must prevent inline publication");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_ingest_retries_interrupted_and_preserves_other_errors() {
+        use std::task::{Context, Poll};
+        use tokio::io::ReadBuf;
+
+        struct ErrorAfterPrefix {
+            prefix: Cursor<Vec<u8>>,
+            error: Option<std::io::ErrorKind>,
+        }
+
+        impl AsyncRead for ErrorAfterPrefix {
+            fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                if self.prefix.position() < u64::try_from(self.prefix.get_ref().len()).expect("small test reader length") {
+                    return Pin::new(&mut self.prefix).poll_read(cx, buf);
+                }
+                if let Some(kind) = self.error.take() {
+                    return Poll::Ready(Err(std::io::Error::new(kind, "inline reader failed")));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let erasure = Arc::new(Erasure::new(2, 2, 64));
+        for payload in [Vec::new(), (0_u8..7).collect()] {
+            for kind in [
+                std::io::ErrorKind::Interrupted,
+                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::BrokenPipe,
+            ] {
+                let reader = ErrorAfterPrefix {
+                    prefix: Cursor::new(payload.clone()),
+                    error: Some(kind),
+                };
+                let result = Arc::clone(&erasure).encode_inline_shards_with_size_hint(reader, 0).await;
+                if kind == std::io::ErrorKind::Interrupted {
+                    let (_, total, shards) = result.expect("Interrupted must be retried through the final EOF");
+                    assert_eq!(total, payload.len());
+                    assert_eq!(shards.len(), if payload.is_empty() { 0 } else { 4 });
+                } else {
+                    let err = result.err().expect("the original read error must prevent inline publication");
+                    assert_eq!(err.kind(), kind, "partial reads must preserve the error kind");
+                    assert_eq!(err.to_string(), "inline reader failed");
                 }
             }
         }
@@ -3162,12 +3934,24 @@ mod tests {
         assert_eq!(small_ingest_capacity(&erasure, 0), 0);
         assert_eq!(small_ingest_capacity(&erasure, 4 * 1024), 6 * 1024);
         assert_eq!(small_ingest_capacity(&erasure, 16 * 1024), 24 * 1024);
+        assert_eq!(
+            small_ingest_capacity(&erasure, 1024 * 1024),
+            erasure.encoded_capacity_for_data_len(1024 * 1024)
+        );
         assert_eq!(small_ingest_capacity(&erasure, usize::MAX), 1024 * 1024);
 
         let legacy = Erasure::new_with_options(4, 2, 1024 * 1024, true);
         assert_eq!(small_ingest_capacity(&legacy, 4 * 1024), 6 * 1024);
+        assert_eq!(
+            small_ingest_capacity(&legacy, 1024 * 1024),
+            legacy.encoded_capacity_for_data_len(1024 * 1024)
+        );
 
         let high_parity = Erasure::new(4, 12, 1024 * 1024);
+        assert_eq!(
+            small_ingest_capacity(&high_parity, 1024 * 1024),
+            high_parity.encoded_capacity_for_data_len(1024 * 1024)
+        );
         assert_eq!(small_ingest_capacity(&high_parity, usize::MAX), 1024 * 1024);
     }
 
@@ -3230,12 +4014,12 @@ mod tests {
         let (_reader, total) = match pipeline {
             EncodePipeline::Vec => {
                 erasure
-                    .encode_with_ingest_mode(reader, &mut writers, DATA_SHARDS, false, None)
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(DATA_SHARDS), false, None)
                     .await
             }
             EncodePipeline::BytesMut => {
                 erasure
-                    .encode_with_ingest_mode(reader, &mut writers, DATA_SHARDS, true, None)
+                    .encode_with_ingest_mode(reader, &mut writers, ShardWritePolicy::object(DATA_SHARDS), true, None)
                     .await
             }
             EncodePipeline::Batched => erasure.encode_batched(reader, &mut writers, DATA_SHARDS).await,
@@ -3347,5 +4131,215 @@ mod tests {
         assert_eq!(encode_channel_capacity(1536 * 1024, 32 * 1024 * 1024), 21);
         assert_eq!(encode_channel_capacity(16 * 1024 * 1024, 32 * 1024 * 1024), 2);
         assert_eq!(encode_channel_capacity(1, usize::MAX), DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS);
+    }
+
+    #[tokio::test]
+    async fn encode_queue_budget_startup_honors_environment_precedence() {
+        const CHILD_CASE: &str = "RUSTFS_TEST_ENCODE_QUEUE_BUDGET_CASE";
+        const MIB: usize = 1024 * 1024;
+
+        if let Ok(case) = std::env::var(CHILD_CASE) {
+            init_encode_queue_budget().await;
+            let memory_detected = resolve_effective_memory().total_bytes > 0;
+            let expected = match case.as_str() {
+                "auto" | "adaptive" if memory_detected => 1,
+                "fixed" | "fixed_with_adaptive" => 4,
+                "auto" | "adaptive" | "invalid" | "non_unicode" | "incomplete" => 16,
+                _ => panic!("unexpected encode queue budget case: {case}"),
+            };
+            assert_eq!(encode_queue_budget().capacity(MIB, 2 * MIB, 4, None), expected, "case {case}");
+            assert_eq!(ADAPTIVE_QUEUE.get().is_some(), case == "adaptive" && memory_detected, "case {case}");
+            return;
+        }
+
+        let cases = [
+            "auto",
+            "adaptive",
+            "fixed",
+            "fixed_with_adaptive",
+            "invalid",
+            "incomplete",
+            #[cfg(unix)]
+            "non_unicode",
+        ];
+        for case in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("encode queue budget test executable"));
+            child.args([
+                "--exact",
+                "erasure::coding::encode::tests::encode_queue_budget_startup_honors_environment_precedence",
+                "--nocapture",
+            ]);
+            child
+                .env(CHILD_CASE, case)
+                .env_remove(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+                .env_remove(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS)
+                .env_remove(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE)
+                .env(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC, "1")
+                .env(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS, "1");
+            if case != "incomplete" {
+                child.env(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS, "1");
+            }
+            if matches!(case, "adaptive" | "fixed_with_adaptive") {
+                child.env(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, "true");
+            }
+            match case {
+                "fixed" | "fixed_with_adaptive" => child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, (8 * MIB).to_string()),
+                "invalid" => child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, "invalid"),
+                #[cfg(unix)]
+                "non_unicode" => {
+                    use std::os::unix::ffi::OsStrExt;
+                    child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, std::ffi::OsStr::from_bytes(&[0xff]))
+                }
+                _ => &mut child,
+            };
+            let output = child.output().expect("start isolated encode queue budget test");
+            assert!(
+                output.status.success(),
+                "encode queue budget case {case} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    #[test]
+    fn encode_queue_budget_auto_limits_capacity_by_geometry_and_batch_rounding() {
+        const MIB: usize = 1024 * 1024;
+        let memory = || EffectiveMemory {
+            total_bytes: 8 << 30,
+            available_bytes: 184 << 20,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        let budget = EncodeQueueBudget::auto(70, 80, 4, memory).expect("complete auto profile");
+        // The rate and window round up to tier 8. The memory budget is 23 MiB per stream.
+        let erasure = Erasure::new(4, 2, MIB);
+        let expanded = erasure.shard_size() * erasure.total_shard_count();
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 1, None), 8);
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 3, None), 4); // Tier 8 retains 9 + 6 + 1 blocks.
+        let budget_with_low_limit = EncodeQueueBudget::auto(70, 80, 4, || EffectiveMemory {
+            total_bytes: 1 << 30,
+            available_bytes: 1 << 30,
+            ..memory()
+        })
+        .expect("complete profile on a small node");
+        assert_eq!(budget_with_low_limit.capacity(erasure.block_size, expanded, 1, None), 4);
+        let erasure = Erasure::new(4, 4, 2 * MIB);
+        let expanded = erasure.shard_size() * erasure.total_shard_count();
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 4, None), 1);
+    }
+
+    #[test]
+    fn encode_queue_budget_auto_rejects_invalid_inputs_and_keeps_minimum_on_pressure() {
+        let memory = || EffectiveMemory {
+            total_bytes: 1 << 30,
+            available_bytes: 0,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        for (rate, window, streams) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (u64::MAX, 2, 1)] {
+            assert!(EncodeQueueBudget::auto(rate, window, streams, memory).is_none());
+        }
+        assert!(
+            EncodeQueueBudget::auto(1, 1, 1, || EffectiveMemory {
+                total_bytes: 0,
+                ..memory()
+            })
+            .is_none()
+        );
+        let budget = EncodeQueueBudget::auto(100, 100, 1, memory).expect("known limit with zero headroom");
+        assert_eq!(budget.capacity(1024, 2048, 4, None), 1);
+    }
+
+    #[tokio::test]
+    async fn encode_queue_capacity_uses_live_pressure_and_stream_count() {
+        const MIB: usize = 1024 * 1024;
+        static ADAPTIVE: OnceLock<AdaptiveQueue> = OnceLock::new();
+        let memory = || EffectiveMemory {
+            total_bytes: 1200 << 20,
+            available_bytes: 1200 << 20,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        let budget = EncodeQueueBudget::auto(200, 100, 1, memory).expect("complete auto profile");
+        let adaptive = ADAPTIVE.get_or_init(|| AdaptiveQueue::new(memory()));
+        let first = adaptive.start_stream();
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&first)), 24);
+        let mut second = adaptive.start_stream();
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 12);
+        drop(first);
+        drop(second);
+        second = adaptive.start_stream();
+        assert_eq!(second.active, 1);
+        second.pressure = QueuePressure::Writer;
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 12);
+        second.pressure = QueuePressure::Memory;
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 1);
+    }
+
+    #[tokio::test]
+    async fn read_full_buf_or_eof_preserves_invalid_data_and_wraps_truncated_io_errors() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct StepReader {
+            prefix: Vec<u8>,
+            offset: usize,
+            err_kind: Option<std::io::ErrorKind>,
+            err_msg: &'static str,
+        }
+
+        impl AsyncRead for StepReader {
+            fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                if self.offset < self.prefix.len() {
+                    let take = (self.prefix.len() - self.offset).min(buf.remaining());
+                    buf.put_slice(&self.prefix[self.offset..self.offset + take]);
+                    self.offset += take;
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(kind) = self.err_kind.take() {
+                    return Poll::Ready(Err(std::io::Error::new(kind, self.err_msg)));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Error on the very first read (total == 0) preserves the original ErrorKind.
+        let mut r1 = StepReader {
+            prefix: Vec::new(),
+            offset: 0,
+            err_kind: Some(std::io::ErrorKind::BrokenPipe),
+            err_msg: "immediate broken pipe",
+        };
+        let mut buf = BytesMut::with_capacity(16);
+        let err = read_full_buf_or_eof(&mut r1, &mut buf, 16)
+            .await
+            .expect_err("immediate read error must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        // 2. InvalidData (e.g. HashReader checksum/trailer mismatch) after partial fill preserves InvalidData.
+        let mut r2 = StepReader {
+            prefix: b"partial".to_vec(),
+            offset: 0,
+            err_kind: Some(std::io::ErrorKind::InvalidData),
+            err_msg: "Checksum mismatch",
+        };
+        let mut buf2 = BytesMut::with_capacity(16);
+        let err = read_full_buf_or_eof(&mut r2, &mut buf2, 16)
+            .await
+            .expect_err("InvalidData after partial fill must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("Checksum mismatch"));
+
+        // 3. Non-InvalidData error after partial fill is normalized to UnexpectedEof.
+        let mut r3 = StepReader {
+            prefix: b"partial".to_vec(),
+            offset: 0,
+            err_kind: Some(std::io::ErrorKind::BrokenPipe),
+            err_msg: "mid-stream reset",
+        };
+        let mut buf3 = BytesMut::with_capacity(16);
+        let err = read_full_buf_or_eof(&mut r3, &mut buf3, 16)
+            .await
+            .expect_err("truncated stream error must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

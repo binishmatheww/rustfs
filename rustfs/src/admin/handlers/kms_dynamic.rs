@@ -16,9 +16,10 @@
 
 use super::kms_audit::{KmsAdminAudit, KmsAdminOperation};
 use crate::admin::auth::validate_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    AppContext, app_context_from_req, current_app_context, current_kms_runtime_service_manager,
+    AppContext, app_context_from_envelope, current_app_context, current_kms_runtime_service_manager,
     current_notification_system_for_context, current_object_store_handle_for_context,
     current_or_init_kms_runtime_service_manager,
 };
@@ -28,7 +29,8 @@ use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::storage_api::s3::{S3ErrorCode, error as admin_s3_error};
 use crate::auth::{check_key_valid, get_session_token};
-use crate::server::{ADMIN_PREFIX, RemoteAddr};
+use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -37,11 +39,11 @@ use rustfs_kms::{
     StartKmsResponse, StopKmsResponse,
 };
 use rustfs_policy::policy::action::{Action, KmsAction};
-use s3s::{Body, S3Request, S3Response, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Result, s3_error};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::Arc;
-use tracing::{error, info, instrument, warn};
+use tracing::{Instrument, error, info, warn};
 
 /// Path to store KMS configuration in the cluster metadata
 const KMS_CONFIG_PATH: &str = "config/kms_config.json";
@@ -97,6 +99,118 @@ fn kms_service_control_actions() -> Vec<Action> {
     vec![Action::KmsAction(KmsAction::ServiceControlAction)]
 }
 
+// A remote KMS administrator may reuse operator-provisioned files, but cannot
+// select new files or redirect the credentials read from them.
+struct VaultConnection<'a> {
+    address: &'a str,
+    namespace: Option<&'a str>,
+    auth: &'a rustfs_kms::VaultAuthMethod,
+    tls: Option<&'a rustfs_kms::config::TlsConfig>,
+}
+
+fn vault_connection(config: &KmsConfig) -> Option<VaultConnection<'_>> {
+    match &config.backend_config {
+        rustfs_kms::BackendConfig::VaultKv2(vault) => Some(VaultConnection {
+            address: &vault.address,
+            namespace: vault.namespace.as_deref(),
+            auth: &vault.auth_method,
+            tls: vault.tls.as_ref(),
+        }),
+        rustfs_kms::BackendConfig::VaultTransit(vault) => Some(VaultConnection {
+            address: &vault.address,
+            namespace: vault.namespace.as_deref(),
+            auth: &vault.auth_method,
+            tls: vault.tls.as_ref(),
+        }),
+        _ => None,
+    }
+}
+
+fn vault_auth_uses_file(auth: &rustfs_kms::VaultAuthMethod) -> bool {
+    use rustfs_kms::VaultAuthMethod;
+    matches!(
+        auth,
+        VaultAuthMethod::AppRole {
+            secret_id_file: Some(_),
+            ..
+        } | VaultAuthMethod::Kubernetes { .. }
+            | VaultAuthMethod::TokenFile { .. }
+    )
+}
+
+fn same_vault_file_auth(requested: &rustfs_kms::VaultAuthMethod, existing: &rustfs_kms::VaultAuthMethod) -> bool {
+    use rustfs_kms::VaultAuthMethod;
+    match (requested, existing) {
+        (
+            VaultAuthMethod::AppRole {
+                role_id,
+                secret_id_file,
+                mount,
+                ..
+            },
+            VaultAuthMethod::AppRole {
+                role_id: old_role,
+                secret_id_file: old_file,
+                mount: old_mount,
+                ..
+            },
+        ) => role_id == old_role && secret_id_file == old_file && mount == old_mount,
+        (
+            VaultAuthMethod::Kubernetes {
+                role, jwt_path, mount, ..
+            },
+            VaultAuthMethod::Kubernetes {
+                role: old_role,
+                jwt_path: old_path,
+                mount: old_mount,
+                ..
+            },
+        ) => role == old_role && jwt_path == old_path && mount == old_mount,
+        (VaultAuthMethod::TokenFile { path, .. }, VaultAuthMethod::TokenFile { path: old_path, .. }) => path == old_path,
+        _ => false,
+    }
+}
+
+fn validate_vault_local_file_access(
+    requested: &KmsConfig,
+    existing: Option<&KmsConfig>,
+    inherited_auth: bool,
+) -> Result<(), String> {
+    let Some(requested) = vault_connection(requested) else {
+        return Ok(());
+    };
+    let auth_file = vault_auth_uses_file(requested.auth);
+    let tls_files = requested
+        .tls
+        .is_some_and(|tls| tls.ca_cert_path.is_some() || tls.client_cert_path.is_some() || tls.client_key_path.is_some());
+    if !auth_file && !tls_files && !inherited_auth {
+        return Ok(());
+    }
+    let error = "Vault server-local files and reused credentials must retain their operator-configured connection";
+    let existing = existing.and_then(vault_connection).ok_or_else(|| error.to_string())?;
+    if requested.address != existing.address || requested.namespace != existing.namespace {
+        return Err(error.to_string());
+    }
+    if auth_file && !same_vault_file_auth(requested.auth, existing.auth) {
+        return Err(error.to_string());
+    }
+    let tls_settings = |tls: Option<&rustfs_kms::config::TlsConfig>| {
+        tls.map(|tls| {
+            (
+                tls.ca_cert_path.clone(),
+                tls.client_cert_path.clone(),
+                tls.client_key_path.clone(),
+                tls.skip_verify,
+            )
+        })
+        .unwrap_or_default()
+    };
+    if tls_settings(requested.tls) != tls_settings(existing.tls) {
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 fn normalize_configure_request_secrets(
     request: &mut ConfigureKmsRequest,
     existing_config: Option<&KmsConfig>,
@@ -142,7 +256,7 @@ fn normalize_configure_request_secrets(
     };
 
     if !needs_existing_auth {
-        return Ok(());
+        return validate_vault_local_file_access(&request.to_kms_config(), existing_config, false);
     }
 
     let existing_auth = existing_config
@@ -157,7 +271,7 @@ fn normalize_configure_request_secrets(
         ConfigureKmsRequest::Aws(_) => {}
     }
 
-    Ok(())
+    validate_vault_local_file_access(&request.to_kms_config(), existing_config, true)
 }
 
 fn ensure_kms_config_persistable(config: &KmsConfig) -> Result<(), String> {
@@ -175,30 +289,34 @@ fn ensure_kms_request_persistable(request: &ConfigureKmsRequest) -> Result<(), S
 }
 
 /// Save KMS configuration to cluster storage
-#[instrument(skip(config))]
-async fn save_kms_config(config: &KmsConfig) -> Result<(), String> {
-    ensure_kms_config_persistable(config)?;
+fn save_kms_config(config: &KmsConfig) -> BoxFuture<'_, Result<(), String>> {
+    Box::pin(
+        async move {
+            ensure_kms_config_persistable(config)?;
 
-    let context = current_app_context();
-    let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-        return Err("Storage layer not initialized".to_string());
-    };
+            let context = current_app_context();
+            let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+                return Err("Storage layer not initialized".to_string());
+            };
 
-    let data = seal_persisted_kms_config(config, rustfs_kms::config_secret::config_secret_from_env().as_deref())?;
+            let data = seal_persisted_kms_config(config, rustfs_kms::config_secret::config_secret_from_env().as_deref())?;
 
-    save_admin_config(store, KMS_CONFIG_PATH, data)
-        .await
-        .map_err(|e| format!("Failed to save KMS config to storage: {e}"))?;
+            save_admin_config(store, KMS_CONFIG_PATH, data)
+                .await
+                .map_err(|e| format!("Failed to save KMS config to storage: {e}"))?;
 
-    info!(
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_KMS,
-        event = "kms_config_persisted",
-        storage_path = KMS_CONFIG_PATH,
-        state = "config_persisted",
-        "admin kms dynamic state"
-    );
-    Ok(())
+            info!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                event = "kms_config_persisted",
+                storage_path = KMS_CONFIG_PATH,
+                state = "config_persisted",
+                "admin kms dynamic state"
+            );
+            Ok(())
+        }
+        .instrument(tracing::info_span!("save_kms_config")),
+    )
 }
 
 /// Serialize a config for persistence, sealing its secret fields when the
@@ -284,129 +402,138 @@ pub enum KmsConfigLoadError {
     Decode(#[source] serde_json::Error),
 }
 
-async fn load_kms_config_with<Read, ReadFuture>(read: Read) -> Result<Option<KmsConfig>, KmsConfigLoadError>
+fn load_kms_config_with<'a, Read, ReadFuture>(read: Read) -> BoxFuture<'a, Result<Option<KmsConfig>, KmsConfigLoadError>>
 where
     Read: FnOnce() -> ReadFuture,
-    ReadFuture: Future<Output = Result<Vec<u8>, StorageError>>,
+    ReadFuture: Future<Output = Result<Vec<u8>, StorageError>> + Send + 'a,
 {
-    match read().await {
-        Ok(data) => {
-            let (data, unseal_outcome) =
-                match open_persisted_kms_config(&data, rustfs_kms::config_secret::config_secret_from_env().as_deref()) {
-                    Ok(opened) => opened,
-                    Err(e) => {
-                        error!(
-                            event = "kms_config_unseal_failed",
+    let read_fut = read();
+    Box::pin(async move {
+        match read_fut.await {
+            Ok(data) => {
+                let (data, unseal_outcome) =
+                    match open_persisted_kms_config(&data, rustfs_kms::config_secret::config_secret_from_env().as_deref()) {
+                        Ok(opened) => opened,
+                        Err(e) => {
+                            error!(
+                                event = "kms_config_unseal_failed",
+                                component = LOG_COMPONENT_ADMIN,
+                                subsystem = LOG_SUBSYSTEM_KMS,
+                                result = "config_unseal_failed",
+                                storage_path = KMS_CONFIG_PATH,
+                                error = %e,
+                                "admin kms dynamic state"
+                            );
+                            return Err(KmsConfigLoadError::Unseal(e));
+                        }
+                    };
+                if !unseal_outcome.plaintext.is_empty() {
+                    warn!(
+                        event = "kms_config_secret_unset",
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_KMS,
+                        state = "loaded_plaintext_secrets",
+                        exposed_fields = ?unseal_outcome.plaintext,
+                        "persisted KMS configuration carries cleartext secrets; set RUSTFS_KMS_CONFIG_SECRET on every node and re-save to seal them"
+                    );
+                }
+                match decode_persisted_kms_config(&data) {
+                    Ok((config, is_legacy_local)) => {
+                        if is_legacy_local {
+                            warn!(
+                                event = "kms_legacy_local_config_loaded",
+                                component = LOG_COMPONENT_ADMIN,
+                                subsystem = LOG_SUBSYSTEM_KMS,
+                                state = "legacy_config_accepted",
+                                storage_path = KMS_CONFIG_PATH,
+                                "admin kms dynamic state"
+                            );
+                        }
+                        info!(
+                            event = "kms_config_loaded",
                             component = LOG_COMPONENT_ADMIN,
                             subsystem = LOG_SUBSYSTEM_KMS,
-                            result = "config_unseal_failed",
+                            state = "config_loaded",
+                            storage_path = KMS_CONFIG_PATH,
+                            "admin kms dynamic state"
+                        );
+                        Ok(Some(config))
+                    }
+                    Err(e) => {
+                        error!(
+                            event = "kms_config_deserialize_failed",
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_KMS,
+                            result = "config_deserialize_failed",
                             storage_path = KMS_CONFIG_PATH,
                             error = %e,
                             "admin kms dynamic state"
                         );
-                        return Err(KmsConfigLoadError::Unseal(e));
+                        Err(KmsConfigLoadError::Decode(e))
                     }
-                };
-            if !unseal_outcome.plaintext.is_empty() {
-                warn!(
-                    event = "kms_config_secret_unset",
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    state = "loaded_plaintext_secrets",
-                    exposed_fields = ?unseal_outcome.plaintext,
-                    "persisted KMS configuration carries cleartext secrets; set RUSTFS_KMS_CONFIG_SECRET on every node and re-save to seal them"
-                );
+                }
             }
-            match decode_persisted_kms_config(&data) {
-                Ok((config, is_legacy_local)) => {
-                    if is_legacy_local {
-                        warn!(
-                            event = "kms_legacy_local_config_loaded",
-                            component = LOG_COMPONENT_ADMIN,
-                            subsystem = LOG_SUBSYSTEM_KMS,
-                            state = "legacy_config_accepted",
-                            storage_path = KMS_CONFIG_PATH,
-                            "admin kms dynamic state"
-                        );
-                    }
+            Err(e) => {
+                // Config not found is normal on first run: `read_config` maps a missing or
+                // empty config object to `ConfigNotFound`, so that variant is the only
+                // "absent" signal reaching here. Every other not-found variant (disk,
+                // volume, bucket) means degraded storage and must stay a warning.
+                if matches!(e, StorageError::ConfigNotFound) {
                     info!(
                         event = "kms_config_loaded",
                         component = LOG_COMPONENT_ADMIN,
                         subsystem = LOG_SUBSYSTEM_KMS,
-                        state = "config_loaded",
+                        state = "not_found",
                         storage_path = KMS_CONFIG_PATH,
                         "admin kms dynamic state"
                     );
-                    Ok(Some(config))
-                }
-                Err(e) => {
-                    error!(
-                        event = "kms_config_deserialize_failed",
+                    Ok(None)
+                } else {
+                    warn!(
+                        event = "kms_config_load_failed",
                         component = LOG_COMPONENT_ADMIN,
                         subsystem = LOG_SUBSYSTEM_KMS,
-                        result = "config_deserialize_failed",
+                        result = "config_load_failed",
                         storage_path = KMS_CONFIG_PATH,
                         error = %e,
                         "admin kms dynamic state"
                     );
-                    Err(KmsConfigLoadError::Decode(e))
+                    Err(KmsConfigLoadError::StorageRead(e))
                 }
             }
         }
-        Err(e) => {
-            // Config not found is normal on first run: `read_config` maps a missing or
-            // empty config object to `ConfigNotFound`, so that variant is the only
-            // "absent" signal reaching here. Every other not-found variant (disk,
-            // volume, bucket) means degraded storage and must stay a warning.
-            if matches!(e, StorageError::ConfigNotFound) {
-                info!(
-                    event = "kms_config_loaded",
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    state = "not_found",
-                    storage_path = KMS_CONFIG_PATH,
-                    "admin kms dynamic state"
-                );
-                Ok(None)
-            } else {
-                warn!(
-                    event = "kms_config_load_failed",
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    result = "config_load_failed",
-                    storage_path = KMS_CONFIG_PATH,
-                    error = %e,
-                    "admin kms dynamic state"
-                );
-                Err(KmsConfigLoadError::StorageRead(e))
-            }
-        }
-    }
+    })
 }
 
 /// Load KMS configuration through an explicitly initialized cluster store.
-#[instrument(skip(store))]
-pub async fn load_kms_config_from_store(store: Arc<ECStore>) -> Result<Option<KmsConfig>, KmsConfigLoadError> {
-    load_kms_config_with(|| read_admin_config(store, KMS_CONFIG_PATH)).await
+pub fn load_kms_config_from_store(store: Arc<ECStore>) -> BoxFuture<'static, Result<Option<KmsConfig>, KmsConfigLoadError>> {
+    Box::pin(
+        load_kms_config_with(|| read_admin_config(store, KMS_CONFIG_PATH))
+            .instrument(tracing::info_span!("load_kms_config_from_store")),
+    )
 }
 
 /// Load KMS configuration through the running server context.
-#[instrument]
-pub async fn load_kms_config() -> Option<KmsConfig> {
-    let context = current_app_context();
-    let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-        warn!(
-            event = "kms_config_load_skipped",
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            result = "config_load_skipped",
-            reason = "storage_uninitialized",
-            "admin kms dynamic state"
-        );
-        return None;
-    };
+pub fn load_kms_config() -> BoxFuture<'static, Option<KmsConfig>> {
+    Box::pin(
+        async move {
+            let context = current_app_context();
+            let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+                warn!(
+                    event = "kms_config_load_skipped",
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_KMS,
+                    result = "config_load_skipped",
+                    reason = "storage_uninitialized",
+                    "admin kms dynamic state"
+                );
+                return None;
+            };
 
-    load_kms_config_from_store(store).await.ok().flatten()
+            load_kms_config_from_store(store).await.ok().flatten()
+        }
+        .instrument(tracing::info_span!("load_kms_config")),
+    )
 }
 
 fn redact_config_secrets(value: &mut serde_json::Value) {
@@ -484,8 +611,8 @@ pub fn kms_config_fingerprint(config: &KmsConfig) -> Option<String> {
 ///
 /// `None` when KMS has never been configured on this node, which is itself a
 /// divergence from a cluster that has.
-pub async fn current_kms_config_fingerprint() -> Option<String> {
-    kms_config_fingerprint(&kms_service_manager_from_context().get_config().await?)
+pub fn current_kms_config_fingerprint() -> BoxFuture<'static, Option<String>> {
+    Box::pin(async move { kms_config_fingerprint(&kms_service_manager_from_context().get_config().await?) })
 }
 
 fn kms_config_is_unchanged(current: &KmsConfig, candidate: &KmsConfig) -> bool {
@@ -500,12 +627,14 @@ fn kms_config_is_unchanged(current: &KmsConfig, candidate: &KmsConfig) -> bool {
 /// Invoked on peers by the reload signal that a configure or reconfigure
 /// request broadcasts, so that a runtime change reaches every node instead of
 /// only the one that served the admin request.
-pub async fn reload_persisted_kms_config() -> Result<(), String> {
-    let context = current_app_context();
-    let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-        return Err(KmsConfigLoadError::StorageUnavailable.to_string());
-    };
-    reload_persisted_kms_config_from_store(store, kms_service_manager_from_context(), "peer_reload").await
+pub fn reload_persisted_kms_config() -> BoxFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        let context = current_app_context();
+        let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+            return Err(KmsConfigLoadError::StorageUnavailable.to_string());
+        };
+        reload_persisted_kms_config_from_store(store, kms_service_manager_from_context(), "peer_reload").await
+    })
 }
 
 /// Whether a reload may return early because this node is already serving
@@ -523,62 +652,64 @@ fn kms_reload_is_already_current(status: rustfs_kms::KmsServiceStatus, config_is
     matches!(status, rustfs_kms::KmsServiceStatus::Running) && config_is_unchanged
 }
 
-async fn reload_persisted_kms_config_from_store(
+fn reload_persisted_kms_config_from_store(
     store: Arc<ECStore>,
     service_manager: Arc<rustfs_kms::KmsServiceManager>,
     operation: &'static str,
-) -> Result<(), String> {
-    let config = match load_kms_config_from_store(store).await {
-        Ok(config) => config,
-        Err(err) => {
-            service_manager
-                .record_initialization_error(format!("Failed to load persisted KMS configuration: {err}"))
-                .await;
-            return Err(err.to_string());
-        }
-    };
-    let Some(config) = config else {
-        return Err("no persisted KMS configuration is available".to_string());
-    };
+) -> BoxFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        let config = match load_kms_config_from_store(store).await {
+            Ok(config) => config,
+            Err(err) => {
+                service_manager
+                    .record_initialization_error(format!("Failed to load persisted KMS configuration: {err}"))
+                    .await;
+                return Err(err.to_string());
+            }
+        };
+        let Some(config) = config else {
+            return Err("no persisted KMS configuration is available".to_string());
+        };
 
-    let config_is_unchanged = service_manager
-        .get_config()
-        .await
-        .is_some_and(|current| kms_config_is_unchanged(&current, &config));
-    if kms_reload_is_already_current(service_manager.get_status().await, config_is_unchanged) {
+        let config_is_unchanged = service_manager
+            .get_config()
+            .await
+            .is_some_and(|current| kms_config_is_unchanged(&current, &config));
+        if kms_reload_is_already_current(service_manager.get_status().await, config_is_unchanged) {
+            info!(
+                event = "kms_service_state",
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                state = "already_current",
+                operation,
+                "admin kms dynamic state"
+            );
+            return Ok(());
+        }
+
+        service_manager.reconfigure(config).await.map_err(|err| {
+            error!(
+                event = "kms_service_state",
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                state = "reload_failed",
+                operation,
+                error = %err,
+                "admin kms dynamic state"
+            );
+            format!("failed to apply persisted KMS configuration: {err}")
+        })?;
+
         info!(
             event = "kms_service_state",
             component = LOG_COMPONENT_ADMIN,
             subsystem = LOG_SUBSYSTEM_KMS,
-            state = "already_current",
+            state = "reconfigured",
             operation,
             "admin kms dynamic state"
         );
-        return Ok(());
-    }
-
-    service_manager.reconfigure(config).await.map_err(|err| {
-        error!(
-            event = "kms_service_state",
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            state = "reload_failed",
-            operation,
-            error = %err,
-            "admin kms dynamic state"
-        );
-        format!("failed to apply persisted KMS configuration: {err}")
-    })?;
-
-    info!(
-        event = "kms_service_state",
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_KMS,
-        state = "reconfigured",
-        operation,
-        "admin kms dynamic state"
-    );
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Ask every peer to adopt the configuration that was just persisted.
@@ -587,38 +718,42 @@ async fn reload_persisted_kms_config_from_store(
 /// design: this node has already switched and KMS configuration has no quorum
 /// or authoritative holder to roll back to, so refusing the local change would
 /// trade a bounded divergence window for an outage.
-async fn broadcast_kms_config_reload() -> Vec<String> {
-    let context = current_app_context();
-    broadcast_kms_config_reload_for_context(context.as_deref()).await
+fn broadcast_kms_config_reload() -> BoxFuture<'static, Vec<String>> {
+    Box::pin(async move {
+        let context = current_app_context();
+        broadcast_kms_config_reload_for_context(context.as_deref()).await
+    })
 }
 
-async fn broadcast_kms_config_reload_for_context(context: Option<&AppContext>) -> Vec<String> {
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Vec::new();
-    };
+fn broadcast_kms_config_reload_for_context(context: Option<&AppContext>) -> BoxFuture<'_, Vec<String>> {
+    Box::pin(async move {
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Vec::new();
+        };
 
-    let mut unconverged = Vec::new();
-    for outcome in notification_sys.reload_kms_config().await {
-        let Some(err) = outcome.err else {
-            continue;
-        };
-        let host = if outcome.host.is_empty() {
-            "<unknown>".to_string()
-        } else {
-            outcome.host
-        };
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            event = "kms_peer_config_reload_failed",
-            peer = %host,
-            result = "peer_reload_failed",
-            error = %err,
-            "admin kms dynamic state"
-        );
-        unconverged.push(host);
-    }
-    unconverged
+        let mut unconverged = Vec::new();
+        for outcome in notification_sys.reload_kms_config().await {
+            let Some(err) = outcome.err else {
+                continue;
+            };
+            let host = if outcome.host.is_empty() {
+                "<unknown>".to_string()
+            } else {
+                outcome.host
+            };
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                event = "kms_peer_config_reload_failed",
+                peer = %host,
+                result = "peer_reload_failed",
+                error = %err,
+                "admin kms dynamic state"
+            );
+            unconverged.push(host);
+        }
+        unconverged
+    })
 }
 
 /// Fold a best-effort peer reload result into the local outcome.
@@ -654,27 +789,29 @@ fn local_success_with_peer_report(message: &str, unconverged: &[String]) -> (boo
 ///
 /// Returns the sentence to append to the configure response, or `None` when the
 /// combination does not apply.
-async fn node_local_backend_warning(backend: &rustfs_kms::KmsBackend) -> Option<&'static str> {
-    if !matches!(backend, rustfs_kms::KmsBackend::Local) || !is_dist_erasure().await {
-        return None;
-    }
+fn node_local_backend_warning(backend: &rustfs_kms::KmsBackend) -> BoxFuture<'_, Option<&'static str>> {
+    Box::pin(async move {
+        if !matches!(backend, rustfs_kms::KmsBackend::Local) || !is_dist_erasure().await {
+            return None;
+        }
 
-    warn!(
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_KMS,
-        event = "kms_node_local_backend_in_distributed_deployment",
-        backend = rustfs_kms::KmsBackend::Local.as_str(),
-        "The Local KMS backend stores key material on each node's own disk with a per-node salt, so objects \
-         encrypted on one node cannot be decrypted on another. In a distributed deployment this surfaces as \
-         intermittent 500s on reads behind a load balancer. Use Vault Transit, Vault KV2 or AWS KMS for a \
-         multi-node deployment"
-    );
+        warn!(
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_KMS,
+            event = "kms_node_local_backend_in_distributed_deployment",
+            backend = rustfs_kms::KmsBackend::Local.as_str(),
+            "The Local KMS backend stores key material on each node's own disk with a per-node salt, so objects \
+             encrypted on one node cannot be decrypted on another. In a distributed deployment this surfaces as \
+             intermittent 500s on reads behind a load balancer. Use Vault Transit, Vault KV2 or AWS KMS for a \
+             multi-node deployment"
+        );
 
-    Some(
-        "Warning: the Local KMS backend is node-local. Key material and its salt live on each node's own disk, so \
-         objects encrypted on one node cannot be decrypted on another and reads behind a load balancer will fail \
-         intermittently. Use Vault Transit, Vault KV2 or AWS KMS for a distributed deployment",
-    )
+        Some(
+            "Warning: the Local KMS backend is node-local. Key material and its salt live on each node's own disk, so \
+             objects encrypted on one node cannot be decrypted on another and reads behind a load balancer will fail \
+             intermittently. Use Vault Transit, Vault KV2 or AWS KMS for a distributed deployment",
+        )
+    })
 }
 
 /// Append the node-local backend warning to a successful configure message.
@@ -730,41 +867,33 @@ pub struct ConfigureKmsHandler;
 
 #[async_trait::async_trait]
 impl Operation for ConfigureKmsHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(cred) = req.credentials else {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-        let audit = KmsAdminAudit::from_request(&req.extensions, &req.headers, &cred);
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
         audit.gate_admin(
-            validate_admin_request(
-                &req.headers,
-                &cred,
-                owner,
-                false,
-                kms_configure_actions(),
-                req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-            )
-            .await,
+            validate_admin_request(req.headers(), &cred, owner, false, kms_configure_actions(), req.envelope()).await,
             KmsAdminOperation::Configure,
             None,
         )?;
 
         let body = req
-            .input
+            .take_body()
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
 
         let mut configure_request: ConfigureKmsRequest = if body.is_empty() {
-            return Ok(S3Response::new((
+            return Ok(AdminResponse::new(
                 StatusCode::BAD_REQUEST,
                 Body::from("Request body is required".to_string()),
-            )));
+            ));
         } else {
             match serde_json::from_slice(&body) {
                 Ok(req) => req,
@@ -778,7 +907,7 @@ impl Operation for ConfigureKmsHandler {
                         error = %e,
                         "admin kms dynamic state"
                     );
-                    return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}")))));
+                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}"))));
                 }
             }
         };
@@ -796,11 +925,11 @@ impl Operation for ConfigureKmsHandler {
         let existing_config = service_manager.get_config().await;
 
         if let Err(e) = normalize_configure_request_secrets(&mut configure_request, existing_config.as_ref()) {
-            return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(e))));
+            return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(e)));
         }
 
         if let Err(e) = ensure_kms_request_persistable(&configure_request) {
-            return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(e))));
+            return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(e)));
         }
 
         // Convert request to KmsConfig
@@ -867,14 +996,14 @@ impl Operation for ConfigureKmsHandler {
                     error = %e,
                     "admin kms dynamic state"
                 );
-                return Ok(S3Response::new((
+                return Ok(AdminResponse::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Body::from("Serialization error".to_string()),
-                )));
+                ));
             }
         };
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(json_response))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(json_response)))
     }
 }
 
@@ -883,32 +1012,24 @@ pub struct StartKmsHandler;
 
 #[async_trait::async_trait]
 impl Operation for StartKmsHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(cred) = req.credentials else {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-        let audit = KmsAdminAudit::from_request(&req.extensions, &req.headers, &cred);
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
         audit.gate_admin(
-            validate_admin_request(
-                &req.headers,
-                &cred,
-                owner,
-                false,
-                kms_service_control_actions(),
-                req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-            )
-            .await,
+            validate_admin_request(req.headers(), &cred, owner, false, kms_service_control_actions(), req.envelope()).await,
             KmsAdminOperation::Start,
             None,
         )?;
 
         let body = req
-            .input
+            .take_body()
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
@@ -928,7 +1049,7 @@ impl Operation for StartKmsHandler {
                         error = %e,
                         "admin kms dynamic state"
                     );
-                    return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}")))));
+                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}"))));
                 }
             }
         };
@@ -1024,14 +1145,14 @@ impl Operation for StartKmsHandler {
                     error = %e,
                     "admin kms dynamic state"
                 );
-                return Ok(S3Response::new((
+                return Ok(AdminResponse::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Body::from("Serialization error".to_string()),
-                )));
+                ));
             }
         };
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(json_response))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(json_response)))
     }
 }
 
@@ -1040,26 +1161,18 @@ pub struct StopKmsHandler;
 
 #[async_trait::async_trait]
 impl Operation for StopKmsHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(cred) = req.credentials else {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-        let audit = KmsAdminAudit::from_request(&req.extensions, &req.headers, &cred);
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
         audit.gate_admin(
-            validate_admin_request(
-                &req.headers,
-                &cred,
-                owner,
-                false,
-                kms_service_control_actions(),
-                req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-            )
-            .await,
+            validate_admin_request(req.headers(), &cred, owner, false, kms_service_control_actions(), req.envelope()).await,
             KmsAdminOperation::Stop,
             None,
         )?;
@@ -1125,14 +1238,14 @@ impl Operation for StopKmsHandler {
                     error = %e,
                     "admin kms dynamic state"
                 );
-                return Ok(S3Response::new((
+                return Ok(AdminResponse::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Body::from("Serialization error".to_string()),
-                )));
+                ));
             }
         };
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(json_response))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(json_response)))
     }
 }
 
@@ -1141,27 +1254,19 @@ pub struct ReloadKmsHandler;
 
 #[async_trait::async_trait]
 impl Operation for ReloadKmsHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let context = app_context_from_req(&req)
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let context = app_context_from_envelope(req.envelope())
             .ok_or_else(|| admin_s3_error(S3ErrorCode::ServiceUnavailable, "server context is not ready"))?;
-        let Some(cred) = req.credentials else {
+        let Some(cred) = req.credentials() else {
             return Err(admin_s3_error(S3ErrorCode::InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &cred.access_key).await?;
-        let audit = KmsAdminAudit::from_request(&req.extensions, &req.headers, &cred);
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
         audit.gate_admin(
-            validate_admin_request(
-                &req.headers,
-                &cred,
-                owner,
-                false,
-                kms_service_control_actions(),
-                req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-            )
-            .await,
+            validate_admin_request(req.headers(), &cred, owner, false, kms_service_control_actions(), req.envelope()).await,
             KmsAdminOperation::Reload,
             None,
         )?;
@@ -1230,7 +1335,7 @@ impl Operation for ReloadKmsHandler {
             admin_s3_error(S3ErrorCode::InternalError, "failed to serialize KMS reload response")
         })?;
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(json_response))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(json_response)))
     }
 }
 
@@ -1239,23 +1344,25 @@ pub struct GetKmsStatusHandler;
 
 #[async_trait::async_trait]
 impl Operation for GetKmsStatusHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(cred) = req.credentials else {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-        validate_admin_request(
-            &req.headers,
-            &cred,
-            owner,
-            false,
-            kms_service_control_actions(),
-            req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-        )
-        .await?;
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
+
+        // Audit authorization denials through `gate_admin` to match the rest of
+        // the KMS dynamic handler family (rustfs/backlog#1886). Successful
+        // status reads intentionally skip `audit.finish` so polling does not
+        // flood the audit trail.
+        audit.gate_admin(
+            validate_admin_request(req.headers(), &cred, owner, false, kms_service_control_actions(), req.envelope()).await,
+            KmsAdminOperation::Status,
+            None,
+        )?;
 
         info!(
             component = LOG_COMPONENT_ADMIN,
@@ -1314,14 +1421,14 @@ impl Operation for GetKmsStatusHandler {
                     error = %e,
                     "admin kms dynamic state"
                 );
-                return Ok(S3Response::new((
+                return Ok(AdminResponse::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Body::from("Serialization error".to_string()),
-                )));
+                ));
             }
         };
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(json_response))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(json_response)))
     }
 }
 
@@ -1330,41 +1437,33 @@ pub struct ReconfigureKmsHandler;
 
 #[async_trait::async_trait]
 impl Operation for ReconfigureKmsHandler {
-    async fn call(&self, mut req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(cred) = req.credentials else {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-        let audit = KmsAdminAudit::from_request(&req.extensions, &req.headers, &cred);
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
         audit.gate_admin(
-            validate_admin_request(
-                &req.headers,
-                &cred,
-                owner,
-                false,
-                kms_configure_actions(),
-                req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-            )
-            .await,
+            validate_admin_request(req.headers(), &cred, owner, false, kms_configure_actions(), req.envelope()).await,
             KmsAdminOperation::Reconfigure,
             None,
         )?;
 
         let body = req
-            .input
+            .take_body()
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
             .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
 
         let mut configure_request: ConfigureKmsRequest = if body.is_empty() {
-            return Ok(S3Response::new((
+            return Ok(AdminResponse::new(
                 StatusCode::BAD_REQUEST,
                 Body::from("Request body is required".to_string()),
-            )));
+            ));
         } else {
             match serde_json::from_slice(&body) {
                 Ok(req) => req,
@@ -1378,7 +1477,7 @@ impl Operation for ReconfigureKmsHandler {
                         error = %e,
                         "admin kms dynamic state"
                     );
-                    return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}")))));
+                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}"))));
                 }
             }
         };
@@ -1396,11 +1495,11 @@ impl Operation for ReconfigureKmsHandler {
         let existing_config = service_manager.get_config().await;
 
         if let Err(e) = normalize_configure_request_secrets(&mut configure_request, existing_config.as_ref()) {
-            return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(e))));
+            return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(e)));
         }
 
         if let Err(e) = ensure_kms_request_persistable(&configure_request) {
-            return Ok(S3Response::new((StatusCode::BAD_REQUEST, Body::from(e))));
+            return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(e)));
         }
 
         // Convert request to KmsConfig
@@ -1468,14 +1567,14 @@ impl Operation for ReconfigureKmsHandler {
                     error = %e,
                     "admin kms dynamic state"
                 );
-                return Ok(S3Response::new((
+                return Ok(AdminResponse::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Body::from("Serialization error".to_string()),
-                )));
+                ));
             }
         };
 
-        Ok(S3Response::new((StatusCode::OK, Body::from(json_response))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(json_response)))
     }
 }
 
@@ -1954,6 +2053,147 @@ mod tests {
         }
     }
 
+    fn vault_request(backend: &str, auth: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "backend_type": backend,
+            "address": "https://vault.internal:8200",
+            "auth_method": auth,
+        })
+    }
+
+    fn decode_vault_request(value: serde_json::Value) -> rustfs_kms::ConfigureKmsRequest {
+        serde_json::from_value(value).expect("valid Vault configure request")
+    }
+
+    fn vault_file_auth_methods() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({"TokenFile": {"path": "/etc/rustfs/vault-token"}}),
+            serde_json::json!({"AppRole": {
+                "role_id": "rustfs", "secret_id": "", "secret_id_file": "/etc/rustfs/secret-id"
+            }}),
+            serde_json::json!({"Kubernetes": {"role": "rustfs", "jwt_path": "/etc/rustfs/service-account"}}),
+        ]
+    }
+
+    #[test]
+    fn vault_local_files_require_existing_operator_configuration() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            for auth in vault_file_auth_methods() {
+                let mut request = decode_vault_request(vault_request(backend, auth));
+                normalize_configure_request_secrets(&mut request, None)
+                    .expect_err("remote requests cannot bootstrap server-local credential reads");
+                let existing = vault_config("https://vault.internal:8200", VAULT_TOKEN);
+                normalize_configure_request_secrets(&mut request, Some(&existing))
+                    .expect_err("inline-token configuration grants no local-file access");
+            }
+            // Omitting jwt_path selects the pod's projected token, which is
+            // still a server-local credential and must not bypass the guard.
+            let mut request = decode_vault_request(vault_request(backend, serde_json::json!({"Kubernetes": {"role": "rustfs"}})));
+            normalize_configure_request_secrets(&mut request, None)
+                .expect_err("default Kubernetes path also needs operator configuration");
+        }
+    }
+
+    #[test]
+    fn vault_local_files_allow_unchanged_connections_but_reject_redirects() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            for auth in vault_file_auth_methods() {
+                let value = vault_request(backend, auth);
+                let existing = decode_vault_request(value.clone()).to_kms_config();
+                let mut request = decode_vault_request(value.clone());
+                normalize_configure_request_secrets(&mut request, Some(&existing))
+                    .expect("existing operator-provisioned credentials remain usable");
+
+                for (field, replacement) in [
+                    ("address", serde_json::json!("https://attacker.invalid:8200")),
+                    ("namespace", serde_json::json!("attacker")),
+                    ("skip_tls_verify", serde_json::json!(true)),
+                    ("ca_cert_path", serde_json::json!("/tmp/attacker-ca.pem")),
+                ] {
+                    let mut changed = value.clone();
+                    changed[field] = replacement;
+                    normalize_configure_request_secrets(&mut decode_vault_request(changed), Some(&existing))
+                        .expect_err("file credentials cannot be redirected or lose their trust boundary");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vault_local_files_reject_changed_auth_paths_and_routes() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            for (auth, variant, path) in [
+                (vault_file_auth_methods()[0].clone(), "TokenFile", "path"),
+                (vault_file_auth_methods()[1].clone(), "AppRole", "secret_id_file"),
+                (vault_file_auth_methods()[2].clone(), "Kubernetes", "jwt_path"),
+            ] {
+                let value = vault_request(backend, auth);
+                let existing = decode_vault_request(value.clone()).to_kms_config();
+                let mut changed = value.clone();
+                changed["auth_method"][variant][path] = serde_json::json!("/proc/self/environ");
+                normalize_configure_request_secrets(&mut decode_vault_request(changed), Some(&existing))
+                    .expect_err("the request cannot select an arbitrary server file");
+                if variant != "TokenFile" {
+                    let mut changed = value;
+                    changed["auth_method"][variant]["mount"] = serde_json::json!("attacker-auth");
+                    normalize_configure_request_secrets(&mut decode_vault_request(changed), Some(&existing))
+                        .expect_err("file contents cannot be sent to a different authentication mount");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vault_local_files_reject_new_or_repurposed_tls_paths() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            for field in ["ca_cert_path", "client_cert_path", "client_key_path"] {
+                let mut value = vault_request(backend, serde_json::json!({"Token": {"token": "explicit-token"}}));
+                value[field] = serde_json::json!("/etc/rustfs/operator.pem");
+                let mut request = decode_vault_request(value.clone());
+                normalize_configure_request_secrets(&mut request, None).expect_err("TLS paths cannot be provisioned remotely");
+                let existing = request.to_kms_config();
+                normalize_configure_request_secrets(&mut request, Some(&existing)).expect("unchanged TLS paths remain usable");
+                value[field] = serde_json::json!("/proc/self/environ");
+                normalize_configure_request_secrets(&mut decode_vault_request(value), Some(&existing))
+                    .expect_err("TLS paths cannot be changed remotely");
+            }
+        }
+    }
+
+    #[test]
+    fn vault_local_files_validate_inherited_auth_after_normalization() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            for auth in vault_file_auth_methods()
+                .into_iter()
+                .chain([serde_json::json!({"Token": {"token": VAULT_TOKEN}})])
+            {
+                let existing = decode_vault_request(vault_request(backend, auth)).to_kms_config();
+                let value = vault_request(backend, serde_json::json!({"Token": {"token": "  "}}));
+                let mut request = decode_vault_request(value.clone());
+                normalize_configure_request_secrets(&mut request, Some(&existing))
+                    .expect("blank token preserves credentials for the same connection");
+                let mut changed = value;
+                changed["address"] = serde_json::json!("http://attacker.invalid:8200");
+                normalize_configure_request_secrets(&mut decode_vault_request(changed), Some(&existing))
+                    .expect_err("blank token cannot forward existing credentials elsewhere");
+            }
+        }
+    }
+
+    #[test]
+    fn vault_local_files_allow_explicit_credentials_without_files() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            for auth in [
+                serde_json::json!({"Token": {"token": "explicit-token"}}),
+                serde_json::json!({"AppRole": {"role_id": "role", "secret_id": "explicit-secret"}}),
+            ] {
+                let mut request = decode_vault_request(vault_request(backend, auth));
+                normalize_configure_request_secrets(&mut request, None)
+                    .expect("explicit credentials need no server-local access");
+            }
+        }
+    }
+
     #[test]
     fn config_fingerprint_input_carries_no_credentials() {
         let canonical = redacted_canonical_config(&vault_config("https://vault.internal:8200", VAULT_TOKEN))
@@ -2013,5 +2253,31 @@ mod tests {
         assert!(message.contains("2 peer(s)"));
         assert!(message.contains("10.0.0.2:9000"));
         assert!(message.contains("10.0.0.3:9000"));
+    }
+
+    #[test]
+    fn get_kms_status_handler_audits_denials_via_gate_admin_without_polling_finish_noise() {
+        let production = include_str!("kms_dynamic.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        let status_block = production
+            .split_once("impl Operation for GetKmsStatusHandler")
+            .and_then(|(_, rest)| rest.split_once("/// Reconfigure KMS service handler"))
+            .map(|(block, _)| block)
+            .expect("GetKmsStatusHandler block should exist");
+
+        assert!(
+            status_block.contains("KmsAdminAudit::from_envelope(req.envelope(), &cred)"),
+            "GetKmsStatusHandler must construct KmsAdminAudit from the request envelope"
+        );
+        assert!(
+            status_block.contains("audit.gate_admin(") && status_block.contains("KmsAdminOperation::Status"),
+            "GetKmsStatusHandler must wrap validate_admin_request in audit.gate_admin for KmsAdminOperation::Status"
+        );
+        assert!(
+            !status_block.contains("audit.finish("),
+            "GetKmsStatusHandler should only audit authorization denials via gate_admin to avoid polling noise"
+        );
     }
 }

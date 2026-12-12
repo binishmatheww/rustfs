@@ -51,7 +51,13 @@ if args[:2] == ["nextest", "run"]:
 target = pathlib.Path(args[args.index("--target-dir") + 1])
 binary = target / ("release" if "--release" in args else "debug") / "rustfs"
 binary.parent.mkdir(parents=True, exist_ok=True)
-binary.write_text("#!/bin/sh\\nexit 0\\n")
+if not os.environ.get("FAKE_REUSE_BINARY"):
+    head = os.environ["RUSTFS_E2E_BUILD_HEAD"]
+    display = os.environ.get("RUSTFS_BUILD_VERSION", head[:7])
+    binary.write_text(
+        f"#!{sys.executable}\\nimport sys\\nassert sys.argv[1:] == ['--version']\\n"
+        + f"print({'rustfs ' + display!r})\\nprint({'git commit   : ' + head!r})\\n"
+    )
 binary.chmod(0o755)
 features = ["default", "ftps", "webdav"]
 if "--features" in args:
@@ -130,6 +136,28 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.sidecar.exists())
 
+    def test_cached_binary_from_previous_commit_cannot_receive_new_identity(self):
+        self.build()
+        previous = self.sidecar.read_bytes()
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "--allow-empty", "-qm", "same files, new commit"], cwd=self.root, check=True)
+        stale = self.invoke("build", env=dict(self.env, FAKE_REUSE_BINARY="1"))
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("embedded Git commit", stale.stderr)
+        self.assertFalse(self.sidecar.exists())
+
+        # A legacy sidecar could already match the new checkout and the old binary's digest.
+        outdated = json.loads(previous)
+        outdated["source"]["head"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.sidecar.write_text(json.dumps(outdated))
+        refused = self.run_code("raise SystemExit(77)")
+        self.assertNotIn(refused.returncode, (0, 77))
+        self.assertIn("embedded Git commit", refused.stderr)
+
+        result = self.invoke("build", env=dict(self.env, RUSTFS_BUILD_VERSION="release-display"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_code().returncode, 0)
+
     def test_child_failure_and_changes_during_run_fail(self):
         self.build()
         failed = self.run_code("raise SystemExit(37)")
@@ -182,6 +210,40 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
         copied.write_text("replaced preserved binary")
         result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", body], cwd=self.root, env=env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_nightly_workflow_builds_and_runs_matching_features(self):
+        import yaml
+
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/e2e-replication-nightly.yml"
+        doc = yaml.safe_load(workflow.read_text())
+        workflow_env = {k: str(v) for k, v in (doc.get("env") or {}).items()}
+        jobs = doc["jobs"]
+        for job_name, expected in (("repl-nightly", set()), ("protocols-nightly", {"ftps", "webdav", "sftp"})):
+            job = jobs[job_name]
+            job_env = {**workflow_env, **{k: str(v) for k, v in (job.get("env") or {}).items()}}
+            steps = {step["name"]: step for step in job["steps"]}
+            build = next(step for name, step in steps.items() if name.startswith("Build "))
+            run = next(step for name, step in steps.items() if name.startswith("Run "))
+            with self.subTest(job=job_name):
+                # Keep RUSTFS_BUILD_FEATURES step-scoped so ./.github/actions/setup
+                # does not hash it into the shared Swatinem/rust-cache key.
+                self.assertNotIn("RUSTFS_BUILD_FEATURES", job_env)
+                base_env = {**self.env, **job_env}
+                log_override = {"RUSTFS_E2E_LOG_DIR": str(self.root / "target/logs")}
+                build_env = {**base_env, **{k: str(v) for k, v in (build.get("env") or {}).items()}, **log_override}
+                run_env = {**base_env, **{k: str(v) for k, v in (run.get("env") or {}).items()}, **log_override}
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", build["run"]], cwd=self.root, env=build_env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                manifest = json.loads(self.sidecar.read_text())
+                self.assertEqual(set(manifest["requested_features"]), expected)
+                self.assertEqual(set(manifest["features"]), expected | {"default", "ftps", "webdav"})
+                for status in (0, 23):
+                    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", run["run"]], cwd=self.root, env=dict(run_env, FAKE_TEST_EXIT=str(status)), capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                features = run_env.get("RUSTFS_BUILD_FEATURES", "")
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", run["run"]], cwd=self.root, env=dict(run_env, RUSTFS_BUILD_FEATURES=features + ",unexpected-feature"), capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("build features/profile differ", result.stdout + result.stderr)
 
     def test_distributed_workflow_runs_both_filter_branches_with_receipts(self):
         from check_test_wiring import yaml_block

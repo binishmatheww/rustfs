@@ -12,19 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
 use crate::fast_lock::optimized_notify::OptimizedNotify;
 use crate::fast_lock::types::{LockMode, LockPriority};
+use crate::sys::{LockClock as _, LockRuntime};
 
 /// Optimized atomic lock state encoding in u64
-/// Bits: [63:48] reserved | [47:32] writers_waiting | [31:16] readers_waiting | [15:8] readers_count | [7:1] flags | [0] writer_flag
+/// Bits: [63:48] readers_count | [47:32] writers_waiting | [31:16] readers_waiting | [15:5] reserved | [4:2] writer_streak | [1] reader_turn | [0] writer_flag
+///
+/// The reader count is 16 bits wide because distributed bucket-scoped read locks (for example the
+/// per-bucket lifecycle and metadata-transaction fences) are held by every in-flight request into that
+/// bucket on every node, so a single key routinely has hundreds of concurrent holders.
 const WRITER_FLAG_MASK: u64 = 0x1;
-const READERS_SHIFT: u8 = 8;
-const READERS_MASK: u64 = 0xFF << READERS_SHIFT; // Support up to 255 concurrent readers
+const READER_TURN_MASK: u64 = 0x2;
+const WRITER_STREAK_SHIFT: u8 = 2;
+const WRITER_STREAK_MASK: u64 = 0x7 << WRITER_STREAK_SHIFT;
+const MAX_CONTENDED_WRITER_STREAK: u64 = 2;
+const READERS_SHIFT: u8 = 48;
+const READERS_MASK: u64 = 0xFFFF << READERS_SHIFT;
 const READERS_WAITING_SHIFT: u8 = 16;
 const READERS_WAITING_MASK: u64 = 0xFFFF << READERS_WAITING_SHIFT;
 const WRITERS_WAITING_SHIFT: u8 = 32;
@@ -33,6 +42,8 @@ const WRITERS_WAITING_MASK: u64 = 0xFFFF << WRITERS_WAITING_SHIFT;
 // Fast path check masks
 const NO_WRITER_AND_NO_WAITING_WRITERS: u64 = WRITER_FLAG_MASK | WRITERS_WAITING_MASK;
 const COMPLETELY_UNLOCKED: u64 = 0;
+// Ownership and waiter masks
+const OWNERSHIP_AND_WAITERS_MASK: u64 = WRITER_FLAG_MASK | READERS_MASK | READERS_WAITING_MASK | WRITERS_WAITING_MASK;
 
 /// Fast atomic lock state for single version
 #[derive(Debug)]
@@ -49,14 +60,13 @@ impl Default for AtomicLockState {
 
 impl AtomicLockState {
     pub fn new() -> Self {
+        Self::new_at(SystemTime::now())
+    }
+
+    pub(crate) fn new_at(now: SystemTime) -> Self {
         Self {
             state: AtomicU64::new(0),
-            last_accessed: AtomicU64::new(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or(Duration::ZERO)
-                    .as_secs(),
-            ),
+            last_accessed: AtomicU64::new(now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()),
         }
     }
 
@@ -66,8 +76,12 @@ impl AtomicLockState {
         let state = self.state.load(Ordering::Relaxed); // Use Relaxed for better performance
         match mode {
             LockMode::Shared => {
-                // No writer and no waiting writers
-                (state & NO_WRITER_AND_NO_WAITING_WRITERS) == 0
+                if (state & READER_TURN_MASK) != 0 {
+                    (state & WRITER_FLAG_MASK) == 0
+                } else {
+                    // No writer and no waiting writers
+                    (state & NO_WRITER_AND_NO_WAITING_WRITERS) == 0
+                }
             }
             LockMode::Exclusive => {
                 // Completely unlocked
@@ -78,19 +92,57 @@ impl AtomicLockState {
 
     /// Try to acquire shared lock (fast path)
     pub fn try_acquire_shared(&self) -> bool {
-        self.update_access_time();
+        if self.try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS) {
+            self.update_access_time();
+            true
+        } else {
+            false
+        }
+    }
 
+    pub(crate) fn try_acquire_shared_phase_fair(&self) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
+            let blocked_mask = if (current & READER_TURN_MASK) != 0 {
+                WRITER_FLAG_MASK
+            } else {
+                NO_WRITER_AND_NO_WAITING_WRITERS
+            };
 
-            // Fast path check - cannot acquire if there's a writer or writers waiting
-            if (current & NO_WRITER_AND_NO_WAITING_WRITERS) != 0 {
+            if (current & blocked_mask) != 0 {
                 return false;
             }
 
-            let readers = self.readers_count(current);
-            if readers == 0xFF {
-                // Updated limit to 255
+            if self.readers_count(current) == u16::MAX {
+                return false;
+            }
+
+            let new_state = current + (1 << READERS_SHIFT);
+
+            if self
+                .state
+                .compare_exchange_weak(current, new_state, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    // Publication admission already orders readers against waiting writers.
+    fn try_acquire_admitted_shared_raw(&self) -> bool {
+        self.try_acquire_shared_with_mask(WRITER_FLAG_MASK)
+    }
+
+    fn try_acquire_shared_with_mask(&self, blocked_mask: u64) -> bool {
+        loop {
+            let current = self.state.load(Ordering::Acquire);
+
+            if (current & blocked_mask) != 0 {
+                return false;
+            }
+
+            if self.readers_count(current) == u16::MAX {
                 return false; // Too many readers
             }
 
@@ -108,24 +160,28 @@ impl AtomicLockState {
 
     /// Try to acquire exclusive lock (fast path)
     pub fn try_acquire_exclusive(&self) -> bool {
-        self.update_access_time();
+        if self.try_acquire_exclusive_raw(0, false) {
+            self.update_access_time();
+            true
+        } else {
+            false
+        }
+    }
 
+    fn try_acquire_exclusive_raw(&self, blocked_waiters: u64, has_live_reader_waiters: bool) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
 
-            // Only ownership bits may block acquisition: no writer flag, no
-            // active readers. The waiting counters are preserved, not
-            // required to be zero — demanding a fully-zero word means a lock
-            // with registered waiters can be acquired by *no one*, including
-            // the waiters themselves (each sees the others' registration),
-            // so contended acquisition only succeeds in windows where every
-            // waiter happens to be unregistered. `try_acquire_shared` above
-            // already masks correctly; this mirrors it.
-            if (current & (WRITER_FLAG_MASK | READERS_MASK)) != 0 {
+            // Admitted writers ignore waiters. A new writer also tests the
+            // queued-writer bits in the same CAS that claims ownership.
+            if (current & (WRITER_FLAG_MASK | READERS_MASK | blocked_waiters)) != 0 {
+                return false;
+            }
+            if (current & READER_TURN_MASK) != 0 && has_live_reader_waiters && self.readers_waiting(current) > 0 {
                 return false;
             }
 
-            let new_state = current | WRITER_FLAG_MASK;
+            let new_state = (current & !READER_TURN_MASK) | WRITER_FLAG_MASK;
 
             if self
                 .state
@@ -139,6 +195,10 @@ impl AtomicLockState {
 
     /// Release shared lock
     pub fn release_shared(&self) -> bool {
+        self.release_shared_at(SystemTime::now())
+    }
+
+    pub(crate) fn release_shared_at(&self, now: SystemTime) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
             let readers = self.readers_count(current);
@@ -147,14 +207,17 @@ impl AtomicLockState {
                 return false; // No shared lock to release
             }
 
-            let new_state = current - (1 << READERS_SHIFT);
+            let mut new_state = current - (1 << READERS_SHIFT);
+            if readers == 1 {
+                new_state &= !(READER_TURN_MASK | WRITER_STREAK_MASK);
+            }
 
             if self
                 .state
                 .compare_exchange_weak(current, new_state, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                self.update_access_time();
+                self.update_access_time_from(now);
                 return true;
             }
         }
@@ -162,22 +225,47 @@ impl AtomicLockState {
 
     /// Release exclusive lock
     pub fn release_exclusive(&self) -> bool {
+        self.release_exclusive_with_reader_turn(false).0
+    }
+
+    pub(crate) fn release_exclusive_with_reader_turn(&self, has_live_reader_waiters: bool) -> (bool, bool) {
+        self.release_exclusive_with_reader_turn_at(has_live_reader_waiters, SystemTime::now())
+    }
+
+    pub(crate) fn release_exclusive_with_reader_turn_at(&self, has_live_reader_waiters: bool, now: SystemTime) -> (bool, bool) {
         loop {
             let current = self.state.load(Ordering::Acquire);
 
             if (current & WRITER_FLAG_MASK) == 0 {
-                return false; // No exclusive lock to release
+                return (false, false); // No exclusive lock to release
             }
 
-            let new_state = current & !WRITER_FLAG_MASK;
+            let readers_waiting = self.readers_waiting(current);
+            let writers_waiting = self.writers_waiting(current);
+            let streak = (current & WRITER_STREAK_MASK) >> WRITER_STREAK_SHIFT;
+            // Ordinary keys retain writer preference across short contention bursts
+            // (`streak < MAX_CONTENDED_WRITER_STREAK`), then open a single parallel
+            // reader-batch turn so sustained hot-key writes cannot starve GET/HEAD.
+            let open_reader_turn =
+                has_live_reader_waiters && readers_waiting > 0 && (writers_waiting == 0 || streak >= MAX_CONTENDED_WRITER_STREAK);
+            let next_streak = if !open_reader_turn && has_live_reader_waiters && readers_waiting > 0 && writers_waiting > 0 {
+                (streak + 1).min(0x7)
+            } else {
+                0
+            };
+            let mut new_state =
+                (current & !(WRITER_FLAG_MASK | READER_TURN_MASK | WRITER_STREAK_MASK)) | (next_streak << WRITER_STREAK_SHIFT);
+            if open_reader_turn {
+                new_state |= READER_TURN_MASK;
+            }
 
             if self
                 .state
                 .compare_exchange_weak(current, new_state, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                self.update_access_time();
-                return true;
+                self.update_access_time_from(now);
+                return (true, open_reader_turn);
             }
         }
     }
@@ -206,22 +294,34 @@ impl AtomicLockState {
 
     /// Decrement waiting readers count
     pub fn dec_readers_waiting(&self) {
+        let _ = self.dec_readers_waiting_closing_turn();
+    }
+
+    /// Decrements `readers_waiting`, closing an open `READER_TURN_MASK` if the last waiting
+    /// reader leaves, and returns `true` if a waiting writer should now be notified.
+    pub(crate) fn dec_readers_waiting_closing_turn(&self) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
             let waiting = self.readers_waiting(current);
 
             if waiting == 0 {
-                break; // No waiting readers
+                return false; // No waiting readers
             }
 
-            let new_state = current - (1 << READERS_WAITING_SHIFT);
+            let mut new_state = current - (1 << READERS_WAITING_SHIFT);
+            let cleared_turn = waiting == 1 && (current & READER_TURN_MASK) != 0;
+            if waiting == 1 {
+                new_state &= !(READER_TURN_MASK | WRITER_STREAK_MASK);
+            }
 
             if self
                 .state
                 .compare_exchange_weak(current, new_state, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                break;
+                return cleared_turn
+                    && (new_state & (WRITER_FLAG_MASK | READERS_MASK)) == 0
+                    && self.writers_waiting(new_state) > 0;
             }
         }
     }
@@ -258,7 +358,10 @@ impl AtomicLockState {
                 break; // No waiting writers
             }
 
-            let new_state = current - (1 << WRITERS_WAITING_SHIFT);
+            let mut new_state = current - (1 << WRITERS_WAITING_SHIFT);
+            if waiting == 1 {
+                new_state &= !WRITER_STREAK_MASK;
+            }
 
             if self
                 .state
@@ -273,7 +376,7 @@ impl AtomicLockState {
     /// Check if lock is completely free
     pub fn is_free(&self) -> bool {
         let state = self.state.load(Ordering::Acquire);
-        state == 0
+        (state & OWNERSHIP_AND_WAITERS_MASK) == 0
     }
 
     /// Check if anyone is waiting
@@ -288,15 +391,17 @@ impl AtomicLockState {
     }
 
     pub fn update_access_time(&self) {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
-        self.last_accessed.store(now, Ordering::Relaxed);
+        self.update_access_time_from(SystemTime::now());
     }
 
-    fn readers_count(&self, state: u64) -> u8 {
-        ((state & READERS_MASK) >> READERS_SHIFT) as u8
+    #[inline(always)]
+    fn update_access_time_from(&self, now: SystemTime) {
+        let secs = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
+        self.last_accessed.store(secs, Ordering::Relaxed);
+    }
+
+    fn readers_count(&self, state: u64) -> u16 {
+        ((state & READERS_MASK) >> READERS_SHIFT) as u16
     }
 
     fn readers_waiting(&self, state: u64) -> u16 {
@@ -334,6 +439,7 @@ pub struct ObjectLockState {
     // First cache line: Most frequently accessed data
     /// Atomic state for fast operations
     pub atomic_state: AtomicLockState,
+    pub(super) admission: OnceLock<Arc<super::publication::AdmissionQueue>>,
 
     // Second cache line: Notification mechanisms
     /// Notification for readers (traditional)
@@ -350,6 +456,8 @@ pub struct ObjectLockState {
     pub shared_owners: parking_lot::RwLock<smallvec::SmallVec<[SharedOwnerEntry; 4]>>,
     /// Lock priority for conflict resolution
     pub priority: parking_lot::RwLock<LockPriority>,
+    /// Clock and RNG runtime (zero-sized in production builds).
+    pub(crate) runtime: LockRuntime,
 }
 
 #[derive(Clone, Debug)]
@@ -375,51 +483,89 @@ impl Default for ObjectLockState {
 
 impl ObjectLockState {
     pub fn new() -> Self {
+        Self::with_runtime(LockRuntime::default())
+    }
+
+    pub(crate) fn with_runtime(runtime: LockRuntime) -> Self {
+        let now = runtime.now_system();
+        let optimized_notify = OptimizedNotify::new_for_runtime(&runtime);
         Self {
-            atomic_state: AtomicLockState::new(),
+            atomic_state: AtomicLockState::new_at(now),
+            admission: OnceLock::new(),
             read_notify: Notify::new(),
             write_notify: Notify::new(),
-            optimized_notify: OptimizedNotify::new(),
+            optimized_notify,
             current_owner: parking_lot::RwLock::new(None),
             shared_owners: parking_lot::RwLock::new(smallvec::SmallVec::new()),
             priority: parking_lot::RwLock::new(LockPriority::Normal),
+            runtime,
         }
     }
 
     /// Try fast path shared lock acquisition
     pub fn try_acquire_shared_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_shared() {
+        if !self.atomic_state.try_acquire_shared_phase_fair() {
             return false;
         }
 
-        self.atomic_state.update_access_time();
+        self.record_shared_owner(owner, lock_timeout);
+        true
+    }
+
+    pub(super) fn try_acquire_admitted_shared(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
+        if !self.atomic_state.try_acquire_admitted_shared_raw() {
+            return false;
+        }
+        self.record_shared_owner(owner, lock_timeout);
+        true
+    }
+
+    pub(super) fn try_acquire_admitted_exclusive(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
+        self.try_acquire_exclusive_fast(owner, lock_timeout)
+    }
+
+    fn record_shared_owner(&self, owner: &Arc<str>, lock_timeout: Duration) {
+        let now = self.runtime.now_system();
+        self.atomic_state.update_access_time_from(now);
         let mut shared = self.shared_owners.write();
         if let Some(entry) = shared.iter_mut().find(|entry| entry.owner.as_ref() == owner.as_ref()) {
             entry.count = entry.count.saturating_add(1);
-            entry.acquired_at = SystemTime::now();
+            entry.acquired_at = now;
             entry.lock_timeout = lock_timeout;
         } else {
             shared.push(SharedOwnerEntry {
                 owner: owner.clone(),
                 count: 1,
-                acquired_at: SystemTime::now(),
+                acquired_at: now,
                 lock_timeout,
             });
         }
-        true
     }
 
     /// Try fast path exclusive lock acquisition
     pub fn try_acquire_exclusive_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_exclusive() {
+        self.try_acquire_exclusive_with_mask(owner, lock_timeout, 0)
+    }
+
+    pub(super) fn try_acquire_unqueued_exclusive(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
+        self.try_acquire_exclusive_with_mask(owner, lock_timeout, WRITERS_WAITING_MASK)
+    }
+
+    fn try_acquire_exclusive_with_mask(&self, owner: &Arc<str>, lock_timeout: Duration, blocked_waiters: u64) -> bool {
+        let has_live_reader_waiters = self.optimized_notify.reader_waiters.load(Ordering::Acquire) > 0;
+        if !self
+            .atomic_state
+            .try_acquire_exclusive_raw(blocked_waiters, has_live_reader_waiters)
+        {
             return false;
         }
 
-        self.atomic_state.update_access_time();
+        let now = self.runtime.now_system();
+        self.atomic_state.update_access_time_from(now);
         let mut current = self.current_owner.write();
         *current = Some(ExclusiveOwnerInfo {
             owner: owner.clone(),
-            acquired_at: SystemTime::now(),
+            acquired_at: now,
             lock_timeout,
         });
         true
@@ -429,14 +575,15 @@ impl ObjectLockState {
     pub fn release_shared(&self, owner: &Arc<str>) -> bool {
         let mut shared = self.shared_owners.write();
         if let Some(pos) = shared.iter().position(|entry| entry.owner.as_ref() == owner.as_ref()) {
-            let original_entry = shared[pos].clone();
-            let removed_entry = if shared[pos].count > 1 {
-                shared[pos].count -= 1;
-                None
-            } else {
-                Some(shared.remove(pos))
-            };
-            if self.atomic_state.release_shared() {
+            if self.atomic_state.release_shared_at(self.runtime.now_system()) {
+                if shared[pos].count > 1 {
+                    shared[pos].count -= 1;
+                } else {
+                    shared.remove(pos);
+                }
+                if let Some(queue) = self.admission.get() {
+                    queue.changed.notify_waiters();
+                }
                 if shared.is_empty() {
                     drop(shared);
                     self.optimized_notify.notify_writer();
@@ -448,19 +595,6 @@ impl ObjectLockState {
                     owner,
                     shared.len()
                 );
-                // Re-add owner entry to maintain consistency when release failed
-                match removed_entry {
-                    Some(entry) => {
-                        shared.push(entry);
-                    }
-                    None => {
-                        if let Some(existing) = shared.iter_mut().find(|existing| existing.owner.as_ref() == owner.as_ref()) {
-                            existing.count = existing.count.saturating_add(1);
-                        } else {
-                            shared.push(original_entry);
-                        }
-                    }
-                }
                 false
             }
         } else {
@@ -477,11 +611,22 @@ impl ObjectLockState {
     pub fn release_exclusive(&self, owner: &Arc<str>) -> bool {
         let mut current = self.current_owner.write();
         if current.as_ref().is_some_and(|info| info.owner.as_ref() == owner.as_ref()) {
-            if self.atomic_state.release_exclusive() {
+            let has_live_reader_waiters = self.optimized_notify.reader_waiters.load(Ordering::Acquire) > 0;
+            let (released, opened_reader_turn) = self
+                .atomic_state
+                .release_exclusive_with_reader_turn_at(has_live_reader_waiters, self.runtime.now_system());
+            if released {
                 *current = None;
                 drop(current);
-                // Notify waiters using optimized system - prefer writers over readers
-                if self
+                if let Some(queue) = self.admission.get() {
+                    queue.changed.notify_waiters();
+                }
+                // Phase-fair handoff: if readers were actively waiting while an exclusive
+                // writer held the lock, admit one parallel reader batch before handing back
+                // to waiting writers so continuous hot-key writes cannot starve GET/HEAD.
+                if opened_reader_turn {
+                    self.optimized_notify.notify_readers();
+                } else if self
                     .atomic_state
                     .writers_waiting(self.atomic_state.state.load(Ordering::Acquire))
                     > 0
@@ -592,6 +737,50 @@ mod tests {
 
         state.dec_readers_waiting();
         assert!(state.is_free());
+    }
+
+    // Bucket-scoped fences are read-locked by every in-flight request into the bucket, so one key
+    // needs far more than 255 concurrent shared holders. The old 8-bit reader count refused the
+    // 256th reader outright.
+    #[test]
+    fn shared_lock_admits_more_than_255_holders() {
+        let state = ObjectLockState::new();
+        let timeout = Duration::from_secs(30);
+        let owners: Vec<Arc<str>> = (0..1024).map(|i| Arc::from(format!("owner-{i}"))).collect();
+
+        for owner in &owners {
+            assert!(
+                state.try_acquire_shared_fast(owner, timeout),
+                "shared acquisition for {owner} must succeed"
+            );
+        }
+        assert_eq!(state.atomic_state.holder_and_waiter_counts(), (1024, 0));
+        assert!(!state.try_acquire_exclusive_fast(&Arc::from("writer"), timeout));
+
+        for owner in &owners {
+            assert!(state.release_shared(owner), "shared release for {owner} must succeed");
+        }
+        assert!(state.try_acquire_exclusive_fast(&Arc::from("writer"), timeout));
+    }
+
+    #[test]
+    fn shared_lock_refuses_readers_beyond_counter_capacity() {
+        let state = AtomicLockState::new();
+        assert!(state.inc_readers_waiting());
+
+        for _ in 0..u16::MAX {
+            assert!(state.try_acquire_shared());
+        }
+        assert!(!state.try_acquire_shared(), "the reader count must not overflow");
+        assert_eq!(state.holder_and_waiter_counts(), (u64::from(u16::MAX), 1));
+        assert_eq!(
+            state.readers_waiting_count(),
+            1,
+            "a full reader count must not spill into the waiter counters"
+        );
+
+        assert!(state.release_shared());
+        assert!(state.try_acquire_shared(), "a released slot must be reusable");
     }
 
     #[test]

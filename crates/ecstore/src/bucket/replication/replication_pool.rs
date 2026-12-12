@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::replication_config_store::ReplicationConfigStore;
+use super::replication_delete_retry;
 use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicatedTargetInfo,
-    ReplicationStatusType, ReplicationType, ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
-    replication_statuses_map, version_purge_statuses_map,
+    ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType, ReplicationWorkerOperation, ResyncDecision,
+    replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -38,7 +39,8 @@ use super::replication_resync_boundary::{
     decode_resync_file, encode_mrf_file, should_auto_resume_resync,
 };
 use super::replication_resyncer::{
-    ReplicationResyncer, get_heal_replicate_object_info, replicate_delete, replicate_delete_with_outcome, replicate_object,
+    DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
+    get_heal_replicate_object_info, replicate_delete_attempt, replicate_delete_with_outcome, replicate_object,
     replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
@@ -49,6 +51,8 @@ use super::replication_storage_boundary::{
 use super::replication_target_boundary::{BucketTargetError, ReplicationTargetStore, replication_object_is_ssec_encrypted};
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use metrics::{counter, histogram};
 use rustfs_utils::hash::HashAlgorithm;
@@ -70,8 +74,12 @@ use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, instrument, warn};
+use tracing::Instrument as _;
+use tracing::{debug, info, warn};
 
+type ForceDeleteIntentsRead = (Vec<MrfReplicateEntry>, HTTPPreconditions, bool);
+
+const EVENT_REPLICATION_DELETE_RETRY_JOURNAL: &str = "replication_delete_retry_journal";
 const EVENT_REPLICATION_WORKER_RESIZE_SKIPPED: &str = "replication_worker_resize_skipped";
 const EVENT_REPLICATION_WORKER_RESIZED: &str = "replication_worker_resized";
 const EVENT_REPLICATION_BACKPRESSURE: &str = "replication_backpressure";
@@ -79,6 +87,7 @@ const EVENT_REPLICATION_IN_FLIGHT_SKIPPED: &str = "replication_in_flight_skipped
 const EVENT_REPLICATION_RESYNC_LOAD_SKIPPED: &str = "replication_resync_load_skipped";
 const EVENT_REPLICATION_RESYNC_RECOVERED: &str = "replication_resync_recovered";
 const EVENT_REPLICATION_MRF_QUEUE_UNAVAILABLE: &str = "replication_mrf_queue_unavailable";
+const EVENT_REPLICATION_MRF_SOURCE_LOOKUP_FAILED: &str = "replication_mrf_source_lookup_failed";
 const DELETE_BATCH_ADMISSION_CONCURRENCY: usize = 16;
 const METRIC_DELETE_BATCH_ITEMS_TOTAL: &str = "rustfs_replication_delete_batch_items_total";
 const METRIC_DELETE_BATCH_SIZE: &str = "rustfs_replication_delete_batch_size";
@@ -86,6 +95,21 @@ const MRF_CORRUPT_FILE_PREFIX: &str = "config/replication/mrf.corrupt";
 const MRF_PENDING_CAP: usize = 200_000;
 const MRF_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
 const MRF_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+/// Interval between runtime replays of the MRF journal, cluster-wide. A pass
+/// re-attempts every retained entry, so a target that stays down costs one
+/// attempt per entry per interval.
+const MRF_REPLAY_INTERVAL: Duration = Duration::from_secs(300);
+/// Debounce interval for wake-on-flush MRF journal replays so newly flushed
+/// entries (such as lock-deferred deletes) replay promptly while preventing
+/// tight loops when a target is offline.
+const MRF_WAKE_REPLAY_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Maximum exponential retry backoff when an MRF replay pass retains pending
+/// entries (e.g., while a replication target is offline), avoiding a fallback
+/// to the 300s idle `MRF_REPLAY_INTERVAL`.
+const MRF_RETAINED_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30);
+const SOURCE_DEFERRED_FAST_RETRY_MAX: u8 = 3;
+const SOURCE_DEFERRED_FAST_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const SOURCE_DEFERRED_FAST_RETRY_CONCURRENCY: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct DurableMrfBacklog {
@@ -217,10 +241,7 @@ impl DurableMrfBacklogTracker {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "backlog metrics reconstructed from MRF entries (backlog#1823)")]
 fn durable_mrf_backlog_tracker_from_entries(entries: &[MrfReplicateEntry]) -> DurableMrfBacklogTracker {
     let mut tracker = DurableMrfBacklogTracker {
         available: true,
@@ -433,61 +454,71 @@ fn durable_mrf_backlog_from_read(result: Result<Vec<u8>, EcstoreError>) -> Durab
     }
 }
 
-pub async fn read_durable_mrf_backlog<S: ReplicationObjectIO>(storage: Arc<S>) -> DurableMrfBacklog {
-    durable_mrf_backlog_from_read(ReplicationConfigStore::read(storage, ReplicationMetadataStore::MRF_REPLICATION_FILE).await)
-}
-
-pub async fn persist_force_delete_intent<S: ReplicationStorage>(
-    storage: Arc<S>,
-    mut entry: MrfReplicateEntry,
-) -> Result<(), EcstoreError> {
-    entry.force_delete_local_commit = false;
-    update_force_delete_intents(storage, move |entries, _exists| {
-        if entries
-            .iter()
-            .any(|existing| existing.force_delete_id == entry.force_delete_id)
-        {
-            return Ok(false);
-        }
-        entries.push(entry.clone());
-        Ok(true)
+pub fn read_durable_mrf_backlog<S: ReplicationObjectIO>(storage: Arc<S>) -> BoxFuture<'static, DurableMrfBacklog> {
+    Box::pin(async move {
+        durable_mrf_backlog_from_read(ReplicationConfigStore::read(storage, ReplicationMetadataStore::MRF_REPLICATION_FILE).await)
     })
-    .await
 }
 
-pub async fn commit_force_delete_intent<S: ReplicationStorage>(
+pub fn persist_force_delete_intent<S: ReplicationStorage>(
     storage: Arc<S>,
-    operation_id: uuid::Uuid,
-) -> Result<(), EcstoreError> {
-    update_force_delete_intents(storage, move |entries, exists| {
-        if !exists {
-            return Err(EcstoreError::ConfigNotFound);
-        }
-        let Some(entry) = entries.iter_mut().find(|entry| entry.force_delete_id == Some(operation_id)) else {
-            return Err(EcstoreError::ConfigNotFound);
-        };
-        if entry.force_delete_local_commit {
-            return Ok(false);
-        }
-        entry.force_delete_local_commit = true;
-        Ok(true)
+    entry: MrfReplicateEntry,
+) -> BoxFuture<'static, Result<(), EcstoreError>> {
+    Box::pin(async move {
+        let mut entry = entry;
+
+        entry.force_delete_local_commit = false;
+        update_force_delete_intents(storage, move |entries, _exists| {
+            if entries
+                .iter()
+                .any(|existing| existing.force_delete_id == entry.force_delete_id)
+            {
+                return Ok(false);
+            }
+            entries.push(entry.clone());
+            Ok(true)
+        })
+        .await
     })
-    .await
 }
 
-pub async fn complete_force_delete_intent<S: ReplicationStorage>(
+pub fn commit_force_delete_intent<S: ReplicationStorage>(
     storage: Arc<S>,
     operation_id: uuid::Uuid,
-) -> Result<(), EcstoreError> {
-    update_force_delete_intents(storage, move |entries, exists| {
-        if !exists {
-            return Ok(false);
-        }
-        let original_len = entries.len();
-        entries.retain(|entry| entry.force_delete_id != Some(operation_id));
-        Ok(entries.len() != original_len)
+) -> BoxFuture<'static, Result<(), EcstoreError>> {
+    Box::pin(async move {
+        update_force_delete_intents(storage, move |entries, exists| {
+            if !exists {
+                return Err(EcstoreError::ConfigNotFound);
+            }
+            let Some(entry) = entries.iter_mut().find(|entry| entry.force_delete_id == Some(operation_id)) else {
+                return Err(EcstoreError::ConfigNotFound);
+            };
+            if entry.force_delete_local_commit {
+                return Ok(false);
+            }
+            entry.force_delete_local_commit = true;
+            Ok(true)
+        })
+        .await
     })
-    .await
+}
+
+pub fn complete_force_delete_intent<S: ReplicationStorage>(
+    storage: Arc<S>,
+    operation_id: uuid::Uuid,
+) -> BoxFuture<'static, Result<(), EcstoreError>> {
+    Box::pin(async move {
+        update_force_delete_intents(storage, move |entries, exists| {
+            if !exists {
+                return Ok(false);
+            }
+            let original_len = entries.len();
+            entries.retain(|entry| entry.force_delete_id != Some(operation_id));
+            Ok(entries.len() != original_len)
+        })
+        .await
+    })
 }
 
 const FORCE_DELETE_INTENT_CAS_RETRIES: usize = 3;
@@ -496,81 +527,89 @@ fn is_retryable_force_delete_error(error: &EcstoreError) -> bool {
     matches!(error, EcstoreError::PreconditionFailed) || error.to_string().contains("force-delete journal lock lost")
 }
 
-async fn update_force_delete_intents<S, F>(storage: Arc<S>, mut update: F) -> Result<(), EcstoreError>
+fn update_force_delete_intents<'a, S, F>(storage: Arc<S>, update: F) -> BoxFuture<'a, Result<(), EcstoreError>>
 where
     S: ReplicationStorage,
-    F: FnMut(&mut Vec<MrfReplicateEntry>, bool) -> Result<bool, EcstoreError>,
+    F: FnMut(&mut Vec<MrfReplicateEntry>, bool) -> Result<bool, EcstoreError> + Send + 'a,
 {
-    let file = ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE;
-    for attempt in 0..=FORCE_DELETE_INTENT_CAS_RETRIES {
-        let result = {
-            let lock = storage
-                .new_ns_lock(
-                    ReplicationMetadataStore::rustfs_meta_bucket(),
-                    ReplicationMetadataStore::FORCE_DELETE_REPLICATION_TRANSACTION_LOCK,
-                )
-                .await?;
-            // Lock order is transaction namespace lock -> force-delete journal object lock.
-            // Keep the transaction guard alive through the conditional write so legacy
-            // writers cannot interleave a read-modify-write transition within this process.
-            let guard = WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await?;
-            let (mut entries, preconditions, exists) = read_force_delete_intents(storage.clone(), file).await?;
-            if !update(&mut entries, exists)? {
-                return Ok(());
-            }
-            save_force_delete_intents(storage.clone(), file, &guard, entries, preconditions).await
-        };
+    Box::pin(async move {
+        let mut update = update;
 
-        match result {
-            Err(error) if is_retryable_force_delete_error(&error) && attempt < FORCE_DELETE_INTENT_CAS_RETRIES => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+        let file = ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE;
+        for attempt in 0..=FORCE_DELETE_INTENT_CAS_RETRIES {
+            let result = {
+                let lock = storage
+                    .new_ns_lock(
+                        ReplicationMetadataStore::rustfs_meta_bucket(),
+                        ReplicationMetadataStore::FORCE_DELETE_REPLICATION_TRANSACTION_LOCK,
+                    )
+                    .await?;
+                // Lock order is transaction namespace lock -> force-delete journal object lock.
+                // Keep the transaction guard alive through the conditional write so legacy
+                // writers cannot interleave a read-modify-write transition within this process.
+                let guard = WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await?;
+                let (mut entries, preconditions, exists) = read_force_delete_intents(storage.clone(), file).await?;
+                if !update(&mut entries, exists)? {
+                    return Ok(());
+                }
+                save_force_delete_intents(storage.clone(), file, &guard, entries, preconditions).await
+            };
+
+            match result {
+                Err(error) if is_retryable_force_delete_error(&error) && attempt < FORCE_DELETE_INTENT_CAS_RETRIES => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                result => return result,
             }
-            result => return result,
         }
-    }
-    Err(EcstoreError::other("force-delete journal update retries exhausted"))
+        Err(EcstoreError::other("force-delete journal update retries exhausted"))
+    })
 }
 
-async fn read_force_delete_intents<S: ReplicationObjectIO>(
+fn read_force_delete_intents<S: ReplicationObjectIO>(
     storage: Arc<S>,
     file: &str,
-) -> Result<(Vec<MrfReplicateEntry>, HTTPPreconditions, bool), EcstoreError> {
-    match ReplicationConfigStore::read_no_lock_with_metadata(storage, file).await {
-        Ok((data, object_info)) => {
-            let etag = object_info
-                .etag
-                .filter(|etag| !etag.trim().is_empty())
-                .ok_or_else(|| EcstoreError::other("force-delete journal has no ETag for conditional update"))?;
-            Ok((
-                decode_mrf_file(&data)?,
+) -> BoxFuture<'_, Result<ForceDeleteIntentsRead, EcstoreError>> {
+    Box::pin(async move {
+        match ReplicationConfigStore::read_no_lock_with_metadata(storage, file).await {
+            Ok((data, object_info)) => {
+                let etag = object_info
+                    .etag
+                    .filter(|etag| !etag.trim().is_empty())
+                    .ok_or_else(|| EcstoreError::other("force-delete journal has no ETag for conditional update"))?;
+                Ok((
+                    decode_mrf_file(&data)?,
+                    HTTPPreconditions {
+                        if_match: Some(etag),
+                        ..Default::default()
+                    },
+                    true,
+                ))
+            }
+            Err(EcstoreError::ConfigNotFound) => Ok((
+                Vec::new(),
                 HTTPPreconditions {
-                    if_match: Some(etag),
+                    if_none_match: Some("*".to_string()),
                     ..Default::default()
                 },
-                true,
-            ))
+                false,
+            )),
+            Err(err) => Err(err),
         }
-        Err(EcstoreError::ConfigNotFound) => Ok((
-            Vec::new(),
-            HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            },
-            false,
-        )),
-        Err(err) => Err(err),
-    }
+    })
 }
 
-async fn save_force_delete_intents<S: ReplicationStorage>(
+fn save_force_delete_intents<'a, S: ReplicationStorage>(
     storage: Arc<S>,
-    file: &str,
-    guard: &WriteCommitGuard,
+    file: &'a str,
+    guard: &'a WriteCommitGuard,
     entries: Vec<MrfReplicateEntry>,
     preconditions: HTTPPreconditions,
-) -> Result<(), EcstoreError> {
-    ensure_force_delete_journal_lock_held(guard.is_lock_lost())?;
-    ReplicationConfigStore::save_conditional(storage, file, encode_mrf_file(&entries)?, preconditions).await
+) -> BoxFuture<'a, Result<(), EcstoreError>> {
+    Box::pin(async move {
+        ensure_force_delete_journal_lock_held(guard.is_lock_lost())?;
+        ReplicationConfigStore::save_conditional(storage, file, encode_mrf_file(&entries)?, preconditions).await
+    })
 }
 
 fn ensure_force_delete_journal_lock_held(lock_lost: bool) -> Result<(), EcstoreError> {
@@ -605,183 +644,195 @@ fn mrf_prefix_matches(current: &[MrfReplicateEntry], prefix: &[MrfReplicateEntry
     current.starts_with(prefix)
 }
 
-async fn read_mrf_entries<S: ReplicationObjectIO>(storage: Arc<S>) -> Result<Vec<MrfReplicateEntry>, EcstoreError> {
-    match ReplicationConfigStore::read(storage, ReplicationMetadataStore::MRF_REPLICATION_FILE).await {
-        Ok(data) if data.is_empty() => Ok(Vec::new()),
-        Ok(data) => decode_mrf_file(&data),
-        Err(EcstoreError::ConfigNotFound) => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
+fn read_mrf_entries<S: ReplicationObjectIO>(storage: Arc<S>) -> BoxFuture<'static, Result<Vec<MrfReplicateEntry>, EcstoreError>> {
+    Box::pin(async move {
+        match ReplicationConfigStore::read(storage, ReplicationMetadataStore::MRF_REPLICATION_FILE).await {
+            Ok(data) if data.is_empty() => Ok(Vec::new()),
+            Ok(data) => decode_mrf_file(&data),
+            Err(EcstoreError::ConfigNotFound) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    })
 }
 
 /// Acknowledge only the generation read by the recovery leader. Entries appended
-/// after that generation are retained as a suffix and replayed on the next startup.
+/// after that generation are retained as a suffix and replayed on the next pass.
 /// Lock order: recovery leader lock -> MRF journal object lock.
-async fn acknowledge_mrf_recovery<S: ReplicationStorage>(
+fn acknowledge_mrf_recovery<'a, S: ReplicationStorage>(
     storage: Arc<S>,
-    recovery_guard: &rustfs_lock::NamespaceLockGuard,
-    replayed_prefix: &[MrfReplicateEntry],
-    retry_entries: &[MrfReplicateEntry],
-) -> Result<Vec<MrfReplicateEntry>, EcstoreError> {
-    let file = ReplicationMetadataStore::MRF_REPLICATION_FILE;
-    for _attempt in 0..=FORCE_DELETE_INTENT_CAS_RETRIES {
-        let lock = storage
-            .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), file)
-            .await?;
-        let guard = WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await?;
-        let current = ReplicationConfigStore::read_no_lock_with_metadata_preserve_empty(storage.clone(), file).await;
-        let (current_data, current_etag, current_exists) = match current {
-            Ok((data, object_info)) => (data, object_info.etag, true),
-            Err(EcstoreError::ConfigNotFound) => (Vec::new(), None, false),
-            Err(error) => return Err(error),
-        };
-        let current_entries = if current_data.is_empty() {
-            Vec::new()
-        } else {
-            decode_mrf_file(&current_data)?
-        };
-        if !mrf_prefix_matches(&current_entries, replayed_prefix) {
-            return Err(EcstoreError::other("MRF recovery prefix changed before acknowledgement"));
-        }
+    recovery_guard: &'a rustfs_lock::NamespaceLockGuard,
+    replayed_prefix: &'a [MrfReplicateEntry],
+    retry_entries: &'a [MrfReplicateEntry],
+) -> BoxFuture<'a, Result<Vec<MrfReplicateEntry>, EcstoreError>> {
+    Box::pin(async move {
+        let file = ReplicationMetadataStore::MRF_REPLICATION_FILE;
+        for _attempt in 0..=FORCE_DELETE_INTENT_CAS_RETRIES {
+            let lock = storage
+                .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), file)
+                .await?;
+            let guard = WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await?;
+            let current = ReplicationConfigStore::read_no_lock_with_metadata_preserve_empty(storage.clone(), file).await;
+            let (current_data, current_etag, current_exists) = match current {
+                Ok((data, object_info)) => (data, object_info.etag, true),
+                Err(EcstoreError::ConfigNotFound) => (Vec::new(), None, false),
+                Err(error) => return Err(error),
+            };
+            let current_entries = if current_data.is_empty() {
+                Vec::new()
+            } else {
+                decode_mrf_file(&current_data)?
+            };
+            if !mrf_prefix_matches(&current_entries, replayed_prefix) {
+                return Err(EcstoreError::other("MRF recovery prefix changed before acknowledgement"));
+            }
 
-        let mut retained = Vec::with_capacity(retry_entries.len() + current_entries.len().saturating_sub(replayed_prefix.len()));
-        retained.extend_from_slice(retry_entries);
-        retained.extend_from_slice(&current_entries[replayed_prefix.len()..]);
-        if recovery_guard.is_lock_lost() || guard.is_lock_lost() {
-            return Err(EcstoreError::other("MRF recovery lock lost before acknowledgement"));
+            let mut retained =
+                Vec::with_capacity(retry_entries.len() + current_entries.len().saturating_sub(replayed_prefix.len()));
+            retained.extend_from_slice(retry_entries);
+            retained.extend_from_slice(&current_entries[replayed_prefix.len()..]);
+            if recovery_guard.is_lock_lost() || guard.is_lock_lost() {
+                return Err(EcstoreError::other("MRF recovery lock lost before acknowledgement"));
+            }
+            let Some(preconditions) = mrf_journal_preconditions(current_etag.as_deref(), current_exists) else {
+                return Err(EcstoreError::other("MRF journal has no ETag for recovery acknowledgement"));
+            };
+            let data = if retained.is_empty() {
+                Vec::new()
+            } else {
+                encode_mrf_file(&retained)?
+            };
+            match ReplicationConfigStore::save_conditional_no_lock(storage.clone(), file, data, preconditions, &guard).await {
+                Ok(()) => return Ok(retained),
+                Err(EcstoreError::PreconditionFailed) => continue,
+                Err(error) => return Err(error),
+            }
         }
-        let Some(preconditions) = mrf_journal_preconditions(current_etag.as_deref(), current_exists) else {
-            return Err(EcstoreError::other("MRF journal has no ETag for recovery acknowledgement"));
-        };
-        let data = if retained.is_empty() {
-            Vec::new()
-        } else {
-            encode_mrf_file(&retained)?
-        };
-        match ReplicationConfigStore::save_conditional_no_lock(storage.clone(), file, data, preconditions, &guard).await {
-            Ok(()) => return Ok(retained),
-            Err(EcstoreError::PreconditionFailed) => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(EcstoreError::PreconditionFailed)
+        Err(EcstoreError::PreconditionFailed)
+    })
 }
 
-/// Acquires the MRF recovery leader lock for the startup replay.
+/// Acquires the MRF recovery leader lock for one journal replay pass.
 /// Returns `None` (after logging) when the lock cannot be created or another
 /// node is already processing the backlog.
-async fn acquire_mrf_recovery_guard<S: ReplicationStorage>(storage: &Arc<S>) -> Option<rustfs_lock::NamespaceLockGuard> {
-    let recovery_lock = match storage
-        .new_ns_lock(
-            ReplicationMetadataStore::rustfs_meta_bucket(),
-            ReplicationMetadataStore::MRF_REPLICATION_RECOVERY_LOCK,
-        )
-        .await
-    {
-        Ok(lock) => lock,
-        Err(error) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %error,
-                "Failed to create the MRF recovery leader lock"
-            );
-            return None;
+fn acquire_mrf_recovery_guard<S: ReplicationStorage>(storage: &Arc<S>) -> BoxFuture<'_, Option<rustfs_lock::NamespaceLockGuard>> {
+    Box::pin(async move {
+        let recovery_lock = match storage
+            .new_ns_lock(
+                ReplicationMetadataStore::rustfs_meta_bucket(),
+                ReplicationMetadataStore::MRF_REPLICATION_RECOVERY_LOCK,
+            )
+            .await
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to create the MRF recovery leader lock"
+                );
+                return None;
+            }
+        };
+        match recovery_lock
+            .get_write_lock_quiet(ReplicationLockTiming::acquire_timeout())
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                debug!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    "Another node is already processing the MRF recovery backlog"
+                );
+                None
+            }
         }
-    };
-    match recovery_lock
-        .get_write_lock_quiet(ReplicationLockTiming::acquire_timeout())
-        .await
-    {
-        Ok(guard) => Some(guard),
-        Err(_) => {
-            debug!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                "Another node is already processing the MRF recovery backlog"
-            );
-            None
-        }
-    }
+    })
 }
 
 /// Reads and decodes the on-disk MRF recovery file.
 /// Returns `None` when there is nothing to replay: missing file (publishes an
 /// empty available summary), read failure, or corrupt data (quarantined).
-async fn load_mrf_recovery_entries<S: ReplicationStorage>(storage: &Arc<S>) -> Option<Vec<MrfReplicateEntry>> {
-    let data = match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::MRF_REPLICATION_FILE).await {
-        Ok(d) => d,
-        Err(EcstoreError::ConfigNotFound) => {
-            set_durable_mrf_backlog_summary(DurableMrfBacklogSummary {
-                available: true,
-                buckets: Vec::new(),
-            });
-            return None;
-        }
-        Err(e) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %e,
-                "Failed to load MRF recovery file"
-            );
-            return None;
-        }
-    };
+fn load_mrf_recovery_entries<S: ReplicationStorage>(storage: &Arc<S>) -> BoxFuture<'_, Option<Vec<MrfReplicateEntry>>> {
+    Box::pin(async move {
+        let data = match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::MRF_REPLICATION_FILE).await {
+            Ok(d) => d,
+            Err(EcstoreError::ConfigNotFound) => {
+                set_durable_mrf_backlog_summary(DurableMrfBacklogSummary {
+                    available: true,
+                    buckets: Vec::new(),
+                });
+                return None;
+            }
+            Err(e) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %e,
+                    "Failed to load MRF recovery file"
+                );
+                return None;
+            }
+        };
 
-    match decode_mrf_file(&data) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %e,
-                "Failed to decode MRF recovery file — preserving corrupt data"
-            );
-            quarantine_mrf_file(storage, &data).await;
-            None
+        match decode_mrf_file(&data) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %e,
+                    "Failed to decode MRF recovery file — preserving corrupt data"
+                );
+                quarantine_mrf_file(storage, &data).await;
+                None
+            }
         }
-    }
+    })
 }
 
 /// Replays one MRF recovery entry by operation kind.
 /// Returns `None` when the entry is skipped entirely (no admission outcome);
 /// entries that must be retried later are pushed onto `retry_entries`.
-async fn replay_mrf_entry<S: ReplicationStorage>(
-    entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    match entry.op {
-        MrfOpKind::Delete => replay_mrf_delete_entry(entry, storage, retry_entries).await,
-        MrfOpKind::Object | MrfOpKind::Heal | MrfOpKind::ExistingObject => {
-            replay_mrf_object_entry(entry, storage, retry_entries).await
+fn replay_mrf_entry<'a, S: ReplicationStorage>(
+    entry: &'a MrfReplicateEntry,
+    storage: &'a Arc<S>,
+    retry_entries: &'a mut Vec<MrfReplicateEntry>,
+) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
+    Box::pin(async move {
+        match entry.op {
+            MrfOpKind::Delete => replay_mrf_delete_entry(entry, storage, retry_entries).await,
+            MrfOpKind::Object | MrfOpKind::Heal | MrfOpKind::ExistingObject | MrfOpKind::Metadata => {
+                replay_mrf_object_entry(entry, storage, retry_entries).await
+            }
         }
-        MrfOpKind::Metadata => replay_mrf_metadata_entry(entry, storage, retry_entries).await,
-    }
+    })
 }
 
 /// Replays a delete-kind MRF entry: force-delete intents replay directly,
 /// stale force-delete generations are skipped, and plain deletes are
 /// reconstructed as heal deletes.
-async fn replay_mrf_delete_entry<S: ReplicationStorage>(
-    entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    if should_replay_force_delete_intent(entry) {
-        let operation_id = entry.force_delete_id?;
-        let delete = force_delete_heal_replication_info(entry, operation_id);
-        if replicate_delete_with_outcome(delete, storage.clone()).await {
-            Some(ReplicationQueueAdmission::Queued)
+fn replay_mrf_delete_entry<'a, S: ReplicationStorage>(
+    entry: &'a MrfReplicateEntry,
+    storage: &'a Arc<S>,
+    retry_entries: &'a mut Vec<MrfReplicateEntry>,
+) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
+    Box::pin(async move {
+        if should_replay_force_delete_intent(entry) {
+            let operation_id = entry.force_delete_id?;
+            let delete = force_delete_heal_replication_info(entry, operation_id);
+            if replicate_delete_with_outcome(delete, storage.clone()).await {
+                Some(ReplicationQueueAdmission::Queued)
+            } else {
+                Some(ReplicationQueueAdmission::Missed)
+            }
+        } else if entry.force_delete_id.is_some() {
+            Some(ReplicationQueueAdmission::Skipped)
         } else {
-            Some(ReplicationQueueAdmission::Missed)
+            replay_mrf_reconstructed_delete(entry, storage, retry_entries).await
         }
-    } else if entry.force_delete_id.is_some() {
-        Some(ReplicationQueueAdmission::Skipped)
-    } else {
-        replay_mrf_reconstructed_delete(entry, storage, retry_entries).await
-    }
+    })
 }
 
 /// Pure DTO construction: heal replication info for a replayed force-delete intent.
@@ -805,26 +856,28 @@ fn force_delete_heal_replication_info(entry: &MrfReplicateEntry, operation_id: u
 /// Reconstruct a heal delete and re-queue it.  We do NOT call
 /// get_object_info here because the delete-marker or version may
 /// already be absent from the local store — that is expected.
-async fn replay_mrf_reconstructed_delete<S: ReplicationStorage>(
-    entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    let versioned = ReplicationVersioningStore::prefix_enabled(&entry.bucket, &entry.object).await;
-    let oi = ObjectInfo {
-        bucket: entry.bucket.clone(),
-        name: entry.object.clone(),
-        version_id: entry.version_id,
-        delete_marker: entry.delete_marker,
-        ..Default::default()
-    };
-    let dsc = resolve_mrf_delete_replicate_decision(entry, &oi, versioned, retry_entries).await?;
-    let dv = reconstructed_heal_delete_info(entry, &oi, &dsc);
-    if replicate_delete_with_outcome(dv, storage.clone()).await {
-        Some(ReplicationQueueAdmission::Queued)
-    } else {
-        Some(ReplicationQueueAdmission::Missed)
-    }
+fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
+    entry: &'a MrfReplicateEntry,
+    storage: &'a Arc<S>,
+    retry_entries: &'a mut Vec<MrfReplicateEntry>,
+) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
+    Box::pin(async move {
+        let versioned = ReplicationVersioningStore::prefix_enabled(&entry.bucket, &entry.object).await;
+        let oi = ObjectInfo {
+            bucket: entry.bucket.clone(),
+            name: entry.object.clone(),
+            version_id: entry.version_id,
+            delete_marker: entry.delete_marker,
+            ..Default::default()
+        };
+        let dsc = resolve_mrf_delete_replicate_decision(entry, &oi, versioned, retry_entries).await?;
+        let dv = reconstructed_heal_delete_info(entry, &oi, &dsc);
+        if replicate_delete_with_outcome(dv, storage.clone()).await {
+            Some(ReplicationQueueAdmission::Queued)
+        } else {
+            Some(ReplicationQueueAdmission::Missed)
+        }
+    })
 }
 
 /// The MRF entry does not persist the replication decision and the
@@ -833,45 +886,47 @@ async fn replay_mrf_reconstructed_delete<S: ReplicationStorage>(
 /// it on the reconstructed delete. Without this the decision string
 /// is empty and the delete replicates to zero targets — a silent
 /// no-op that leaves replicas diverged (backlog#858 / #799 B9).
-async fn resolve_mrf_delete_replicate_decision(
-    entry: &MrfReplicateEntry,
-    oi: &ObjectInfo,
+fn resolve_mrf_delete_replicate_decision<'a>(
+    entry: &'a MrfReplicateEntry,
+    oi: &'a ObjectInfo,
     versioned: bool,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicateDecision> {
-    if entry.target_arns.is_empty() {
-        match ReplicationMetadataStore::optional_replication_config(&entry.bucket).await {
-            Ok(None) => None,
-            Err(_) => {
-                retry_entries.push(entry.clone());
-                None
-            }
-            Ok(Some(_)) => match check_replicate_delete_strict(
-                &entry.bucket,
-                &ObjectToDelete {
-                    object_name: entry.object.clone(),
-                    version_id: entry.version_id,
-                    ..Default::default()
-                },
-                oi,
-                &ObjectOptions {
-                    versioned,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            {
-                Ok(dsc) => Some(dsc),
+    retry_entries: &'a mut Vec<MrfReplicateEntry>,
+) -> BoxFuture<'a, Option<ReplicateDecision>> {
+    Box::pin(async move {
+        if entry.target_arns.is_empty() {
+            match ReplicationMetadataStore::optional_replication_config(&entry.bucket).await {
+                Ok(None) => None,
                 Err(_) => {
                     retry_entries.push(entry.clone());
                     None
                 }
-            },
+                Ok(Some(_)) => match check_replicate_delete_strict(
+                    &entry.bucket,
+                    &ObjectToDelete {
+                        object_name: entry.object.clone(),
+                        version_id: entry.version_id,
+                        ..Default::default()
+                    },
+                    oi,
+                    &ObjectOptions {
+                        versioned,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                {
+                    Ok(dsc) => Some(dsc),
+                    Err(_) => {
+                        retry_entries.push(entry.clone());
+                        None
+                    }
+                },
+            }
+        } else {
+            Some(replicate_decision_for_admitted_targets(&entry.target_arns))
         }
-    } else {
-        Some(replicate_decision_for_admitted_targets(&entry.target_arns))
-    }
+    })
 }
 
 /// Pure DTO construction: reconstructed heal delete carrying the re-derived
@@ -920,135 +975,371 @@ fn reconstructed_heal_delete_info(
     }
 }
 
-/// Replays an Object/Heal/ExistingObject MRF entry against the live source object.
-async fn replay_mrf_object_entry<S: ReplicationStorage>(
-    entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    let opts = ObjectOptions {
-        version_id: entry.version_id.map(|u| u.to_string()),
-        ..Default::default()
-    };
-    let oi = match storage.get_object_info(&entry.bucket, &entry.object, &opts).await {
-        Ok(oi) => oi,
-        Err(e) => {
-            debug!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket = %entry.bucket,
-                object = %entry.object,
-                error = %e,
-                "MRF recovery: source object lookup failed"
-            );
-            if should_retry_mrf_source_lookup(&e) {
-                retry_entries.push(entry.clone());
+/// Replays an object or metadata MRF entry against the live source object.
+fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
+    entry: &'a MrfReplicateEntry,
+    storage: &'a Arc<S>,
+    retry_entries: &'a mut Vec<MrfReplicateEntry>,
+) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
+    Box::pin(async move {
+        let opts = ObjectOptions {
+            version_id: entry.version_id.map(|u| u.to_string()),
+            ..Default::default()
+        };
+        let oi = match storage.get_object_info(&entry.bucket, &entry.object, &opts).await {
+            Ok(oi) => oi,
+            Err(e) => {
+                debug!(
+                    event = EVENT_REPLICATION_MRF_SOURCE_LOOKUP_FAILED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    operation = ?entry.op,
+                    bucket = %entry.bucket,
+                    object = %entry.object,
+                    error = %e,
+                    "MRF recovery: source object lookup failed"
+                );
+                if should_retry_mrf_source_lookup(&e) {
+                    retry_entries.push(entry.clone());
+                }
+                return None;
             }
-            return None;
-        }
-    };
-    if entry.target_arns.is_empty() {
-        // Legacy entries predate target admission persistence. They cannot
-        // be safely attributed, so retain the old live-config fallback.
-        Some(queue_replication_heal(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
-    } else {
-        let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-        if replicate_object_with_outcome(roi, storage.clone())
-            .await
-            .1
-            .consumes_mrf_entry()
-        {
-            Some(ReplicationQueueAdmission::Queued)
+        };
+        if entry.target_arns.is_empty() {
+            // Legacy entries predate target admission persistence. They cannot
+            // be safely attributed, so retain the old live-config fallback.
+            let retry_count = entry.retry_count.max(0) as u32;
+            Some(match entry.op {
+                MrfOpKind::Metadata => queue_replication_metadata(&entry.bucket, oi, retry_count).await,
+                _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
+            })
         } else {
-            Some(ReplicationQueueAdmission::Missed)
+            let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
+            if replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay)
+                .await
+                .1
+                .consumes_mrf_entry()
+            {
+                Some(ReplicationQueueAdmission::Queued)
+            } else {
+                Some(ReplicationQueueAdmission::Missed)
+            }
         }
-    }
+    })
 }
 
-/// Replays a metadata-kind MRF entry against the live source object.
-async fn replay_mrf_metadata_entry<S: ReplicationStorage>(
+/// Rebuild admitted object work with its original retry count.
+pub(super) async fn admitted_mrf_replicate_object(
+    oi: ObjectInfo,
     entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    let opts = ObjectOptions {
-        version_id: entry.version_id.map(|u| u.to_string()),
-        ..Default::default()
-    };
-    let oi = match storage.get_object_info(&entry.bucket, &entry.object, &opts).await {
-        Ok(oi) => oi,
-        Err(e) => {
-            debug!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket = %entry.bucket,
-                object = %entry.object,
-                error = %e,
-                "MRF metadata recovery: source object lookup failed"
-            );
-            if should_retry_mrf_source_lookup(&e) {
-                retry_entries.push(entry.clone());
-            }
-            return None;
-        }
-    };
-    if entry.target_arns.is_empty() {
-        Some(queue_replication_metadata(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
-    } else {
-        let roi = admitted_mrf_replicate_object(oi, entry, ReplicationType::Metadata);
-        if replicate_object_with_outcome(roi, storage.clone())
-            .await
-            .1
-            .consumes_mrf_entry()
-        {
-            Some(ReplicationQueueAdmission::Queued)
-        } else {
-            Some(ReplicationQueueAdmission::Missed)
-        }
-    }
-}
-
-/// Pure DTO construction: replicate-object info for an entry with persisted
-/// admitted targets, carrying over the entry's retry count.
-fn admitted_mrf_replicate_object(oi: ObjectInfo, entry: &MrfReplicateEntry, op_type: ReplicationType) -> ReplicateObjectInfo {
+    op_type: ReplicationType,
+) -> ReplicateObjectInfo {
     let dsc = replicate_decision_for_admitted_targets(&entry.target_arns);
-    let mut roi = replicate_object_info_from_object_info(oi, dsc, op_type);
+    // The journal does not bind this task to a bucket instance. Keep external
+    // notifications unbound instead of attaching an old task to a reused name.
+    let mut roi = replicate_object_info_from_object_info(oi, dsc, op_type, None).await;
     roi.retry_count = entry.retry_count.max(0) as u32;
     roi
 }
 
 /// Acknowledges the replayed MRF prefix and returns the retained backlog.
-/// On acknowledgement failure the backlog is preserved for the next startup and
+/// On acknowledgement failure the backlog is preserved for the next replay pass and
 /// re-read (falling back to the replayed snapshot) so the published summary stays accurate.
-async fn resolve_retained_mrf_entries<S: ReplicationStorage>(
-    storage: &Arc<S>,
-    recovery_guard: &rustfs_lock::NamespaceLockGuard,
-    entries: &[MrfReplicateEntry],
-    retry_entries: &[MrfReplicateEntry],
-) -> Vec<MrfReplicateEntry> {
-    match acknowledge_mrf_recovery(storage.clone(), recovery_guard, entries, retry_entries).await {
-        Ok(retained) => retained,
-        Err(error) => {
+fn resolve_retained_mrf_entries<'a, S: ReplicationStorage>(
+    storage: &'a Arc<S>,
+    recovery_guard: &'a rustfs_lock::NamespaceLockGuard,
+    entries: &'a [MrfReplicateEntry],
+    retry_entries: &'a [MrfReplicateEntry],
+) -> BoxFuture<'a, Vec<MrfReplicateEntry>> {
+    Box::pin(async move {
+        match acknowledge_mrf_recovery(storage.clone(), recovery_guard, entries, retry_entries).await {
+            Ok(retained) => retained,
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to acknowledge the MRF recovery prefix; preserving it for the next replay pass"
+                );
+                match read_mrf_entries(storage.clone()).await {
+                    Ok(current) => current,
+                    Err(read_error) => {
+                        warn!(
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            error = %read_error,
+                            "Failed to refresh the MRF backlog after acknowledgement failure"
+                        );
+                        entries.to_vec()
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn unix_millis_now() -> i64 {
+    i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+/// Whether a periodic pass may run, given the start time of the last pass on
+/// any node. A stamp more than one interval ahead of this node's clock is skew
+/// or a bad value, so it does not suppress replay.
+fn mrf_replay_due(last_started_ms: Option<i64>, now_ms: i64, interval: Duration) -> bool {
+    let Some(last_started_ms) = last_started_ms else {
+        return true;
+    };
+    let interval_ms = i64::try_from(interval.as_millis()).unwrap_or(i64::MAX);
+    now_ms.saturating_sub(last_started_ms) >= interval_ms || last_started_ms.saturating_sub(now_ms) >= interval_ms
+}
+
+fn read_mrf_replay_stamp<S: ReplicationStorage>(storage: &Arc<S>) -> BoxFuture<'_, Option<i64>> {
+    Box::pin(async move {
+        let data = ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::MRF_REPLICATION_REPLAY_STAMP)
+            .await
+            .ok()?;
+        std::str::from_utf8(&data).ok()?.trim().parse().ok()
+    })
+}
+
+fn write_mrf_replay_stamp<S: ReplicationStorage>(storage: &Arc<S>, started_ms: i64) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+        if let Err(error) = ReplicationConfigStore::save(
+            storage.clone(),
+            ReplicationMetadataStore::MRF_REPLICATION_REPLAY_STAMP,
+            started_ms.to_string().into_bytes(),
+        )
+        .await
+        {
             warn!(
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION,
                 error = %error,
-                "Failed to acknowledge the MRF recovery prefix; preserving it for the next startup"
+                "Failed to record the MRF replay start time"
             );
-            match read_mrf_entries(storage.clone()).await {
-                Ok(current) => current,
-                Err(read_error) => {
-                    warn!(
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        error = %read_error,
-                        "Failed to refresh the MRF backlog after acknowledgement failure"
-                    );
-                    entries.to_vec()
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MrfReplayOutcome {
+    SkippedOrLocked,
+    Drained,
+    RetainedPending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MrfReplayTrigger {
+    Periodic,
+    DirectWake,
+    DeferredWake,
+}
+
+/// One MRF journal replay pass. The recovery leader reads the journal,
+/// re-drives every entry, and acknowledges the replayed prefix; entries that
+/// could not be admitted, and entries appended meanwhile, stay for the next pass.
+///
+/// Every node runs the periodic loop, and the leader lock only serializes
+/// passes. With `min_interval`, a pass is skipped when a pass on any node
+/// started within that interval, read from the shared replay stamp, so a
+/// cluster replays once per interval rather than once per node. The startup
+/// pass passes `None` and always runs. A pass that finds entries records its
+/// start time. Returns whether the pass was skipped/locked, drained the
+/// journal, or retained pending entries for retry.
+/// Lock order: recovery leader lock -> replay stamp object lock.
+fn replay_mrf_journal<S: ReplicationStorage>(
+    storage: &Arc<S>,
+    min_interval: Option<Duration>,
+) -> BoxFuture<'_, MrfReplayOutcome> {
+    Box::pin(async move {
+        let Some(recovery_guard) = acquire_mrf_recovery_guard(storage).await else {
+            return MrfReplayOutcome::SkippedOrLocked;
+        };
+        let started_ms = unix_millis_now();
+        if let Some(interval) = min_interval
+            && !mrf_replay_due(read_mrf_replay_stamp(storage).await, started_ms, interval)
+        {
+            return MrfReplayOutcome::SkippedOrLocked;
+        }
+
+        let entries = load_mrf_recovery_entries(storage).await;
+        if let Some(entries) = entries.as_ref() {
+            set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(entries));
+        }
+        let entries = entries.unwrap_or_default();
+        // A guarded delete row can exist even when the legacy journal is absent.
+        // The leader lock gates both readers.
+        let guarded_pending = match replication_delete_retry::replay(&recovery_guard).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                warn!(
+                    event = EVENT_REPLICATION_DELETE_RETRY_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    operation = "replay",
+                    error = %error,
+                    "Replication delete retry journal could not be replayed"
+                );
+                true
+            }
+        };
+        if guarded_pending || !entries.is_empty() {
+            write_mrf_replay_stamp(storage, started_ms).await;
+        }
+        if entries.is_empty() {
+            return if guarded_pending {
+                MrfReplayOutcome::RetainedPending
+            } else {
+                MrfReplayOutcome::Drained
+            };
+        }
+        let total = entries.len();
+        let mut queued_count = 0usize;
+        let mut retry_entries = Vec::new();
+
+        for entry in entries.iter() {
+            let Some(admission) = replay_mrf_entry(entry, storage, &mut retry_entries).await else {
+                continue;
+            };
+
+            if admission == ReplicationQueueAdmission::Missed {
+                retry_entries.push(entry.clone());
+            } else if admission == ReplicationQueueAdmission::Queued {
+                queued_count += 1;
+            }
+        }
+
+        let retained = resolve_retained_mrf_entries(storage, &recovery_guard, &entries, &retry_entries).await;
+        let retained_count = retained.len();
+        set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(&retained));
+
+        if queued_count > 0 {
+            info!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                recovered = queued_count,
+                total,
+                retained = retained_count,
+                "Replayed MRF entries admitted for retry"
+            );
+        }
+        if retained.is_empty() && !guarded_pending {
+            MrfReplayOutcome::Drained
+        } else {
+            MrfReplayOutcome::RetainedPending
+        }
+    })
+}
+
+/// Re-runs [`replay_mrf_journal`] every `period`. The recovery leader lock keeps
+/// one pass at a time across the cluster, including the startup pass, and the
+/// shared replay stamp spaces passes from different nodes by `period`.
+#[cfg(test)]
+fn spawn_mrf_replay_loop<S: ReplicationStorage>(storage: Arc<S>, period: Duration) -> JoinHandle<()> {
+    spawn_mrf_replay_loop_with_notify(storage, period, None, MRF_WAKE_REPLAY_DEBOUNCE)
+}
+
+/// Re-runs [`replay_mrf_journal`] periodically on `period` and also wakes early
+/// when `wake_notify` signals newly flushed MRF entries or target recovery,
+/// debounced by `wake_min_interval` so an offline target cannot cause a tight
+/// replay loop. When entries remain retained after a pass, retries use bounded
+/// exponential backoff (`debounce` -> 2x -> ... -> `MRF_RETAINED_RETRY_MAX_INTERVAL`)
+/// instead of falling back to `period`.
+fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
+    storage: Arc<S>,
+    period: Duration,
+    wake_notify: Option<Arc<tokio::sync::Notify>>,
+    wake_min_interval: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let debounce = wake_min_interval.min(period);
+        let max_retained_backoff = MRF_RETAINED_RETRY_MAX_INTERVAL.clamp(debounce, period);
+        let mut pending_wake_deadline: Option<tokio::time::Instant> = None;
+        let mut retained_retry_backoff: Option<Duration> = None;
+        // Spread the initial periodic replay across large clusters so hundreds of nodes
+        // do not race on `.rustfs.sys/config/replication/mrf.bin` in lockstep at `period`.
+        // Short test periods (< 60s) stay completely deterministic without jitter.
+        let mut first_periodic_jitter = if period >= Duration::from_secs(60) {
+            Duration::from_secs((uuid::Uuid::new_v4().as_u128() as u64) % 60)
+        } else {
+            Duration::ZERO
+        };
+        loop {
+            let sleep_period = period.saturating_add(std::mem::take(&mut first_periodic_jitter));
+            let (trigger, min_interval) = match (&wake_notify, pending_wake_deadline) {
+                (Some(notify), Some(deadline)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_period) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::Periodic, period)
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::DeferredWake, debounce)
+                        }
+                        _ = notify.notified() => {
+                            // If a retained-entry backoff is farther out than
+                            // `debounce` (e.g. 10s-30s while a target was
+                            // offline), wake promptly on target recovery or new
+                            // flushes; otherwise absorb coalesced notifications
+                            // already scheduled within `debounce`.
+                            if deadline > tokio::time::Instant::now() + debounce {
+                                pending_wake_deadline = None;
+                                (MrfReplayTrigger::DirectWake, debounce)
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                (Some(notify), None) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_period) => (MrfReplayTrigger::Periodic, period),
+                        _ = notify.notified() => (MrfReplayTrigger::DirectWake, debounce),
+                    }
+                }
+                (None, Some(deadline)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_period) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::Periodic, period)
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::DeferredWake, debounce)
+                        }
+                    }
+                }
+                (None, None) => {
+                    tokio::time::sleep(sleep_period).await;
+                    (MrfReplayTrigger::Periodic, period)
+                }
+            };
+            match replay_mrf_journal(&storage, Some(min_interval)).await {
+                MrfReplayOutcome::Drained => {
+                    pending_wake_deadline = None;
+                    retained_retry_backoff = None;
+                }
+                MrfReplayOutcome::RetainedPending => {
+                    let next_delay = match retained_retry_backoff {
+                        Some(current) => current.saturating_mul(2).min(max_retained_backoff),
+                        None => debounce,
+                    };
+                    retained_retry_backoff = Some(next_delay);
+                    pending_wake_deadline = Some(tokio::time::Instant::now() + next_delay);
+                }
+                MrfReplayOutcome::SkippedOrLocked => {
+                    if matches!(trigger, MrfReplayTrigger::DirectWake | MrfReplayTrigger::DeferredWake) {
+                        // A recent replay pass or leader lock suppressed the
+                        // wake; keep one deferred pass armed after `debounce`
+                        // so a single lock collision never drops back to the
+                        // full `period`.
+                        pending_wake_deadline = Some(tokio::time::Instant::now() + debounce);
+                    }
                 }
             }
         }
-    }
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1099,13 +1390,14 @@ pub struct ReplicationPool<S: ReplicationStorage> {
     mrf_replica_rx: Arc<Mutex<Receiver<ReplicationOperation>>>,
     mrf_save_tx: Sender<MrfReplicateEntry>,
     mrf_save_rx: Mutex<Option<Receiver<MrfReplicateEntry>>>,
+    /// Fast bounded in-memory retry path for lock-contended SourceDeferred/Retry ops.
+    fast_retry: FastRetryContext,
+    /// Wakes the runtime MRF replayer promptly after new entries flush to disk.
+    mrf_replay_notify: Arc<tokio::sync::Notify>,
 
     // MRF worker lifecycle
     mrf_worker_cancellations: Mutex<Vec<CancellationToken>>,
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "stop signal for the MRF worker (backlog#1823)")]
     mrf_stop_tx: Sender<()>,
 
     // Worker size tracking
@@ -1130,50 +1422,58 @@ impl<S: ReplicationStorage> std::fmt::Debug for ReplicationPool<S> {
 
 impl<S: ReplicationStorage> ReplicationPool<S> {
     /// Creates a new replication pool with specified options
-    pub async fn new(opts: ReplicationPoolOpts, stats: Arc<ReplicationStats>, storage: Arc<S>) -> Arc<Self> {
-        let worker_counts = initial_worker_counts(&opts);
-        let max_workers = opts.max_workers.unwrap_or(WORKER_MAX_LIMIT);
-        let max_l_workers = opts.max_l_workers.unwrap_or(LARGE_WORKER_COUNT);
+    pub fn new(opts: ReplicationPoolOpts, stats: Arc<ReplicationStats>, storage: Arc<S>) -> BoxFuture<'static, Arc<Self>> {
+        Box::pin(async move {
+            let worker_counts = initial_worker_counts(&opts);
+            let max_workers = opts.max_workers.unwrap_or(WORKER_MAX_LIMIT);
+            let max_l_workers = opts.max_l_workers.unwrap_or(LARGE_WORKER_COUNT);
 
-        // Create MRF channels
-        let (mrf_replica_tx, mrf_replica_rx) = mpsc::channel(100000);
-        let (mrf_save_tx, mrf_save_rx) = mpsc::channel(100000);
-        let (mrf_stop_tx, _mrf_stop_rx) = mpsc::channel(1);
+            // Create MRF channels
+            let (mrf_replica_tx, mrf_replica_rx) = mpsc::channel(100000);
+            let (mrf_save_tx, mrf_save_rx) = mpsc::channel(100000);
+            let (mrf_stop_tx, _mrf_stop_rx) = mpsc::channel(1);
 
-        let pool = Arc::new(Self {
-            active_workers: Arc::new(AtomicI32::new(0)),
-            active_lrg_workers: Arc::new(AtomicI32::new(0)),
-            active_mrf_workers: Arc::new(AtomicI32::new(0)),
-            priority: RwLock::new(opts.priority),
-            max_workers: RwLock::new(max_workers),
-            max_l_workers: RwLock::new(max_l_workers),
-            stats,
-            storage,
-            workers: RwLock::new(Vec::new()),
-            lrg_workers: RwLock::new(Vec::new()),
-            in_flight: Arc::new(ReplicationInFlight::default()),
-            mrf_replica_tx,
-            mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
-            mrf_save_tx,
-            mrf_save_rx: Mutex::new(Some(mrf_save_rx)),
-            mrf_worker_cancellations: Mutex::new(Vec::with_capacity(worker_counts.mrf_workers)),
-            mrf_stop_tx,
-            mrf_worker_size: AtomicI32::new(0),
-            task_handles: Mutex::new(Vec::new()),
-            resyncer: Arc::new(ReplicationResyncer::new().await),
-        });
+            let fast_retry = FastRetryContext::new(mrf_replica_tx.clone());
+            let mrf_replay_notify = Arc::new(tokio::sync::Notify::new());
 
-        // Initialize workers
-        pool.resize_lrg_workers(max_l_workers, 0).await;
-        pool.resize_workers(worker_counts.workers, 0).await;
-        pool.resize_failed_workers(worker_counts.mrf_workers_i32()).await;
+            let pool = Arc::new(Self {
+                active_workers: Arc::new(AtomicI32::new(0)),
+                active_lrg_workers: Arc::new(AtomicI32::new(0)),
+                active_mrf_workers: Arc::new(AtomicI32::new(0)),
+                priority: RwLock::new(opts.priority),
+                max_workers: RwLock::new(max_workers),
+                max_l_workers: RwLock::new(max_l_workers),
+                stats,
+                storage,
+                workers: RwLock::new(Vec::new()),
+                lrg_workers: RwLock::new(Vec::new()),
+                in_flight: Arc::new(ReplicationInFlight::default()),
+                mrf_replica_tx,
+                mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
+                mrf_save_tx,
+                mrf_save_rx: Mutex::new(Some(mrf_save_rx)),
+                fast_retry,
+                mrf_replay_notify,
+                mrf_worker_cancellations: Mutex::new(Vec::with_capacity(worker_counts.mrf_workers)),
+                mrf_stop_tx,
+                mrf_worker_size: AtomicI32::new(0),
+                task_handles: Mutex::new(Vec::new()),
+                resyncer: Arc::new(ReplicationResyncer::new().await),
+            });
 
-        // Start background tasks
-        pool.start_mrf_persister().await;
-        pool.start_mrf_processor().await;
-        pool.start_force_delete_processor().await;
+            // Initialize workers
+            pool.resize_lrg_workers(max_l_workers, 0).await;
+            pool.resize_workers(worker_counts.workers, 0).await;
+            pool.resize_failed_workers(worker_counts.mrf_workers_i32()).await;
 
-        pool
+            // Start background tasks
+            pool.start_mrf_persister().await;
+            pool.start_mrf_processor().await;
+            pool.start_mrf_replayer().await;
+            pool.start_force_delete_processor().await;
+
+            pool
+        })
     }
 
     /// Returns the number of active workers handling replication traffic
@@ -1192,506 +1492,607 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     }
 
     /// Resizes the large workers pool
-    pub async fn resize_lrg_workers(&self, n: usize, check_old: usize) {
-        let mut lrg_workers = self.lrg_workers.write().await;
+    pub fn resize_lrg_workers(&self, n: usize, check_old: usize) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut lrg_workers = self.lrg_workers.write().await;
 
-        if (check_old > 0 && lrg_workers.len() != check_old) || n == lrg_workers.len() || n < 1 {
-            return;
-        }
-
-        // Add workers if needed
-        while lrg_workers.len() < n {
-            let (tx, rx) = mpsc::channel(100000);
-            lrg_workers.push(tx);
-
-            let active_counter = self.active_lrg_workers.clone();
-            let storage = self.storage.clone();
-            let stats = self.stats.clone();
-            let in_flight = self.in_flight.clone();
-
-            let handle = tokio::spawn(async move {
-                let mut rx = rx;
-                while let Some(operation) = rx.recv().await {
-                    let _active = ActiveWorkerGuard::new(active_counter.clone());
-                    process_replication_operation(operation, stats.clone(), storage.clone(), in_flight.clone()).await;
-                }
-            });
-
-            self.task_handles.lock().await.push(handle);
-        }
-
-        // Remove workers if needed
-        while lrg_workers.len() > n {
-            if let Some(worker) = lrg_workers.pop() {
-                drop(worker); // Closing the channel will terminate the worker
+            if (check_old > 0 && lrg_workers.len() != check_old) || n == lrg_workers.len() || n < 1 {
+                return;
             }
-        }
+
+            // Add workers if needed
+            while lrg_workers.len() < n {
+                let (tx, rx) = mpsc::channel(100000);
+                lrg_workers.push(tx);
+
+                let active_counter = self.active_lrg_workers.clone();
+                let storage = self.storage.clone();
+                let stats = self.stats.clone();
+                let in_flight = self.in_flight.clone();
+                let mrf_save_tx = self.mrf_save_tx.clone();
+                let fast_retry = self.fast_retry.clone();
+
+                let handle = tokio::spawn(async move {
+                    let mut rx = rx;
+                    while let Some(operation) = rx.recv().await {
+                        let _active = ActiveWorkerGuard::new(active_counter.clone());
+                        process_replication_operation_with_retry(
+                            operation,
+                            stats.clone(),
+                            storage.clone(),
+                            in_flight.clone(),
+                            &mrf_save_tx,
+                            Some(&fast_retry),
+                        )
+                        .await;
+                    }
+                });
+
+                self.task_handles.lock().await.push(handle);
+            }
+
+            // Remove workers if needed
+            while lrg_workers.len() > n {
+                if let Some(worker) = lrg_workers.pop() {
+                    drop(worker); // Closing the channel will terminate the worker
+                }
+            }
+        })
     }
 
     /// Resizes the regular workers pool
-    pub async fn resize_workers(&self, n: usize, check_old: usize) {
-        let mut workers = self.workers.write().await;
+    pub fn resize_workers(&self, n: usize, check_old: usize) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut workers = self.workers.write().await;
 
-        if (check_old > 0 && workers.len() != check_old) || n == workers.len() || n < 1 {
-            debug!(
-                event = EVENT_REPLICATION_WORKER_RESIZE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                check_old_mismatch = check_old > 0 && workers.len() != check_old,
-                same_size = n == workers.len(),
-                invalid_target_size = n < 1,
-                current_workers = workers.len(),
-                target_workers = n,
-                "Skipped replication worker resize"
-            );
-            return;
-        }
-
-        // Add workers if needed
-        if workers.len() < n {
-            info!(
-                event = EVENT_REPLICATION_WORKER_RESIZED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                action = "increase",
-                from_workers = workers.len(),
-                to_workers = n,
-                "Resized replication workers"
-            );
-        }
-
-        while workers.len() < n {
-            let (tx, rx) = mpsc::channel(10000);
-            workers.push(tx);
-
-            let active_counter = self.active_workers.clone();
-            let stats = self.stats.clone();
-            let storage = self.storage.clone();
-            let in_flight = self.in_flight.clone();
-
-            let handle = tokio::spawn(async move {
-                let mut rx = rx;
-                while let Some(operation) = rx.recv().await {
-                    let _active = ActiveWorkerGuard::new(active_counter.clone());
-                    process_replication_operation(operation, stats.clone(), storage.clone(), in_flight.clone()).await;
-                }
-            });
-
-            self.task_handles.lock().await.push(handle);
-        }
-
-        // Remove workers if needed
-        if workers.len() > n {
-            info!(
-                event = EVENT_REPLICATION_WORKER_RESIZED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                action = "decrease",
-                from_workers = workers.len(),
-                to_workers = n,
-                "Resized replication workers"
-            );
-        }
-
-        while workers.len() > n {
-            if let Some(worker) = workers.pop() {
-                drop(worker); // Closing the channel will terminate the worker
+            if (check_old > 0 && workers.len() != check_old) || n == workers.len() || n < 1 {
+                debug!(
+                    event = EVENT_REPLICATION_WORKER_RESIZE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    check_old_mismatch = check_old > 0 && workers.len() != check_old,
+                    same_size = n == workers.len(),
+                    invalid_target_size = n < 1,
+                    current_workers = workers.len(),
+                    target_workers = n,
+                    "Skipped replication worker resize"
+                );
+                return;
             }
-        }
+
+            // Add workers if needed
+            if workers.len() < n {
+                info!(
+                    event = EVENT_REPLICATION_WORKER_RESIZED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    action = "increase",
+                    from_workers = workers.len(),
+                    to_workers = n,
+                    "Resized replication workers"
+                );
+            }
+
+            while workers.len() < n {
+                let (tx, rx) = mpsc::channel(10000);
+                workers.push(tx);
+
+                let active_counter = self.active_workers.clone();
+                let stats = self.stats.clone();
+                let storage = self.storage.clone();
+                let in_flight = self.in_flight.clone();
+                let mrf_save_tx = self.mrf_save_tx.clone();
+                let fast_retry = self.fast_retry.clone();
+
+                let handle = tokio::spawn(async move {
+                    let mut rx = rx;
+                    while let Some(operation) = rx.recv().await {
+                        let _active = ActiveWorkerGuard::new(active_counter.clone());
+                        process_replication_operation_with_retry(
+                            operation,
+                            stats.clone(),
+                            storage.clone(),
+                            in_flight.clone(),
+                            &mrf_save_tx,
+                            Some(&fast_retry),
+                        )
+                        .await;
+                    }
+                });
+
+                self.task_handles.lock().await.push(handle);
+            }
+
+            // Remove workers if needed
+            if workers.len() > n {
+                info!(
+                    event = EVENT_REPLICATION_WORKER_RESIZED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    action = "decrease",
+                    from_workers = workers.len(),
+                    to_workers = n,
+                    "Resized replication workers"
+                );
+            }
+
+            while workers.len() > n {
+                if let Some(worker) = workers.pop() {
+                    drop(worker); // Closing the channel will terminate the worker
+                }
+            }
+        })
     }
 
     /// Resizes the failed workers pool
-    pub async fn resize_failed_workers(&self, n: i32) {
-        let target = mrf_worker_size_to_count(n);
-        let mut cancellations = self.mrf_worker_cancellations.lock().await;
+    pub fn resize_failed_workers(&self, n: i32) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let target = mrf_worker_size_to_count(n);
+            let mut cancellations = self.mrf_worker_cancellations.lock().await;
 
-        while cancellations.len() < target {
-            let cancellation = CancellationToken::new();
-            cancellations.push(cancellation.clone());
+            while cancellations.len() < target {
+                let cancellation = CancellationToken::new();
+                cancellations.push(cancellation.clone());
 
-            let active_counter = self.active_mrf_workers.clone();
-            let stats = self.stats.clone();
-            let storage = self.storage.clone();
-            let in_flight = self.in_flight.clone();
-            let mrf_rx = Arc::clone(&self.mrf_replica_rx);
+                let active_counter = self.active_mrf_workers.clone();
+                let stats = self.stats.clone();
+                let storage = self.storage.clone();
+                let in_flight = self.in_flight.clone();
+                let mrf_save_tx = self.mrf_save_tx.clone();
+                let fast_retry = self.fast_retry.clone();
+                let mrf_rx = Arc::clone(&self.mrf_replica_rx);
 
-            let handle = tokio::spawn(async move {
-                loop {
-                    let operation = tokio::select! {
-                        biased;
-                        operation = async {
-                            let mut receiver = mrf_rx.lock().await;
-                            tokio::select! {
-                                biased;
-                                operation = receiver.recv() => operation,
-                                _ = cancellation.cancelled() => None,
-                            }
-                        } => operation,
-                        _ = cancellation.cancelled() => break,
-                    };
-                    let Some(operation) = operation else { break };
+                let handle = tokio::spawn(async move {
+                    loop {
+                        let operation = tokio::select! {
+                            biased;
+                            operation = async {
+                                let mut receiver = mrf_rx.lock().await;
+                                tokio::select! {
+                                    biased;
+                                    operation = receiver.recv() => operation,
+                                    _ = cancellation.cancelled() => None,
+                                }
+                            } => operation,
+                            _ = cancellation.cancelled() => break,
+                        };
+                        let Some(operation) = operation else { break };
 
-                    let _active = ActiveWorkerGuard::new(active_counter.clone());
-                    process_replication_operation(operation, stats.clone(), storage.clone(), in_flight.clone()).await;
-                }
-            });
-            self.task_handles.lock().await.push(handle);
-        }
-
-        while cancellations.len() > target {
-            if let Some(cancellation) = cancellations.pop() {
-                cancellation.cancel();
+                        let _active = ActiveWorkerGuard::new(active_counter.clone());
+                        process_replication_operation_with_retry(
+                            operation,
+                            stats.clone(),
+                            storage.clone(),
+                            in_flight.clone(),
+                            &mrf_save_tx,
+                            Some(&fast_retry),
+                        )
+                        .await;
+                    }
+                });
+                self.task_handles.lock().await.push(handle);
             }
-        }
 
-        self.mrf_worker_size.store(n.max(0), Ordering::SeqCst);
+            while cancellations.len() > target {
+                if let Some(cancellation) = cancellations.pop() {
+                    cancellation.cancel();
+                }
+            }
+
+            self.mrf_worker_size.store(n.max(0), Ordering::SeqCst);
+        })
     }
 
     /// Resizes worker priority and counts
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
-    pub async fn resize_worker_priority(
+    #[allow(dead_code, reason = "worker sizing by replication priority (backlog#1823)")]
+    pub fn resize_worker_priority(
         &self,
         pri: ReplicationPriority,
         max_workers: Option<usize>,
         max_l_workers: Option<usize>,
-    ) {
-        let current_workers = self.workers.read().await.len();
-        let current_mrf = mrf_worker_size_to_count(self.mrf_worker_size.load(Ordering::SeqCst));
-        let worker_counts = resized_worker_counts(&pri, max_workers, current_workers, current_mrf);
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let current_workers = self.workers.read().await.len();
+            let current_mrf = mrf_worker_size_to_count(self.mrf_worker_size.load(Ordering::SeqCst));
+            let worker_counts = resized_worker_counts(&pri, max_workers, current_workers, current_mrf);
 
-        if let Some(max_w) = max_workers {
-            *self.max_workers.write().await = max_w;
-        }
+            if let Some(max_w) = max_workers {
+                *self.max_workers.write().await = max_w;
+            }
 
-        let max_l_workers_val = max_l_workers.unwrap_or(LARGE_WORKER_COUNT);
-        *self.max_l_workers.write().await = max_l_workers_val;
-        *self.priority.write().await = pri;
+            let max_l_workers_val = max_l_workers.unwrap_or(LARGE_WORKER_COUNT);
+            *self.max_l_workers.write().await = max_l_workers_val;
+            *self.priority.write().await = pri;
 
-        self.resize_workers(worker_counts.workers, 0).await;
-        self.resize_failed_workers(worker_counts.mrf_workers_i32()).await;
-        self.resize_lrg_workers(max_l_workers_val, 0).await;
+            self.resize_workers(worker_counts.workers, 0).await;
+            self.resize_failed_workers(worker_counts.mrf_workers_i32()).await;
+            self.resize_lrg_workers(max_l_workers_val, 0).await;
+        })
     }
 
     /// Gets a worker channel deterministically based on bucket and object names
-    async fn get_worker_ch(&self, bucket: &str, object: &str, _size: i64) -> Option<Sender<ReplicationOperation>> {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        format!("{bucket}{object}").hash(&mut hasher);
-        let hash = hasher.finish();
-
-        let workers = self.workers.read().await;
-        if workers.is_empty() {
-            return None;
-        }
-
-        let index = (hash as usize) % workers.len();
-        workers.get(index).cloned()
-    }
-
-    async fn worker_queue_channel(
-        &self,
-        op_type: &ReplicationType,
-        bucket: &str,
-        object: &str,
-        size: i64,
-    ) -> Option<Sender<ReplicationOperation>> {
-        match worker_queue_for_replication_type(op_type) {
-            ReplicationWorkerQueue::Mrf => Some(self.mrf_replica_tx.clone()),
-            ReplicationWorkerQueue::Regular => self.get_worker_ch(bucket, object, size).await,
-        }
-    }
-
-    async fn apply_queue_backpressure(&self, queue_type: &'static str, include_mrf_workers: bool, message: &'static str) {
-        let priority = self.priority.read().await.clone();
-        let max_workers = *self.max_workers.read().await;
-        let current_workers = self.workers.read().await.len();
-        let current_mrf_workers = self.mrf_worker_size.load(Ordering::SeqCst);
-        let recommendation = replication_backpressure_recommendation(
-            &priority,
-            ReplicationBackpressureState {
-                current_workers,
-                active_workers: self.active_workers(),
-                current_mrf_workers,
-                active_mrf_workers: self.active_mrf_workers(),
-                max_workers,
-                include_mrf_workers,
-            },
-        );
-
-        match recommendation {
-            ReplicationBackpressureRecommendation::KeepFast => {
-                debug!(
-                    event = EVENT_REPLICATION_BACKPRESSURE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    queue_type,
-                    priority = "fast",
-                    recommendation = "none",
-                    "{message}"
-                );
-            }
-            ReplicationBackpressureRecommendation::SetPriorityAuto => {
-                debug!(
-                    event = EVENT_REPLICATION_BACKPRESSURE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    queue_type,
-                    priority = "slow",
-                    recommendation = "set_priority_auto",
-                    "{message}"
-                );
-            }
-            ReplicationBackpressureRecommendation::Resize(resize) => {
-                if let Some(regular_workers) = resize.regular_workers {
-                    self.resize_workers(regular_workers.new_count, regular_workers.existing_count)
-                        .await;
-                }
-
-                if let Some(mrf_workers) = resize.mrf_workers {
-                    self.resize_failed_workers(mrf_workers).await;
-                }
-            }
-            ReplicationBackpressureRecommendation::Noop => {}
-        }
-    }
-
-    /// Queues a replica task
-    pub async fn queue_replica_task(&self, ri: ReplicateObjectInfo) -> ReplicationQueueAdmission {
-        // A version that is already queued or being uploaded is not driven a
-        // second time: the scanner heal pass sees it as PENDING until the
-        // first upload lands and would otherwise re-queue it every cycle
-        // (backlog#2362). The key is released when the worker finishes, or
-        // below when no worker accepts the task.
-        if !self.in_flight.try_begin(&ri) {
-            debug!(
-                event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket = %ri.bucket,
-                object = %ri.name,
-                version_id = ?ri.version_id,
-                op_type = ?ri.op_type,
-                "Replication task already in flight; not queued again"
-            );
-            return ReplicationQueueAdmission::Skipped;
-        }
-        let target_arns = ri.dsc.replicate_target_arns();
-        // If object is large, queue it to a static set of large workers
-        if should_queue_large_object(ri.size) {
+    fn get_worker_ch<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        _size: i64,
+    ) -> BoxFuture<'a, Option<Sender<ReplicationOperation>>> {
+        Box::pin(async move {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
 
             let mut hasher = DefaultHasher::new();
-            format!("{}{}", ri.bucket, ri.name).hash(&mut hasher);
+            format!("{bucket}{object}").hash(&mut hasher);
             let hash = hasher.finish();
 
-            let lrg_workers = self.lrg_workers.read().await;
-
-            if !lrg_workers.is_empty() {
-                let index = (hash as usize) % lrg_workers.len();
-
-                if let Some(worker) = lrg_workers.get(index) {
-                    self.stats.inc_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
-                    self.stats.inc_target_q(&ri.bucket, &target_arns, ri.size);
-                    if worker.try_send(ReplicationOperation::Object(Box::new(ri.clone()))).is_ok() {
-                        return ReplicationQueueAdmission::Queued;
-                    }
-                    self.stats.dec_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
-                    self.stats.dec_target_q(&ri.bucket, &target_arns, ri.size);
-
-                    // Try to add more workers if possible
-                    let max_l_workers = *self.max_l_workers.read().await;
-                    let existing = lrg_workers.len();
-                    let resize = large_worker_backpressure_resize(existing, self.active_lrg_workers(), max_l_workers);
-                    drop(lrg_workers);
-
-                    // Queue to MRF if worker is busy. The MRF replay re-enters
-                    // this function, so the version is no longer in flight.
-                    self.in_flight.finish(&ri);
-                    let admission = self.queue_mrf_save_admission(ri.to_mrf_entry(), "large_object").await;
-
-                    if let Some(resize) = resize {
-                        self.resize_lrg_workers(resize.new_count, resize.existing_count).await;
-                    }
-                    return admission;
-                }
+            let workers = self.workers.read().await;
+            if workers.is_empty() {
+                return None;
             }
+
+            let index = (hash as usize) % workers.len();
+            workers.get(index).cloned()
+        })
+    }
+
+    fn worker_queue_channel<'a>(
+        &'a self,
+        op_type: &'a ReplicationType,
+        bucket: &'a str,
+        object: &'a str,
+        size: i64,
+    ) -> BoxFuture<'a, Option<Sender<ReplicationOperation>>> {
+        Box::pin(async move {
+            match worker_queue_for_replication_type(op_type) {
+                ReplicationWorkerQueue::Mrf => Some(self.mrf_replica_tx.clone()),
+                ReplicationWorkerQueue::Regular => self.get_worker_ch(bucket, object, size).await,
+            }
+        })
+    }
+
+    fn apply_queue_backpressure<'a>(
+        &'a self,
+        queue_type: &'static str,
+        include_mrf_workers: bool,
+        message: &'static str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let priority = self.priority.read().await.clone();
+            let max_workers = *self.max_workers.read().await;
+            let current_workers = self.workers.read().await.len();
+            let current_mrf_workers = self.mrf_worker_size.load(Ordering::SeqCst);
+            let recommendation = replication_backpressure_recommendation(
+                &priority,
+                ReplicationBackpressureState {
+                    current_workers,
+                    active_workers: self.active_workers(),
+                    current_mrf_workers,
+                    active_mrf_workers: self.active_mrf_workers(),
+                    max_workers,
+                    include_mrf_workers,
+                },
+            );
+
+            match recommendation {
+                ReplicationBackpressureRecommendation::KeepFast => {
+                    debug!(
+                        event = EVENT_REPLICATION_BACKPRESSURE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        queue_type,
+                        priority = "fast",
+                        recommendation = "none",
+                        "{message}"
+                    );
+                }
+                ReplicationBackpressureRecommendation::SetPriorityAuto => {
+                    debug!(
+                        event = EVENT_REPLICATION_BACKPRESSURE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        queue_type,
+                        priority = "slow",
+                        recommendation = "set_priority_auto",
+                        "{message}"
+                    );
+                }
+                ReplicationBackpressureRecommendation::Resize(resize) => {
+                    if let Some(regular_workers) = resize.regular_workers {
+                        self.resize_workers(regular_workers.new_count, regular_workers.existing_count)
+                            .await;
+                    }
+
+                    if let Some(mrf_workers) = resize.mrf_workers {
+                        self.resize_failed_workers(mrf_workers).await;
+                    }
+                }
+                ReplicationBackpressureRecommendation::Noop => {}
+            }
+        })
+    }
+
+    /// Queues a replica task
+    pub fn queue_replica_task(&self, ri: ReplicateObjectInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
+        Box::pin(async move {
+            let target_arns = ri.admitted_target_arns();
+            if target_arns.is_empty() {
+                return ReplicationQueueAdmission::Skipped;
+            }
+            // A source generation already queued or being uploaded is not driven a
+            // second time: the scanner heal pass sees it as PENDING until the
+            // first upload lands and would otherwise re-queue it every cycle
+            // (backlog#2362). The key is released when the worker finishes, or
+            // below when no worker accepts the task.
+            if !self.in_flight.try_begin(&ri) {
+                debug!(
+                    event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket = %ri.bucket,
+                    object = %ri.name,
+                    version_id = ?ri.version_id,
+                    op_type = ?ri.op_type,
+                    "Replication task already in flight; not queued again"
+                );
+                return ReplicationQueueAdmission::Skipped;
+            }
+            // If object is large, queue it to a static set of large workers
+            if should_queue_large_object(ri.size) {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+
+                let mut hasher = DefaultHasher::new();
+                format!("{}{}", ri.bucket, ri.name).hash(&mut hasher);
+                let hash = hasher.finish();
+
+                let lrg_workers = self.lrg_workers.read().await;
+
+                if !lrg_workers.is_empty() {
+                    let index = (hash as usize) % lrg_workers.len();
+
+                    if let Some(worker) = lrg_workers.get(index) {
+                        self.stats.inc_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
+                        self.stats.inc_target_q(&ri.bucket, &target_arns, ri.size);
+                        if worker.try_send(ReplicationOperation::Object(Box::new(ri.clone()))).is_ok() {
+                            return ReplicationQueueAdmission::Queued;
+                        }
+                        self.stats.dec_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
+                        self.stats.dec_target_q(&ri.bucket, &target_arns, ri.size);
+
+                        // Try to add more workers if possible
+                        let max_l_workers = *self.max_l_workers.read().await;
+                        let existing = lrg_workers.len();
+                        let resize = large_worker_backpressure_resize(existing, self.active_lrg_workers(), max_l_workers);
+                        drop(lrg_workers);
+
+                        // Queue to MRF if worker is busy. The MRF replay re-enters
+                        // this function, so the version is no longer in flight.
+                        self.in_flight.finish(&ri);
+                        let admission = self.queue_mrf_save_admission(ri.to_mrf_entry(), "large_object").await;
+
+                        if let Some(resize) = resize {
+                            self.resize_lrg_workers(resize.new_count, resize.existing_count).await;
+                        }
+                        return admission;
+                    }
+                }
+                self.in_flight.finish(&ri);
+                return ReplicationQueueAdmission::Missed;
+            }
+
+            // Handle regular sized objects
+
+            let ch = self.worker_queue_channel(&ri.op_type, &ri.bucket, &ri.name, ri.size).await;
+
+            let Some(channel) = ch else {
+                self.in_flight.finish(&ri);
+                return ReplicationQueueAdmission::Missed;
+            };
+
+            self.stats.inc_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
+            self.stats.inc_target_q(&ri.bucket, &target_arns, ri.size);
+            if channel.try_send(ReplicationOperation::Object(Box::new(ri.clone()))).is_ok() {
+                return ReplicationQueueAdmission::Queued;
+            }
+            self.stats.dec_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
+            self.stats.dec_target_q(&ri.bucket, &target_arns, ri.size);
+
+            // Queue to MRF if all workers are busy. The MRF replay re-enters this
+            // function, so the version is no longer in flight.
             self.in_flight.finish(&ri);
-            return ReplicationQueueAdmission::Missed;
-        }
+            let admission = self.queue_mrf_save_admission(ri.to_mrf_entry(), "object").await;
 
-        // Handle regular sized objects
+            // Try to scale up workers based on priority
+            self.apply_queue_backpressure("object", true, "Replication queue is backpressured")
+                .await;
 
-        let ch = self.worker_queue_channel(&ri.op_type, &ri.bucket, &ri.name, ri.size).await;
-
-        let Some(channel) = ch else {
-            self.in_flight.finish(&ri);
-            return ReplicationQueueAdmission::Missed;
-        };
-
-        self.stats.inc_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
-        self.stats.inc_target_q(&ri.bucket, &target_arns, ri.size);
-        if channel.try_send(ReplicationOperation::Object(Box::new(ri.clone()))).is_ok() {
-            return ReplicationQueueAdmission::Queued;
-        }
-        self.stats.dec_q(&ri.bucket, ri.size, ri.delete_marker, ri.op_type);
-        self.stats.dec_target_q(&ri.bucket, &target_arns, ri.size);
-
-        // Queue to MRF if all workers are busy. The MRF replay re-enters this
-        // function, so the version is no longer in flight.
-        self.in_flight.finish(&ri);
-        let admission = self.queue_mrf_save_admission(ri.to_mrf_entry(), "object").await;
-
-        // Try to scale up workers based on priority
-        self.apply_queue_backpressure("object", true, "Replication queue is backpressured")
-            .await;
-
-        admission
+            admission
+        })
     }
 
     /// Queues a replica delete task
-    pub async fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> ReplicationQueueAdmission {
-        let target_arns = doi.admitted_target_arns();
-        let ch = self
-            .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
-            .await;
+    pub fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
+        Box::pin(async move {
+            let guarded = if replication_delete_retry::is_live_client_delete(&doi) {
+                replication_delete_retry::admit(&self.storage, &doi).await
+            } else if doi.op_type == ReplicationType::Heal {
+                replication_delete_retry::owns(&self.storage, &doi).await
+            } else {
+                Ok(false)
+            };
+            match guarded {
+                Ok(true) => {
+                    self.mrf_replay_notify.notify_one();
+                    return if doi.op_type == ReplicationType::Heal {
+                        ReplicationQueueAdmission::Skipped
+                    } else {
+                        ReplicationQueueAdmission::Queued
+                    };
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        event = EVENT_REPLICATION_DELETE_RETRY_JOURNAL,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        operation = "admit",
+                        bucket = %doi.bucket,
+                        object = %doi.delete_object.object_name,
+                        error = %error,
+                        "Replication delete retry journal state could not be verified"
+                    );
+                    // A healer cannot prove exclusive ownership of this delete.
+                    if doi.op_type == ReplicationType::Heal {
+                        return ReplicationQueueAdmission::Skipped;
+                    }
+                }
+            }
+            // A cancelled wait for the worker list has no worker to release an in-flight key.
+            let Some(channel) = self
+                .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
+                .await
+            else {
+                return ReplicationQueueAdmission::Missed;
+            };
 
-        let Some(channel) = ch else {
-            return ReplicationQueueAdmission::Missed;
-        };
+            if !self.in_flight.try_begin_delete(&doi) {
+                debug!(
+                    event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket = %doi.bucket,
+                    object = %doi.delete_object.object_name,
+                    version_id = ?doi.delete_object.version_id,
+                    delete_marker_version_id = ?doi.delete_object.delete_marker_version_id,
+                    op_type = ?doi.op_type,
+                    "Replication delete task already in flight; not queued again"
+                );
+                return ReplicationQueueAdmission::Skipped;
+            }
+            let target_arns = doi.admitted_target_arns();
 
-        self.stats.inc_q(&doi.bucket, 0, true, doi.op_type);
-        self.stats.inc_target_q(&doi.bucket, &target_arns, 0);
-        if channel.try_send(ReplicationOperation::Delete(Box::new(doi.clone()))).is_ok() {
-            return ReplicationQueueAdmission::Queued;
-        }
-        self.stats.dec_q(&doi.bucket, 0, true, doi.op_type);
-        self.stats.dec_target_q(&doi.bucket, &target_arns, 0);
+            self.stats.inc_q(&doi.bucket, 0, true, doi.op_type);
+            self.stats.inc_target_q(&doi.bucket, &target_arns, 0);
+            if channel.try_send(ReplicationOperation::Delete(Box::new(doi.clone()))).is_ok() {
+                return ReplicationQueueAdmission::Queued;
+            }
+            self.stats.dec_q(&doi.bucket, 0, true, doi.op_type);
+            self.stats.dec_target_q(&doi.bucket, &target_arns, 0);
 
-        let admission = self.queue_mrf_save_admission(doi.to_mrf_entry(), "delete").await;
+            self.in_flight.finish_delete(&doi);
+            let admission = self.queue_mrf_save_admission(doi.to_mrf_entry(), "delete").await;
 
-        self.apply_queue_backpressure("delete", false, "Replication delete queue is backpressured")
-            .await;
+            self.apply_queue_backpressure("delete", false, "Replication delete queue is backpressured")
+                .await;
 
-        admission
+            admission
+        })
     }
 
     /// Queues a DeleteObjects replication tail with a fixed concurrency window.
     /// Each item retains the existing regular-worker to MRF fallback contract.
-    pub async fn queue_replica_delete_batch(&self, deletes: &[DeletedObjectReplicationInfo]) -> ReplicationBatchAdmission {
-        let mut summary = ReplicationBatchAdmission::default();
-        let mut admissions = stream::iter(
-            deletes
-                .iter()
-                .cloned()
-                .map(|delete| async move { self.queue_replica_delete_task(delete).await }),
-        )
-        .buffer_unordered(DELETE_BATCH_ADMISSION_CONCURRENCY);
+    pub fn queue_replica_delete_batch<'a>(
+        &'a self,
+        deletes: &'a [DeletedObjectReplicationInfo],
+    ) -> BoxFuture<'a, ReplicationBatchAdmission> {
+        Box::pin(async move {
+            let mut summary = ReplicationBatchAdmission::default();
+            let mut admissions = stream::iter(
+                deletes
+                    .iter()
+                    .cloned()
+                    .map(|delete| async move { self.queue_replica_delete_task(delete).await }),
+            )
+            .buffer_unordered(DELETE_BATCH_ADMISSION_CONCURRENCY);
 
-        while let Some(admission) = admissions.next().await {
-            summary.record(admission);
-        }
+            while let Some(admission) = admissions.next().await {
+                summary.record(admission);
+            }
 
-        let outcome = summary.outcome();
-        let total = u64::try_from(summary.total).unwrap_or(u64::MAX);
-        let queued = u64::try_from(summary.queued).unwrap_or(u64::MAX);
-        let missed = u64::try_from(summary.missed).unwrap_or(u64::MAX);
-        histogram!(METRIC_DELETE_BATCH_SIZE).record(total as f64);
-        counter!(METRIC_DELETE_BATCH_ITEMS_TOTAL, "outcome" => outcome, "state" => "queued").increment(queued);
-        counter!(METRIC_DELETE_BATCH_ITEMS_TOTAL, "outcome" => outcome, "state" => "missed").increment(missed);
-        debug!(
-            event = "replication_delete_batch_admission",
-            batch_size = summary.total,
-            queued = summary.queued,
-            missed = summary.missed,
-            outcome,
-            "Admitted DeleteObjects replication batch"
-        );
-        summary
+            let outcome = summary.outcome();
+            let total = u64::try_from(summary.total).unwrap_or(u64::MAX);
+            let queued = u64::try_from(summary.queued).unwrap_or(u64::MAX);
+            let missed = u64::try_from(summary.missed).unwrap_or(u64::MAX);
+            histogram!(METRIC_DELETE_BATCH_SIZE).record(total as f64);
+            counter!(METRIC_DELETE_BATCH_ITEMS_TOTAL, "outcome" => outcome, "state" => "queued").increment(queued);
+            counter!(METRIC_DELETE_BATCH_ITEMS_TOTAL, "outcome" => outcome, "state" => "missed").increment(missed);
+            debug!(
+                event = "replication_delete_batch_admission",
+                batch_size = summary.total,
+                queued = summary.queued,
+                missed = summary.missed,
+                outcome,
+                "Admitted DeleteObjects replication batch"
+            );
+            summary
+        })
     }
 
     /// Queues an MRF save operation
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
-    async fn queue_mrf_save(&self, entry: MrfReplicateEntry) {
-        let _ = self.queue_mrf_save_admission(entry, "mrf_worker").await;
+    #[allow(dead_code, reason = "MRF queue wrapper for worker-originated entries (backlog#1823)")]
+    fn queue_mrf_save(&self, entry: MrfReplicateEntry) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.queue_mrf_save_admission(entry, "mrf_worker").await;
+        })
     }
 
-    async fn queue_mrf_save_admission(&self, entry: MrfReplicateEntry, queue_type: &'static str) -> ReplicationQueueAdmission {
-        let bucket = entry.bucket.clone();
-        let size = entry.size;
-        let is_delete = matches!(entry.op, MrfOpKind::Delete);
-        let target_arns = entry.target_arns.clone();
-        let admission = queue_mrf_save_entry(&self.mrf_save_tx, entry, queue_type).await;
-        if admission == ReplicationQueueAdmission::Queued {
-            self.stats.inc_q(&bucket, size, is_delete, ReplicationType::Heal);
-            self.stats.inc_target_q(&bucket, &target_arns, size);
-        }
-        admission
+    fn queue_mrf_save_admission<'a>(
+        &'a self,
+        entry: MrfReplicateEntry,
+        queue_type: &'static str,
+    ) -> BoxFuture<'a, ReplicationQueueAdmission> {
+        Box::pin(async move {
+            let bucket = entry.bucket.clone();
+            let size = entry.size;
+            let is_delete = matches!(entry.op, MrfOpKind::Delete);
+            let target_arns = entry.target_arns.clone();
+            let admission = queue_mrf_save_entry(&self.mrf_save_tx, entry, queue_type).await;
+            if admission == ReplicationQueueAdmission::Queued {
+                self.stats.inc_q(&bucket, size, is_delete, ReplicationType::Heal);
+                self.stats.inc_target_q(&bucket, &target_arns, size);
+            }
+            admission
+        })
     }
 
     /// Starts the MRF processor — one-shot at startup.
     ///
-    /// Reads the on-disk MRF file, re-injects admitted entries as Heal operations, and
-    /// rewrites any entries that could not be admitted for a later startup retry.
-    async fn start_mrf_processor(&self) {
-        let storage = self.storage.clone();
-
-        let handle = tokio::spawn(async move {
-            let Some(recovery_guard) = acquire_mrf_recovery_guard(&storage).await else {
-                return;
-            };
-
-            let Some(entries) = load_mrf_recovery_entries(&storage).await else {
-                return;
-            };
-            set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(&entries));
-
-            let total = entries.len();
-            let mut queued_count = 0usize;
-            let mut retry_entries = Vec::new();
-
-            for entry in entries.iter() {
-                let Some(admission) = replay_mrf_entry(entry, &storage, &mut retry_entries).await else {
-                    continue;
-                };
-
-                if admission == ReplicationQueueAdmission::Missed {
-                    retry_entries.push(entry.clone());
-                } else if admission == ReplicationQueueAdmission::Queued {
-                    queued_count += 1;
+    /// Replays the on-disk MRF journal once; [`Self::start_mrf_replayer`] repeats
+    /// the pass while the server runs.
+    fn start_mrf_processor(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let storage = self.storage.clone();
+            let mrf_replay_notify = Arc::clone(&self.mrf_replay_notify);
+            let handle = tokio::spawn(async move {
+                if replay_mrf_journal(&storage, None).await == MrfReplayOutcome::RetainedPending {
+                    mrf_replay_notify.notify_one();
                 }
-            }
-
-            let retained = resolve_retained_mrf_entries(&storage, &recovery_guard, &entries, &retry_entries).await;
-            let retained_count = retained.len();
-            set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(&retained));
-
-            if queued_count > 0 {
-                info!(
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    recovered = queued_count,
-                    total,
-                    retained = retained_count,
-                    "Replayed MRF entries admitted for retry"
-                );
-            }
-        });
-        self.task_handles.lock().await.push(handle);
+            });
+            self.task_handles.lock().await.push(handle);
+        })
     }
 
-    async fn start_force_delete_processor(&self) {
-        let storage = self.storage.clone();
-        let handle =
-            tokio::spawn(async move {
+    /// Starts the runtime MRF replayer — ongoing background task.
+    ///
+    /// Entries reach the journal while the server runs (worker-queue overflow,
+    /// delete-marker purge intents whose watch window drained with targets still
+    /// dirty). Replaying only at startup left them waiting for a restart.
+    fn start_mrf_replayer(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let handle = spawn_mrf_replay_loop_with_notify(
+                self.storage.clone(),
+                MRF_REPLAY_INTERVAL,
+                Some(Arc::clone(&self.mrf_replay_notify)),
+                MRF_WAKE_REPLAY_DEBOUNCE,
+            );
+            self.task_handles.lock().await.push(handle);
+        })
+    }
+
+    fn start_force_delete_processor(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let storage = self.storage.clone();
+            let handle = tokio::spawn(async move {
                 let data =
                     match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
                         .await
@@ -1746,7 +2147,8 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     .await;
                 }
             });
-        self.task_handles.lock().await.push(handle);
+            self.task_handles.lock().await.push(handle);
+        })
     }
 
     /// Starts the MRF persister — ongoing background task.
@@ -1755,287 +2157,370 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// writes them to the on-disk MRF file every flush interval (default 10s,
     /// overridable via `RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS`) or when 1 000 new
     /// entries accumulate. Runtime writers append under the journal lock; only the
-    /// startup recovery leader may remove an acknowledged prefix.
-    async fn start_mrf_persister(&self) {
-        let Some(mut rx) = self.mrf_save_rx.lock().await.take() else {
-            return;
-        };
-        let storage = self.storage.clone();
-        let stats = self.stats.clone();
+    /// recovery leader of a replay pass may remove an acknowledged prefix.
+    fn start_mrf_persister(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(mut rx) = self.mrf_save_rx.lock().await.take() else {
+                return;
+            };
+            let storage = self.storage.clone();
+            let stats = self.stats.clone();
+            let mrf_replay_notify = Arc::clone(&self.mrf_replay_notify);
 
-        let handle = tokio::spawn(async move {
-            let mut pending = Vec::new();
-            let mut pending_payload = None;
-            let mut channel_closed = false;
-            let mut capped = false;
             // Flush interval: `RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS` (default 10000ms,
             // clamped to >=10ms), read once when the persister task starts.
-            let mut interval = tokio::time::interval(super::replication_timing::mrf_flush_interval());
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let flush_interval = super::replication_timing::mrf_flush_interval();
+            let handle = tokio::spawn(async move {
+                let mut pending = Vec::new();
+                let mut pending_payload = None;
+                let mut channel_closed = false;
+                let mut capped = false;
+                let mut flush_retry_backoff: Option<Duration> = None;
+                let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + flush_interval, flush_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            loop {
-                if !channel_closed && rx.is_closed() && rx.is_empty() {
-                    channel_closed = true;
-                }
-                if channel_closed && pending.is_empty() {
-                    break;
-                }
-                let flush_requested = if channel_closed || pending.len() >= MRF_PENDING_CAP || pending_payload.is_some() {
-                    true
-                } else {
-                    tokio::select! {
-                        entry = rx.recv() => match entry {
-                            Some(entry) => {
-                                observe_mrf_pending(&entry);
-                                pending.push(entry);
-                                pending.len() >= 1000
+                loop {
+                    if !channel_closed && rx.is_closed() && rx.is_empty() {
+                        channel_closed = true;
+                    }
+                    if channel_closed && pending.is_empty() {
+                        break;
+                    }
+                    let flush_requested = if let Some(delay) = flush_retry_backoff {
+                        let retry_deadline = tokio::time::Instant::now() + delay;
+                        loop {
+                            // Do not mutate `pending` while `pending_payload` is set: the next
+                            // flush reconciles `pending` against the ambiguous prior write digest.
+                            if channel_closed || pending.len() >= MRF_PENDING_CAP || pending_payload.is_some() {
+                                tokio::time::sleep_until(retry_deadline).await;
+                                break true;
                             }
-                            None => {
-                                channel_closed = true;
-                                true
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(retry_deadline) => break true,
+                                entry = rx.recv() => match entry {
+                                    Some(entry) => {
+                                        observe_mrf_pending(&entry);
+                                        pending.push(entry);
+                                    }
+                                    None => {
+                                        channel_closed = true;
+                                        break true;
+                                    }
+                                },
                             }
-                        },
-                        _ = interval.tick() => !pending.is_empty(),
-                    }
-                };
+                        }
+                    } else if channel_closed || pending.len() >= MRF_PENDING_CAP || pending_payload.is_some() {
+                        true
+                    } else {
+                        tokio::select! {
+                            entry = rx.recv() => match entry {
+                                Some(entry) => {
+                                    observe_mrf_pending(&entry);
+                                    pending.push(entry);
+                                    pending.len() >= 1000
+                                }
+                                None => {
+                                    channel_closed = true;
+                                    true
+                                }
+                            },
+                            _ = interval.tick() => !pending.is_empty(),
+                        }
+                    };
 
-                if !flush_requested || pending.is_empty() {
-                    continue;
-                }
-                if pending.len() >= MRF_PENDING_CAP && !capped {
-                    capped = true;
-                    warn!(
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        cap = MRF_PENDING_CAP,
-                        "MRF pending backlog reached capacity — applying backpressure"
-                    );
-                }
+                    if !flush_requested || pending.is_empty() {
+                        continue;
+                    }
+                    if pending.len() >= MRF_PENDING_CAP && !capped {
+                        capped = true;
+                        warn!(
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            cap = MRF_PENDING_CAP,
+                            "MRF pending backlog reached capacity — applying backpressure"
+                        );
+                    }
 
-                match flush_mrf_to_disk(&pending, &storage, &mut pending_payload).await {
-                    Some(result) => {
-                        set_durable_mrf_backlog_snapshot(result.backlog);
-                        observe_mrf_pending_flushed(&pending, result.duration_millis);
-                        dec_mrf_entries(stats.as_ref(), &pending);
-                        pending.clear();
-                        pending_payload = None;
-                        capped = false;
-                    }
-                    None => {
-                        interval.tick().await;
+                    match flush_mrf_to_disk(&pending, &storage, &mut pending_payload).await {
+                        Some(result) => {
+                            let flushed_count = pending.len();
+                            set_durable_mrf_backlog_snapshot(result.backlog);
+                            observe_mrf_pending_flushed(&pending, result.duration_millis);
+                            dec_mrf_entries(stats.as_ref(), &pending);
+                            pending.clear();
+                            pending_payload = None;
+                            capped = false;
+                            flush_retry_backoff = None;
+                            if flushed_count > 0 {
+                                mrf_replay_notify.notify_one();
+                            }
+                        }
+                        None => {
+                            flush_retry_backoff = Some(match flush_retry_backoff {
+                                Some(delay) => delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY),
+                                None => MRF_RETRY_INITIAL_DELAY,
+                            });
+                        }
                     }
                 }
-            }
-        });
-        self.task_handles.lock().await.push(handle);
+            });
+            self.task_handles.lock().await.push(handle);
+        })
     }
 
     /// Worker function for handling regular replication operations
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
-    async fn add_worker(
+    #[allow(dead_code, reason = "single replication worker startup (backlog#1823)")]
+    fn add_worker(
         &self,
-        mut rx: Receiver<ReplicationOperation>,
+        rx: Receiver<ReplicationOperation>,
         active_counter: Arc<AtomicI32>,
         stats: Arc<ReplicationStats>,
-    ) {
-        while let Some(operation) = rx.recv().await {
-            let _active = ActiveWorkerGuard::new(active_counter.clone());
-            process_replication_operation(operation, stats.clone(), self.storage.clone(), self.in_flight.clone()).await;
-        }
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut rx = rx;
+
+            while let Some(operation) = rx.recv().await {
+                let _active = ActiveWorkerGuard::new(active_counter.clone());
+                process_replication_operation(
+                    operation,
+                    stats.clone(),
+                    self.storage.clone(),
+                    self.in_flight.clone(),
+                    &self.mrf_save_tx,
+                )
+                .await;
+            }
+        })
     }
 
     /// Worker function for handling large object replication operations
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
-    async fn add_large_worker(
+    #[allow(dead_code, reason = "large-object replication worker startup (backlog#1823)")]
+    fn add_large_worker(
         &self,
-        mut rx: Receiver<ReplicationOperation>,
+        rx: Receiver<ReplicationOperation>,
         active_counter: Arc<AtomicI32>,
         stats: Arc<ReplicationStats>,
         storage: Arc<S>,
-    ) {
-        while let Some(operation) = rx.recv().await {
-            let _active = ActiveWorkerGuard::new(active_counter.clone());
-            process_replication_operation(operation, stats.clone(), storage.clone(), self.in_flight.clone()).await;
-        }
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut rx = rx;
+
+            while let Some(operation) = rx.recv().await {
+                let _active = ActiveWorkerGuard::new(active_counter.clone());
+                process_replication_operation(
+                    operation,
+                    stats.clone(),
+                    storage.clone(),
+                    self.in_flight.clone(),
+                    &self.mrf_save_tx,
+                )
+                .await;
+            }
+        })
     }
 
     /// Worker function for handling MRF (Most Recent Failures) operations
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
-    async fn add_mrf_worker(
+    #[allow(dead_code, reason = "MRF worker startup (backlog#1823)")]
+    fn add_mrf_worker(
         &self,
-        mut rx: Receiver<ReplicationOperation>,
+        rx: Receiver<ReplicationOperation>,
         active_counter: Arc<AtomicI32>,
         stats: Arc<ReplicationStats>,
-    ) {
-        while let Some(operation) = rx.recv().await {
-            let _active = ActiveWorkerGuard::new(active_counter.clone());
-            process_replication_operation(operation, stats.clone(), self.storage.clone(), self.in_flight.clone()).await;
-        }
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut rx = rx;
+
+            while let Some(operation) = rx.recv().await {
+                let _active = ActiveWorkerGuard::new(active_counter.clone());
+                process_replication_operation(
+                    operation,
+                    stats.clone(),
+                    self.storage.clone(),
+                    self.in_flight.clone(),
+                    &self.mrf_save_tx,
+                )
+                .await;
+            }
+        })
     }
 
     /// Delete resync metadata from replication resync state in memory
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
-    )]
-    pub async fn delete_resync_metadata(&self, bucket: &str) {
-        let mut status_map = self.resyncer.status_map.write().await;
-        status_map.remove(bucket);
-        // Note: global site resync metrics deletion would be handled here
-        // global_site_resync_metrics.delete_bucket(bucket);
+    #[allow(dead_code, reason = "per-bucket resync status cleanup (backlog#1823)")]
+    pub fn delete_resync_metadata<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut status_map = self.resyncer.status_map.write().await;
+            status_map.remove(bucket);
+            // Note: global site resync metrics deletion would be handled here
+            // global_site_resync_metrics.delete_bucket(bucket);
+        })
     }
 
     /// Initialize bucket replication resync for all buckets
-    pub async fn init_resync_internal(
+    pub fn init_resync_internal(
         self: Arc<Self>,
         cancellation_token: CancellationToken,
         buckets: Vec<String>,
-    ) -> Result<(), EcstoreError> {
-        // Load bucket metadata system in background
-        let pool_clone = self;
+    ) -> BoxFuture<'static, Result<(), EcstoreError>> {
+        Box::pin(async move {
+            // Load bucket metadata system in background
+            let pool_clone = self;
 
-        tokio::spawn(async move {
-            pool_clone.start_resync_routine(buckets, cancellation_token).await;
-        });
+            tokio::spawn(async move {
+                pool_clone.start_resync_routine(buckets, cancellation_token).await;
+            });
 
-        Ok(())
+            Ok(())
+        })
     }
 
-    pub async fn get_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError> {
-        if let Some(status) = self.resyncer.status_map.read().await.get(bucket).cloned() {
-            return Ok(status);
-        }
-
-        let status = load_bucket_resync_metadata(bucket, self.storage.clone()).await?;
-        self.resyncer
-            .status_map
-            .write()
-            .await
-            .insert(bucket.to_string(), status.clone());
-        Ok(status)
+    pub fn get_bucket_resync_status<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<BucketReplicationResyncStatus, EcstoreError>> {
+        Box::pin(async move {
+            let mut status = self.read_durable_bucket_resync_status(bucket).await?;
+            let status_map = self.resyncer.status_map.read().await;
+            if let Some(cached) = status_map.get(bucket) {
+                for (arn, current) in &mut status.targets_map {
+                    // Only a durable record can report a terminal state or establish the current generation.
+                    if should_auto_resume_resync(current.resync_status)
+                        && let Some(local) = cached.targets_map.get(arn)
+                        && local.resync_id == current.resync_id
+                        && should_auto_resume_resync(local.resync_status)
+                        && local.last_update > current.last_update
+                    {
+                        current.clone_from(local);
+                        status.last_update = status.last_update.max(local.last_update);
+                    }
+                }
+            }
+            Ok(status)
+        })
     }
 
     /// Read `resync.bin` directly without consulting or replacing this node's
     /// progress cache when the persisted cross-node intent is authoritative.
-    pub async fn read_durable_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError> {
-        load_bucket_resync_metadata(bucket, self.storage.clone()).await
+    pub fn read_durable_bucket_resync_status<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<BucketReplicationResyncStatus, EcstoreError>> {
+        Box::pin(async move { load_bucket_resync_metadata(bucket, self.storage.clone()).await })
     }
 
-    pub async fn cancel_bucket_resync(&self, opts: ResyncOpts) -> Result<(), EcstoreError> {
-        self.resyncer.cancel(&opts).await;
-        self.resyncer
-            .mark_status(ResyncStatusType::ResyncCanceled, opts, self.storage.clone())
-            .await?;
-        Ok(())
+    pub fn cancel_bucket_resync(&self, opts: ResyncOpts) -> BoxFuture<'_, Result<(), EcstoreError>> {
+        Box::pin(async move {
+            self.resyncer.cancel(&opts).await;
+            self.resyncer
+                .mark_status(ResyncStatusType::ResyncCanceled, opts, self.storage.clone())
+                .await?;
+            Ok(())
+        })
     }
 
-    pub async fn start_bucket_resync(self: Arc<Self>, opts: ResyncOpts) -> Result<(), EcstoreError> {
-        let new_run = self.clone().admit_bucket_resync(opts.clone()).await?;
-        self.activate_bucket_resync(opts, !new_run).await
+    pub fn start_bucket_resync(self: Arc<Self>, opts: ResyncOpts) -> BoxFuture<'static, Result<(), EcstoreError>> {
+        Box::pin(async move {
+            let new_run = self.clone().admit_bucket_resync(opts.clone()).await?;
+            self.activate_bucket_resync(opts, !new_run).await
+        })
     }
 
-    pub async fn admit_bucket_resync(self: Arc<Self>, opts: ResyncOpts) -> Result<bool, EcstoreError> {
-        tokio::spawn(async move { self.admit_bucket_resync_transaction(opts).await })
-            .await
-            .map_err(|error| EcstoreError::other(format!("replication resync admission task failed: {error}")))?
+    pub fn admit_bucket_resync(self: Arc<Self>, opts: ResyncOpts) -> BoxFuture<'static, Result<bool, EcstoreError>> {
+        Box::pin(async move {
+            tokio::spawn(async move { self.admit_bucket_resync_transaction(opts).await })
+                .await
+                .map_err(|error| EcstoreError::other(format!("replication resync admission task failed: {error}")))?
+        })
     }
 
-    async fn admit_bucket_resync_transaction(self: Arc<Self>, opts: ResyncOpts) -> Result<bool, EcstoreError> {
-        let admission_lock_key = ReplicationMetadataStore::resync_admission_lock_key(&opts.bucket);
-        let admission_lock = self
-            .storage
-            .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), &admission_lock_key)
-            .await?;
-        // Lock order: bucket resync admission lock -> resync status config-object lock.
-        let _admission_guard = match admission_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
-            Ok(guard) => guard,
-            Err(lock_error) => {
-                if let Ok(status) = load_bucket_resync_metadata(&opts.bucket, self.storage.clone()).await {
-                    self.resyncer.status_map.write().await.insert(opts.bucket.clone(), status);
+    fn admit_bucket_resync_transaction(self: Arc<Self>, opts: ResyncOpts) -> BoxFuture<'static, Result<bool, EcstoreError>> {
+        Box::pin(async move {
+            let admission_lock_key = ReplicationMetadataStore::resync_admission_lock_key(&opts.bucket);
+            let admission_lock = self
+                .storage
+                .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), &admission_lock_key)
+                .await?;
+            // Lock order: bucket resync admission lock -> resync status config-object lock.
+            let _admission_guard = match admission_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
+                Ok(guard) => guard,
+                Err(lock_error) => {
+                    if let Ok(status) = load_bucket_resync_metadata(&opts.bucket, self.storage.clone()).await {
+                        self.resyncer.status_map.write().await.insert(opts.bucket.clone(), status);
+                    }
+                    return Err(EcstoreError::from(lock_error));
                 }
-                return Err(EcstoreError::from(lock_error));
-            }
-        };
+            };
 
-        let bucket_status = load_bucket_resync_metadata(&opts.bucket, self.storage.clone()).await?;
-        if let Some(active) = bucket_status.targets_map.get(&opts.arn) {
-            if active.resync_id == opts.resync_id {
-                self.resyncer
-                    .status_map
-                    .write()
-                    .await
-                    .insert(opts.bucket.clone(), bucket_status);
-                return Ok(false);
-            }
-            if should_auto_resume_resync(active.resync_status) {
-                let active_resync_id = active.resync_id.clone();
-                self.resyncer
-                    .status_map
-                    .write()
-                    .await
-                    .insert(opts.bucket.clone(), bucket_status);
-                return Err(EcstoreError::other(ResyncActiveConflictError {
-                    bucket: opts.bucket.clone(),
-                    arn: opts.arn.clone(),
-                    active_resync_id,
-                }));
-            }
-        }
-
-        let now = OffsetDateTime::now_utc();
-        let admitted = TargetReplicationResyncStatus {
-            start_time: Some(now),
-            last_update: Some(now),
-            resync_id: opts.resync_id.clone(),
-            resync_before_date: opts.resync_before,
-            resync_status: ResyncStatusType::ResyncPending,
-            failed_size: 0,
-            failed_count: 0,
-            replicated_size: 0,
-            replicated_count: 0,
-            bucket: opts.bucket.clone(),
-            object: String::new(),
-            error: None,
-        };
-
-        // The admission lock serializes competing admissions, but status
-        // writers (mark_status, the periodic saver) do not take it — write
-        // through the CAS so their concurrent updates to other targets are
-        // never lost, re-checking the conflict gate on each retry.
-        let (bucket_status, _) = update_resync_status_cas(&opts.bucket, self.storage.clone(), |persisted| {
-            if let Some(active) = persisted.targets_map.get(&opts.arn) {
+            let bucket_status = load_bucket_resync_metadata(&opts.bucket, self.storage.clone()).await?;
+            if let Some(active) = bucket_status.targets_map.get(&opts.arn) {
                 if active.resync_id == opts.resync_id {
+                    self.resyncer
+                        .status_map
+                        .write()
+                        .await
+                        .insert(opts.bucket.clone(), bucket_status);
                     return Ok(false);
                 }
                 if should_auto_resume_resync(active.resync_status) {
+                    let active_resync_id = active.resync_id.clone();
+                    self.resyncer
+                        .status_map
+                        .write()
+                        .await
+                        .insert(opts.bucket.clone(), bucket_status);
                     return Err(EcstoreError::other(ResyncActiveConflictError {
                         bucket: opts.bucket.clone(),
                         arn: opts.arn.clone(),
-                        active_resync_id: active.resync_id.clone(),
+                        active_resync_id,
                     }));
                 }
             }
-            persisted.last_update = Some(now);
-            persisted.targets_map.insert(opts.arn.clone(), admitted.clone());
+
+            let now = OffsetDateTime::now_utc();
+            let admitted = TargetReplicationResyncStatus {
+                start_time: Some(now),
+                last_update: Some(now),
+                resync_id: opts.resync_id.clone(),
+                resync_before_date: opts.resync_before,
+                resync_status: ResyncStatusType::ResyncPending,
+                failed_size: 0,
+                failed_count: 0,
+                replicated_size: 0,
+                replicated_count: 0,
+                bucket: opts.bucket.clone(),
+                object: String::new(),
+                error: None,
+            };
+
+            // The admission lock serializes competing admissions, but status
+            // writers (mark_status, the periodic saver) do not take it — write
+            // through the CAS so their concurrent updates to other targets are
+            // never lost, re-checking the conflict gate on each retry.
+            let (bucket_status, _) = update_resync_status_cas(&opts.bucket, self.storage.clone(), |persisted| {
+                if let Some(active) = persisted.targets_map.get(&opts.arn) {
+                    if active.resync_id == opts.resync_id {
+                        return Ok(false);
+                    }
+                    if should_auto_resume_resync(active.resync_status) {
+                        return Err(EcstoreError::other(ResyncActiveConflictError {
+                            bucket: opts.bucket.clone(),
+                            arn: opts.arn.clone(),
+                            active_resync_id: active.resync_id.clone(),
+                        }));
+                    }
+                }
+                persisted.last_update = Some(now);
+                persisted.targets_map.insert(opts.arn.clone(), admitted.clone());
+                Ok(true)
+            })
+            .await?;
+            self.resyncer
+                .status_map
+                .write()
+                .await
+                .insert(opts.bucket.clone(), bucket_status);
+
             Ok(true)
         })
-        .await?;
-        self.resyncer
-            .status_map
-            .write()
-            .await
-            .insert(opts.bucket.clone(), bucket_status);
-
-        Ok(true)
     }
 
     /// Cancel the pending/started resync intent recorded for `arn`, if any,
@@ -2045,297 +2530,385 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// before writing, like admission does: this node's `status_map` entry may
     /// be stale relative to intents admitted by other nodes, and persisting it
     /// would silently drop their durable restart intents.
-    pub async fn cancel_bucket_resync_for_removed_target(
+    pub fn cancel_bucket_resync_for_removed_target<'a>(
         self: Arc<Self>,
-        bucket: &str,
-        arn: &str,
-    ) -> Result<Option<ResyncOpts>, EcstoreError> {
-        let bucket = bucket.to_string();
-        let arn = arn.to_string();
-        tokio::spawn(async move { self.cancel_bucket_resync_for_removed_target_transaction(bucket, arn).await })
-            .await
-            .map_err(|error| EcstoreError::other(format!("replication resync cancellation task failed: {error}")))?
+        bucket: &'a str,
+        arn: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ResyncOpts>, EcstoreError>> {
+        Box::pin(async move {
+            let bucket = bucket.to_string();
+            let arn = arn.to_string();
+            tokio::spawn(async move { self.cancel_bucket_resync_for_removed_target_transaction(bucket, arn).await })
+                .await
+                .map_err(|error| EcstoreError::other(format!("replication resync cancellation task failed: {error}")))?
+        })
     }
 
-    async fn cancel_bucket_resync_for_removed_target_transaction(
+    fn cancel_bucket_resync_for_removed_target_transaction(
         self: Arc<Self>,
         bucket: String,
         arn: String,
-    ) -> Result<Option<ResyncOpts>, EcstoreError> {
-        let admission_lock_key = ReplicationMetadataStore::resync_admission_lock_key(&bucket);
-        let admission_lock = self
-            .storage
-            .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), &admission_lock_key)
+    ) -> BoxFuture<'static, Result<Option<ResyncOpts>, EcstoreError>> {
+        Box::pin(async move {
+            let admission_lock_key = ReplicationMetadataStore::resync_admission_lock_key(&bucket);
+            let admission_lock = self
+                .storage
+                .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), &admission_lock_key)
+                .await?;
+            // Lock order: bucket resync admission lock -> resync status config-object lock.
+            let _admission_guard = admission_lock
+                .get_write_lock(ReplicationLockTiming::acquire_timeout())
+                .await
+                .map_err(EcstoreError::from)?;
+
+            let mut canceled: Option<ResyncOpts> = None;
+            let (final_map, _) = update_resync_status_cas(&bucket, self.storage.clone(), |persisted| {
+                canceled = None;
+                let Some(intent) = persisted.targets_map.get_mut(&arn) else {
+                    return Ok(false);
+                };
+                if !should_auto_resume_resync(intent.resync_status) {
+                    return Ok(false);
+                }
+                let now = OffsetDateTime::now_utc();
+                canceled = Some(ResyncOpts {
+                    bucket: bucket.clone(),
+                    arn: arn.clone(),
+                    resync_id: intent.resync_id.clone(),
+                    resync_before: intent.resync_before_date,
+                });
+                intent.resync_status = ResyncStatusType::ResyncCanceled;
+                intent.last_update = Some(now);
+                persisted.last_update = Some(now);
+                Ok(true)
+            })
             .await?;
-        // Lock order: bucket resync admission lock -> resync status config-object lock.
-        let _admission_guard = admission_lock
-            .get_write_lock(ReplicationLockTiming::acquire_timeout())
-            .await
-            .map_err(EcstoreError::from)?;
 
-        let mut canceled: Option<ResyncOpts> = None;
-        let (final_map, _) = update_resync_status_cas(&bucket, self.storage.clone(), |persisted| {
-            canceled = None;
-            let Some(intent) = persisted.targets_map.get_mut(&arn) else {
-                return Ok(false);
-            };
-            if !should_auto_resume_resync(intent.resync_status) {
-                return Ok(false);
+            // Converge only the removed target's cached entry: cached progress
+            // counters for this node's other running targets stay authoritative.
+            {
+                let mut status_map = self.resyncer.status_map.write().await;
+                let cached = status_map
+                    .entry(bucket.clone())
+                    .or_insert_with(BucketReplicationResyncStatus::new);
+                if let Some(final_target) = final_map.targets_map.get(&arn) {
+                    cached.targets_map.insert(arn.clone(), final_target.clone());
+                    cached.last_update = final_map.last_update.or(cached.last_update);
+                }
             }
-            let now = OffsetDateTime::now_utc();
-            canceled = Some(ResyncOpts {
-                bucket: bucket.clone(),
-                arn: arn.clone(),
-                resync_id: intent.resync_id.clone(),
-                resync_before: intent.resync_before_date,
-            });
-            intent.resync_status = ResyncStatusType::ResyncCanceled;
-            intent.last_update = Some(now);
-            persisted.last_update = Some(now);
-            Ok(true)
+
+            if let Some(opts) = &canceled {
+                self.resyncer.cancel(opts).await;
+            }
+            Ok(canceled)
         })
-        .await?;
-
-        // Converge only the removed target's cached entry: cached progress
-        // counters for this node's other running targets stay authoritative.
-        {
-            let mut status_map = self.resyncer.status_map.write().await;
-            let cached = status_map
-                .entry(bucket.clone())
-                .or_insert_with(BucketReplicationResyncStatus::new);
-            if let Some(final_target) = final_map.targets_map.get(&arn) {
-                cached.targets_map.insert(arn.clone(), final_target.clone());
-                cached.last_update = final_map.last_update.or(cached.last_update);
-            }
-        }
-
-        if let Some(opts) = &canceled {
-            self.resyncer.cancel(opts).await;
-        }
-        Ok(canceled)
     }
 
-    pub async fn activate_bucket_resync(self: Arc<Self>, opts: ResyncOpts, recovering: bool) -> Result<(), EcstoreError> {
-        let bucket_status = load_bucket_resync_metadata(&opts.bucket, self.storage.clone()).await?;
-        let Some(target_status) = bucket_status.targets_map.get(&opts.arn) else {
-            return Err(EcstoreError::other("replication resync admission is missing"));
-        };
-        if target_status.resync_id != opts.resync_id {
-            return Err(EcstoreError::other(ResyncActiveConflictError {
-                bucket: opts.bucket.clone(),
-                arn: opts.arn.clone(),
-                active_resync_id: target_status.resync_id.clone(),
-            }));
-        }
-        if !should_auto_resume_resync(target_status.resync_status) {
-            return Ok(());
-        }
-        self.resyncer
-            .status_map
-            .write()
-            .await
-            .insert(opts.bucket.clone(), bucket_status);
+    pub fn activate_bucket_resync(
+        self: Arc<Self>,
+        opts: ResyncOpts,
+        recovering: bool,
+    ) -> BoxFuture<'static, Result<(), EcstoreError>> {
+        Box::pin(async move {
+            let bucket_status = load_bucket_resync_metadata(&opts.bucket, self.storage.clone()).await?;
+            let Some(target_status) = bucket_status.targets_map.get(&opts.arn) else {
+                return Err(EcstoreError::other("replication resync admission is missing"));
+            };
+            if target_status.resync_id != opts.resync_id {
+                return Err(EcstoreError::other(ResyncActiveConflictError {
+                    bucket: opts.bucket.clone(),
+                    arn: opts.arn.clone(),
+                    active_resync_id: target_status.resync_id.clone(),
+                }));
+            }
+            if !should_auto_resume_resync(target_status.resync_status) {
+                return Ok(());
+            }
+            self.resyncer
+                .status_map
+                .write()
+                .await
+                .insert(opts.bucket.clone(), bucket_status);
 
-        let resyncer = self.resyncer.clone();
-        let storage = self.storage.clone();
-        let cancel_token = CancellationToken::new();
-        if resyncer.register_cancel_token(&opts, cancel_token.clone()).await {
-            tokio::spawn(async move {
-                Box::pin(
+            let resyncer = self.resyncer.clone();
+            let storage = self.storage.clone();
+            let cancel_token = CancellationToken::new();
+            if resyncer.register_cancel_token(&opts, cancel_token.clone()).await {
+                tokio::spawn(async move {
                     resyncer
                         .clone()
-                        .resync_bucket(cancel_token, storage, recovering, opts.clone()),
-                )
-                .await;
-                resyncer.clear_cancel_token(&opts).await;
-            });
-        }
+                        .resync_bucket(cancel_token, storage, recovering, opts.clone())
+                        .boxed()
+                        .await;
+                    resyncer.clear_cancel_token(&opts).await;
+                });
+            }
 
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Start the resync routine that runs in a loop
-    async fn start_resync_routine(self: Arc<Self>, buckets: Vec<String>, cancellation_token: CancellationToken) {
-        // Retry-poll sleep upper bound: `RUSTFS_REPL_RESYNC_POLL_MAX_MS`
-        // (default 60000ms, clamped to >=10ms), read once when this routine
-        // starts. The anti-busy-spin floor is min(1s, max) so the default
-        // keeps the historical "sleep at least one second" behavior while
-        // short test overrides stay short.
-        let max_sleep = super::replication_timing::resync_poll_max_sleep();
-        let max_sleep_ms = u64::try_from(max_sleep.as_millis()).unwrap_or(u64::MAX).max(1);
-        let floor_sleep = Duration::from_secs(1).min(max_sleep);
-        // Run the replication resync in a loop
-        loop {
-            let self_clone = self.clone();
-            let ctx = cancellation_token.clone();
-            tokio::select! {
-                _ = cancellation_token.cancelled() => {
-                    return;
-                }
-                result = self_clone.load_resync(&buckets, ctx) => {
-                    if result.is_ok() {
+    fn start_resync_routine(
+        self: Arc<Self>,
+        buckets: Vec<String>,
+        cancellation_token: CancellationToken,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            // Retry-poll sleep upper bound: `RUSTFS_REPL_RESYNC_POLL_MAX_MS`
+            // (default 60000ms, clamped to >=10ms), read once when this routine
+            // starts. The anti-busy-spin floor is min(1s, max) so the default
+            // keeps the historical "sleep at least one second" behavior while
+            // short test overrides stay short.
+            let max_sleep = super::replication_timing::resync_poll_max_sleep();
+            let max_sleep_ms = u64::try_from(max_sleep.as_millis()).unwrap_or(u64::MAX).max(1);
+            let floor_sleep = Duration::from_secs(1).min(max_sleep);
+            // Run the replication resync in a loop
+            loop {
+                let self_clone = self.clone();
+                let ctx = cancellation_token.clone();
+                tokio::select! {
+                    _ = cancellation_token.cancelled() => {
                         return;
                     }
+                    result = self_clone.load_resync(&buckets, ctx) => {
+                        if result.is_ok() {
+                            return;
+                        }
+                    }
                 }
+
+                // Generate a random duration between 0 and `max_sleep` (default 1 minute)
+                use rand::RngExt;
+                let duration_millis = rand::rng().random_range(0..max_sleep_ms);
+                let mut duration = Duration::from_millis(duration_millis);
+
+                // Make sure to sleep at least `floor_sleep` to avoid high CPU ticks
+                if duration < floor_sleep {
+                    duration = floor_sleep;
+                }
+
+                tokio::time::sleep(duration).await;
             }
-
-            // Generate a random duration between 0 and `max_sleep` (default 1 minute)
-            use rand::RngExt;
-            let duration_millis = rand::rng().random_range(0..max_sleep_ms);
-            let mut duration = Duration::from_millis(duration_millis);
-
-            // Make sure to sleep at least `floor_sleep` to avoid high CPU ticks
-            if duration < floor_sleep {
-                duration = floor_sleep;
-            }
-
-            tokio::time::sleep(duration).await;
-        }
+        })
     }
 
     /// Load bucket replication resync statuses into memory
-    #[instrument(skip(self, buckets, _cancellation_token), fields(bucket_count = buckets.len()))]
-    async fn load_resync(
+    fn load_resync(
         self: Arc<Self>,
         buckets: &[String],
         _cancellation_token: CancellationToken,
-    ) -> Result<(), EcstoreError> {
-        let load_resync_lock = match self
-            .storage
-            .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), "replication/resync/load-resync.lock")
-            .await
-        {
-            Ok(lock) => lock,
-            Err(err) => {
-                warn!(
-                    event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    error = ?err,
-                    reason = "leader_lock_create_failed",
-                    "Skipped replication resync metadata load"
-                );
-                return Ok(());
-            }
-        };
-        let _load_resync_guard = match load_resync_lock
-            .get_write_lock(ReplicationLockTiming::acquire_timeout())
-            .await
-        {
-            Ok(guard) => guard,
-            Err(_) => {
-                debug!(
-                    event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    reason = "leader_lock_held_by_another_node",
-                    "Another node is already loading replication resync metadata"
-                );
-                return Ok(());
-            }
-        };
-
-        let mut recovered_statuses = Vec::new();
-        let mut restart_opts = Vec::new();
-        let mut recovered_bucket_count = 0usize;
-        let mut skipped_failed_target_count = 0usize;
-
-        for bucket in buckets {
-            let meta = match load_bucket_resync_metadata(bucket, self.storage.clone()).await {
-                Ok(meta) => meta,
-                Err(err) => {
-                    if !matches!(err, EcstoreError::VolumeNotFound) {
+    ) -> BoxFuture<'_, Result<(), EcstoreError>> {
+        let span = tracing::info_span!("load_resync", bucket_count = buckets.len());
+        Box::pin(
+            async move {
+                let load_resync_lock = match self
+                    .storage
+                    .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), "replication/resync/load-resync.lock")
+                    .await
+                {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        warn!(
+                            event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            error = ?err,
+                            reason = "leader_lock_create_failed",
+                            "Skipped replication resync metadata load"
+                        );
+                        return Ok(());
+                    }
+                };
+                let _load_resync_guard = match load_resync_lock
+                    .get_write_lock(ReplicationLockTiming::acquire_timeout())
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(_) => {
                         debug!(
                             event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_REPLICATION,
-                            bucket,
-                            error = ?err,
-                            reason = "metadata_load_failed",
-                            "Skipped replication resync metadata load"
+                            reason = "leader_lock_held_by_another_node",
+                            "Another node is already loading replication resync metadata"
                         );
+                        return Ok(());
                     }
-                    continue;
+                };
+
+                let mut recovered_statuses = Vec::new();
+                let mut restart_opts = Vec::new();
+                let mut recovered_bucket_count = 0usize;
+                let mut skipped_failed_target_count = 0usize;
+
+                for bucket in buckets {
+                    let meta = match load_bucket_resync_metadata(bucket, self.storage.clone()).await {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            if !matches!(err, EcstoreError::VolumeNotFound) {
+                                debug!(
+                                    event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                                    bucket,
+                                    error = ?err,
+                                    reason = "metadata_load_failed",
+                                    "Skipped replication resync metadata load"
+                                );
+                            }
+                            continue;
+                        }
+                    };
+
+                    if meta.targets_map.is_empty() {
+                        continue;
+                    }
+
+                    recovered_bucket_count += 1;
+                    for (arn, stats) in &meta.targets_map {
+                        if should_auto_resume_resync(stats.resync_status) {
+                            restart_opts.push(ResyncOpts {
+                                bucket: bucket.clone(),
+                                arn: arn.clone(),
+                                resync_id: stats.resync_id.clone(),
+                                resync_before: stats.resync_before_date,
+                            });
+                        } else if stats.resync_status == ResyncStatusType::ResyncFailed {
+                            skipped_failed_target_count += 1;
+                        }
+                    }
+
+                    recovered_statuses.push((bucket.clone(), meta));
                 }
-            };
 
-            if meta.targets_map.is_empty() {
-                continue;
-            }
+                if !recovered_statuses.is_empty() {
+                    let mut status_map = self.resyncer.status_map.write().await;
+                    status_map.extend(recovered_statuses);
+                }
 
-            recovered_bucket_count += 1;
-            for (arn, stats) in &meta.targets_map {
-                if should_auto_resume_resync(stats.resync_status) {
-                    restart_opts.push(ResyncOpts {
-                        bucket: bucket.clone(),
-                        arn: arn.clone(),
-                        resync_id: stats.resync_id.clone(),
-                        resync_before: stats.resync_before_date,
+                if !restart_opts.is_empty() || skipped_failed_target_count > 0 {
+                    info!(
+                        event = EVENT_REPLICATION_RESYNC_RECOVERED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        recovered_buckets = recovered_bucket_count,
+                        resumed_targets = restart_opts.len(),
+                        skipped_failed_targets = skipped_failed_target_count,
+                        "Recovered replication resync state from persisted metadata; failed targets require manual resync restart"
+                    );
+                }
+
+                for opts in restart_opts {
+                    let ctx = CancellationToken::new();
+                    let resync = self.resyncer.clone();
+                    let storage = self.storage.clone();
+                    tokio::spawn(async move {
+                        if resync.register_cancel_token(&opts, ctx.clone()).await {
+                            resync.clone().resync_bucket(ctx, storage, true, opts.clone()).boxed().await;
+                            resync.clear_cancel_token(&opts).await;
+                        }
                     });
-                } else if stats.resync_status == ResyncStatusType::ResyncFailed {
-                    skipped_failed_target_count += 1;
                 }
+
+                Ok(())
             }
-
-            recovered_statuses.push((bucket.clone(), meta));
-        }
-
-        if !recovered_statuses.is_empty() {
-            let mut status_map = self.resyncer.status_map.write().await;
-            status_map.extend(recovered_statuses);
-        }
-
-        if !restart_opts.is_empty() || skipped_failed_target_count > 0 {
-            info!(
-                event = EVENT_REPLICATION_RESYNC_RECOVERED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                recovered_buckets = recovered_bucket_count,
-                resumed_targets = restart_opts.len(),
-                skipped_failed_targets = skipped_failed_target_count,
-                "Recovered replication resync state from persisted metadata; failed targets require manual resync restart"
-            );
-        }
-
-        for opts in restart_opts {
-            let ctx = CancellationToken::new();
-            let resync = self.resyncer.clone();
-            let storage = self.storage.clone();
-            tokio::spawn(async move {
-                if resync.register_cancel_token(&opts, ctx.clone()).await {
-                    Box::pin(resync.clone().resync_bucket(ctx, storage, true, opts.clone())).await;
-                    resync.clear_cancel_token(&opts).await;
-                }
-            });
-        }
-
-        Ok(())
+            .instrument(span),
+        )
     }
 }
 
 /// Object versions currently queued or being uploaded, keyed by bucket,
-/// object name and version. `queue_replica_task` admits a version only once
+/// object name, version and source generation. `queue_replica_task` admits a generation only once
 /// while it is in flight; the scanner heal pass and MRF replays that arrive
 /// in the meantime are `Skipped` instead of driving a second complete upload
 /// (backlog#2362). Entries are removed when the worker finishes the task or
 /// when no worker accepted it.
 #[derive(Debug, Default)]
 pub(crate) struct ReplicationInFlight {
-    keys: std::sync::Mutex<std::collections::HashSet<(String, String, Option<uuid::Uuid>)>>,
+    keys: std::sync::Mutex<std::collections::HashSet<ReplicationInFlightKey>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ReplicationInFlightKey {
+    Object {
+        bucket: String,
+        object: String,
+        version_id: Option<uuid::Uuid>,
+        generation: ReplicationGenerationSnapshot,
+    },
+    Delete {
+        bucket: String,
+        object: String,
+        version_id: Option<uuid::Uuid>,
+        delete_marker_version_id: Option<uuid::Uuid>,
+        delete_marker: bool,
+        force_delete: bool,
+        force_delete_id: Option<uuid::Uuid>,
+        target_arns: Vec<String>,
+    },
+}
+
+impl From<&ReplicateObjectInfo> for ReplicationInFlightKey {
+    fn from(info: &ReplicateObjectInfo) -> Self {
+        Self::Object {
+            bucket: info.bucket.clone(),
+            object: info.name.clone(),
+            version_id: info.version_id,
+            generation: info.replication_generation.clone(),
+        }
+    }
+}
+
+impl ReplicationInFlightKey {
+    fn from_delete(info: &DeletedObjectReplicationInfo) -> Option<Self> {
+        let del = &info.delete_object;
+        if del.version_id.is_none() && del.delete_marker_version_id.is_none() && del.force_delete_id.is_none() {
+            return None;
+        }
+        Some(Self::retry_key_for_delete(info))
+    }
+
+    fn retry_key_for_delete(info: &DeletedObjectReplicationInfo) -> Self {
+        let del = &info.delete_object;
+        Self::Delete {
+            bucket: info.bucket.clone(),
+            object: del.object_name.clone(),
+            version_id: del.version_id,
+            delete_marker_version_id: del.delete_marker_version_id,
+            delete_marker: del.delete_marker,
+            force_delete: del.force_delete,
+            force_delete_id: del.force_delete_id,
+            target_arns: info.admitted_target_arns(),
+        }
+    }
 }
 
 impl ReplicationInFlight {
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<(String, String, Option<uuid::Uuid>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<ReplicationInFlightKey>> {
         self.keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Claim `ri`; `false` when the same version is already in flight.
+    /// Claim `ri`; a metadata mutation is independent of its earlier generation.
     fn try_begin(&self, ri: &ReplicateObjectInfo) -> bool {
-        self.lock().insert((ri.bucket.clone(), ri.name.clone(), ri.version_id))
+        self.lock().insert(ReplicationInFlightKey::from(ri))
     }
 
     fn finish(&self, ri: &ReplicateObjectInfo) {
-        self.lock().remove(&(ri.bucket.clone(), ri.name.clone(), ri.version_id));
+        self.lock().remove(&ReplicationInFlightKey::from(ri));
+    }
+
+    fn try_begin_delete(&self, doi: &DeletedObjectReplicationInfo) -> bool {
+        let Some(key) = ReplicationInFlightKey::from_delete(doi) else {
+            return true;
+        };
+        self.lock().insert(key)
+    }
+
+    fn finish_delete(&self, doi: &DeletedObjectReplicationInfo) {
+        if let Some(key) = ReplicationInFlightKey::from_delete(doi) {
+            self.lock().remove(&key);
+        }
     }
 
     #[cfg(test)]
@@ -2348,26 +2921,30 @@ impl ReplicationInFlight {
 /// including when replication panics.
 struct ReplicationInFlightGuard {
     in_flight: Arc<ReplicationInFlight>,
-    key: ReplicateObjectInfo,
+    key: Option<ReplicationInFlightKey>,
 }
 
 impl ReplicationInFlightGuard {
     fn new(in_flight: Arc<ReplicationInFlight>, ri: &ReplicateObjectInfo) -> Self {
         Self {
             in_flight,
-            key: ReplicateObjectInfo {
-                bucket: ri.bucket.clone(),
-                name: ri.name.clone(),
-                version_id: ri.version_id,
-                ..Default::default()
-            },
+            key: Some(ReplicationInFlightKey::from(ri)),
+        }
+    }
+
+    fn for_delete(in_flight: Arc<ReplicationInFlight>, doi: &DeletedObjectReplicationInfo) -> Self {
+        Self {
+            in_flight,
+            key: ReplicationInFlightKey::from_delete(doi),
         }
     }
 }
 
 impl Drop for ReplicationInFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.finish(&self.key);
+        if let Some(key) = self.key.take() {
+            self.in_flight.lock().remove(&key);
+        }
     }
 }
 
@@ -2405,7 +2982,7 @@ impl ReplicationBacklogGuard {
             size: object.size,
             is_delete_marker: object.delete_marker,
             op_type: object.op_type,
-            target_arns: object.dsc.replicate_target_arns(),
+            target_arns: object.admitted_target_arns(),
         }
     }
 
@@ -2428,175 +3005,428 @@ impl Drop for ReplicationBacklogGuard {
     }
 }
 
-async fn process_replication_operation<S: ReplicationStorage>(
+#[derive(Clone)]
+struct FastRetryContext {
+    retry_tx: Sender<ReplicationOperation>,
+    permits: Arc<tokio::sync::Semaphore>,
+    attempts: Arc<std::sync::Mutex<HashMap<ReplicationInFlightKey, u8>>>,
+    base_delay: Duration,
+}
+
+impl FastRetryContext {
+    fn new(retry_tx: Sender<ReplicationOperation>) -> Self {
+        Self::with_config(retry_tx, SOURCE_DEFERRED_FAST_RETRY_CONCURRENCY, SOURCE_DEFERRED_FAST_RETRY_BASE_DELAY)
+    }
+
+    fn with_config(retry_tx: Sender<ReplicationOperation>, max_concurrency: usize, base_delay: Duration) -> Self {
+        Self {
+            retry_tx,
+            permits: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
+            attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            base_delay,
+        }
+    }
+
+    fn clear_attempts(&self, key: &ReplicationInFlightKey) {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
+
+    fn try_reserve_retry(&self, key: &ReplicationInFlightKey) -> Option<(Duration, tokio::sync::OwnedSemaphorePermit)> {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retries = attempts.get(key).copied().unwrap_or(0);
+        if retries >= SOURCE_DEFERRED_FAST_RETRY_MAX {
+            attempts.remove(key);
+            return None;
+        }
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            attempts.remove(key);
+            return None;
+        };
+        attempts.insert(key.clone(), retries.saturating_add(1));
+        let factor = 1u32 << u32::from(retries);
+        Some((self.base_delay.saturating_mul(factor), permit))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fast_object_retry(
+    obj_info: Box<ReplicateObjectInfo>,
+    retry_key: ReplicationInFlightKey,
+    stats: Arc<ReplicationStats>,
+    in_flight: Arc<ReplicationInFlight>,
+    mrf_save_tx: Sender<MrfReplicateEntry>,
+    fast_retry: FastRetryContext,
+    delay: Duration,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    tokio::spawn(async move {
+        let _permit = permit;
+        tokio::time::sleep(delay).await;
+
+        if !in_flight.try_begin(&obj_info) {
+            fast_retry.clear_attempts(&retry_key);
+            return;
+        }
+        let target_arns = obj_info.admitted_target_arns();
+        stats.inc_q(&obj_info.bucket, obj_info.size, obj_info.delete_marker, obj_info.op_type);
+        stats.inc_target_q(&obj_info.bucket, &target_arns, obj_info.size);
+        if let Err(err) = fast_retry.retry_tx.try_send(ReplicationOperation::Object(obj_info)) {
+            let ReplicationOperation::Object(obj_info) = err.into_inner() else {
+                unreachable!("object fast retry must preserve object operation");
+            };
+            stats.dec_q(&obj_info.bucket, obj_info.size, obj_info.delete_marker, obj_info.op_type);
+            stats.dec_target_q(&obj_info.bucket, &target_arns, obj_info.size);
+            in_flight.finish(&obj_info);
+            fast_retry.clear_attempts(&retry_key);
+            queue_mrf_save_entry(&mrf_save_tx, obj_info.to_mrf_entry(), "object_source_deferred").await;
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fast_delete_retry(
+    del_info: DeletedObjectReplicationInfo,
+    retry_entry: MrfReplicateEntry,
+    retry_key: ReplicationInFlightKey,
+    already_journaled: bool,
+    stats: Arc<ReplicationStats>,
+    in_flight: Arc<ReplicationInFlight>,
+    mrf_save_tx: Sender<MrfReplicateEntry>,
+    fast_retry: FastRetryContext,
+    delay: Duration,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    tokio::spawn(async move {
+        let _permit = permit;
+        tokio::time::sleep(delay).await;
+
+        if !in_flight.try_begin_delete(&del_info) {
+            fast_retry.clear_attempts(&retry_key);
+            return;
+        }
+        let target_arns = del_info.admitted_target_arns();
+        stats.inc_q(&del_info.bucket, 0, true, del_info.op_type);
+        stats.inc_target_q(&del_info.bucket, &target_arns, 0);
+        if let Err(err) = fast_retry.retry_tx.try_send(ReplicationOperation::Delete(Box::new(del_info))) {
+            let ReplicationOperation::Delete(del_info) = err.into_inner() else {
+                unreachable!("delete fast retry must preserve delete operation");
+            };
+            stats.dec_q(&del_info.bucket, 0, true, del_info.op_type);
+            stats.dec_target_q(&del_info.bucket, &target_arns, 0);
+            in_flight.finish_delete(&del_info);
+            fast_retry.clear_attempts(&retry_key);
+            if !already_journaled {
+                queue_mrf_save_entry(&mrf_save_tx, retry_entry, "delete_source_deferred").await;
+            }
+        }
+    });
+}
+
+fn process_replication_operation<S: ReplicationStorage>(
     operation: ReplicationOperation,
     stats: Arc<ReplicationStats>,
     storage: Arc<S>,
     in_flight: Arc<ReplicationInFlight>,
+    mrf_save_tx: &Sender<MrfReplicateEntry>,
+) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+        process_replication_operation_with_retry(operation, stats, storage, in_flight, mrf_save_tx, None).await;
+    })
+}
+
+struct ObjectRetryDispositionContext<'a> {
+    object: Box<ReplicateObjectInfo>,
+    stats: Arc<ReplicationStats>,
+    in_flight: Arc<ReplicationInFlight>,
+    mrf_save_tx: &'a Sender<MrfReplicateEntry>,
+    fast_retry: Option<&'a FastRetryContext>,
+    backlog: ReplicationBacklogGuard,
+    in_flight_guard: ReplicationInFlightGuard,
+}
+
+async fn handle_object_replication_disposition(
+    disposition: ReplicationAttemptDisposition,
+    ctx: ObjectRetryDispositionContext<'_>,
 ) {
-    match operation {
-        ReplicationOperation::Object(obj_info) => {
-            let _backlog = ReplicationBacklogGuard::for_object(stats, obj_info.as_ref());
-            let _in_flight = ReplicationInFlightGuard::new(in_flight, obj_info.as_ref());
-            replicate_object(*obj_info, storage).await;
+    let journal_reason = match disposition {
+        ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => Some("object_source_deferred"),
+        ReplicationAttemptDisposition::PersistedTargetOffline => Some("object_target_offline"),
+        ReplicationAttemptDisposition::Persisted | ReplicationAttemptDisposition::Superseded => None,
+    };
+    if let (Some(fast_retry), Some(retry_key)) = (ctx.fast_retry, ctx.in_flight_guard.key.as_ref()) {
+        if matches!(
+            disposition,
+            ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy
+        ) && let Some((delay, permit)) = fast_retry.try_reserve_retry(retry_key)
+        {
+            let retry_key = retry_key.clone();
+            drop(ctx.in_flight_guard);
+            drop(ctx.backlog);
+            spawn_fast_object_retry(
+                ctx.object,
+                retry_key,
+                ctx.stats,
+                ctx.in_flight,
+                ctx.mrf_save_tx.clone(),
+                fast_retry.clone(),
+                delay,
+                permit,
+            );
+            return;
         }
-        ReplicationOperation::Delete(del_info) => {
-            let _backlog = ReplicationBacklogGuard::for_delete(stats, del_info.as_ref());
-            replicate_delete(*del_info, storage).await;
-        }
+        fast_retry.clear_attempts(retry_key);
+    }
+
+    if let Some(reason) = journal_reason {
+        queue_mrf_save_entry(ctx.mrf_save_tx, ctx.object.to_mrf_entry(), reason).await;
     }
 }
 
-async fn queue_mrf_save_entry(
-    tx: &Sender<MrfReplicateEntry>,
-    entry: MrfReplicateEntry,
-    queue_type: &'static str,
-) -> ReplicationQueueAdmission {
-    let Err(error) = tx.send(entry).await else {
-        return ReplicationQueueAdmission::Queued;
-    };
-    let entry = error.0;
-
-    warn!(
-        event = EVENT_REPLICATION_MRF_QUEUE_UNAVAILABLE,
-        component = LOG_COMPONENT_ECSTORE,
-        subsystem = LOG_SUBSYSTEM_REPLICATION,
-        bucket = %entry.bucket,
-        object = %entry.object,
-        queue_type = queue_type,
-        "MRF save channel unavailable — replication failure entry could not be persisted for retry"
-    );
-    observe_mrf_missed(&entry.bucket);
-    ReplicationQueueAdmission::Missed
+fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
+    operation: ReplicationOperation,
+    stats: Arc<ReplicationStats>,
+    storage: Arc<S>,
+    in_flight: Arc<ReplicationInFlight>,
+    mrf_save_tx: &'a Sender<MrfReplicateEntry>,
+    fast_retry: Option<&'a FastRetryContext>,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        match operation {
+            ReplicationOperation::Object(obj_info) => {
+                let backlog = ReplicationBacklogGuard::for_object(stats.clone(), obj_info.as_ref());
+                let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), obj_info.as_ref());
+                let (_, disposition) =
+                    replicate_object_with_outcome(obj_info.as_ref(), storage, ReplicationAttemptOrigin::Live).await;
+                handle_object_replication_disposition(
+                    disposition,
+                    ObjectRetryDispositionContext {
+                        object: obj_info,
+                        stats,
+                        in_flight,
+                        mrf_save_tx,
+                        fast_retry,
+                        backlog,
+                        in_flight_guard,
+                    },
+                )
+                .await;
+            }
+            ReplicationOperation::Delete(del_info) => {
+                let backlog = ReplicationBacklogGuard::for_delete(stats.clone(), del_info.as_ref());
+                let in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), del_info.as_ref());
+                let retry_key = ReplicationInFlightKey::retry_key_for_delete(del_info.as_ref());
+                let is_version_purge =
+                    super::replication_object_decision_boundary::is_version_delete_replication(&del_info.delete_object);
+                // The delete request already succeeded, so a source lock that is
+                // still held (a bulk delete keeps its key locks until the whole
+                // batch commits) must not cost the replication: retry briefly in
+                // memory when possible and journal it for MRF replay otherwise.
+                let retry_entry = del_info.to_mrf_entry();
+                let del_for_retry = *del_info;
+                if let Ok(true) = replication_delete_retry::owns(&storage, &del_for_retry).await {
+                    if let Some(pool) = runtime_sources::replication_pool() {
+                        pool.notify_mrf_replay();
+                    }
+                    if let Some(fast_retry) = fast_retry {
+                        fast_retry.clear_attempts(&retry_key);
+                    }
+                    return;
+                }
+                if replicate_delete_attempt(&del_for_retry, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
+                    if is_version_purge {
+                        // Always journal version purges immediately for crash durability.
+                        queue_mrf_save_entry(mrf_save_tx, retry_entry.clone(), "delete_source_deferred").await;
+                    }
+                    if let Some(fast_retry) = fast_retry
+                        && let Some((delay, permit)) = fast_retry.try_reserve_retry(&retry_key)
+                    {
+                        drop(in_flight_guard);
+                        drop(backlog);
+                        spawn_fast_delete_retry(
+                            del_for_retry,
+                            retry_entry,
+                            retry_key,
+                            is_version_purge,
+                            stats,
+                            in_flight,
+                            mrf_save_tx.clone(),
+                            fast_retry.clone(),
+                            delay,
+                            permit,
+                        );
+                    } else {
+                        if let Some(fast_retry) = fast_retry {
+                            fast_retry.clear_attempts(&retry_key);
+                        }
+                        if !is_version_purge {
+                            queue_mrf_save_entry(mrf_save_tx, retry_entry, "delete_source_deferred").await;
+                        }
+                    }
+                } else if let Some(fast_retry) = fast_retry {
+                    fast_retry.clear_attempts(&retry_key);
+                }
+            }
+        }
+    })
 }
 
-async fn quarantine_mrf_file<S: ReplicationStorage>(storage: &Arc<S>, data: &[u8]) {
-    let quarantine_file = format!("{MRF_CORRUPT_FILE_PREFIX}.{}.bin", OffsetDateTime::now_utc().unix_timestamp_nanos());
-    let payload = data.to_vec();
-    let mut retry_delay = MRF_RETRY_INITIAL_DELAY;
-    loop {
-        match ReplicationConfigStore::save(storage.clone(), &quarantine_file, payload.clone()).await {
-            Ok(()) => {
-                warn!(
+fn queue_mrf_save_entry<'a>(
+    tx: &'a Sender<MrfReplicateEntry>,
+    entry: MrfReplicateEntry,
+    queue_type: &'static str,
+) -> BoxFuture<'a, ReplicationQueueAdmission> {
+    Box::pin(async move {
+        let Err(error) = tx.send(entry).await else {
+            return ReplicationQueueAdmission::Queued;
+        };
+        let entry = error.0;
+
+        warn!(
+            event = EVENT_REPLICATION_MRF_QUEUE_UNAVAILABLE,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION,
+            bucket = %entry.bucket,
+            object = %entry.object,
+            queue_type = queue_type,
+            "MRF save channel unavailable — replication failure entry could not be persisted for retry"
+        );
+        observe_mrf_missed(&entry.bucket);
+        ReplicationQueueAdmission::Missed
+    })
+}
+
+fn quarantine_mrf_file<'a, S: ReplicationStorage>(storage: &'a Arc<S>, data: &'a [u8]) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let quarantine_file = format!("{MRF_CORRUPT_FILE_PREFIX}.{}.bin", OffsetDateTime::now_utc().unix_timestamp_nanos());
+        let payload = data.to_vec();
+        let mut retry_delay = MRF_RETRY_INITIAL_DELAY;
+        loop {
+            match ReplicationConfigStore::save(storage.clone(), &quarantine_file, payload.clone()).await {
+                Ok(()) => {
+                    warn!(
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        file = %quarantine_file,
+                        "Quarantined corrupt MRF recovery file"
+                    );
+                    break;
+                }
+                Err(error) => warn!(
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION,
                     file = %quarantine_file,
-                    "Quarantined corrupt MRF recovery file"
-                );
-                break;
+                    error = %error,
+                    "Failed to quarantine corrupt MRF recovery file; retrying without overwriting it"
+                ),
             }
-            Err(error) => warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                file = %quarantine_file,
-                error = %error,
-                "Failed to quarantine corrupt MRF recovery file; retrying without overwriting it"
-            ),
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
         }
-        tokio::time::sleep(retry_delay).await;
-        retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
-    }
 
-    // Clear the active path only if it still contains the bytes that were
-    // quarantined. The write lock closes the read/clear race with another node
-    // replacing the active generation while this node retries quarantine.
-    retry_delay = MRF_RETRY_INITIAL_DELAY;
-    loop {
-        let lock = match storage
-            .new_ns_lock(
-                ReplicationMetadataStore::rustfs_meta_bucket(),
+        // Clear the active path only if it still contains the bytes that were
+        // quarantined. The write lock closes the read/clear race with another node
+        // replacing the active generation while this node retries quarantine.
+        retry_delay = MRF_RETRY_INITIAL_DELAY;
+        loop {
+            let lock = match storage
+                .new_ns_lock(
+                    ReplicationMetadataStore::rustfs_meta_bucket(),
+                    ReplicationMetadataStore::MRF_REPLICATION_FILE,
+                )
+                .await
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    warn!(
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        error = %error,
+                        "Failed to acquire the MRF recovery lock before clearing quarantine source; retrying"
+                    );
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
+                    continue;
+                }
+            };
+            let guard = match WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    warn!(
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        error = %error,
+                        "Failed to acquire the MRF recovery lock before clearing quarantine source; retrying"
+                    );
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
+                    continue;
+                }
+            };
+            match ReplicationConfigStore::read_no_lock_with_metadata_preserve_empty(
+                storage.clone(),
                 ReplicationMetadataStore::MRF_REPLICATION_FILE,
             )
             .await
-        {
-            Ok(lock) => lock,
-            Err(error) => {
-                warn!(
+            {
+                Err(EcstoreError::ConfigNotFound) => return,
+                Ok((current, _)) if current != data => return,
+                Ok((_, object_info)) => {
+                    let Some(preconditions) = mrf_journal_preconditions(object_info.etag.as_deref(), true) else {
+                        warn!(
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            "Cannot clear the corrupt MRF recovery path without an ETag; retrying"
+                        );
+                        drop(guard);
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
+                        continue;
+                    };
+                    if let Err(error) = ensure_mrf_journal_lock_held(guard.is_lock_lost()) {
+                        warn!(
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            error = %error,
+                            "MRF journal lock was lost before clearing the corrupt recovery path; retrying"
+                        );
+                        drop(guard);
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
+                        continue;
+                    }
+                    match ReplicationConfigStore::save_conditional_no_lock(
+                        storage.clone(),
+                        ReplicationMetadataStore::MRF_REPLICATION_FILE,
+                        Vec::new(),
+                        preconditions,
+                        &guard,
+                    )
+                    .await
+                    {
+                        Ok(()) => return,
+                        Err(error) => warn!(
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            error = %error,
+                            "Failed to clear the corrupt MRF recovery path after quarantine; retrying"
+                        ),
+                    }
+                }
+                Err(error) => warn!(
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION,
                     error = %error,
-                    "Failed to acquire the MRF recovery lock before clearing quarantine source; retrying"
-                );
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
-                continue;
+                    "Failed to verify the corrupt MRF recovery path before clearing; retrying"
+                ),
             }
-        };
-        let guard = match WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await {
-            Ok(guard) => guard,
-            Err(error) => {
-                warn!(
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    error = %error,
-                    "Failed to acquire the MRF recovery lock before clearing quarantine source; retrying"
-                );
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
-                continue;
-            }
-        };
-        match ReplicationConfigStore::read_no_lock_with_metadata_preserve_empty(
-            storage.clone(),
-            ReplicationMetadataStore::MRF_REPLICATION_FILE,
-        )
-        .await
-        {
-            Err(EcstoreError::ConfigNotFound) => return,
-            Ok((current, _)) if current != data => return,
-            Ok((_, object_info)) => {
-                let Some(preconditions) = mrf_journal_preconditions(object_info.etag.as_deref(), true) else {
-                    warn!(
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        "Cannot clear the corrupt MRF recovery path without an ETag; retrying"
-                    );
-                    drop(guard);
-                    tokio::time::sleep(retry_delay).await;
-                    retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
-                    continue;
-                };
-                if let Err(error) = ensure_mrf_journal_lock_held(guard.is_lock_lost()) {
-                    warn!(
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        error = %error,
-                        "MRF journal lock was lost before clearing the corrupt recovery path; retrying"
-                    );
-                    drop(guard);
-                    tokio::time::sleep(retry_delay).await;
-                    retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
-                    continue;
-                }
-                match ReplicationConfigStore::save_conditional_no_lock(
-                    storage.clone(),
-                    ReplicationMetadataStore::MRF_REPLICATION_FILE,
-                    Vec::new(),
-                    preconditions,
-                    &guard,
-                )
-                .await
-                {
-                    Ok(()) => return,
-                    Err(error) => warn!(
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        error = %error,
-                        "Failed to clear the corrupt MRF recovery path after quarantine; retrying"
-                    ),
-                }
-            }
-            Err(error) => warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %error,
-                "Failed to verify the corrupt MRF recovery path before clearing; retrying"
-            ),
+            drop(guard);
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
         }
-        drop(guard);
-        tokio::time::sleep(retry_delay).await;
-        retry_delay = retry_delay.saturating_mul(2).min(MRF_RETRY_MAX_DELAY);
-    }
+    })
 }
 
 fn should_retry_mrf_source_lookup(error: &EcstoreError) -> bool {
@@ -2615,272 +3445,276 @@ fn dec_mrf_entries(stats: &ReplicationStats, entries: &[MrfReplicateEntry]) {
 /// the error and returns `None`.
 /// Callers must NOT clear their in-memory buffer on `None` so the next tick
 /// can retry — otherwise a transient storage error permanently drops the batch.
-async fn flush_mrf_to_disk<S: ReplicationStorage>(
-    entries: &[MrfReplicateEntry],
-    storage: &Arc<S>,
-    pending_payload: &mut Option<PendingMrfAppend>,
-) -> Option<MrfAppendResult> {
-    append_mrf_entries_to_disk(entries, storage, pending_payload, &[]).await
+fn flush_mrf_to_disk<'a, S: ReplicationStorage>(
+    entries: &'a [MrfReplicateEntry],
+    storage: &'a Arc<S>,
+    pending_payload: &'a mut Option<PendingMrfAppend>,
+) -> BoxFuture<'a, Option<MrfAppendResult>> {
+    Box::pin(async move { append_mrf_entries_to_disk(entries, storage, pending_payload, &[]).await })
 }
 
-async fn recover_corrupt_mrf_generation<S: ReplicationStorage>(
-    corrupt_generation: &[u8],
-    entries: &[MrfReplicateEntry],
+fn recover_corrupt_mrf_generation<'a, S: ReplicationStorage>(
+    corrupt_generation: &'a [u8],
+    entries: &'a [MrfReplicateEntry],
     preconditions: Option<HTTPPreconditions>,
-    storage: &Arc<S>,
-    guard: &WriteCommitGuard,
-    pending_payload: &mut Option<PendingMrfAppend>,
+    storage: &'a Arc<S>,
+    guard: &'a WriteCommitGuard,
+    pending_payload: &'a mut Option<PendingMrfAppend>,
     started: Instant,
-) -> Option<MrfAppendResult> {
-    let quarantine_file = format!("{MRF_CORRUPT_FILE_PREFIX}.{}.bin", OffsetDateTime::now_utc().unix_timestamp_nanos());
-    if let Err(error) = ReplicationConfigStore::save(storage.clone(), &quarantine_file, corrupt_generation.to_vec()).await {
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            file = %quarantine_file,
-            error = %error,
-            "Failed to quarantine a corrupt active MRF generation before rebuilding it"
-        );
-        return None;
-    }
-
-    let data = match encode_mrf_file(entries) {
-        Ok(data) => data,
-        Err(error) => {
-            observe_mrf_flush_failure(0);
+) -> BoxFuture<'a, Option<MrfAppendResult>> {
+    Box::pin(async move {
+        let quarantine_file = format!("{MRF_CORRUPT_FILE_PREFIX}.{}.bin", OffsetDateTime::now_utc().unix_timestamp_nanos());
+        if let Err(error) = ReplicationConfigStore::save(storage.clone(), &quarantine_file, corrupt_generation.to_vec()).await {
             warn!(
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION,
-                count = entries.len(),
+                file = %quarantine_file,
                 error = %error,
-                "Failed to rebuild the active MRF generation after quarantining corruption"
+                "Failed to quarantine a corrupt active MRF generation before rebuilding it"
             );
             return None;
         }
-    };
-    *pending_payload = Some(PendingMrfAppend {
-        digest: mrf_payload_digest(&data),
-        entry_count: entries.len(),
-    });
-    let Some(preconditions) = preconditions else {
-        observe_mrf_flush_failure(duration_millis_u64(started.elapsed()));
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            count = entries.len(),
-            "Failed to rebuild the active MRF generation because its ETag is unavailable"
-        );
-        return None;
-    };
-    if let Err(error) = ensure_mrf_journal_lock_held(guard.is_lock_lost()) {
-        observe_mrf_flush_failure(duration_millis_u64(started.elapsed()));
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            count = entries.len(),
-            error = %error,
-            "Failed to replace the active MRF generation after losing its namespace lock"
-        );
-        return None;
-    }
-    if let Err(error) = ReplicationConfigStore::save_conditional_no_lock(
-        storage.clone(),
-        ReplicationMetadataStore::MRF_REPLICATION_FILE,
-        data,
-        preconditions,
-        guard,
-    )
-    .await
-    {
-        observe_mrf_flush_failure(duration_millis_u64(started.elapsed()));
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            count = entries.len(),
-            error = %error,
-            "Failed to replace the active MRF generation after quarantining corruption"
-        );
-        return None;
-    }
-    Some(MrfAppendResult {
-        duration_millis: duration_millis_u64(started.elapsed()),
-        backlog: durable_mrf_backlog_summary_from_entries(entries),
-    })
-}
 
-async fn append_mrf_entries_to_disk<S: ReplicationStorage>(
-    entries_to_append: &[MrfReplicateEntry],
-    storage: &Arc<S>,
-    pending_payload: &mut Option<PendingMrfAppend>,
-    known_pending: &[MrfReplicateEntry],
-) -> Option<MrfAppendResult> {
-    if entries_to_append.is_empty() {
-        return None;
-    }
-    let started = Instant::now();
-    let lock = match storage
-        .new_ns_lock(
-            ReplicationMetadataStore::rustfs_meta_bucket(),
-            ReplicationMetadataStore::MRF_REPLICATION_FILE,
-        )
-        .await
-    {
-        Ok(lock) => lock,
-        Err(error) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %error,
-                "Failed to acquire the MRF lock before appending entries"
-            );
-            return None;
-        }
-    };
-    let guard = match WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await {
-        Ok(guard) => guard,
-        Err(error) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %error,
-                "Failed to acquire the MRF write lock before appending entries"
-            );
-            return None;
-        }
-    };
-
-    let (current, current_etag, current_exists) = match ReplicationConfigStore::read_no_lock_with_metadata_preserve_empty(
-        storage.clone(),
-        ReplicationMetadataStore::MRF_REPLICATION_FILE,
-    )
-    .await
-    {
-        Ok((data, object_info)) => (data, object_info.etag, true),
-        Err(EcstoreError::ConfigNotFound) => (Vec::new(), None, false),
-        Err(error) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %error,
-                "Failed to read MRF backlog before appending entries"
-            );
-            return None;
-        }
-    };
-
-    let mut entries = match decode_mrf_file(&current) {
-        Ok(entries) => entries,
-        Err(_) if current.is_empty() => Vec::new(),
-        Err(error) => {
-            warn!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                error = %error,
-                "Failed to decode MRF backlog before appending entries"
-            );
-            let mut recovery_entries = Vec::with_capacity(known_pending.len().saturating_add(entries_to_append.len()));
-            recovery_entries.extend_from_slice(known_pending);
-            recovery_entries.extend_from_slice(entries_to_append);
-            return recover_corrupt_mrf_generation(
-                &current,
-                &recovery_entries,
-                mrf_journal_preconditions(current_etag.as_deref(), current_exists),
-                storage,
-                &guard,
-                pending_payload,
-                started,
-            )
-            .await;
-        }
-    };
-    if let Some(pending) = pending_payload.as_ref()
-        && entries.len() >= pending.entry_count
-    {
-        match encode_mrf_file(&entries[..pending.entry_count]) {
-            Ok(prefix) if mrf_payload_digest(&prefix) == pending.digest => {
-                return Some(MrfAppendResult {
-                    duration_millis: duration_millis_u64(started.elapsed()),
-                    backlog: durable_mrf_backlog_summary_from_entries(&entries),
-                });
-            }
-            Ok(_) => {}
+        let data = match encode_mrf_file(entries) {
+            Ok(data) => data,
             Err(error) => {
                 observe_mrf_flush_failure(0);
                 warn!(
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    count = entries.len(),
                     error = %error,
-                    "Failed to verify an MRF append after an ambiguous save error"
+                    "Failed to rebuild the active MRF generation after quarantining corruption"
                 );
                 return None;
             }
-        }
-    }
-    entries.extend_from_slice(entries_to_append);
-    let data = match encode_mrf_file(&entries) {
-        Ok(data) => data,
-        Err(error) => {
-            observe_mrf_flush_failure(0);
+        };
+        *pending_payload = Some(PendingMrfAppend {
+            digest: mrf_payload_digest(&data),
+            entry_count: entries.len(),
+        });
+        let Some(preconditions) = preconditions else {
+            observe_mrf_flush_failure(duration_millis_u64(started.elapsed()));
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                count = entries.len(),
+                "Failed to rebuild the active MRF generation because its ETag is unavailable"
+            );
+            return None;
+        };
+        if let Err(error) = ensure_mrf_journal_lock_held(guard.is_lock_lost()) {
+            observe_mrf_flush_failure(duration_millis_u64(started.elapsed()));
             warn!(
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION,
                 count = entries.len(),
                 error = %error,
-                "Failed to encode MRF entries for disk append"
+                "Failed to replace the active MRF generation after losing its namespace lock"
             );
             return None;
         }
-    };
-    *pending_payload = Some(PendingMrfAppend {
-        digest: mrf_payload_digest(&data),
-        entry_count: entries.len(),
-    });
-    let Some(preconditions) = mrf_journal_preconditions(current_etag.as_deref(), current_exists) else {
-        let duration_millis = duration_millis_u64(started.elapsed());
-        observe_mrf_flush_failure(duration_millis);
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            count = entries.len(),
-            "Failed to append MRF entries because the current generation has no ETag"
-        );
-        return None;
-    };
-    if let Err(error) = ensure_mrf_journal_lock_held(guard.is_lock_lost()) {
-        let duration_millis = duration_millis_u64(started.elapsed());
-        observe_mrf_flush_failure(duration_millis);
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            count = entries.len(),
-            error = %error,
-            "Failed to append MRF entries after losing the namespace lock"
-        );
-        return None;
-    }
-    if let Err(error) = ReplicationConfigStore::save_conditional_no_lock(
-        storage.clone(),
-        ReplicationMetadataStore::MRF_REPLICATION_FILE,
-        data,
-        preconditions,
-        &guard,
-    )
-    .await
-    {
-        let duration_millis = duration_millis_u64(started.elapsed());
-        observe_mrf_flush_failure(duration_millis);
-        warn!(
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            count = entries.len(),
-            error = %error,
-            "Failed to append MRF entries to disk"
-        );
-        return None;
-    }
-    Some(MrfAppendResult {
-        duration_millis: duration_millis_u64(started.elapsed()),
-        backlog: durable_mrf_backlog_summary_from_entries(&entries),
+        if let Err(error) = ReplicationConfigStore::save_conditional_no_lock(
+            storage.clone(),
+            ReplicationMetadataStore::MRF_REPLICATION_FILE,
+            data,
+            preconditions,
+            guard,
+        )
+        .await
+        {
+            observe_mrf_flush_failure(duration_millis_u64(started.elapsed()));
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                count = entries.len(),
+                error = %error,
+                "Failed to replace the active MRF generation after quarantining corruption"
+            );
+            return None;
+        }
+        Some(MrfAppendResult {
+            duration_millis: duration_millis_u64(started.elapsed()),
+            backlog: durable_mrf_backlog_summary_from_entries(entries),
+        })
+    })
+}
+
+fn append_mrf_entries_to_disk<'a, S: ReplicationStorage>(
+    entries_to_append: &'a [MrfReplicateEntry],
+    storage: &'a Arc<S>,
+    pending_payload: &'a mut Option<PendingMrfAppend>,
+    known_pending: &'a [MrfReplicateEntry],
+) -> BoxFuture<'a, Option<MrfAppendResult>> {
+    Box::pin(async move {
+        if entries_to_append.is_empty() {
+            return None;
+        }
+        let started = Instant::now();
+        let lock = match storage
+            .new_ns_lock(
+                ReplicationMetadataStore::rustfs_meta_bucket(),
+                ReplicationMetadataStore::MRF_REPLICATION_FILE,
+            )
+            .await
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to acquire the MRF lock before appending entries"
+                );
+                return None;
+            }
+        };
+        let guard = match WriteCommitGuard::acquire(&lock, ReplicationLockTiming::acquire_timeout()).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to acquire the MRF write lock before appending entries"
+                );
+                return None;
+            }
+        };
+
+        let (current, current_etag, current_exists) = match ReplicationConfigStore::read_no_lock_with_metadata_preserve_empty(
+            storage.clone(),
+            ReplicationMetadataStore::MRF_REPLICATION_FILE,
+        )
+        .await
+        {
+            Ok((data, object_info)) => (data, object_info.etag, true),
+            Err(EcstoreError::ConfigNotFound) => (Vec::new(), None, false),
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to read MRF backlog before appending entries"
+                );
+                return None;
+            }
+        };
+
+        let mut entries = match decode_mrf_file(&current) {
+            Ok(entries) => entries,
+            Err(_) if current.is_empty() => Vec::new(),
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to decode MRF backlog before appending entries"
+                );
+                let mut recovery_entries = Vec::with_capacity(known_pending.len().saturating_add(entries_to_append.len()));
+                recovery_entries.extend_from_slice(known_pending);
+                recovery_entries.extend_from_slice(entries_to_append);
+                return recover_corrupt_mrf_generation(
+                    &current,
+                    &recovery_entries,
+                    mrf_journal_preconditions(current_etag.as_deref(), current_exists),
+                    storage,
+                    &guard,
+                    pending_payload,
+                    started,
+                )
+                .await;
+            }
+        };
+        if let Some(pending) = pending_payload.as_ref()
+            && entries.len() >= pending.entry_count
+        {
+            match encode_mrf_file(&entries[..pending.entry_count]) {
+                Ok(prefix) if mrf_payload_digest(&prefix) == pending.digest => {
+                    return Some(MrfAppendResult {
+                        duration_millis: duration_millis_u64(started.elapsed()),
+                        backlog: durable_mrf_backlog_summary_from_entries(&entries),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    observe_mrf_flush_failure(0);
+                    warn!(
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        error = %error,
+                        "Failed to verify an MRF append after an ambiguous save error"
+                    );
+                    return None;
+                }
+            }
+        }
+        entries.extend_from_slice(entries_to_append);
+        let data = match encode_mrf_file(&entries) {
+            Ok(data) => data,
+            Err(error) => {
+                observe_mrf_flush_failure(0);
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    count = entries.len(),
+                    error = %error,
+                    "Failed to encode MRF entries for disk append"
+                );
+                return None;
+            }
+        };
+        *pending_payload = Some(PendingMrfAppend {
+            digest: mrf_payload_digest(&data),
+            entry_count: entries.len(),
+        });
+        let Some(preconditions) = mrf_journal_preconditions(current_etag.as_deref(), current_exists) else {
+            let duration_millis = duration_millis_u64(started.elapsed());
+            observe_mrf_flush_failure(duration_millis);
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                count = entries.len(),
+                "Failed to append MRF entries because the current generation has no ETag"
+            );
+            return None;
+        };
+        if let Err(error) = ensure_mrf_journal_lock_held(guard.is_lock_lost()) {
+            let duration_millis = duration_millis_u64(started.elapsed());
+            observe_mrf_flush_failure(duration_millis);
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                count = entries.len(),
+                error = %error,
+                "Failed to append MRF entries after losing the namespace lock"
+            );
+            return None;
+        }
+        if let Err(error) = ReplicationConfigStore::save_conditional_no_lock(
+            storage.clone(),
+            ReplicationMetadataStore::MRF_REPLICATION_FILE,
+            data,
+            preconditions,
+            &guard,
+        )
+        .await
+        {
+            let duration_millis = duration_millis_u64(started.elapsed());
+            observe_mrf_flush_failure(duration_millis);
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                count = entries.len(),
+                error = %error,
+                "Failed to append MRF entries to disk"
+            );
+            return None;
+        }
+        Some(MrfAppendResult {
+            duration_millis: duration_millis_u64(started.elapsed()),
+            backlog: durable_mrf_backlog_summary_from_entries(&entries),
+        })
     })
 }
 
@@ -2889,28 +3723,30 @@ fn duration_millis_u64(duration: std::time::Duration) -> u64 {
 }
 
 /// Load bucket resync metadata from disk
-async fn load_bucket_resync_metadata<S: ReplicationObjectIO>(
+fn load_bucket_resync_metadata<S: ReplicationObjectIO>(
     bucket: &str,
     obj_api: Arc<S>,
-) -> Result<BucketReplicationResyncStatus, EcstoreError> {
-    let mut brs = BucketReplicationResyncStatus::new();
+) -> BoxFuture<'_, Result<BucketReplicationResyncStatus, EcstoreError>> {
+    Box::pin(async move {
+        let mut brs = BucketReplicationResyncStatus::new();
 
-    let resync_file_path = ReplicationMetadataStore::bucket_resync_file_path(bucket);
+        let resync_file_path = ReplicationMetadataStore::bucket_resync_file_path(bucket);
 
-    let data = match ReplicationConfigStore::read_limited(obj_api, &resync_file_path, RESYNC_FILE_MAX_BYTES).await {
-        Ok(data) => data,
-        Err(EcstoreError::ConfigNotFound) => return Ok(brs),
-        Err(err) => return Err(err),
-    };
+        let data = match ReplicationConfigStore::read_limited(obj_api, &resync_file_path, RESYNC_FILE_MAX_BYTES).await {
+            Ok(data) => data,
+            Err(EcstoreError::ConfigNotFound) => return Ok(brs),
+            Err(err) => return Err(err),
+        };
 
-    if data.is_empty() {
-        // Seems to be empty
-        return Ok(brs);
-    }
+        if data.is_empty() {
+            // Seems to be empty
+            return Ok(brs);
+        }
 
-    brs = decode_resync_file(&data)?;
+        brs = decode_resync_file(&data)?;
 
-    Ok(brs)
+        Ok(brs)
+    })
 }
 
 // Define a trait object type for the replication pool
@@ -2931,6 +3767,9 @@ pub trait ReplicationPoolTrait: std::fmt::Debug {
     /// retry, and live re-dispatch would loop unboundedly against a down
     /// target.
     async fn persist_mrf_entry(&self, entry: MrfReplicateEntry) -> ReplicationQueueAdmission;
+    /// Wakes the runtime MRF journal replay loop promptly (e.g., when a
+    /// replication target transitions from offline back to online).
+    fn notify_mrf_replay(&self) {}
     async fn resize(&self, priority: ReplicationPriority, max_workers: usize, max_l_workers: usize);
     async fn get_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError>;
     async fn read_durable_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError>;
@@ -2979,6 +3818,10 @@ impl<S: ReplicationStorage> ReplicationPoolTrait for ReplicationPool<S> {
 
     async fn persist_mrf_entry(&self, entry: MrfReplicateEntry) -> ReplicationQueueAdmission {
         self.queue_mrf_save_admission(entry, "delete_marker_purge").await
+    }
+
+    fn notify_mrf_replay(&self) {
+        self.mrf_replay_notify.notify_one();
     }
 
     async fn resize(&self, priority: ReplicationPriority, max_workers: usize, max_l_workers: usize) {
@@ -3031,27 +3874,29 @@ impl<S: ReplicationStorage> ReplicationPoolTrait for ReplicationPool<S> {
 /// Phase 5 (backlog#939): the replication stats/pool moved into the per-instance
 /// `InstanceContext`; this owner initializes the current instance's cells
 /// (lazily, once — single-instance behavior is unchanged).
-pub async fn init_background_replication<S: ReplicationStorage>(storage: Arc<S>) {
-    let ctx = crate::runtime::global::current_ctx();
+pub fn init_background_replication<S: ReplicationStorage>(storage: Arc<S>) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let ctx = crate::runtime::global::current_ctx();
 
-    let stats = ctx
-        .replication_stats_cell()
-        .get_or_init(|| async {
-            let stats = Arc::new(ReplicationStats::new());
-            stats.start_background_tasks().await;
-            stats
-        })
-        .await;
+        let stats = ctx
+            .replication_stats_cell()
+            .get_or_init(|| async {
+                let stats = Arc::new(ReplicationStats::new());
+                stats.start_background_tasks().await;
+                stats
+            })
+            .await;
 
-    let _pool = ctx
-        .replication_pool_cell()
-        .get_or_init(|| async {
-            let pool = ReplicationPool::new(ReplicationPoolOpts::default(), stats.clone(), storage).await;
-            pool as Arc<DynReplicationPool>
-        })
-        .await;
+        let _pool = ctx
+            .replication_pool_cell()
+            .get_or_init(|| async {
+                let pool = ReplicationPool::new(ReplicationPoolOpts::default(), stats.clone(), storage).await;
+                pool as Arc<DynReplicationPool>
+            })
+            .await;
 
-    assert!(runtime_sources::replication_runtime_initialized());
+        assert!(runtime_sources::replication_runtime_initialized());
+    })
 }
 
 pub fn get_global_replication_pool() -> Option<Arc<DynReplicationPool>> {
@@ -3062,49 +3907,58 @@ pub fn get_global_replication_stats() -> Option<Arc<ReplicationStats>> {
     runtime_sources::replication_stats()
 }
 
-pub(crate) async fn schedule_replication<S: ReplicationStorage>(
+pub(crate) fn schedule_replication<S: ReplicationStorage>(
     oi: ObjectInfo,
     o: Arc<S>,
     dsc: ReplicateDecision,
     op_type: ReplicationType,
-) {
-    let (synchronous, asynchronous) = dsc.partition_by_sync();
-    let mut async_oi = oi;
+    notification_bucket_incarnation: Option<uuid::Uuid>,
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let (synchronous, asynchronous) = dsc.partition_by_sync();
+        let mut async_oi = oi;
 
-    if synchronous.replicate_any() {
-        let ri = replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type);
-        let state = replicate_object(ri, o.clone()).await;
-        async_oi.replication_status_internal = state.replication_status_internal;
-        async_oi.version_purge_status_internal = state.version_purge_status_internal;
-    }
+        if synchronous.replicate_any() {
+            let ri =
+                replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type, notification_bucket_incarnation)
+                    .await;
+            let state = replicate_object(ri, o.clone()).await;
+            async_oi.replication_status_internal = state.replication_status_internal;
+            async_oi.version_purge_status_internal = state.version_purge_status_internal;
+        }
 
-    if asynchronous.replicate_any()
-        && let Some(pool) = runtime_sources::replication_pool()
-    {
-        let ri = replicate_object_info_from_object_info(async_oi, asynchronous, op_type);
-        let _ = pool.queue_replica_task(ri).await;
-    }
+        if asynchronous.replicate_any()
+            && let Some(pool) = runtime_sources::replication_pool()
+        {
+            let ri =
+                replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
+            let _ = pool.queue_replica_task(ri).await;
+        }
+    })
 }
 
-fn replicate_object_info_from_object_info(
+async fn replicate_object_info_from_object_info(
     oi: ObjectInfo,
-    dsc: ReplicateDecision,
+    mut dsc: ReplicateDecision,
     op_type: ReplicationType,
+    notification_bucket_incarnation: Option<uuid::Uuid>,
 ) -> ReplicateObjectInfo {
-    let tgt_statuses = replication_statuses_map(&oi.replication_status_internal.clone().unwrap_or_default());
-    let purge_statuses = version_purge_statuses_map(&oi.version_purge_status_internal.clone().unwrap_or_default());
+    let mut rstate = oi.replication_state();
+    super::replication_resyncer::filter_expired_retention_retries(&oi, &rstate.targets, &mut dsc, None).await;
+    let target_statuses = rstate.targets.clone();
+    let target_purge_statuses = rstate.purge_targets.clone();
     let replication_generation = oi.replication_generation_snapshot();
     let tm = replication_generation
         .timestamp
         .as_deref()
         .map(|value| OffsetDateTime::parse(value, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH));
-    let mut rstate = oi.replication_state();
     rstate.replicate_decision_str = dsc.to_string();
     let asz = oi.get_actual_size_or_physical();
     let ssec = replication_object_is_ssec_encrypted(&oi.user_defined);
     let checksum = if ssec { oi.checksum.clone() } else { None };
 
     ReplicateObjectInfo {
+        notification_bucket_incarnation,
         name: oi.name,
         size: oi.size,
         actual_size: asz,
@@ -3121,8 +3975,8 @@ fn replicate_object_info_from_object_info(
         replication_state: Some(rstate),
         op_type,
         dsc,
-        target_statuses: tgt_statuses,
-        target_purge_statuses: purge_statuses,
+        target_statuses,
+        target_purge_statuses,
         replication_timestamp: tm,
         replication_generation,
         user_tags: (*oi.user_tags).clone(),
@@ -3134,125 +3988,134 @@ fn replicate_object_info_from_object_info(
     }
 }
 
-pub(crate) async fn schedule_replication_delete(dv: DeletedObjectReplicationInfo) -> ReplicationQueueAdmission {
-    let admission = if let Some(pool) = runtime_sources::replication_pool() {
-        pool.queue_replica_delete_task(dv.clone()).await
-    } else {
-        ReplicationQueueAdmission::Missed
-    };
+pub(crate) fn schedule_replication_delete(dv: DeletedObjectReplicationInfo) -> BoxFuture<'static, ReplicationQueueAdmission> {
+    Box::pin(async move {
+        let admission = if let Some(pool) = runtime_sources::replication_pool() {
+            pool.queue_replica_delete_task(dv.clone()).await
+        } else {
+            ReplicationQueueAdmission::Missed
+        };
 
-    if let Some(stats) = runtime_sources::replication_stats() {
-        let target_arns = dv.admitted_target_arns();
-        if let Some(rs) = dv.delete_object.replication_state.as_ref() {
-            for k in target_arns
-                .iter()
-                .filter(|target_arn| rs.targets.contains_key(*target_arn) || rs.purge_targets.contains_key(*target_arn))
-            {
-                let ri = ReplicatedTargetInfo {
-                    arn: k.clone(),
-                    size: 0,
-                    duration: Duration::default(),
-                    op_type: ReplicationType::Delete,
-                    ..Default::default()
-                };
-                stats
-                    .update(&dv.bucket, &ri, ReplicationStatusType::Pending, ReplicationStatusType::Empty)
-                    .await;
+        if let Some(stats) = runtime_sources::replication_stats() {
+            let target_arns = dv.admitted_target_arns();
+            if let Some(rs) = dv.delete_object.replication_state.as_ref() {
+                for k in target_arns
+                    .iter()
+                    .filter(|target_arn| rs.targets.contains_key(*target_arn) || rs.purge_targets.contains_key(*target_arn))
+                {
+                    let ri = ReplicatedTargetInfo {
+                        arn: k.clone(),
+                        size: 0,
+                        duration: Duration::default(),
+                        op_type: ReplicationType::Delete,
+                        ..Default::default()
+                    };
+                    stats
+                        .update(&dv.bucket, &ri, ReplicationStatusType::Pending, ReplicationStatusType::Empty)
+                        .await;
+                }
             }
         }
-    }
 
-    admission
+        admission
+    })
 }
 
 /// QueueReplicationHeal is a wrapper for queue_replication_heal_internal
-pub async fn queue_replication_heal(bucket: &str, oi: ObjectInfo, retry_count: u32) -> ReplicationQueueAdmission {
-    // ignore modtime zero objects
-    if oi.mod_time.is_none() || oi.mod_time == Some(OffsetDateTime::UNIX_EPOCH) {
-        return ReplicationQueueAdmission::Skipped;
-    }
-
-    let rcfg = match ReplicationMetadataStore::optional_replication_config(bucket).await {
-        Ok(Some(config)) => Some(config),
-        // A bucket without a configuration still owes its pending purges an
-        // answer: the delete worker finishes them locally as abandoned, which
-        // is what makes the bucket deletable again (rustfs/backlog#2340).
-        Ok(None) if owes_version_purge(&oi) => None,
-        Ok(None) => return ReplicationQueueAdmission::Skipped,
-        Err(err) => {
-            debug!(
-                event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket,
-                error = %err,
-                reason = "config_lookup_failed",
-                "Skipped replication heal queue due to missing replication config"
-            );
-
-            return ReplicationQueueAdmission::Missed;
+pub fn queue_replication_heal(bucket: &str, oi: ObjectInfo, retry_count: u32) -> BoxFuture<'_, ReplicationQueueAdmission> {
+    Box::pin(async move {
+        // ignore modtime zero objects
+        if oi.mod_time.is_none() || oi.mod_time == Some(OffsetDateTime::UNIX_EPOCH) {
+            return ReplicationQueueAdmission::Skipped;
         }
-    };
 
-    let tgts = match ReplicationTargetStore::list_bucket_targets(bucket).await {
-        Ok(targets) => Some(targets),
-        // A bucket whose persisted target configuration cannot be decoded has
-        // an unknown target set, not an empty one: scheduling against `None`
-        // here would drop every heal for it without a trace
-        // (rustfs/backlog#2282). Report it missed so the object is retried
-        // once the configuration is readable again.
-        Err(BucketTargetError::BucketRemoteTargetsUnreadable { .. }) => {
-            warn!(
-                event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket,
-                reason = "target_config_unreadable",
-                "Bucket replication targets are unreadable; replication heal queue fails closed"
-            );
+        let rcfg = match ReplicationMetadataStore::optional_replication_config(bucket).await {
+            Ok(Some(config)) => Some(config),
+            // A bucket without a configuration still owes its pending purges an
+            // answer: the delete worker finishes them locally as abandoned, which
+            // is what makes the bucket deletable again (rustfs/backlog#2340).
+            Ok(None) if owes_version_purge(&oi) => None,
+            Ok(None) => return ReplicationQueueAdmission::Skipped,
+            Err(err) => {
+                debug!(
+                    event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket,
+                    error = %err,
+                    reason = "config_lookup_failed",
+                    "Skipped replication heal queue due to missing replication config"
+                );
 
-            return ReplicationQueueAdmission::Missed;
-        }
-        Err(err) => {
-            debug!(
-                event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket,
-                error = %err,
-                reason = "target_list_failed",
-                "Skipped bucket target list during replication heal queue setup"
-            );
-            None
-        }
-    };
+                return ReplicationQueueAdmission::Missed;
+            }
+        };
 
-    let rcfg_wrapper = ReplicationConfig::new(rcfg, tgts);
-    queue_replication_heal_internal(bucket, oi, rcfg_wrapper, retry_count)
-        .await
-        .admission
+        let tgts = match ReplicationTargetStore::list_bucket_targets(bucket).await {
+            Ok(targets) => Some(targets),
+            // A bucket whose persisted target configuration cannot be decoded has
+            // an unknown target set, not an empty one: scheduling against `None`
+            // here would drop every heal for it without a trace
+            // (rustfs/backlog#2282). Report it missed so the object is retried
+            // once the configuration is readable again.
+            Err(BucketTargetError::BucketRemoteTargetsUnreadable { .. }) => {
+                warn!(
+                    event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket,
+                    reason = "target_config_unreadable",
+                    "Bucket replication targets are unreadable; replication heal queue fails closed"
+                );
+
+                return ReplicationQueueAdmission::Missed;
+            }
+            Err(err) => {
+                debug!(
+                    event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket,
+                    error = %err,
+                    reason = "target_list_failed",
+                    "Skipped bucket target list during replication heal queue setup"
+                );
+                None
+            }
+        };
+
+        let rcfg_wrapper = ReplicationConfig::new(rcfg, tgts);
+        queue_replication_heal_internal(bucket, oi, rcfg_wrapper, retry_count)
+            .await
+            .admission
+    })
 }
 
-pub async fn queue_replication_metadata(bucket: &str, oi: ObjectInfo, retry_count: u32) -> ReplicationQueueAdmission {
-    let dsc = must_replicate(
-        bucket,
-        &oi.name,
-        MustReplicateOptions::new(&oi.user_defined, (*oi.user_tags).clone(), ReplicationType::Metadata, false)
-            .with_replication_status(oi.replication_status.clone()),
-    )
-    .await;
+pub fn queue_replication_metadata(bucket: &str, oi: ObjectInfo, retry_count: u32) -> BoxFuture<'_, ReplicationQueueAdmission> {
+    Box::pin(async move {
+        let dsc = must_replicate(
+            bucket,
+            &oi.name,
+            MustReplicateOptions::new(&oi.user_defined, (*oi.user_tags).clone(), ReplicationType::Metadata, false)
+                .with_replication_status(oi.replication_status.clone()),
+        )
+        .await;
 
-    if !dsc.replicate_any() {
-        return ReplicationQueueAdmission::Skipped;
-    }
+        if !dsc.replicate_any() {
+            return ReplicationQueueAdmission::Skipped;
+        }
 
-    let mut roi = replicate_object_info_from_object_info(oi, dsc, ReplicationType::Metadata);
-    roi.retry_count = retry_count;
-    if let Some(pool) = runtime_sources::replication_pool() {
-        pool.queue_replica_task(roi).await
-    } else {
-        ReplicationQueueAdmission::Missed
-    }
+        let mut roi = replicate_object_info_from_object_info(oi, dsc, ReplicationType::Metadata, None).await;
+        roi.retry_count = retry_count;
+        if !roi.dsc.replicate_any() {
+            return ReplicationQueueAdmission::Skipped;
+        }
+        if let Some(pool) = runtime_sources::replication_pool() {
+            pool.queue_replica_task(roi).await
+        } else {
+            ReplicationQueueAdmission::Missed
+        }
+    })
 }
 
 /// A version purge the persisted state still owes to named targets. Without
@@ -3268,122 +4131,133 @@ fn owes_version_purge(oi: &ObjectInfo) -> bool {
 
 /// queue_replication_heal_internal enqueues objects that failed replication OR eligible for resyncing through
 /// an ongoing resync operation or via existing objects replication configuration setting.
-pub(crate) async fn queue_replication_heal_internal(
+pub(crate) fn queue_replication_heal_internal(
     _bucket: &str,
     oi: ObjectInfo,
     rcfg: ReplicationConfig,
     retry_count: u32,
-) -> ReplicationHealQueueResult {
-    let mut roi = ReplicateObjectInfo::default();
+) -> BoxFuture<'_, ReplicationHealQueueResult> {
+    Box::pin(async move {
+        let mut roi = ReplicateObjectInfo::default();
 
-    // ignore modtime zero objects
-    if oi.mod_time.is_none() || oi.mod_time == Some(OffsetDateTime::UNIX_EPOCH) {
-        return ReplicationHealQueueResult {
-            object_info: roi,
-            admission: ReplicationQueueAdmission::Skipped,
-        };
-    }
-
-    // Without a configuration or targets there is nothing to replicate —
-    // except a version purge the bucket still owes: its stored decision names
-    // the targets, and the delete worker settles the ones no longer
-    // configured as abandoned (rustfs/backlog#2340).
-    if (rcfg.config.is_none() || rcfg.remotes.is_none()) && !owes_version_purge(&oi) {
-        return ReplicationHealQueueResult {
-            object_info: roi,
-            admission: ReplicationQueueAdmission::Skipped,
-        };
-    }
-
-    roi = match get_heal_replicate_object_info(&oi, &rcfg).await {
-        Ok(roi) => roi,
-        Err(err) => {
-            warn!(
-                event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket = %oi.bucket,
-                object = %oi.name,
-                error = %err,
-                "Failed to classify object for replication heal"
-            );
+        // ignore modtime zero objects
+        if oi.mod_time.is_none() || oi.mod_time == Some(OffsetDateTime::UNIX_EPOCH) {
             return ReplicationHealQueueResult {
                 object_info: roi,
-                admission: ReplicationQueueAdmission::Missed,
+                admission: ReplicationQueueAdmission::Skipped,
             };
         }
-    };
-    roi.retry_count = retry_count;
 
-    match replication_heal_queue_action(&mut roi) {
-        ReplicationHealQueueAction::Skip => ReplicationHealQueueResult {
-            object_info: roi,
-            admission: ReplicationQueueAdmission::Skipped,
-        },
-        ReplicationHealQueueAction::QueueObject => {
-            let admission = if let Some(pool) = runtime_sources::replication_pool() {
-                pool.queue_replica_task(roi.clone()).await
-            } else {
-                ReplicationQueueAdmission::Missed
-            };
-            ReplicationHealQueueResult {
+        // Without a configuration or targets there is nothing to replicate —
+        // except a version purge the bucket still owes: its stored decision names
+        // the targets, and the delete worker settles the ones no longer
+        // configured as abandoned (rustfs/backlog#2340).
+        if (rcfg.config.is_none() || rcfg.remotes.is_none()) && !owes_version_purge(&oi) {
+            return ReplicationHealQueueResult {
                 object_info: roi,
-                admission,
-            }
+                admission: ReplicationQueueAdmission::Skipped,
+            };
         }
-        ReplicationHealQueueAction::QueueDelete(dv) => {
-            // A purge the peer denied under object lock cannot succeed until
-            // the lock lapses (#6850), and one whose replica cannot be told
-            // apart on a target that mints its own version ids cannot
-            // succeed until the ledger or an operator resolves it
-            // (rustfs/backlog#2340); requeuing either every heal cycle only
-            // burns bandwidth and failure counters. The backoff expires on
-            // its own, so the purge is probed again — and converges — once
-            // the condition has a chance of being over.
-            if super::replication_object_decision_boundary::is_version_delete_replication(&dv.delete_object)
-                && super::replication_resyncer::purge_backoff_active(&dv)
-            {
+
+        roi = match get_heal_replicate_object_info(&oi, &rcfg).await {
+            Ok(roi) => roi,
+            Err(err) => {
+                warn!(
+                    event = EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket = %oi.bucket,
+                    object = %oi.name,
+                    error = %err,
+                    "Failed to classify object for replication heal"
+                );
                 return ReplicationHealQueueResult {
                     object_info: roi,
-                    admission: ReplicationQueueAdmission::Skipped,
+                    admission: ReplicationQueueAdmission::Missed,
                 };
             }
-            let admission = if let Some(pool) = runtime_sources::replication_pool() {
+        };
+        roi.retry_count = retry_count;
+        super::replication_resyncer::filter_expired_retention_retries(
+            &oi,
+            &roi.target_statuses,
+            &mut roi.dsc,
+            Some(&mut roi.existing_obj_resync),
+        )
+        .await;
+
+        match replication_heal_queue_action(&mut roi) {
+            ReplicationHealQueueAction::Skip => ReplicationHealQueueResult {
+                object_info: roi,
+                admission: ReplicationQueueAdmission::Skipped,
+            },
+            ReplicationHealQueueAction::QueueObject => {
+                let admission = if let Some(pool) = runtime_sources::replication_pool() {
+                    pool.queue_replica_task(roi.clone()).await
+                } else {
+                    ReplicationQueueAdmission::Missed
+                };
+                ReplicationHealQueueResult {
+                    object_info: roi,
+                    admission,
+                }
+            }
+            ReplicationHealQueueAction::QueueDelete(dv) => {
+                // A purge the peer denied under object lock cannot succeed until
+                // the lock lapses (#6850), and one whose replica cannot be told
+                // apart on a target that mints its own version ids cannot
+                // succeed until the ledger or an operator resolves it
+                // (rustfs/backlog#2340); requeuing either every heal cycle only
+                // burns bandwidth and failure counters. The backoff expires on
+                // its own, so the purge is probed again — and converges — once
+                // the condition has a chance of being over.
+                if super::replication_object_decision_boundary::is_version_delete_replication(&dv.delete_object)
+                    && super::replication_resyncer::purge_backoff_active(&dv)
+                {
+                    return ReplicationHealQueueResult {
+                        object_info: roi,
+                        admission: ReplicationQueueAdmission::Skipped,
+                    };
+                }
+                let admission = if let Some(pool) = runtime_sources::replication_pool() {
+                    pool.queue_replica_delete_task(dv).await
+                } else {
+                    ReplicationQueueAdmission::Missed
+                };
+                ReplicationHealQueueResult {
+                    object_info: roi,
+                    admission,
+                }
+            }
+            ReplicationHealQueueAction::QueueResyncDeletes(batch) => {
+                let admission = queue_replicate_deletes(batch).await;
+                ReplicationHealQueueResult {
+                    object_info: roi,
+                    admission,
+                }
+            }
+        }
+    })
+}
+
+fn queue_replicate_deletes(batch: ReplicationHealResyncDeletes) -> BoxFuture<'static, ReplicationQueueAdmission> {
+    Box::pin(async move {
+        let mut admission = ReplicationQueueAdmission::Skipped;
+        for dv in batch.target_delete_infos() {
+            let target_admission = if let Some(pool) = runtime_sources::replication_pool() {
                 pool.queue_replica_delete_task(dv).await
             } else {
                 ReplicationQueueAdmission::Missed
             };
-            ReplicationHealQueueResult {
-                object_info: roi,
-                admission,
-            }
+            admission.merge(target_admission);
         }
-        ReplicationHealQueueAction::QueueResyncDeletes(batch) => {
-            let admission = queue_replicate_deletes(batch).await;
-            ReplicationHealQueueResult {
-                object_info: roi,
-                admission,
-            }
-        }
-    }
-}
-
-async fn queue_replicate_deletes(batch: ReplicationHealResyncDeletes) -> ReplicationQueueAdmission {
-    let mut admission = ReplicationQueueAdmission::Skipped;
-    for dv in batch.target_delete_infos() {
-        let target_admission = if let Some(pool) = runtime_sources::replication_pool() {
-            pool.queue_replica_delete_task(dv).await
-        } else {
-            ReplicationQueueAdmission::Missed
-        };
-        admission.merge(target_admission);
-    }
-    admission
+        admission
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::replication_filemeta_boundary::ReplicateTargetDecision;
+    use super::super::replication_filemeta_boundary::{ReplicateTargetDecision, ReplicationState, VersionPurgeStatusType};
     use super::super::replication_resync_boundary::{decode_mrf_file, encode_mrf_file, encode_resync_file};
     use super::super::replication_storage_boundary::{
         DeletedObject, FileInfo, GetObjectReader, HTTPRangeSpec, ListOperations, ObjectIO, ObjectOperations, PutObjReader,
@@ -3420,6 +4294,10 @@ mod tests {
         hold_first_read: AtomicBool,
         allow_first_read: Notify,
         read_count: AtomicUsize,
+        delete_storage_calls: AtomicUsize,
+        replication_lock_failures: AtomicUsize,
+        delete_error: StdMutex<EcstoreError>,
+        replay_stamp: StdMutex<Option<Vec<u8>>>,
         reported_size: StdMutex<Option<i64>>,
         stream_read_bytes: Arc<AtomicUsize>,
         write_count: AtomicUsize,
@@ -3487,6 +4365,24 @@ mod tests {
             _h: Self::HeaderMap,
             _opts: &Self::ObjectOptions,
         ) -> Result<Self::GetObjectReader, Self::Error> {
+            if object.ends_with(ReplicationMetadataStore::MRF_REPLICATION_REPLAY_STAMP) {
+                let stamp = self
+                    .shared
+                    .replay_stamp
+                    .lock()
+                    .expect("test replay stamp lock should not be poisoned")
+                    .clone()
+                    .ok_or(EcstoreError::FileNotFound)?;
+                return Ok(Self::GetObjectReader {
+                    object_info: ObjectInfo {
+                        size: i64::try_from(stamp.len()).expect("test stamp length should fit i64"),
+                        ..Default::default()
+                    },
+                    stream: Box::new(Cursor::new(stamp)),
+                    buffered_body: None,
+                    body_source: Default::default(),
+                });
+            }
             if !object.ends_with("/.replication/resync.bin")
                 && !object.ends_with("config/replication/mrf.bin")
                 && !object.ends_with("config/replication/force-delete.bin")
@@ -3550,6 +4446,16 @@ mod tests {
                 let lock = self.new_ns_lock(bucket, object).await?;
                 Some(lock.get_write_lock(Duration::from_secs(10)).await?)
             };
+            if object.ends_with(ReplicationMetadataStore::MRF_REPLICATION_REPLAY_STAMP) {
+                let mut stamp = Vec::new();
+                data.stream.read_to_end(&mut stamp).await.map_err(EcstoreError::from)?;
+                *self
+                    .shared
+                    .replay_stamp
+                    .lock()
+                    .expect("test replay stamp lock should not be poisoned") = Some(stamp);
+                return Ok(ObjectInfo::default());
+            }
             if opts.http_preconditions.is_some()
                 && let Some(replacement) = self
                     .shared
@@ -3628,6 +4534,7 @@ mod tests {
             _object: &str,
             _opts: &Self::ObjectOptions,
         ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.shared.delete_storage_calls.fetch_add(1, Ordering::SeqCst);
             Err(EcstoreError::NotImplemented)
         }
 
@@ -3669,7 +4576,13 @@ mod tests {
             _object: &str,
             _opts: Self::ObjectOptions,
         ) -> Result<Self::ObjectInfo, Self::Error> {
-            Err(EcstoreError::NotImplemented)
+            self.shared.delete_storage_calls.fetch_add(1, Ordering::SeqCst);
+            Err(self
+                .shared
+                .delete_error
+                .lock()
+                .expect("delete error lock should not be poisoned")
+                .clone())
         }
 
         async fn delete_objects(
@@ -3790,6 +4703,18 @@ mod tests {
         type NamespaceLock = rustfs_lock::NamespaceLockWrapper;
 
         async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock, Self::Error> {
+            self.shared.delete_storage_calls.fetch_add(1, Ordering::SeqCst);
+            if object.starts_with("/[replicate]/")
+                && self
+                    .shared
+                    .replication_lock_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+                    .is_ok()
+            {
+                return Err(EcstoreError::Lock(rustfs_lock::LockError::internal(
+                    "replication lock unavailable".to_string(),
+                )));
+            }
             let lock =
                 rustfs_lock::NamespaceLock::with_local_manager("load-resync-test".to_string(), self.shared.lock_manager.clone());
             Ok(rustfs_lock::NamespaceLockWrapper::new(
@@ -3811,6 +4736,8 @@ mod tests {
         let (mrf_replica_tx, mrf_replica_rx) = mpsc::channel(1);
         let (mrf_save_tx, mrf_save_rx) = mpsc::channel(mrf_save_capacity);
         let (mrf_stop_tx, _) = mpsc::channel(1);
+        let fast_retry = FastRetryContext::new(mrf_replica_tx.clone());
+        let mrf_replay_notify = Arc::new(tokio::sync::Notify::new());
 
         Arc::new(ReplicationPool {
             active_workers: Arc::new(AtomicI32::new(0)),
@@ -3828,6 +4755,8 @@ mod tests {
             mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
             mrf_save_tx,
             mrf_save_rx: Mutex::new(Some(mrf_save_rx)),
+            fast_retry,
+            mrf_replay_notify,
             mrf_worker_cancellations: Mutex::new(Vec::new()),
             mrf_stop_tx,
             mrf_worker_size: AtomicI32::new(0),
@@ -3881,6 +4810,7 @@ mod tests {
                 bucket: "admission-bucket".to_string(),
                 name: "object".to_string(),
                 size: 4096,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -3888,6 +4818,25 @@ mod tests {
 
         assert_eq!(admission, ReplicationQueueAdmission::Queued);
         assert_eq!(current_queue(&pool, "admission-bucket").await, (1, 4096));
+    }
+
+    #[tokio::test]
+    async fn queue_replica_task_skips_empty_admission_before_worker_or_mrf() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        pool.workers.write().await.push(tx);
+        let object = ReplicateObjectInfo {
+            bucket: "empty-admission".to_owned(),
+            name: "object".to_owned(),
+            size: 4096,
+            op_type: ReplicationType::Object,
+            ..Default::default()
+        };
+
+        assert_eq!(pool.queue_replica_task(object.clone()).await, ReplicationQueueAdmission::Skipped);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert_eq!(pool.in_flight.len(), 0);
+        assert_eq!(current_queue(&pool, &object.bucket).await, (0, 0));
     }
 
     #[tokio::test]
@@ -3900,6 +4849,7 @@ mod tests {
             name: "object".to_string(),
             version_id: Some(uuid::Uuid::new_v4()),
             size: 4096,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
             op_type: ReplicationType::Object,
             ..Default::default()
         };
@@ -3926,6 +4876,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_replica_task_admits_metadata_changes_during_an_initial_upload() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        pool.workers.write().await.push(tx);
+        let initial = ReplicateObjectInfo {
+            bucket: "pending-tags-bucket".to_string(),
+            name: "object".to_string(),
+            version_id: Some(uuid::Uuid::new_v4()),
+            size: 4096,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
+            replication_generation: ReplicationGenerationSnapshot {
+                mutation_id: Some(uuid::Uuid::new_v4().to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let metadata = ReplicateObjectInfo {
+            op_type: ReplicationType::Metadata,
+            user_tags: String::new(),
+            replication_generation: ReplicationGenerationSnapshot {
+                mutation_id: Some(uuid::Uuid::new_v4().to_string()),
+                ..Default::default()
+            },
+            ..initial.clone()
+        };
+        assert_eq!(pool.queue_replica_task(initial.clone()).await, ReplicationQueueAdmission::Queued);
+        assert_eq!(pool.queue_replica_task(metadata.clone()).await, ReplicationQueueAdmission::Queued);
+        assert_eq!(pool.queue_replica_task(metadata.clone()).await, ReplicationQueueAdmission::Skipped);
+        assert_eq!(pool.in_flight.len(), 2);
+        drop(ReplicationInFlightGuard::new(pool.in_flight.clone(), &initial));
+        assert_eq!(pool.in_flight.len(), 1);
+        assert_eq!(pool.queue_replica_task(metadata.clone()).await, ReplicationQueueAdmission::Skipped);
+        for expected in [&initial, &metadata] {
+            let ReplicationOperation::Object(queued) = rx.recv().await.expect("queued operation") else {
+                panic!("expected object replication");
+            };
+            assert_eq!(queued.replication_generation, expected.replication_generation);
+        }
+        drop(ReplicationInFlightGuard::new(pool.in_flight.clone(), &metadata));
+        assert_eq!(pool.in_flight.len(), 0);
+    }
+
+    #[tokio::test]
     async fn queue_replica_task_releases_the_version_when_no_worker_accepts_it() {
         let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
         let ri = ReplicateObjectInfo {
@@ -3933,6 +4926,7 @@ mod tests {
             name: "object".to_string(),
             version_id: Some(uuid::Uuid::new_v4()),
             size: 4096,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
             op_type: ReplicationType::Object,
             ..Default::default()
         };
@@ -3972,6 +4966,63 @@ mod tests {
         }
         assert_eq!(in_flight.len(), 0);
         assert!(in_flight.try_begin(&ri));
+    }
+
+    #[tokio::test]
+    async fn queue_replica_delete_task_deduplicates_versioned_delete_in_flight() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, _rx) = mpsc::channel(4);
+        pool.workers.write().await.push(tx);
+
+        let dm_version = uuid::Uuid::new_v4();
+        let doi = DeletedObjectReplicationInfo {
+            bucket: "delete-dedup-bucket".to_string(),
+            op_type: ReplicationType::Heal,
+            target_arn: "arn:minio:replication:us-east-1:peer-b:replica".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "prod/dyn-0".to_string(),
+                delete_marker: true,
+                delete_marker_version_id: Some(dm_version),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(pool.queue_replica_delete_task(doi.clone()).await, ReplicationQueueAdmission::Queued);
+        assert_eq!(
+            pool.queue_replica_delete_task(doi.clone()).await,
+            ReplicationQueueAdmission::Skipped,
+            "scanner heal must not enqueue duplicate copies of an already-queued delete marker"
+        );
+        assert_eq!(pool.in_flight.len(), 1);
+        drop(ReplicationInFlightGuard::for_delete(pool.in_flight.clone(), &doi));
+        assert_eq!(pool.in_flight.len(), 0);
+        assert_eq!(pool.queue_replica_delete_task(doi).await, ReplicationQueueAdmission::Queued);
+    }
+
+    #[tokio::test]
+    async fn cancelled_live_delete_admission_can_be_retried() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut workers = pool.workers.write().await;
+        workers.push(tx);
+        let delete = DeletedObjectReplicationInfo {
+            bucket: "cancelled-admission".into(),
+            op_type: ReplicationType::Delete,
+            delete_object: ReplicationDeletedObject {
+                object_name: "object".into(),
+                version_id: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut waiting = Box::pin(pool.queue_replica_delete_task(delete.clone()));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(waiting);
+        drop(workers);
+
+        assert_eq!(pool.queue_replica_delete_task(delete).await, ReplicationQueueAdmission::Queued);
+        assert!(matches!(rx.try_recv(), Ok(ReplicationOperation::Delete(_))));
     }
 
     #[tokio::test]
@@ -4015,6 +5066,7 @@ mod tests {
                 bucket: "large-admission-bucket".to_string(),
                 name: "large-object".to_string(),
                 size,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -4083,6 +5135,7 @@ mod tests {
                 bucket: "regular-drain-bucket".to_string(),
                 name: "object".to_string(),
                 size: 4096,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -4103,6 +5156,7 @@ mod tests {
                 bucket: "large-drain-bucket".to_string(),
                 name: "large-object".to_string(),
                 size,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -4166,6 +5220,10 @@ mod tests {
             hold_first_read: AtomicBool::new(false),
             allow_first_read: Notify::new(),
             read_count: AtomicUsize::new(0),
+            delete_storage_calls: AtomicUsize::new(0),
+            replication_lock_failures: AtomicUsize::new(0),
+            delete_error: StdMutex::new(EcstoreError::NotImplemented),
+            replay_stamp: StdMutex::new(None),
             reported_size: StdMutex::new(None),
             stream_read_bytes: Arc::new(AtomicUsize::new(0)),
             write_count: AtomicUsize::new(0),
@@ -4178,7 +5236,440 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn durable_resync_read_observes_cancellation_after_cached_pending_intent() {
+    async fn delete_worker_empty_admission_skips_storage() {
+        let mut declined = ReplicateDecision::default();
+        declined.set(ReplicateTargetDecision::new("arn:test".to_string(), false, false));
+        for state in [
+            None,
+            Some(ReplicationState::default()),
+            Some(ReplicationState {
+                replicate_decision_str: declined.to_string(),
+                ..Default::default()
+            }),
+        ] {
+            for delete_marker in [false, true] {
+                let shared = empty_resync_shared_state();
+                let storage = Arc::new(LoadResyncNodeStore::new("empty-delete", shared.clone()));
+                let version_id = Uuid::new_v4();
+                let delete = DeletedObjectReplicationInfo {
+                    bucket: "no-replication".to_string(),
+                    delete_object: ReplicationDeletedObject {
+                        object_name: "expired-version".to_string(),
+                        version_id: (!delete_marker).then_some(version_id),
+                        delete_marker_version_id: delete_marker.then_some(version_id),
+                        delete_marker,
+                        replication_state: state.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let completed = replicate_delete_with_outcome(delete, storage).await;
+                assert_eq!(
+                    shared.delete_storage_calls.load(Ordering::SeqCst),
+                    0,
+                    "empty admission must not lock, read, or write storage (marker={delete_marker}, state={state:?})"
+                );
+                assert!(completed, "an empty delete is a completed no-op");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_worker_already_purged_source_completes_without_retry() {
+        let arn = "arn:test";
+        for delete_marker_version in [false, true] {
+            for version_id in [Uuid::new_v4(), Uuid::nil()] {
+                for error in [
+                    EcstoreError::VersionNotFound("source".to_string(), "purged".to_string(), version_id.to_string()),
+                    EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string()),
+                    EcstoreError::FileVersionNotFound,
+                    EcstoreError::FileNotFound,
+                ] {
+                    let shared = empty_resync_shared_state();
+                    *shared.delete_error.lock().expect("delete error lock should not be poisoned") = error;
+                    let storage = Arc::new(LoadResyncNodeStore::new("purged-source", shared.clone()));
+                    let delete = DeletedObjectReplicationInfo {
+                        bucket: "source".to_string(),
+                        delete_object: ReplicationDeletedObject {
+                            object_name: "purged".to_string(),
+                            version_id: (!delete_marker_version).then_some(version_id),
+                            delete_marker_version_id: delete_marker_version.then_some(version_id),
+                            replication_state: Some(ReplicationState {
+                                replicate_decision_str: test_replicate_decision(&[arn]).to_string(),
+                                purge_targets: HashMap::from([(arn.to_string(), VersionPurgeStatusType::Complete)]),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        op_type: ReplicationType::Delete,
+                        ..Default::default()
+                    };
+
+                    assert!(
+                        replicate_delete_with_outcome(delete, storage).await,
+                        "a confirmed target purge must complete when the source is already absent (marker={delete_marker_version}, version={version_id})"
+                    );
+                    assert_eq!(
+                        shared.delete_storage_calls.load(Ordering::SeqCst),
+                        2 + usize::from(!delete_marker_version && !version_id.is_nil()),
+                        "the worker must lock and attempt writeback, reading a non-null data version first"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_worker_missing_source_does_not_hide_unfinished_replication() {
+        let arn = "arn:test";
+        for (version_purge, target_status, error) in [
+            (
+                true,
+                VersionPurgeStatusType::Pending,
+                EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string()),
+            ),
+            (true, VersionPurgeStatusType::Complete, EcstoreError::ErasureWriteQuorum),
+            (
+                false,
+                VersionPurgeStatusType::Empty,
+                EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string()),
+            ),
+        ] {
+            let shared = empty_resync_shared_state();
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") = error;
+            let storage = Arc::new(LoadResyncNodeStore::new("unfinished-delete", shared));
+            let delete = DeletedObjectReplicationInfo {
+                bucket: "source".to_string(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: "purged".to_string(),
+                    version_id: version_purge.then(Uuid::new_v4),
+                    delete_marker: !version_purge,
+                    replication_state: Some(ReplicationState {
+                        replicate_decision_str: test_replicate_decision(&[arn]).to_string(),
+                        targets: if version_purge {
+                            HashMap::new()
+                        } else {
+                            HashMap::from([(arn.to_string(), ReplicationStatusType::Completed)])
+                        },
+                        purge_targets: if version_purge {
+                            HashMap::from([(arn.to_string(), target_status)])
+                        } else {
+                            HashMap::new()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Delete,
+                ..Default::default()
+            };
+
+            assert!(
+                !replicate_delete_with_outcome(delete, storage).await,
+                "unfinished target work, source I/O failures, and marker creation must remain retryable"
+            );
+        }
+    }
+
+    /// Runs one live delete through the worker and returns what it journaled for MRF replay.
+    async fn delete_worker_journal(
+        delete: DeletedObjectReplicationInfo,
+        writeback_error: EcstoreError,
+    ) -> Vec<MrfReplicateEntry> {
+        let shared = empty_resync_shared_state();
+        *shared.delete_error.lock().expect("delete error lock should not be poisoned") = writeback_error;
+        run_delete_worker_and_collect_mrf(delete, shared).await
+    }
+
+    async fn run_delete_worker_and_collect_mrf(
+        delete: DeletedObjectReplicationInfo,
+        shared: Arc<LoadResyncSharedState>,
+    ) -> Vec<MrfReplicateEntry> {
+        let storage = Arc::new(LoadResyncNodeStore::new("delete-worker-journal", shared));
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
+
+        process_replication_operation(
+            ReplicationOperation::Delete(Box::new(delete)),
+            Arc::new(ReplicationStats::new()),
+            storage,
+            Arc::new(ReplicationInFlight::default()),
+            &mrf_save_tx,
+        )
+        .await;
+
+        drop(mrf_save_tx);
+        let mut journaled = Vec::new();
+        while let Some(entry) = mrf_save_rx.recv().await {
+            journaled.push(entry);
+        }
+        journaled
+    }
+
+    #[tokio::test]
+    async fn delete_worker_retries_the_replication_lock_once_before_journaling() {
+        use super::super::replication_event_sink::test_recorder;
+        use rustfs_s3_types::EventName;
+
+        test_recorder::install();
+        let arn = "arn:test";
+        for (failed_locks, expect_mrf) in [(1, false), (3, true)] {
+            let shared = empty_resync_shared_state();
+            shared.replication_lock_failures.store(failed_locks, Ordering::SeqCst);
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
+                EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string());
+            let version_id = Uuid::new_v4();
+            let mut delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            let bucket = format!("delete-lock-retry-{failed_locks}");
+            delete.bucket.clone_from(&bucket);
+            let journaled = run_delete_worker_and_collect_mrf(delete, shared.clone()).await;
+
+            assert_eq!(journaled.len(), usize::from(expect_mrf));
+            assert_eq!(shared.replication_lock_failures.load(Ordering::SeqCst), failed_locks.saturating_sub(2));
+            let events = test_recorder::recorded_for_bucket(&bucket);
+            let not_tracked_name = EventName::ObjectReplicationNotTracked.to_string();
+            let not_tracked = events
+                .iter()
+                .filter(|event| event.event_name == not_tracked_name && event.version_id == Some(version_id));
+            assert_eq!(not_tracked.count(), usize::from(expect_mrf));
+            if let Some(entry) = journaled.first() {
+                assert_eq!(entry.version_id, Some(version_id));
+                assert_eq!(entry.target_arns, [arn]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_worker_reports_contention_only_if_the_retry_also_expires() {
+        use super::super::replication_event_sink::test_recorder;
+        use rustfs_s3_types::EventName;
+
+        test_recorder::install();
+        let arn = "arn:test";
+        let lock_timeout = ReplicationLockTiming::acquire_timeout();
+        for recover in [true, false] {
+            let shared = empty_resync_shared_state();
+            let manager = shared
+                .lock_manager
+                .as_fast_lock_manager()
+                .expect("lock manager must be enabled");
+            let bucket = format!("delete-lock-contention-{recover}");
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
+                EcstoreError::ObjectNotFound(bucket.clone(), "purged".to_string());
+            let version_id = Uuid::new_v4();
+            let mut delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            delete.bucket.clone_from(&bucket);
+
+            let holder = LoadResyncNodeStore::new("replication-lock-holder", shared.clone());
+            let lock = holder
+                .new_ns_lock(&bucket, &format!("/[replicate]/purged/{version_id}"))
+                .await
+                .expect("construct competing lock");
+            let guard = lock.get_write_lock(lock_timeout).await.expect("acquire competing lock");
+            let worker = run_delete_worker_and_collect_mrf(delete, shared);
+            let journaled = tokio::time::timeout(lock_timeout * 3 + Duration::from_secs(2), async {
+                if recover {
+                    let (journaled, ()) = tokio::join!(worker, async {
+                        let mut observe = tokio::time::interval(Duration::from_millis(10));
+                        while manager.get_metrics().shard_metrics.timeouts == 0 {
+                            observe.tick().await;
+                        }
+                        let events = test_recorder::recorded_for_bucket(&bucket);
+                        assert!(events.is_empty(), "the expired first attempt must not emit an event");
+                        drop(guard);
+                    });
+                    journaled
+                } else {
+                    let journaled = worker.await;
+                    drop(guard);
+                    journaled
+                }
+            })
+            .await
+            .expect("lock contention must have a bounded outcome");
+
+            assert_eq!(manager.get_metrics().shard_metrics.timeouts, if recover { 1 } else { 2 });
+            assert_eq!(journaled.len(), usize::from(!recover));
+            let not_tracked = EventName::ObjectReplicationNotTracked.to_string();
+            assert_eq!(
+                test_recorder::recorded_for_bucket(&bucket)
+                    .iter()
+                    .filter(|event| event.event_name == not_tracked && event.version_id == Some(version_id))
+                    .count(),
+                usize::from(!recover)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn object_worker_journals_retryable_attempt_with_original_admission() {
+        let storage = Arc::new(LoadResyncNodeStore::new("object-worker-journal", empty_resync_shared_state()));
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
+        let version_id = Uuid::new_v4();
+        let arn = "arn:rustfs:replication:admitted-target";
+        let request = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version_id),
+            dsc: test_replicate_decision(&[arn]),
+            op_type: ReplicationType::Metadata,
+            replication_generation: ReplicationGenerationSnapshot {
+                invalid: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        process_replication_operation(
+            ReplicationOperation::Object(Box::new(request)),
+            Arc::new(ReplicationStats::new()),
+            storage,
+            Arc::new(ReplicationInFlight::default()),
+            &mrf_save_tx,
+        )
+        .await;
+
+        let entry = mrf_save_rx
+            .try_recv()
+            .expect("retryable metadata work must be kept for MRF replay");
+        assert_eq!((entry.bucket.as_str(), entry.object.as_str()), ("source", "object"));
+        assert_eq!(entry.op, MrfOpKind::Metadata);
+        assert_eq!(entry.version_id, Some(version_id));
+        assert_eq!(entry.target_arns, [arn]);
+        assert!(mrf_save_rx.try_recv().is_err());
+    }
+
+    fn purged_on_target_delete(
+        arn: &str,
+        version_id: Uuid,
+        target_status: VersionPurgeStatusType,
+    ) -> DeletedObjectReplicationInfo {
+        DeletedObjectReplicationInfo {
+            bucket: "source".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "purged".to_string(),
+                version_id: Some(version_id),
+                replication_state: Some(ReplicationState {
+                    replicate_decision_str: test_replicate_decision(&[arn]).to_string(),
+                    purge_targets: HashMap::from([(arn.to_string(), target_status)]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            op_type: ReplicationType::Delete,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_worker_journals_a_delete_whose_source_writeback_lost_the_object_lock() {
+        let arn = "arn:test";
+        let version_id = Uuid::new_v4();
+        // A bulk delete of the same key still holds the object lock.
+        let lock_timeout = EcstoreError::Lock(rustfs_lock::LockError::internal(
+            "Lock acquisition timeout for resource 'source/purged@latest' after 5s".to_string(),
+        ));
+
+        let journaled =
+            delete_worker_journal(purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete), lock_timeout).await;
+
+        assert_eq!(
+            journaled.len(),
+            1,
+            "a delete whose result never reached the source must be kept for replay"
+        );
+        let entry = &journaled[0];
+        assert_eq!((entry.bucket.as_str(), entry.object.as_str()), ("source", "purged"));
+        assert_eq!(entry.version_id, Some(version_id));
+        assert_eq!(entry.op, MrfOpKind::Delete);
+        assert_eq!(entry.target_arns, vec![arn.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn delete_worker_does_not_journal_deletes_other_paths_own() {
+        let arn = "arn:test";
+        let source_gone = || EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string());
+
+        let completed = delete_worker_journal(
+            purged_on_target_delete(arn, Uuid::new_v4(), VersionPurgeStatusType::Complete),
+            source_gone(),
+        )
+        .await;
+        assert!(completed.is_empty(), "a completed delete must not be replayed");
+
+        let target_pending = delete_worker_journal(
+            purged_on_target_delete(arn, Uuid::new_v4(), VersionPurgeStatusType::Pending),
+            source_gone(),
+        )
+        .await;
+        assert!(
+            target_pending.is_empty(),
+            "unfinished target work is recorded in the source state for the scanner, not journaled per delete"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_worker_preserves_persisted_admission_without_live_config() {
+        let arn = "arn:test";
+        for state in [
+            ReplicationState {
+                replicate_decision_str: test_replicate_decision(&[arn]).to_string(),
+                ..Default::default()
+            },
+            ReplicationState {
+                targets: HashMap::from([(arn.to_string(), ReplicationStatusType::Pending)]),
+                ..Default::default()
+            },
+            ReplicationState {
+                purge_targets: HashMap::from([(arn.to_string(), VersionPurgeStatusType::Pending)]),
+                ..Default::default()
+            },
+        ] {
+            let shared = empty_resync_shared_state();
+            let storage = Arc::new(LoadResyncNodeStore::new("pending-delete", shared.clone()));
+            let delete = DeletedObjectReplicationInfo {
+                bucket: "no-live-config".to_string(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: "pending-version".to_string(),
+                    version_id: Some(Uuid::new_v4()),
+                    replication_state: Some(state),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(
+                !replicate_delete_with_outcome(delete, storage).await,
+                "the injected storage failure must retain admitted work for retry"
+            );
+            assert!(shared.delete_storage_calls.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_worker_rejects_malformed_empty_admission() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("invalid-delete", shared.clone()));
+        let delete = DeletedObjectReplicationInfo {
+            bucket: "no-replication".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "invalid-decision".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                replication_state: Some(ReplicationState {
+                    replicate_decision_str: "invalid".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            !replicate_delete_with_outcome(delete, storage).await,
+            "malformed decisions must not be acknowledged as empty work"
+        );
+        assert_eq!(shared.delete_storage_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resync_status_observes_peer_cancellation_after_cached_pending_intent() {
         let bucket = "startup-cancel-race";
         let shared = empty_resync_shared_state();
         *shared.data.lock().expect("test data lock should not be poisoned") =
@@ -4188,23 +5679,24 @@ mod tests {
         let cached = pool
             .get_bucket_resync_status(bucket)
             .await
-            .expect("the pending intent should populate the node cache");
+            .expect("read the pending intent before peer cancellation");
         assert_eq!(cached.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncPending);
+        pool.resyncer.status_map.write().await.insert(bucket.to_string(), cached);
 
         *shared.data.lock().expect("test data lock should not be poisoned") =
             resync_test_metadata_with_status(bucket, ResyncStatusType::ResyncCanceled);
-        let stale = pool
+        let visible = pool
             .get_bucket_resync_status(bucket)
             .await
-            .expect("the ordinary status read should expose the stale-cache precondition");
-        assert_eq!(stale.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncPending);
+            .expect("status queries should observe a peer's durable cancellation");
+        assert_eq!(visible.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncCanceled);
 
         let durable = pool
             .read_durable_bucket_resync_status(bucket)
             .await
             .expect("the lock-protected status read should bypass the stale cache");
         assert_eq!(durable.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncCanceled);
-        assert_eq!(shared.read_count.load(Ordering::SeqCst), 2);
+        assert_eq!(shared.read_count.load(Ordering::SeqCst), 3);
     }
 
     async fn hold_resync_runtime_lock(
@@ -4605,6 +6097,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resync_recount_old_worker_cas_preserves_newer_cached_progress() {
+        let shared = empty_resync_shared_state();
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node", shared.clone()))).await;
+        let bucket = "late-resync-status";
+        let arn = "arn:test";
+        let old_opts = test_resync_opts(bucket, arn, "old");
+        pool.clone()
+            .admit_bucket_resync(old_opts.clone())
+            .await
+            .expect("admit old run");
+        pool.resyncer
+            .mark_status(ResyncStatusType::ResyncCompleted, old_opts.clone(), pool.storage.clone())
+            .await
+            .expect("complete old run");
+
+        shared.read_count.store(0, Ordering::SeqCst);
+        shared.delay_first_read.store(true, Ordering::SeqCst);
+        shared.hold_first_read.store(true, Ordering::SeqCst);
+        let read_started = shared.first_read_started.notified();
+        tokio::pin!(read_started);
+        read_started.as_mut().enable();
+        let old_pool = pool.clone();
+        let old_writer = tokio::spawn(async move {
+            old_pool
+                .resyncer
+                .mark_status(ResyncStatusType::ResyncCompleted, old_opts, old_pool.storage.clone())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), read_started)
+            .await
+            .expect("old writer should pause before reading durable status");
+
+        let new_opts = test_resync_opts(bucket, arn, "new");
+        pool.clone()
+            .admit_bucket_resync(new_opts.clone())
+            .await
+            .expect("admit new run");
+        let progress = TargetReplicationResyncStatus {
+            replicated_count: 3,
+            replicated_size: 12,
+            ..Default::default()
+        };
+        pool.resyncer.record_progress(&new_opts, [progress]).await;
+        shared.allow_first_read.notify_one();
+        old_writer
+            .await
+            .expect("old writer should finish")
+            .expect("stale write should be skipped");
+
+        let persisted = pool
+            .read_durable_bucket_resync_status(bucket)
+            .await
+            .expect("read durable new intent");
+        assert_eq!(persisted.targets_map[arn].resync_id, "new");
+        assert_eq!(persisted.targets_map[arn].replicated_count, 0);
+        let cached = pool
+            .get_bucket_resync_status(bucket)
+            .await
+            .expect("read new run's cached progress");
+        assert_eq!(cached.targets_map[arn].resync_id, "new");
+        assert_eq!(
+            (cached.targets_map[arn].replicated_count, cached.targets_map[arn].replicated_size),
+            (3, 12)
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_resync_status_cas_preserves_both_mutations() {
         let shared = empty_resync_shared_state();
         let mut seeded = BucketReplicationResyncStatus::new();
@@ -4689,9 +6248,10 @@ mod tests {
     #[tokio::test]
     async fn heal_queue_marks_missing_versioning_state_as_missed() {
         use super::super::replication_target_boundary::BucketTargets;
-        use s3s::dto::{
-            DeleteReplication, DeleteReplicationStatus, Destination, ReplicationConfiguration, ReplicationRule,
-            ReplicationRuleStatus,
+        use rustfs_gateway_types::dto::Status;
+        use rustfs_gateway_types::persistence::{
+            PersistedReplicationConfiguration, PersistedReplicationDestination, PersistedReplicationRule,
+            PersistedReplicationStatus,
         };
 
         let arn = "arn:rustfs:replication:us-east-1:target:bucket";
@@ -4706,14 +6266,14 @@ mod tests {
                 ..Default::default()
             },
             ReplicationConfig::new(
-                Some(ReplicationConfiguration {
+                Some(PersistedReplicationConfiguration {
                     role: String::new(),
-                    rules: vec![ReplicationRule {
+                    rules: vec![PersistedReplicationRule {
                         delete_marker_replication: None,
-                        delete_replication: Some(DeleteReplication {
-                            status: DeleteReplicationStatus::from_static(DeleteReplicationStatus::ENABLED),
+                        delete_replication: Some(PersistedReplicationStatus {
+                            status: Status::ENABLED.to_string(),
                         }),
-                        destination: Destination {
+                        destination: PersistedReplicationDestination {
                             bucket: arn.to_string(),
                             ..Default::default()
                         },
@@ -4723,7 +6283,7 @@ mod tests {
                         prefix: Some(String::new()),
                         priority: Some(1),
                         source_selection_criteria: None,
-                        status: ReplicationRuleStatus::from_static(ReplicationRuleStatus::ENABLED),
+                        status: Status::ENABLED.to_string(),
                     }],
                 }),
                 Some(BucketTargets::default()),
@@ -4819,8 +6379,120 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replicate_object_info_from_object_info_preserves_ssec_checksum() {
+    #[tokio::test]
+    async fn replication_admission_keeps_original_incarnation_and_mrf_replay_does_not_guess() {
+        let incarnation = Uuid::new_v4();
+        let target = "arn:rustfs:replication:target-a";
+        for op_type in [ReplicationType::Object, ReplicationType::Metadata] {
+            let object = ObjectInfo {
+                bucket: "source".to_string(),
+                name: "object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            };
+            let admitted = replicate_object_info_from_object_info(
+                object.clone(),
+                test_replicate_decision(&[target]),
+                op_type,
+                Some(incarnation),
+            )
+            .await;
+            assert_eq!(admitted.notification_bucket_incarnation, Some(incarnation));
+            let encoded = encode_mrf_file(&[admitted.to_mrf_entry()]).expect("encode queued replication");
+            let entries = decode_mrf_file(&encoded).expect("decode queued replication");
+            let replayed = admitted_mrf_replicate_object(object, &entries[0], op_type).await;
+            assert_eq!(
+                replayed.notification_bucket_incarnation, None,
+                "MRF replay must not infer a bucket instance from a reused name"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn queued_delete_notifications_keep_origin_across_bucket_recreation() {
+        use super::super::replication_event_sink::test_recorder;
+        use super::super::replication_metadata_boundary::{
+            bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
+            test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_storage_boundary::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(store.clone()).await;
+        test_recorder::install();
+        let bucket = "queued-delete-notification-origin";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create original bucket");
+        let original = store.bucket_incarnation_id(bucket).await.expect("original incarnation");
+        let queued = DeletedObjectReplicationInfo {
+            notification_bucket_incarnation: Some(original),
+            bucket: bucket.to_string(),
+            target_arn: "arn:rustfs:replication:target-a".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "original-object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                replication_state: Some(ReplicationState {
+                    replicate_decision_str: "malformed-decision".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let encoded = encode_mrf_file(&[queued.to_mrf_entry()]).expect("persist old delete task");
+        let entries = decode_mrf_file(&encoded).expect("recover old delete task");
+        let mut replayed = reconstructed_heal_delete_info(
+            &entries[0],
+            &ObjectInfo::default(),
+            &replicate_decision_for_admitted_targets(&entries[0].target_arns),
+        );
+        replayed
+            .delete_object
+            .replication_state
+            .as_mut()
+            .expect("reconstructed replication state")
+            .replicate_decision_str = "malformed-decision".to_string();
+
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("delete original bucket");
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create replacement bucket");
+        let replacement = store.bucket_incarnation_id(bucket).await.expect("replacement incarnation");
+        assert_ne!(original, replacement);
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let mut metadata = (*sys.read().await.get(bucket).await.expect("replacement metadata")).clone();
+        metadata.notification_config_xml = br#"<NotificationConfiguration><QueueConfiguration><Id>replacement</Id><Queue>arn:rustfs:sqs:us-east-1:replacement:webhook</Queue><Event>s3:Replication:*</Event></QueueConfiguration></NotificationConfiguration>"#.to_vec();
+        set_bucket_metadata_in(&store.ctx, metadata)
+            .await
+            .expect("install replacement notification configuration");
+
+        assert!(!replicate_delete_with_outcome(queued, store.clone()).await);
+        assert!(!replicate_delete_with_outcome(replayed, store).await);
+        let events = test_recorder::recorded_for_bucket(bucket);
+        assert_eq!(events.len(), 2, "both worker failures must emit an observable local event");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.object == "original-object" && event.event_name == "s3:Replication:OperationNotTracked")
+        );
+        assert_eq!(events[0].bucket_incarnation_id, Some(original));
+        assert_eq!(
+            events[1].bucket_incarnation_id, None,
+            "a replay without provenance must not acquire the replacement bucket's identity"
+        );
+        assert!(events.iter().all(|event| event.bucket_incarnation_id != Some(replacement)));
+    }
+
+    #[tokio::test]
+    async fn replicate_object_info_from_object_info_preserves_ssec_checksum() {
         let checksum = bytes::Bytes::from_static(b"ssec-checksum");
         let oi = ObjectInfo {
             bucket: "source".to_string(),
@@ -4833,14 +6505,14 @@ mod tests {
             ..Default::default()
         };
 
-        let ri = replicate_object_info_from_object_info(oi, ReplicateDecision::default(), ReplicationType::Object);
+        let ri = replicate_object_info_from_object_info(oi, ReplicateDecision::default(), ReplicationType::Object, None).await;
 
         assert!(ri.ssec);
         assert_eq!(ri.checksum, Some(checksum));
     }
 
-    #[test]
-    fn metadata_mrf_roundtrip_preserves_tags_and_admitted_targets() {
+    #[tokio::test]
+    async fn metadata_mrf_roundtrip_preserves_tags_and_admitted_targets() {
         let target = "arn:rustfs:replication:target-a";
         let object = ObjectInfo {
             bucket: "source".to_string(),
@@ -4849,15 +6521,20 @@ mod tests {
             user_tags: Arc::new("owner=a3".to_string()),
             ..Default::default()
         };
-        let live =
-            replicate_object_info_from_object_info(object.clone(), test_replicate_decision(&[target]), ReplicationType::Metadata);
+        let live = replicate_object_info_from_object_info(
+            object.clone(),
+            test_replicate_decision(&[target]),
+            ReplicationType::Metadata,
+            None,
+        )
+        .await;
         let persisted = live.to_mrf_entry();
         let encoded = encode_mrf_file(std::slice::from_ref(&persisted)).expect("metadata MRF entry should encode");
         let decoded = decode_mrf_file(&encoded).expect("metadata MRF entry should decode");
 
         assert_eq!(decoded[0].op, MrfOpKind::Metadata);
         assert_eq!(decoded[0].target_arns, vec![target.to_string()]);
-        let replayed = admitted_mrf_replicate_object(object, &decoded[0], ReplicationType::Metadata);
+        let replayed = admitted_mrf_replicate_object(object, &decoded[0], ReplicationType::Metadata).await;
         assert_eq!(replayed.op_type, ReplicationType::Metadata);
         assert_eq!(replayed.user_tags, "owner=a3");
         assert_eq!(replayed.admitted_target_arns(), vec![target.to_string()]);
@@ -5198,6 +6875,10 @@ mod tests {
                 hold_first_read: AtomicBool::new(false),
                 allow_first_read: Notify::new(),
                 read_count: AtomicUsize::new(0),
+                delete_storage_calls: AtomicUsize::new(0),
+                replication_lock_failures: AtomicUsize::new(0),
+                delete_error: StdMutex::new(EcstoreError::NotImplemented),
+                replay_stamp: StdMutex::new(None),
                 reported_size: StdMutex::new(None),
                 stream_read_bytes: Arc::new(AtomicUsize::new(0)),
                 write_count: AtomicUsize::new(0),
@@ -5296,12 +6977,33 @@ mod tests {
         assert!(should_retry_mrf_source_lookup(&EcstoreError::Unexpected));
     }
 
-    #[test]
-    fn mrf_metadata_replay_source_lookup_discards_missing_objects_and_retries_transient_errors() {
-        for error in [EcstoreError::FileNotFound, EcstoreError::FileVersionNotFound] {
-            assert!(!should_retry_mrf_source_lookup(&error));
+    #[tokio::test]
+    async fn mrf_object_and_metadata_replay_preserve_admission_on_source_lookup_failure() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("object-and-metadata-replay", shared.clone()));
+        for op in [
+            MrfOpKind::Object,
+            MrfOpKind::Heal,
+            MrfOpKind::ExistingObject,
+            MrfOpKind::Metadata,
+        ] {
+            let entry = MrfReplicateEntry {
+                bucket: "source".to_string(),
+                object: "object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                op,
+                target_arns: vec!["arn:rustfs:replication:admitted-target".to_string()],
+                ..Default::default()
+            };
+            let mut retained = Vec::new();
+            assert_eq!(replay_mrf_entry(&entry, &storage, &mut retained).await, None);
+            assert_eq!(retained, [entry]);
         }
-        assert!(should_retry_mrf_source_lookup(&EcstoreError::Unexpected));
+        assert_eq!(
+            shared.delete_storage_calls.load(Ordering::SeqCst),
+            4,
+            "one source lookup per replay operation"
+        );
     }
 
     #[tokio::test]
@@ -6162,6 +7864,529 @@ mod tests {
         assert_eq!(retained.target_arns, entry.target_arns);
     }
 
+    #[tokio::test]
+    async fn mrf_replay_loop_drains_entries_persisted_after_startup() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-runtime-replay", shared.clone()));
+        // A force-delete intent from a superseded generation replays as
+        // Skipped, so a pass that reaches it acknowledges it off the journal.
+        let stale_intent = |object: &str| MrfReplicateEntry {
+            bucket: "mrf-runtime-replay".to_string(),
+            object: object.to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(uuid::Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        let journal_drained = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        let handle = spawn_mrf_replay_loop(storage, Duration::from_millis(20));
+        for object in ["first", "second"] {
+            *shared.data.lock().expect("test data lock should not be poisoned") =
+                encode_mrf_file(&[stale_intent(object)]).expect("MRF entry should encode");
+            assert!(
+                journal_drained().await,
+                "an MRF entry persisted while the server runs must be replayed without a restart ({object})"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_periodic_replay_runs_once_per_interval_across_nodes() {
+        let shared = empty_resync_shared_state();
+        let node_a = Arc::new(LoadResyncNodeStore::new("mrf-node-a", shared.clone()));
+        let node_b = Arc::new(LoadResyncNodeStore::new("mrf-node-b", shared.clone()));
+        let interval = Duration::from_secs(1);
+        let persist_backlog = |object: &str| {
+            let entry = MrfReplicateEntry {
+                bucket: "mrf-node-replay".to_string(),
+                object: object.to_string(),
+                op: MrfOpKind::Delete,
+                force_delete_id: Some(uuid::Uuid::new_v4()),
+                force_delete_local_commit: false,
+                target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+                ..Default::default()
+            };
+            *shared.data.lock().expect("test data lock should not be poisoned") =
+                encode_mrf_file(&[entry]).expect("MRF entry should encode");
+        };
+        let journal_is_empty = || shared.data.lock().expect("test data lock should not be poisoned").is_empty();
+
+        persist_backlog("first");
+        assert_eq!(
+            replay_mrf_journal(&node_a, Some(interval)).await,
+            MrfReplayOutcome::Drained,
+            "node A's periodic pass should replay and drain"
+        );
+        assert!(journal_is_empty(), "node A's pass should acknowledge the replayed entry");
+
+        // Node B's timer fires within the same interval with a backlog present.
+        persist_backlog("second");
+        assert_eq!(
+            replay_mrf_journal(&node_b, Some(interval)).await,
+            MrfReplayOutcome::SkippedOrLocked,
+            "a node must not replay within one interval of another node's pass"
+        );
+        assert!(!journal_is_empty(), "the backlog should wait for the next interval");
+
+        assert_eq!(
+            replay_mrf_journal(&node_b, None).await,
+            MrfReplayOutcome::Drained,
+            "the startup pass should replay regardless of the shared stamp"
+        );
+        assert!(journal_is_empty(), "the startup pass should acknowledge the replayed entry");
+
+        persist_backlog("third");
+        tokio::time::sleep(interval).await;
+        assert_eq!(
+            replay_mrf_journal(&node_a, Some(interval)).await,
+            MrfReplayOutcome::Drained,
+            "a periodic pass should replay once the interval has elapsed"
+        );
+        assert!(journal_is_empty(), "the due pass should acknowledge the replayed entry");
+    }
+
+    #[tokio::test]
+    async fn source_deferred_delete_and_object_retry_fast_before_mrf_journal() {
+        let arn = "arn:test";
+        let shared = empty_resync_shared_state();
+        *shared.delete_error.lock().expect("delete error lock should not be poisoned") = EcstoreError::Lock(
+            rustfs_lock::LockError::internal("Lock acquisition timeout for resource 'source/dm-key@latest' after 5s".to_string()),
+        );
+        let storage = Arc::new(LoadResyncNodeStore::new("fast-retry-test", shared));
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let (retry_tx, mut retry_rx) = mpsc::channel(16);
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(16);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 16, Duration::from_millis(5));
+
+        // 1. Delete marker hitting SourceDeferred should perform 3 bounded in-memory retries
+        //    before falling back to mrf_save_tx on the 4th failure.
+        let delete_marker = DeletedObjectReplicationInfo {
+            bucket: "source".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "dm-key".to_string(),
+                delete_marker: true,
+                replication_state: Some(ReplicationState {
+                    replicate_decision_str: test_replicate_decision(&[arn]).to_string(),
+                    targets: HashMap::from([(arn.to_string(), ReplicationStatusType::Pending)]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            op_type: ReplicationType::Delete,
+            ..Default::default()
+        };
+
+        let mut current = ReplicationOperation::Delete(Box::new(delete_marker));
+        for attempt in 0..SOURCE_DEFERRED_FAST_RETRY_MAX {
+            process_replication_operation_with_retry(
+                current,
+                stats.clone(),
+                storage.clone(),
+                in_flight.clone(),
+                &mrf_save_tx,
+                Some(&fast_retry),
+            )
+            .await;
+            assert!(
+                mrf_save_rx.try_recv().is_err(),
+                "delete marker should not journal before fast retries are exhausted (attempt {attempt})"
+            );
+            current = tokio::time::timeout(Duration::from_secs(2), retry_rx.recv())
+                .await
+                .expect("fast retry should arrive promptly")
+                .expect("retry channel should stay open");
+        }
+        // Exhausted attempt: journals to MRF and schedules no further fast retry.
+        process_replication_operation_with_retry(
+            current,
+            stats.clone(),
+            storage.clone(),
+            in_flight.clone(),
+            &mrf_save_tx,
+            Some(&fast_retry),
+        )
+        .await;
+        let journaled = mrf_save_rx
+            .try_recv()
+            .expect("exhausted delete marker should fall back to MRF journal");
+        assert_eq!((journaled.bucket.as_str(), journaled.object.as_str()), ("source", "dm-key"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), retry_rx.recv())
+                .await
+                .is_err(),
+            "no additional fast retry should be scheduled after exhaustion"
+        );
+
+        // 2. Version purge hitting SourceDeferred MUST always journal immediately for crash durability.
+        let version_purge = purged_on_target_delete(arn, Uuid::new_v4(), VersionPurgeStatusType::Complete);
+        process_replication_operation_with_retry(
+            ReplicationOperation::Delete(Box::new(version_purge)),
+            stats.clone(),
+            storage.clone(),
+            in_flight.clone(),
+            &mrf_save_tx,
+            Some(&fast_retry),
+        )
+        .await;
+        let purge_journaled = mrf_save_rx
+            .try_recv()
+            .expect("version purge must journal immediately on SourceDeferred");
+        assert_eq!(purge_journaled.object, "purged");
+        // Drain the concurrent fast retry scheduled for the version purge.
+        let _ = tokio::time::timeout(Duration::from_secs(2), retry_rx.recv())
+            .await
+            .expect("version purge fast retry should also arrive");
+
+        // 3. Object returning ReplicationAttemptDisposition::Retry performs 3 fast retries then journals.
+        let mut obj = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "obj-retry".to_string(),
+            version_id: Some(Uuid::new_v4()),
+            op_type: ReplicationType::Object,
+            dsc: test_replicate_decision(&[arn]),
+            ..Default::default()
+        };
+        obj.replication_generation.invalid = true;
+        let mut current_obj = ReplicationOperation::Object(Box::new(obj));
+        for attempt in 0..SOURCE_DEFERRED_FAST_RETRY_MAX {
+            process_replication_operation_with_retry(
+                current_obj,
+                stats.clone(),
+                storage.clone(),
+                in_flight.clone(),
+                &mrf_save_tx,
+                Some(&fast_retry),
+            )
+            .await;
+            assert!(
+                mrf_save_rx.try_recv().is_err(),
+                "object retry should not journal before exhaustion (attempt {attempt})"
+            );
+            current_obj = tokio::time::timeout(Duration::from_secs(2), retry_rx.recv())
+                .await
+                .expect("object fast retry should arrive promptly")
+                .expect("retry channel should stay open");
+        }
+        process_replication_operation_with_retry(
+            current_obj,
+            stats.clone(),
+            storage.clone(),
+            in_flight.clone(),
+            &mrf_save_tx,
+            Some(&fast_retry),
+        )
+        .await;
+        let obj_journaled = mrf_save_rx
+            .try_recv()
+            .expect("exhausted object retry should fall back to MRF journal");
+        assert_eq!(obj_journaled.object, "obj-retry");
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_wakes_promptly_on_flush_notify() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-wake-replay", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        let stale_intent = |object: &str| MrfReplicateEntry {
+            bucket: "mrf-wake-bucket".to_string(),
+            object: object.to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        let journal_drained = || async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        // Long periodic interval (300s), short wake debounce (30ms).
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(30),
+        );
+        for object in ["wake-first", "wake-second-within-debounce"] {
+            *shared.data.lock().expect("test data lock should not be poisoned") =
+                encode_mrf_file(&[stale_intent(object)]).expect("MRF entry should encode");
+            wake_notify.notify_one();
+            assert!(
+                journal_drained().await,
+                "flush notification must wake MRF replay promptly without waiting 300s ({object})"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_retries_retained_pending_with_backoff_and_resets_on_drain() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-retained-backoff", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        // An Object entry hits `LoadResyncNodeStore::get_object_info` -> `NotImplemented`
+        // (retryable), so every pass retains it and returns `MrfReplayOutcome::RetainedPending`.
+        let retained_entry = MrfReplicateEntry {
+            bucket: "mrf-retained-bucket".to_string(),
+            object: "retained-obj".to_string(),
+            op: MrfOpKind::Object,
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[retained_entry]).expect("MRF entry should encode");
+
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(30),
+        );
+        // Single wake: passes 2 and 3 must run automatically via retained backoff
+        // (30ms -> 60ms) without waiting 300s or requiring additional notifications.
+        wake_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.write_count.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retained MRF entries must keep retrying with bounded backoff instead of falling back to 300s");
+        assert!(shared.delete_storage_calls.load(Ordering::SeqCst) >= 3);
+
+        // Replace with an entry that drains cleanly (`Drained`) so the next backoff
+        // tick clears the armed deadline and returns the loop to the 300s idle interval.
+        let draining_entry = MrfReplicateEntry {
+            bucket: "mrf-retained-bucket".to_string(),
+            object: "draining-intent".to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[draining_entry]).expect("MRF entry should encode");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("next backoff retry should drain the journal");
+
+        // After `Drained`, no further reads should occur during an idle window > debounce.
+        let reads_after_drain = shared.read_count.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            shared.read_count.load(Ordering::SeqCst),
+            reads_after_drain,
+            "Drained outcome must clear backoff and return to the idle MRF_REPLAY_INTERVAL"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_keeps_deferred_wake_armed_across_skipped_or_locked() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-deferred-stay-armed", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        let draining_entry = MrfReplicateEntry {
+            bucket: "mrf-deferred-bucket".to_string(),
+            object: "stay-armed".to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[draining_entry]).expect("MRF entry should encode");
+
+        // Stamp 50ms ahead with 100ms debounce:
+        // - t=0ms (DirectWake): |0 - 50| = 50 < 100 -> SkippedOrLocked, arms DeferredWake #1 (+100ms).
+        // - t=100ms (DeferredWake #1): |100 - 50| = 50 < 100 -> SkippedOrLocked again!
+        //   Must stay armed for DeferredWake #2 (+100ms) instead of falling back to 300s.
+        // - t=200ms (DeferredWake #2): |200 - 50| = 150 >= 100 -> Drained.
+        *shared
+            .replay_stamp
+            .lock()
+            .expect("test replay stamp lock should not be poisoned") = Some((unix_millis_now() + 50).to_string().into_bytes());
+
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(100),
+        );
+        wake_notify.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("DeferredWake returning SkippedOrLocked must stay armed instead of dropping to 300s");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_wakes_promptly_on_notify_during_long_retained_backoff() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-wake-during-backoff", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        let retained_entry = MrfReplicateEntry {
+            bucket: "mrf-backoff-wake".to_string(),
+            object: "retained-obj".to_string(),
+            op: MrfOpKind::Object,
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[retained_entry]).expect("MRF entry should encode");
+
+        // Backoff progression with 40ms debounce: 40 -> 80 -> 160 -> 320 -> 640 -> 1280ms.
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(40),
+        );
+        wake_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while shared.write_count.load(Ordering::SeqCst) < 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("loop should reach the 1280ms backoff tier");
+
+        // Wait past the 40ms debounce window while ~1220ms of retained backoff remains,
+        // swap to a drainable entry, and fire a target-recovery notify.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let draining_entry = MrfReplicateEntry {
+            bucket: "mrf-backoff-wake".to_string(),
+            object: "recovered-intent".to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[draining_entry]).expect("MRF entry should encode");
+        wake_notify.notify_one();
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("target recovery notify must wake replay immediately instead of waiting out the long retained backoff");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn replication_pool_trait_notify_mrf_replay_wakes_replayer() {
+        let shared = empty_resync_shared_state();
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("mrf-trait-notify", shared))).await;
+        let notified = pool.mrf_replay_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let trait_pool: &DynReplicationPool = pool.as_ref();
+        trait_pool.notify_mrf_replay();
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("ReplicationPoolTrait::notify_mrf_replay must wake mrf_replay_notify");
+    }
+
+    #[tokio::test]
+    async fn mrf_persister_retries_failed_flush_with_backoff_instead_of_interval() {
+        temp_env::async_with_vars([("RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS", Some("60000"))], async {
+            let shared = empty_resync_shared_state();
+            shared.fail_next_write.store(true, Ordering::SeqCst);
+            let pool = new_test_replication_pool_with_mrf_capacity(
+                Arc::new(LoadResyncNodeStore::new("mrf-fast-retry", shared.clone())),
+                1024,
+            )
+            .await;
+
+            pool.start_mrf_persister().await;
+            tokio::task::yield_now().await;
+            for index in 0..1000 {
+                pool.mrf_save_tx
+                    .send(MrfReplicateEntry {
+                        bucket: "mrf-fast-retry".to_string(),
+                        object: format!("entry-{index}"),
+                        op: MrfOpKind::Object,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("MRF entry should queue");
+            }
+
+            // Despite the 60s flush interval, the failed first flush must retry via
+            // MRF_RETRY_INITIAL_DELAY (100ms) instead of waiting one or two full intervals.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let data = shared.data.lock().expect("test data lock should not be poisoned").clone();
+                    if decode_mrf_file(&data).is_ok_and(|entries| entries.len() == 1000) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("failed MRF flush should retry quickly via backoff instead of waiting 60s");
+
+            let persister_handle = pool
+                .task_handles
+                .lock()
+                .await
+                .pop()
+                .expect("MRF persister task should be registered");
+            persister_handle.abort();
+        })
+        .await;
+    }
+
+    #[test]
+    fn mrf_replay_due_tolerates_missing_and_skewed_stamps() {
+        let interval = Duration::from_secs(300);
+        let now = 1_000_000_000;
+        assert!(mrf_replay_due(None, now, interval));
+        assert!(!mrf_replay_due(Some(now - 299_999), now, interval));
+        assert!(mrf_replay_due(Some(now - 300_000), now, interval));
+        assert!(
+            !mrf_replay_due(Some(now + 1_000), now, interval),
+            "small clock skew should still space passes"
+        );
+        assert!(
+            mrf_replay_due(Some(now + 300_000), now, interval),
+            "a stamp an interval ahead must not suppress replay"
+        );
+    }
+
     #[test]
     fn mrf_entry_delete_marker_roundtrip() {
         let dm_vid = Uuid::new_v4();
@@ -6898,5 +9123,130 @@ mod tests {
             None,
             "the MRF replay must keep refusing to guess when the recorded ids were inconsistent"
         );
+    }
+
+    #[tokio::test]
+    async fn object_target_offline_disposition_journals_to_mrf_without_fast_retry_loop() {
+        let arn = "arn:rustfs:replication::offline-target:replica";
+        let version_id = Uuid::new_v4();
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let (retry_tx, mut retry_rx) = mpsc::channel(16);
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(16);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 16, Duration::from_millis(5));
+
+        let obj = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "offline-key".to_string(),
+            version_id: Some(version_id),
+            op_type: ReplicationType::Object,
+            dsc: test_replicate_decision(&[arn]),
+            ..Default::default()
+        };
+        let retry_key = ReplicationInFlightKey::from(&obj);
+        let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &obj);
+        let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
+
+        assert!(!ReplicationAttemptDisposition::PersistedTargetOffline.consumes_mrf_entry());
+        handle_object_replication_disposition(
+            ReplicationAttemptDisposition::PersistedTargetOffline,
+            ObjectRetryDispositionContext {
+                object: Box::new(obj.clone()),
+                stats: stats.clone(),
+                in_flight: in_flight.clone(),
+                mrf_save_tx: &mrf_save_tx,
+                fast_retry: Some(&fast_retry),
+                backlog,
+                in_flight_guard,
+            },
+        )
+        .await;
+
+        let journaled = mrf_save_rx
+            .try_recv()
+            .expect("PersistedTargetOffline must journal immediately to MRF");
+        assert_eq!((journaled.bucket.as_str(), journaled.object.as_str()), ("source", "offline-key"));
+        assert_eq!(journaled.version_id, Some(version_id));
+        assert_eq!(journaled.target_arns, vec![arn.to_string()]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), retry_rx.recv())
+                .await
+                .is_err(),
+            "PersistedTargetOffline must not hot-loop via fast_retry"
+        );
+
+        // Persisted and Superseded dispositions clear fast_retry without journaling.
+        for disposition in [
+            ReplicationAttemptDisposition::Persisted,
+            ReplicationAttemptDisposition::Superseded,
+        ] {
+            let (_, permit) = fast_retry.try_reserve_retry(&retry_key).expect("seed an in-process retry");
+            drop(permit);
+            let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &obj);
+            let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
+            handle_object_replication_disposition(
+                disposition,
+                ObjectRetryDispositionContext {
+                    object: Box::new(obj.clone()),
+                    stats: stats.clone(),
+                    in_flight: in_flight.clone(),
+                    mrf_save_tx: &mrf_save_tx,
+                    fast_retry: Some(&fast_retry),
+                    backlog,
+                    in_flight_guard,
+                },
+            )
+            .await;
+            assert!(mrf_save_rx.try_recv().is_err());
+            assert!(retry_rx.try_recv().is_err());
+            assert!(fast_retry.attempts.lock().expect("fast retry attempts").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn object_fast_retry_with_closed_queue_journals_original_admission() {
+        let (retry_tx, retry_rx) = mpsc::channel(1);
+        drop(retry_rx);
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(1);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 1, Duration::ZERO);
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let object = ReplicateObjectInfo {
+            bucket: "source".to_owned(),
+            name: "closed-worker".to_owned(),
+            size: 4096,
+            version_id: Some(Uuid::new_v4()),
+            op_type: ReplicationType::Metadata,
+            retry_count: 2,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
+            ..Default::default()
+        };
+        let expected = object.to_mrf_entry();
+        stats.inc_q(&object.bucket, object.size, object.delete_marker, object.op_type);
+        stats.inc_target_q(&object.bucket, &expected.target_arns, object.size);
+        assert!(in_flight.try_begin(&object));
+        let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &object);
+        let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &object);
+
+        handle_object_replication_disposition(
+            ReplicationAttemptDisposition::Retry,
+            ObjectRetryDispositionContext {
+                object: Box::new(object),
+                stats,
+                in_flight: in_flight.clone(),
+                mrf_save_tx: &mrf_save_tx,
+                fast_retry: Some(&fast_retry),
+                backlog,
+                in_flight_guard,
+            },
+        )
+        .await;
+        let entry = tokio::time::timeout(Duration::from_secs(2), mrf_save_rx.recv())
+            .await
+            .expect("fast retry should fall back to the journal")
+            .expect("journal channel should contain the original admission");
+        assert_eq!(entry, expected);
+        assert_eq!(in_flight.len(), 0);
+        assert!(fast_retry.attempts.lock().expect("fast retry attempts").is_empty());
     }
 }

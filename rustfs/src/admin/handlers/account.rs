@@ -18,8 +18,7 @@
 //! * `POST /rustfs/admin/v3/account/password` — rotate the caller's own secret
 //!
 //! These act on whoever is calling rather than on a target named in the
-//! request, so they carry no admin-action gate: every authenticated identity
-//! may inspect and manage itself. What they do carry instead is a proof-of-
+//! request. Rotation honors explicit policy denials and requires a proof-of-
 //! knowledge check, because a signature only proves that a credential was
 //! *used* — the Console signs with a short-lived STS session, so a hijacked
 //! browser tab could otherwise rewrite the parent identity's password without
@@ -31,18 +30,19 @@
 use super::account_audit::{
     AccountAuditContext, AccountAuditFailure, AccountAuditOperation, AccountAuditRecord, emit as emit_audit,
 };
-use super::admin_json_response;
 use super::iam_error::iam_error_to_s3_error;
+use super::owned_admin_json_response;
 use super::site_replication::site_replication_iam_change_hook;
 use super::supervise_admin_mutation;
-use crate::admin::auth::validate_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
-use crate::admin::runtime_sources::{current_action_credentials, current_ready_iam_handle, object_store_from_req};
-use crate::admin::service::caller_identity::{CallerIdentity, oidc_profile_fields};
-use crate::admin::storage_api::s3::{self, Body, S3ErrorCode, S3Request, S3Response, S3Result};
+use crate::admin::auth::{SelfServiceMutation, validate_admin_request};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::runtime_sources::{current_action_credentials, current_ready_iam_handle, object_store_from_envelope};
+use crate::admin::service::caller_identity::{CallerIdentity, OidcProfileFields, oidc_profile_fields};
+use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
 use crate::admin::utils::read_compatible_admin_body;
 use crate::auth::constant_time_eq;
-use crate::server::RemoteAddr;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -77,16 +77,14 @@ pub struct SelfAccountInfoHandler {}
 struct SelfAccountInfoResponse {
     #[serde(flatten)]
     account: SelfAccountInfo,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<String>,
+    #[serde(flatten)]
+    profile: OidcProfileFields,
 }
 
 #[async_trait::async_trait]
 impl Operation for SelfAccountInfoHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let caller = CallerIdentity::resolve(&req).await?;
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let caller = CallerIdentity::resolve_envelope(req.envelope()).await?;
         let iam_store =
             current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
 
@@ -110,7 +108,7 @@ impl Operation for SelfAccountInfoHandler {
 
         // Reported inline rather than behind a second round trip, so a client
         // can render the whole security surface from one response.
-        let mfa = match object_store_from_req(&req) {
+        let mfa = match object_store_from_envelope(req.envelope()) {
             Some(store) => {
                 let status = mfa_service::status(store, &caller.access_key, OffsetDateTime::now_utc())
                     .await
@@ -134,7 +132,7 @@ impl Operation for SelfAccountInfoHandler {
             None => return Err(s3::error(S3ErrorCode::ServiceUnavailable, "the object store is not ready")),
         };
 
-        let (username, email) = oidc_profile_fields(&caller.credentials);
+        let profile = oidc_profile_fields(&caller.credentials);
         let info = SelfAccountInfoResponse {
             account: SelfAccountInfo {
                 access_key: caller.access_key.clone(),
@@ -148,11 +146,10 @@ impl Operation for SelfAccountInfoHandler {
                 mutable: caller.mutability(),
                 mfa,
             },
-            username,
-            email,
+            profile,
         };
 
-        admin_json_response(req.uri.path(), &caller.credentials.secret_key, StatusCode::OK, &info)
+        owned_admin_json_response(req.uri().path(), &caller.credentials.secret_key, StatusCode::OK, &info)
     }
 }
 
@@ -161,9 +158,15 @@ pub struct ChangeOwnPasswordHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ChangeOwnPasswordHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let caller = CallerIdentity::resolve(&req).await?;
-        let audit = AccountAuditContext::from_request(&req);
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let signing_secret = req
+            .credentials()
+            .ok_or_else(|| s3::error(S3ErrorCode::AccessDenied, "authentication required"))?
+            .require_secret_key()
+            .map_err(|_| s3::error(S3ErrorCode::AccessDenied, "the request credential carries no secret key"))?
+            .to_string();
+        let caller = CallerIdentity::resolve_envelope(req.envelope()).await?;
+        let audit = AccountAuditContext::from_envelope(req.envelope());
 
         if let Err(err) = caller.ensure_credential_mutation_allowed() {
             emit_audit(
@@ -179,31 +182,25 @@ impl Operation for ChangeOwnPasswordHandler {
             return Err(err);
         }
 
-        let path = req.uri.path().to_string();
+        SelfServiceMutation::Password
+            .check(&req, &caller.credentials, caller.is_owner)
+            .await?;
+
+        let path = req.uri().path().to_string();
         let body =
-            read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key).await?;
+            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+                .await?;
         let request: ChangePasswordRequest = serde_json::from_slice(&body)
             .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid change-password request: {e}")))?;
 
-        let iam_store =
-            current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
-
-        let Some(stored) = iam_store.get_user(&caller.access_key).await else {
-            // Reached only if the identity was deleted between authentication
-            // and this lookup.
-            emit_audit(
-                &audit,
-                AccountAuditRecord::failure(
-                    AccountAuditOperation::ChangeOwnPassword,
-                    &caller.access_key,
-                    caller.identity_type,
-                    AccountAuditFailure::Internal,
-                ),
-            );
-            return Err(s3::error(S3ErrorCode::InvalidRequest, "the calling identity no longer exists"));
+        // An STS session signs with its own secret. A direct IAM request must
+        // have been signed with the same password the caller is replacing.
+        let expected_signing_secret = if caller.identity_type == IdentityType::Sts {
+            &caller.credentials.secret_key
+        } else {
+            &request.current_secret_key
         };
-
-        if !constant_time_eq(&request.current_secret_key, &stored.credentials.secret_key) {
+        if !constant_time_eq(expected_signing_secret, &signing_secret) {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_ACCOUNT,
@@ -244,8 +241,10 @@ impl Operation for ChangeOwnPasswordHandler {
         }
 
         let access_key = caller.access_key.clone();
-        let new_secret_key = request.new_secret_key.clone();
+        let current_secret_key = request.current_secret_key;
+        let new_secret_key = request.new_secret_key;
         let identity_type = caller.identity_type;
+        let session_credentials = (identity_type == IdentityType::Sts).then(|| caller.credentials.clone());
         let session_access_key = caller.session_access_key.clone();
         let audit_for_task = audit.clone();
 
@@ -256,31 +255,35 @@ impl Operation for ChangeOwnPasswordHandler {
             let iam_store =
                 current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
 
-            let (updated_at, status) = iam_store
-                .set_user_secret_key(&access_key, &new_secret_key)
-                .await
-                .map_err(iam_error_to_s3_error)?;
-
-            // Sessions minted under the old secret must not outlive it. A
-            // failure here is reported but does not undo the rotation: the new
-            // secret is already authoritative, and re-running the revocation is
-            // safe, whereas rolling the secret back would resurrect it.
-            let revoked = match iam_store.revoke_sts_sessions_for_parent(&access_key).await {
-                Ok(revoked) => revoked,
-                Err(err) => {
-                    warn!(
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_ACCOUNT,
-                        event = EVENT_ADMIN_ACCOUNT_STATE,
-                        action = "change_own_password",
-                        access_key = %MaskedAccessKey(&access_key),
-                        result = "session_revocation_incomplete",
-                        error = ?err,
-                        "admin account state"
-                    );
-                    0
+            let rotation = match session_credentials.as_ref() {
+                Some(session) => {
+                    iam_store
+                        .change_own_secret_key_from_session(&access_key, &current_secret_key, &new_secret_key, session)
+                        .await
+                }
+                None => {
+                    iam_store
+                        .change_own_secret_key(&access_key, &current_secret_key, &new_secret_key)
+                        .await
                 }
             };
+            let (updated_at, status, revoked) = rotation.map_err(|error| {
+                if matches!(error, rustfs_iam::error::Error::IAMActionNotAllowed) {
+                    emit_audit(
+                        &audit_for_task,
+                        AccountAuditRecord::failure(
+                            AccountAuditOperation::ChangeOwnPassword,
+                            &access_key,
+                            identity_type,
+                            AccountAuditFailure::InvalidCurrentSecret,
+                        )
+                        .with_session_access_key(session_access_key.as_deref()),
+                    );
+                    s3::error(S3ErrorCode::InvalidRequest, "the current secret key is incorrect")
+                } else {
+                    iam_error_to_s3_error(error)
+                }
+            })?;
 
             emit_audit(
                 &audit_for_task,
@@ -309,7 +312,7 @@ impl Operation for ChangeOwnPasswordHandler {
         })
         .await?;
 
-        admin_json_response(
+        owned_admin_json_response(
             &path,
             &caller.credentials.secret_key,
             StatusCode::OK,
@@ -338,8 +341,8 @@ struct SetUserSecretKeyQuery {
 
 #[async_trait::async_trait]
 impl Operation for SetUserSecretKeyHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let query: SetUserSecretKeyQuery = match req.uri.query() {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let query: SetUserSecretKeyQuery = match req.uri().query() {
             Some(query) => serde_urlencoded::from_str(query)
                 .map_err(|_| s3::error(S3ErrorCode::InvalidArgument, "failed to decode query"))?,
             None => SetUserSecretKeyQuery::default(),
@@ -349,8 +352,8 @@ impl Operation for SetUserSecretKeyHandler {
             return Err(s3::error(S3ErrorCode::InvalidArgument, "access key is empty"));
         }
 
-        let caller = CallerIdentity::resolve(&req).await?;
-        let audit = AccountAuditContext::from_request(&req);
+        let caller = CallerIdentity::resolve_envelope(req.envelope()).await?;
+        let audit = AccountAuditContext::from_envelope(req.envelope());
 
         // The root identity is provisioned from the environment; its secret is a
         // process-wide `OnceLock` that also derives the internode RPC secret, so
@@ -373,12 +376,12 @@ impl Operation for SetUserSecretKeyHandler {
         }
 
         validate_admin_request(
-            &req.headers,
+            req.headers(),
             &caller.credentials,
             caller.is_owner,
             false,
             vec![Action::AdminAction(AdminAction::CreateUserAdminAction)],
-            req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
+            req.envelope(),
         )
         .await
         .inspect_err(|_| {
@@ -394,9 +397,16 @@ impl Operation for SetUserSecretKeyHandler {
             );
         })?;
 
-        let path = req.uri.path().to_string();
+        if target == caller.access_key {
+            SelfServiceMutation::Password
+                .check(&req, &caller.credentials, caller.is_owner)
+                .await?;
+        }
+
+        let path = req.uri().path().to_string();
         let body =
-            read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key).await?;
+            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+                .await?;
         let request: SetUserSecretKeyRequest = serde_json::from_slice(&body)
             .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid set-user-secret-key request: {e}")))?;
 
@@ -424,27 +434,10 @@ impl Operation for SetUserSecretKeyHandler {
                 ));
             }
 
-            let (updated_at, status) = iam_store
-                .set_user_secret_key(&target, &request.secret_key)
+            let (updated_at, status, revoked) = iam_store
+                .rotate_user_secret_key(&target, &request.secret_key)
                 .await
                 .map_err(iam_error_to_s3_error)?;
-
-            let revoked = match iam_store.revoke_sts_sessions_for_parent(&target).await {
-                Ok(revoked) => revoked,
-                Err(err) => {
-                    warn!(
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_ACCOUNT,
-                        event = EVENT_ADMIN_ACCOUNT_STATE,
-                        action = "set_user_secret_key",
-                        access_key = %MaskedAccessKey(&target),
-                        result = "session_revocation_incomplete",
-                        error = ?err,
-                        "admin account state"
-                    );
-                    0
-                }
-            };
 
             emit_audit(
                 &audit_for_task,
@@ -473,7 +466,7 @@ impl Operation for SetUserSecretKeyHandler {
         })
         .await?;
 
-        admin_json_response(
+        owned_admin_json_response(
             &path,
             &caller.credentials.secret_key,
             StatusCode::OK,
@@ -521,26 +514,29 @@ fn secret_key_rotation_item(access_key: &str, secret_key: &str, status: AccountS
 /// matching the other IAM site-replication hooks. `status` and `updated_at`
 /// come from the persisting write itself, so the item carries exactly the
 /// state that was stored.
-async fn broadcast_secret_key_rotation(
+fn broadcast_secret_key_rotation<'a>(
     action: &'static str,
-    access_key: &str,
-    secret_key: &str,
+    access_key: &'a str,
+    secret_key: &'a str,
     status: AccountStatus,
     updated_at: OffsetDateTime,
-) {
-    if let Err(err) = site_replication_iam_change_hook(secret_key_rotation_item(access_key, secret_key, status, updated_at)).await
-    {
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_ACCOUNT,
-            event = EVENT_ADMIN_ACCOUNT_STATE,
-            action,
-            access_key = %MaskedAccessKey(access_key),
-            result = "site_replication_hook_failed",
-            error = ?err,
-            "admin account state"
-        );
-    }
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if let Err(err) =
+            site_replication_iam_change_hook(secret_key_rotation_item(access_key, secret_key, status, updated_at)).await
+        {
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_ACCOUNT,
+                event = EVENT_ADMIN_ACCOUNT_STATE,
+                action,
+                access_key = %MaskedAccessKey(access_key),
+                result = "site_replication_hook_failed",
+                error = ?err,
+                "admin account state"
+            );
+        }
+    })
 }
 
 /// Reject a new secret that would be useless or a no-op.
@@ -563,6 +559,23 @@ fn validate_new_secret_key(request: &ChangePasswordRequest) -> S3Result<()> {
 mod tests {
     use super::*;
     use crate::server::ADMIN_PREFIX;
+
+    #[tokio::test]
+    async fn change_own_password_without_a_secret_key_is_access_denied() {
+        let req = crate::admin::operation::test_support::TestRequest::new(
+            Method::POST,
+            format!("{ADMIN_PREFIX}/v3/change-own-password")
+                .parse::<http::Uri>()
+                .expect("uri"),
+        )
+        .credentials_without_secret("account-user", None)
+        .build();
+        let err = ChangeOwnPasswordHandler {}
+            .call(req, Params::new())
+            .await
+            .expect_err("a credential without a secret key cannot rotate its password");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    }
     use rustfs_madmin::account::{AccountMutability, CredentialsSource};
 
     #[test]
@@ -580,20 +593,26 @@ mod tests {
                 mutable: AccountMutability::default(),
                 mfa: AccountMfaSummary::default(),
             },
-            username: Some("oidc-user".to_string()),
-            email: Some("oidc-user@example.test".to_string()),
+            profile: OidcProfileFields {
+                username: Some("oidc-user".to_string()),
+                email: Some("oidc-user@example.test".to_string()),
+                display_name: Some("OIDC User".to_string()),
+                picture: Some("https://idp.example.test/oidc-user.png".to_string()),
+            },
         };
 
         let value = serde_json::to_value(&response).expect("serialize account response");
         assert_eq!(value["access_key"], "virtual-parent");
         assert_eq!(value["username"], "oidc-user");
         assert_eq!(value["email"], "oidc-user@example.test");
+        assert_eq!(value["display_name"], "OIDC User");
+        assert_eq!(value["picture"], "https://idp.example.test/oidc-user.png");
 
-        response.username = None;
-        response.email = None;
+        response.profile = OidcProfileFields::default();
         let legacy_shape = serde_json::to_value(&response).expect("serialize account response without OIDC fields");
-        assert!(!legacy_shape.as_object().unwrap().contains_key("username"));
-        assert!(!legacy_shape.as_object().unwrap().contains_key("email"));
+        for key in ["username", "email", "display_name", "picture"] {
+            assert!(!legacy_shape.as_object().unwrap().contains_key(key), "{key} must be omitted");
+        }
     }
 
     fn change_request(current: &str, new: &str) -> ChangePasswordRequest {
@@ -648,16 +667,23 @@ mod tests {
     #[test]
     fn both_rotation_handlers_broadcast_after_revoking_sessions() {
         let src = include_str!("account.rs");
-        for marker in [
-            "impl Operation for ChangeOwnPasswordHandler",
-            "impl Operation for SetUserSecretKeyHandler",
+        // Session revocation now runs inside the IAM rotation call, under the
+        // per-key mutation lock, so the handler must reach that call before it
+        // broadcasts the new secret to peer sites.
+        for (marker, rotation) in [
+            ("impl Operation for ChangeOwnPasswordHandler", "change_own_secret_key("),
+            ("impl Operation for SetUserSecretKeyHandler", "rotate_user_secret_key("),
         ] {
             let start = src.find(marker).expect("handler should exist");
             let block = &src[start..];
             let block = &block[..block.find("\n}\n").expect("handler block end")];
             let revoke = block
-                .find("revoke_sts_sessions_for_parent")
-                .expect("handler must revoke sessions");
+                .find(rotation)
+                .expect("handler must rotate through the IAM call that revokes sessions");
+            assert!(
+                !block.contains("revoke_sts_sessions_for_parent"),
+                "{marker}: revocation belongs to the locked IAM rotation, not a separate handler step"
+            );
             let broadcast = block
                 .find("broadcast_secret_key_rotation(")
                 .expect("handler must broadcast the rotation to peer sites");

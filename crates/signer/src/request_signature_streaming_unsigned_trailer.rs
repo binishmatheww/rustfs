@@ -15,14 +15,12 @@
 use http::{HeaderValue, request};
 use time::{OffsetDateTime, macros::format_description};
 
-use s3s::Body;
-
-pub fn streaming_unsigned_v4(
-    mut req: request::Request<Body>,
+pub fn streaming_unsigned_v4<B>(
+    mut req: request::Request<B>,
     session_token: &str,
     _data_len: i64,
     req_time: OffsetDateTime,
-) -> request::Request<Body> {
+) -> request::Request<B> {
     let headers = req.headers_mut();
 
     let chunked_value = HeaderValue::from_static("aws-chunked");
@@ -33,7 +31,7 @@ pub fn streaming_unsigned_v4(
         headers.insert("X-Amz-Security-Token", token_value);
     }
 
-    let format = format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]Z");
+    let format = format_description!("[year][month][day]T[hour][minute][second]Z");
     if let Ok(date) = req_time.format(&format)
         && let Ok(date_value) = HeaderValue::from_str(&date)
     {
@@ -48,8 +46,22 @@ pub fn streaming_unsigned_v4(
 mod tests {
     use super::streaming_unsigned_v4;
     use http::request;
-    use s3s::Body;
+    use rustfs_s3_types::Body;
     use time::OffsetDateTime;
+    use time::macros::datetime;
+
+    #[test]
+    fn streaming_unsigned_v4_uses_sigv4_amz_date_format() {
+        let req = request::Request::builder()
+            .method(http::Method::PUT)
+            .uri("https://bucket.example.com/object")
+            .body(Body::empty())
+            .expect("request should build");
+
+        let req = streaming_unsigned_v4(req, "", 0, datetime!(2013-05-24 01:02:03.456 UTC));
+
+        assert_eq!(req.headers().get("X-Amz-Date"), Some(&http::HeaderValue::from_static("20130524T010203Z")));
+    }
 
     #[test]
     fn streaming_unsigned_v4_skips_invalid_session_token_header() {

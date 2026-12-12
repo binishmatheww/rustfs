@@ -12,7 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! GetObject / GetObjectAttributes read path: cold fill, resume, stream tuning.
+//! GetObject read path: cold fill, resume, stream tuning.
+
+use super::get_response::{GetObjectBody, GetObjectFields, GetObjectOutputFacts, if_range_matches};
+use super::head::ResponseEtag;
+use super::veeam_sosapi;
+use crate::app::dto_values::timestamp;
+use crate::app::{Answered, RequestEnvelope};
+use rustfs_gateway_types::dto as gateway_dto;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
+use rustfs_utils::http::headers::AMZ_RESTORE;
 
 use super::*;
 use crate::app::storage_api::object_usecase::object_cache::{
@@ -20,6 +29,7 @@ use crate::app::storage_api::object_usecase::object_cache::{
     with_get_object_read_condition,
 };
 use crate::on_demand_migration::WriteBackBody;
+use futures::future::BoxFuture;
 
 struct ConditionalRead {
     bucket: String,
@@ -33,7 +43,14 @@ impl GetObjectReadCondition for ConditionalRead {
         if metadata.bucket != self.bucket || metadata.object != self.object || metadata.delete_marker {
             return false;
         }
-        evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err()
+        // A stored ETag in sealed form is not the one the client was answered
+        // with, and telling which one it was can need a key. Such a read is
+        // never ended here on an ETag condition: the request layer decides it
+        // against the ETag the response carries.
+        let etag_decided_later = (self.headers.contains_key(http::header::IF_MATCH)
+            || self.headers.contains_key(http::header::IF_NONE_MATCH))
+            && crate::storage::sse::stored_etag_may_be_sealed(metadata.etag);
+        (!etag_decided_later && evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err())
             || self
                 .part_number
                 .is_some_and(|number| number > 1 && !metadata.parts.iter().any(|part| part.number == number))
@@ -197,33 +214,22 @@ impl Drop for ColdFillDiskPermitMetric {
 }
 
 struct GetObjectDiskPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    metric: Option<ColdFillDiskPermitMetric>,
+    _permit: OwnedSemaphorePermit,
+    _metric: Option<ColdFillDiskPermitMetric>,
 }
 
 impl GetObjectDiskPermit {
     fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
-            permit: Some(permit),
-            metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
+            _permit: permit,
+            _metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
         }
-    }
-
-    fn release(&mut self) {
-        self.permit.take();
-        self.metric.take();
     }
 }
 
 impl From<OwnedSemaphorePermit> for GetObjectDiskPermit {
     fn from(permit: OwnedSemaphorePermit) -> Self {
         Self::new(permit)
-    }
-}
-
-impl Drop for GetObjectDiskPermit {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -245,7 +251,7 @@ const VERY_HIGH_CONCURRENCY_GET_OBJECT_MEMORY_BUFFER_BYTES: i64 = 1024 * 1024;
 
 const EVENT_GET_OBJECT_STREAM_BODY: &str = "get_object_stream_body";
 
-const GET_OBJECT_STAGE_PATH_S3_HANDLER: &str = "s3_handler";
+pub(super) const GET_OBJECT_STAGE_PATH_S3_HANDLER: &str = "s3_handler";
 
 const GET_OBJECT_STAGE_REQUEST_INGRESS_TO_CONTEXT: &str = "request_ingress_to_context";
 
@@ -355,14 +361,14 @@ struct GetObjectReadSetup {
     cache_hook_probed: bool,
     cache_fill_allowed: bool,
     rs: Option<HTTPRangeSpec>,
-    content_type: Option<ContentType>,
-    last_modified: Option<Timestamp>,
+    content_type: Option<mime_guess::Mime>,
+    last_modified: Option<OffsetDateTime>,
     response_content_length: i64,
     content_range: Option<String>,
-    server_side_encryption: Option<ServerSideEncryption>,
-    sse_customer_algorithm: Option<SSECustomerAlgorithm>,
-    sse_customer_key_md5: Option<SSECustomerKeyMD5>,
-    ssekms_key_id: Option<SSEKMSKeyId>,
+    server_side_encryption: Option<String>,
+    sse_customer_algorithm: Option<String>,
+    sse_customer_key_md5: Option<String>,
+    ssekms_key_id: Option<String>,
     encryption_applied: bool,
     /// Resolved plaintext start offset of the committed response body
     /// (`get_offset_length` output; 0 for a full-object read). Feeds the
@@ -376,6 +382,8 @@ struct GetObjectReadSetup {
 struct GetObjectPreparedRead {
     io_planning: GetObjectIoPlanning,
     read_setup: GetObjectReadSetup,
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    rdma_sink: Option<super::cuobject::StagingSinkHandle>,
 }
 
 struct GetObjectStrategyContext {
@@ -386,8 +394,9 @@ struct GetObjectStrategyContext {
 }
 
 struct GetObjectOutputContext {
-    output: GetObjectOutput,
+    output: GetObjectOutputFacts,
     event_info: Option<ObjectInfo>,
+    effective_ec_block_size: Option<usize>,
     response_content_length: i64,
     optimal_buffer_size: usize,
     extra_checksum_headers: Vec<(&'static str, String)>,
@@ -668,45 +677,525 @@ impl GetObjectBodyLifecycle {
     }
 }
 
-pin_project! {
-    // Keep the disk-read admission permit tied to the response body. This is
-    // intentionally conservative backpressure: a streaming GET should occupy a
-    // read slot until the client drains or drops the body.
-    struct DiskReadPermitReader<R> {
-        #[pin]
-        inner: R,
-        disk_permit: Option<GetObjectDiskPermit>,
+// Bound downstream inactivity without imposing a fixed limit on large downloads.
+// The floor also caps the watchdog's timer arithmetic.
+const GET_DISK_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Seconds a GET body may make no progress before its disk-read admission is
+/// released and the stream fails; a paused client within this window resumes
+/// normally. Never below the floor above or twice the disk read timeout.
+const ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS: &str = "RUSTFS_GET_DISK_READ_IDLE_TIMEOUT_SECS";
+const DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS: u64 = 120;
+
+fn configured_get_disk_read_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_secs(rustfs_utils::get_env_u64(
+            ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+            DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+        ))
+        .max(GET_DISK_READ_IDLE_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<Duration> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            Duration::from_secs(rustfs_utils::get_env_u64(
+                ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+                DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+            ))
+            .max(GET_DISK_READ_IDLE_TIMEOUT)
+        })
     }
 }
 
-impl<R> DiskReadPermitReader<R> {
-    fn new(inner: R, disk_permit: GetObjectDiskPermit) -> Self {
-        Self {
-            inner,
-            disk_permit: Some(disk_permit),
+fn cached_get_object_disk_read_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        get_object_disk_read_timeout()
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<Duration> = OnceLock::new();
+        *CACHED.get_or_init(get_object_disk_read_timeout)
+    }
+}
+const GET_DISK_READ_MIN_WINDOW_BYTES: usize = 64 * 1024;
+
+struct DiskReadLease<R> {
+    reader: Option<Pin<Box<R>>>,
+    permit: Option<GetObjectDiskPermit>,
+    pending: Option<PendingDiskRead>,
+    closed: bool,
+    expired: bool,
+    abandoned: Option<tokio_util::sync::CancellationToken>,
+    last_progress: tokio::time::Instant,
+    window_start: tokio::time::Instant,
+    window_bytes: usize,
+    idle_timeout: Duration,
+    progress_window: Duration,
+}
+
+struct PendingDiskRead {
+    capacity: usize,
+    waker: std::task::Waker,
+}
+
+impl<R> DiskReadLease<R> {
+    fn check_deadline(&mut self, now: tokio::time::Instant) {
+        if now.saturating_duration_since(self.last_progress) >= self.idle_timeout {
+            self.expired = true;
+        }
+        if now.saturating_duration_since(self.window_start) >= self.progress_window {
+            if self.window_bytes < GET_DISK_READ_MIN_WINDOW_BYTES {
+                self.expired = true;
+            } else {
+                self.window_start = now;
+                self.window_bytes = 0;
+            }
+        }
+    }
+
+    fn next_check_delay(&self, now: tokio::time::Instant) -> Duration {
+        self.idle_timeout
+            .saturating_sub(now.saturating_duration_since(self.last_progress))
+            .min(
+                self.progress_window
+                    .saturating_sub(now.saturating_duration_since(self.window_start)),
+            )
+            // Keep timer arithmetic representable even for extreme operator overrides.
+            .min(GET_DISK_READ_IDLE_TIMEOUT)
+    }
+}
+
+fn spawn_pending_disk_read_drain<R: AsyncRead + Send + 'static>(
+    mut reader: Pin<Box<R>>,
+    permit: Option<GetObjectDiskPermit>,
+    pending: PendingDiskRead,
+    abandoned: tokio_util::sync::CancellationToken,
+) {
+    pending.waker.wake();
+    let capacity = pending.capacity;
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        drop(reader);
+        drop(permit);
+        return;
+    };
+    handle.spawn(async move {
+        // A cancelled or expired response must not release disk admission while a
+        // submitted read is still running. Complete just that pending read,
+        // discard its result, and never start another read.
+        let mut scratch = vec![0_u8; capacity.min(64 * 1024)];
+        let mut buffer = ReadBuf::new(&mut scratch);
+        tokio::select! {
+            biased;
+            _ = abandoned.cancelled() => {},
+            _ = std::future::poll_fn(|cx| reader.as_mut().poll_read(cx, &mut buffer)) => {},
+        }
+        drop(reader);
+        drop(permit);
+    });
+}
+
+struct RetiredLeaseParts<R> {
+    reader: Option<Pin<Box<R>>>,
+    permit: Option<GetObjectDiskPermit>,
+    pending: Option<PendingDiskRead>,
+    abandoned: Option<tokio_util::sync::CancellationToken>,
+}
+
+fn take_retired_lease_parts<R>(state: &mut DiskReadLease<R>) -> RetiredLeaseParts<R> {
+    state.closed = true;
+    let reader = state.reader.take();
+    let permit = state.permit.take();
+    let pending = state.pending.take();
+    let abandoned = if reader.is_some() && pending.is_some() {
+        Some(
+            state
+                .abandoned
+                .get_or_insert_with(tokio_util::sync::CancellationToken::new)
+                .clone(),
+        )
+    } else {
+        None
+    };
+    RetiredLeaseParts {
+        reader,
+        permit,
+        pending,
+        abandoned,
+    }
+}
+
+fn finish_retired_lease_parts<R: AsyncRead + Send + 'static>(parts: RetiredLeaseParts<R>) {
+    let RetiredLeaseParts {
+        reader,
+        permit,
+        pending,
+        abandoned,
+    } = parts;
+    match (reader, pending, abandoned) {
+        (Some(reader), Some(pending), Some(abandoned)) => {
+            spawn_pending_disk_read_drain(reader, permit, pending, abandoned);
+        }
+        (reader, pending, _) => {
+            if let Some(pending) = pending {
+                pending.waker.wake();
+            }
+            drop(reader);
+            drop(permit);
         }
     }
 }
 
-impl<R> AsyncRead for DiskReadPermitReader<R>
-where
-    R: AsyncRead,
-{
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        let this = self.project();
-        let had_capacity = buf.remaining() > 0;
+trait DiskReadLeaseWatch: Send + Sync {
+    /// Checks the lease at `now`, returning `Some(next_deadline)` if it remains
+    /// active, or `None` once closed/expired (releasing resources immediately or
+    /// handing off an in-flight read to a drain task).
+    fn check_at(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant>;
+}
+
+impl<R: AsyncRead + Send + 'static> DiskReadLeaseWatch for Mutex<DiskReadLease<R>> {
+    fn check_at(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let mut state = self.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return None;
+        }
+        state.check_deadline(now);
+        if state.expired {
+            let parts = take_retired_lease_parts(&mut state);
+            drop(state);
+            finish_retired_lease_parts(parts);
+            return None;
+        }
+        Some(now + state.next_check_delay(now).max(Duration::from_millis(1)))
+    }
+}
+
+static NEXT_DISK_WATCH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct DiskWatchTable {
+    deadlines: std::collections::HashMap<u64, tokio::time::Instant>,
+    schedule: std::collections::BTreeMap<(tokio::time::Instant, u64), std::sync::Weak<dyn DiskReadLeaseWatch>>,
+    armed_deadline: Option<tokio::time::Instant>,
+}
+
+impl DiskWatchTable {
+    fn insert(&mut self, deadline: tokio::time::Instant, lease: std::sync::Weak<dyn DiskReadLeaseWatch>) -> (u64, bool) {
+        let id = NEXT_DISK_WATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.deadlines.insert(id, deadline);
+        self.schedule.insert((deadline, id), lease);
+        let wake = self.armed_deadline.is_none_or(|armed| deadline < armed);
+        (id, wake)
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(deadline) = self.deadlines.remove(&id) {
+            self.schedule.remove(&(deadline, id));
+        }
+    }
+}
+
+struct DiskReadWatchdog {
+    table: parking_lot::Mutex<DiskWatchTable>,
+    notify: tokio::sync::Notify,
+    task_started: std::sync::atomic::AtomicBool,
+}
+
+impl Default for DiskReadWatchdog {
+    fn default() -> Self {
+        Self {
+            table: parking_lot::Mutex::new(DiskWatchTable::default()),
+            notify: tokio::sync::Notify::new(),
+            task_started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+static DISK_READ_WATCHDOGS: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::HashMap<tokio::runtime::Id, Arc<DiskReadWatchdog>>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
+
+struct DiskRuntimeCleanup {
+    runtime_id: tokio::runtime::Id,
+    owner: Arc<DiskReadWatchdog>,
+}
+
+impl Drop for DiskRuntimeCleanup {
+    fn drop(&mut self) {
+        let mut map = DISK_READ_WATCHDOGS.write();
+        self.owner.task_started.store(false, std::sync::atomic::Ordering::Release);
+        if map.get(&self.runtime_id).is_some_and(|cur| Arc::ptr_eq(cur, &self.owner)) {
+            map.remove(&self.runtime_id);
+        }
+    }
+}
+
+fn disk_read_watchdog_for(handle: &tokio::runtime::Handle) -> Arc<DiskReadWatchdog> {
+    let id = handle.id();
+    {
+        let read = DISK_READ_WATCHDOGS.read();
+        if let Some(wd) = read.get(&id) {
+            return Arc::clone(wd);
+        }
+    }
+    let mut write = DISK_READ_WATCHDOGS.write();
+    Arc::clone(write.entry(id).or_insert_with(|| Arc::new(DiskReadWatchdog::default())))
+}
+
+type DueDiskWatchEntry = (u64, std::sync::Weak<dyn DiskReadLeaseWatch>, Arc<dyn DiskReadLeaseWatch>);
+
+async fn run_disk_read_watchdog(watchdog: Arc<DiskReadWatchdog>) {
+    loop {
+        let mut due: Vec<DueDiskWatchEntry> = Vec::new();
+        let next_deadline = {
+            let mut table = watchdog.table.lock();
+            let now = tokio::time::Instant::now();
+            while let Some((&(deadline, _), _)) = table.schedule.first_key_value() {
+                if deadline > now {
+                    break;
+                }
+                let Some(((_, id), weak)) = table.schedule.pop_first() else {
+                    break;
+                };
+                if let Some(strong) = weak.upgrade()
+                    && table.deadlines.contains_key(&id)
+                {
+                    due.push((id, weak, strong));
+                } else {
+                    table.deadlines.remove(&id);
+                }
+            }
+            if due.is_empty() {
+                let min_deadline = table.schedule.first_key_value().map(|(&(d, _), _)| d);
+                table.armed_deadline = min_deadline;
+                min_deadline
+            } else {
+                table.armed_deadline = None;
+                None
+            }
+        };
+
+        if !due.is_empty() {
+            let now = tokio::time::Instant::now();
+            let mut updates = Vec::with_capacity(due.len());
+            for (id, weak, lease) in due {
+                let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lease.check_at(now)))
+                    .ok()
+                    .flatten();
+                updates.push((id, weak, next));
+            }
+            let sleep_until = {
+                let mut table = watchdog.table.lock();
+                for (id, weak, next) in updates {
+                    if let std::collections::hash_map::Entry::Occupied(mut occ) = table.deadlines.entry(id) {
+                        if let Some(deadline) = next {
+                            *occ.get_mut() = deadline;
+                            table.schedule.insert((deadline, id), weak);
+                        } else {
+                            occ.remove();
+                        }
+                    }
+                }
+                let min_deadline = table.schedule.first_key_value().map(|(&(d, _), _)| d);
+                table.armed_deadline = min_deadline;
+                min_deadline
+            };
+            match sleep_until {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        _ = watchdog.notify.notified() => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
+                    }
+                }
+                None => watchdog.notify.notified().await,
+            }
+            continue;
+        }
+
+        match next_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    _ = watchdog.notify.notified() => {},
+                    _ = tokio::time::sleep_until(deadline) => {},
+                }
+            }
+            None => watchdog.notify.notified().await,
+        }
+    }
+}
+
+struct DiskReadWatchSlot {
+    watchdog: Arc<DiskReadWatchdog>,
+    id: u64,
+}
+
+impl Drop for DiskReadWatchSlot {
+    fn drop(&mut self) {
+        self.watchdog.table.lock().remove(self.id);
+    }
+}
+
+struct DiskReadPermitReader<R: AsyncRead + Send + 'static> {
+    lease: Arc<Mutex<DiskReadLease<R>>>,
+    watch_slot: Option<DiskReadWatchSlot>,
+}
+
+/// Out-of-band control over a [`DiskReadPermitReader`]'s lease, for the
+/// owner that decides a submitted read is stalled rather than merely unread.
+struct DiskReadLeaseControl<R> {
+    lease: Arc<Mutex<DiskReadLease<R>>>,
+}
+
+impl<R> DiskReadLeaseControl<R> {
+    /// Release the disk-read permit now, even with a read in flight. Dropping
+    /// the reader alone keeps the permit until that read completes (a cancelled
+    /// client must not widen disk concurrency); a deadline that classified the
+    /// read as stalled has already given up on its result, so the slot goes
+    /// back to the pool and the read is dropped with the reader.
+    fn abandon(&self) {
+        let (reader, permit, waker) = {
+            let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            if let Some(abandoned) = state.abandoned.as_ref() {
+                abandoned.cancel();
+            }
+            (state.reader.take(), state.permit.take(), state.pending.take().map(|read| read.waker))
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        drop(reader);
+        drop(permit);
+    }
+}
+
+impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
+    fn new(inner: R, disk_permit: GetObjectDiskPermit) -> Self {
+        // Leave the configured upstream stall/reopen window ahead of this
+        // downstream lease, including the high-latency drive profile.
+        let idle_timeout = cached_get_object_disk_read_timeout()
+            .saturating_mul(2)
+            .max(configured_get_disk_read_idle_timeout());
+        Self::with_idle_timeout(inner, disk_permit, idle_timeout)
+    }
+
+    fn lease_control(&self) -> DiskReadLeaseControl<R> {
+        DiskReadLeaseControl {
+            lease: self.lease.clone(),
+        }
+    }
+
+    fn with_idle_timeout(inner: R, disk_permit: GetObjectDiskPermit, idle_timeout: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        let progress_window = idle_timeout.saturating_mul(2);
+        let initial_delay = idle_timeout.min(progress_window).min(GET_DISK_READ_IDLE_TIMEOUT);
+        let lease = Arc::new(Mutex::new(DiskReadLease {
+            reader: Some(Box::pin(inner)),
+            permit: Some(disk_permit),
+            pending: None,
+            closed: false,
+            expired: false,
+            abandoned: None,
+            last_progress: now,
+            window_start: now,
+            window_bytes: 0,
+            idle_timeout,
+            progress_window,
+        }));
+        let watch_slot = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let runtime_id = handle.id();
+            let watchdog = disk_read_watchdog_for(&handle);
+            let weak: std::sync::Weak<dyn DiskReadLeaseWatch> =
+                Arc::downgrade(&(Arc::clone(&lease) as Arc<dyn DiskReadLeaseWatch>));
+            let (id, wake) = watchdog.table.lock().insert(now + initial_delay, weak);
+            if !watchdog.task_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let cleanup = DiskRuntimeCleanup {
+                    runtime_id,
+                    owner: Arc::clone(&watchdog),
+                };
+                let task_wd = Arc::clone(&watchdog);
+                handle.spawn(async move {
+                    let _cleanup = cleanup;
+                    run_disk_read_watchdog(task_wd).await;
+                });
+            } else if wake {
+                watchdog.notify.notify_one();
+            }
+            DiskReadWatchSlot { watchdog, id }
+        });
+        Self { lease, watch_slot }
+    }
+}
+
+impl<R: AsyncRead + Send + 'static> AsyncRead for DiskReadPermitReader<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        let mut state = this.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.closed {
+            state.check_deadline(tokio::time::Instant::now());
+        }
+        if state.expired {
+            let parts = take_retired_lease_parts(&mut state);
+            drop(state);
+            this.watch_slot.take();
+            finish_retired_lease_parts(parts);
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "GetObject disk-read admission expired",
+            )));
+        }
+        if state.closed {
+            return Poll::Ready(Ok(()));
+        }
         let filled_before = buf.filled().len();
-        let poll = this.inner.poll_read(cx, buf);
-        // EOF: no more disk reads can happen through this stream, so release
-        // the permit instead of holding it until the client drops the body.
-        if had_capacity
-            && matches!(poll, Poll::Ready(Ok(())))
-            && buf.filled().len() == filled_before
-            && let Some(mut disk_permit) = this.disk_permit.take()
-        {
-            disk_permit.release();
+        let capacity = buf.remaining();
+        let poll = match state.reader.as_mut() {
+            Some(reader) => reader.as_mut().poll_read(cx, buf),
+            None => return Poll::Ready(Ok(())),
+        };
+        if let Poll::Ready(result) = &poll {
+            state.pending = None;
+            let progress = buf.filled().len() - filled_before;
+            if result.is_err() || progress == 0 {
+                state.closed = true;
+                // The read completed, so normal EOF/error can release inline.
+                let reader = state.reader.take();
+                let permit = state.permit.take();
+                drop(state);
+                this.watch_slot.take();
+                drop(reader);
+                drop(permit);
+            } else {
+                state.last_progress = tokio::time::Instant::now();
+                state.window_bytes = state.window_bytes.saturating_add(progress);
+            }
+        } else if let Some(read) = state.pending.as_mut() {
+            read.capacity = capacity;
+            read.waker.clone_from(cx.waker());
+        } else {
+            state.pending = Some(PendingDiskRead {
+                capacity,
+                waker: cx.waker().clone(),
+            });
         }
         poll
+    }
+}
+
+impl<R: AsyncRead + Send + 'static> Drop for DiskReadPermitReader<R> {
+    fn drop(&mut self) {
+        self.watch_slot.take();
+        let parts = {
+            let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            take_retired_lease_parts(&mut state)
+        };
+        finish_retired_lease_parts(parts);
     }
 }
 
@@ -714,6 +1203,7 @@ pin_project! {
     struct GetObjectReaderStream<R> {
         #[pin]
         reader: Option<R>,
+        primed_byte: Option<u8>,
         capacity: usize,
         strategy: &'static str,
         buffer_source: &'static str,
@@ -778,6 +1268,7 @@ where
         }
         Self {
             reader: Some(reader),
+            primed_byte: None,
             capacity,
             strategy,
             buffer_source,
@@ -856,16 +1347,6 @@ impl futures::Stream for MemoryTrackedBytesStream {
             );
         }
         Poll::Ready(Some(Ok(bytes)))
-    }
-}
-
-impl ByteStream for MemoryTrackedBytesStream {
-    fn remaining_length(&self) -> RemainingLength {
-        if self.emitted || self.bytes.is_none() {
-            RemainingLength::new_exact(0)
-        } else {
-            RemainingLength::new_exact(self.expected)
-        }
     }
 }
 
@@ -1093,10 +1574,20 @@ async fn start_cold_fill_producer<AcquireIo, AcquireIoFuture, OpenReader, OpenRe
         }
     };
     producer.mark_reader_started();
+    let GetObjectReader {
+        stream, buffered_body, ..
+    } = reader;
+    // Wrap outside the materialize future so a deadline can abandon the disk
+    // admission of a read it has classified as stalled (see `DiskReadLeaseControl`).
+    let (stream, lease_control) = match producer_io.disk_permit {
+        Some(permit) if buffered_body.is_none() => {
+            let reader = DiskReadPermitReader::new(stream, permit);
+            let control = reader.lease_control();
+            (wrap_reader(reader), Some(control))
+        }
+        _ => (wrap_reader(stream), None),
+    };
     let materialize = async move {
-        let GetObjectReader {
-            stream, buffered_body, ..
-        } = reader;
         let body = if let Some(body) = buffered_body {
             if body.len() == expected {
                 body
@@ -1107,11 +1598,6 @@ async fn start_cold_fill_producer<AcquireIo, AcquireIoFuture, OpenReader, OpenRe
                 )));
             }
         } else {
-            let stream = if let Some(permit) = producer_io.disk_permit {
-                wrap_reader(DiskReadPermitReader::new(stream, permit))
-            } else {
-                stream
-            };
             Bytes::from(
                 strict_materialize_object_body(stream, expected, GET_OBJECT_STAGE_BODY_CACHE_MATERIALIZE_READ)
                     .await
@@ -1126,6 +1612,11 @@ async fn start_cold_fill_producer<AcquireIo, AcquireIoFuture, OpenReader, OpenRe
                 result.unwrap_or(Err(StorageError::Timeout))
             }
     };
+    if matches!(materialized, Err(StorageError::Timeout))
+        && let Some(control) = &lease_control
+    {
+        control.abandon();
+    }
     let result = match materialized {
         Ok((body, reservation)) => {
             if cancellation.is_cancelled() {
@@ -1180,14 +1671,17 @@ fn cold_fill_producer_deadline(timeout_config: &GetObjectTimeoutPolicy, response
     }
 }
 
-async fn lookup_cold_fill_second_chance(
-    adapter: &ObjectDataCacheAdapter,
-    plan: &rustfs_object_data_cache::ObjectDataCacheGetPlan,
-) -> Option<Bytes> {
-    match adapter.peek_body_untracked(plan).await {
-        rustfs_object_data_cache::ObjectDataCacheLookup::Hit(body) => Some(body),
-        _ => None,
+fn lookup_cold_fill_second_chance<'a>(
+    adapter: &'a ObjectDataCacheAdapter,
+    plan: &'a rustfs_object_data_cache::ObjectDataCacheGetPlan,
+) -> BoxFuture<'a, Option<Bytes>> {
+    async move {
+        match adapter.peek_body_untracked(plan).await {
+            rustfs_object_data_cache::ObjectDataCacheLookup::Hit(body) => Some(body),
+            _ => None,
+        }
     }
+    .boxed()
 }
 
 fn retain_cold_fill_producer_for_matching_plan(
@@ -1201,6 +1695,28 @@ fn retain_cold_fill_producer_for_matching_plan(
         producer.bypass();
         None
     }
+}
+
+fn authorize_cold_fill_producer_or_bypass<'a>(
+    producer: ColdFillProducer,
+    principal: Option<&'a SseKmsPrincipal>,
+    metadata: &'a HashMap<String, String>,
+) -> BoxFuture<'a, Option<ColdFillProducer>> {
+    async move {
+        if authorize_sse_kms_object_read(principal, metadata).await.is_ok() {
+            Some(producer)
+        } else {
+            // Bypass the shared cold-fill session rather than relinquishing or
+            // finishing with a shared error: relinquishing would promote a follower
+            // while keeping the denied producer waiting for the follower's plaintext,
+            // and publishing a shared error would wrongly deny an authorized
+            // follower. Bypass forces every participant onto its own independent
+            // pre-unwrap authorization path.
+            producer.bypass();
+            None
+        }
+    }
+    .boxed()
 }
 
 impl<R> futures::Stream for GetObjectReaderStream<R>
@@ -1222,9 +1738,14 @@ where
             Some(reader) => reader,
             None => return Poll::Ready(None),
         };
-        let read_capacity = (*this.capacity).min(*this.remaining);
-        let mut buf = BytesMut::with_capacity(read_capacity);
-        let poll_read = poll_read_buf(reader, cx, &mut buf);
+        let (poll_read, buf) = if let Some(byte) = this.primed_byte.take() {
+            (Poll::Ready(Ok(1)), BytesMut::from(&[byte][..]))
+        } else {
+            let read_capacity = (*this.capacity).min(*this.remaining);
+            let mut buf = BytesMut::with_capacity(read_capacity);
+            let poll_read = poll_read_buf(reader, cx, &mut buf);
+            (poll_read, buf)
+        };
 
         let result: Poll<Option<Self::Item>> = match poll_read {
             Poll::Ready(Ok(bytes_read)) if bytes_read > 0 => {
@@ -1346,15 +1867,6 @@ where
         } else {
             (1, None)
         }
-    }
-}
-
-impl<R> ByteStream for GetObjectReaderStream<R>
-where
-    R: AsyncRead,
-{
-    fn remaining_length(&self) -> RemainingLength {
-        RemainingLength::new_exact(self.remaining)
     }
 }
 
@@ -1877,16 +2389,17 @@ struct GetObjectResumeIdentity {
 }
 
 impl GetObjectResumeIdentity {
+    fn matches_metadata(&self, info: &ObjectInfo) -> bool {
+        self.version_id == info.version_id && self.mod_time == info.mod_time && self.etag == info.etag
+    }
+
     fn matches(&self, info: &ObjectInfo, emitted: usize) -> bool {
         let expected_size = if self.range_dependent_size {
             self.size - emitted as i64
         } else {
             self.size
         };
-        self.version_id == info.version_id
-            && self.mod_time == info.mod_time
-            && expected_size == info.size
-            && self.etag == info.etag
+        self.matches_metadata(info) && expected_size == info.size
     }
 }
 
@@ -1900,6 +2413,7 @@ struct GetObjectResumeContext {
     key: String,
     opts: ObjectOptions,
     ssec_headers: HeaderMap,
+    principal: Option<SseKmsPrincipal>,
     // Resolved plaintext offsets of the committed response body, captured
     // after `HTTPRangeSpec::get_offset_length`: suffix ranges and partNumber
     // GETs are already resolved to absolute offsets at that point, so the
@@ -1935,6 +2449,7 @@ impl GetObjectResumeContext {
             key: key.to_string(),
             opts,
             ssec_headers,
+            principal: None,
             range_start,
             range_end,
             identity: GetObjectResumeIdentity {
@@ -1945,6 +2460,11 @@ impl GetObjectResumeContext {
                 range_dependent_size: info.is_encrypted() || info.is_compressed(),
             },
         }
+    }
+
+    fn with_principal(mut self, principal: Option<SseKmsPrincipal>) -> Self {
+        self.principal = principal;
+        self
     }
 
     fn resume_range(range_start: i64, range_end: i64, emitted: usize) -> Option<HTTPRangeSpec> {
@@ -1962,28 +2482,53 @@ impl GetObjectResumeContext {
         })
     }
 
-    async fn reopen(&self, emitted: usize) -> Result<DynReader, GetObjectResumeFailure> {
-        #[cfg(test)]
-        GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
+    fn reopen(&self, emitted: usize) -> BoxFuture<'_, Result<DynReader, GetObjectResumeFailure>> {
+        async move {
+            #[cfg(test)]
+            GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
 
-        // A resumed read must hold disk-read admission just like the initial
-        // read; otherwise recovery reads bypass the concurrency caps exactly
-        // while rebalance is stressing the pool.
-        let disk_permit = DefaultObjectUsecase::admit_get_object_disk_read(get_concurrency_manager(), &self.bucket, &self.key)
-            .await
-            .map_err(|err| {
-                if err.code() == &S3ErrorCode::SlowDown {
+            // A resumed read must hold disk-read admission just like the initial
+            // read; otherwise recovery reads bypass the concurrency caps exactly
+            // while rebalance is stressing the pool.
+            let disk_permit =
+                DefaultObjectUsecase::admit_get_object_disk_read(get_concurrency_manager(), &self.bucket, &self.key)
+                    .await
+                    .map_err(|err| {
+                        if err.code() == &S3ErrorCode::SlowDown {
+                            GetObjectResumeFailure::Retryable
+                        } else {
+                            GetObjectResumeFailure::Fatal
+                        }
+                    })?;
+            let range = Self::resume_range(self.range_start, self.range_end, emitted);
+            let prepared = self
+                .store
+                .prepare_get_object_reader(&self.bucket, &self.key, range, self.ssec_headers.clone(), &self.opts)
+                .await
+                .map_err(|err| {
+                    debug!(
+                        bucket = %self.bucket,
+                        object = %self.key,
+                        error = %err,
+                        "GetObject mid-stream resume reopen failed"
+                    );
                     GetObjectResumeFailure::Retryable
-                } else {
-                    GetObjectResumeFailure::Fatal
-                }
-            })?;
-        let range = Self::resume_range(self.range_start, self.range_end, emitted);
-        let reader = self
-            .store
-            .get_object_reader(&self.bucket, &self.key, range, self.ssec_headers.clone(), &self.opts)
-            .await
-            .map_err(|err| {
+                })?;
+            if !self.identity.matches_metadata(prepared.object_info()) {
+                warn!(
+                    bucket = %self.bucket,
+                    object = %self.key,
+                    "GetObject mid-stream resume resolved a different object version; refusing to splice content"
+                );
+                return Err(GetObjectResumeFailure::Fatal);
+            }
+            if authorize_sse_kms_object_read(self.principal.as_ref(), &prepared.object_info().user_defined)
+                .await
+                .is_err()
+            {
+                return Err(GetObjectResumeFailure::Fatal);
+            }
+            let reader = prepared.into_reader().await.map_err(|err| {
                 debug!(
                     bucket = %self.bucket,
                     object = %self.key,
@@ -1992,19 +2537,21 @@ impl GetObjectResumeContext {
                 );
                 GetObjectResumeFailure::Retryable
             })?;
-        if !self.identity.matches(&reader.object_info, emitted) {
-            warn!(
-                bucket = %self.bucket,
-                object = %self.key,
-                "GetObject mid-stream resume resolved a different object version; refusing to splice content"
-            );
-            return Err(GetObjectResumeFailure::Fatal);
+            if !self.identity.matches(&reader.object_info, emitted) {
+                warn!(
+                    bucket = %self.bucket,
+                    object = %self.key,
+                    "GetObject mid-stream resume resolved a different object version; refusing to splice content"
+                );
+                return Err(GetObjectResumeFailure::Fatal);
+            }
+            let stream = wrap_reader(reader.stream);
+            Ok(match disk_permit {
+                Some(disk_permit) => wrap_reader(DiskReadPermitReader::new(stream, disk_permit)),
+                None => stream,
+            })
         }
-        let stream = wrap_reader(reader.stream);
-        Ok(match disk_permit {
-            Some(disk_permit) => wrap_reader(DiskReadPermitReader::new(stream, disk_permit)),
-            None => stream,
-        })
+        .boxed()
     }
 }
 
@@ -2166,22 +2713,125 @@ fn should_buffer_get_object_in_memory_with_threshold(
         );
     }
 
-    if response_content_length > effective_threshold {
-        return false;
-    }
+    response_content_length <= effective_threshold
+}
 
-    true
+pub(super) struct ManagedReadInput<'a> {
+    pub context: &'a super::managed::ManagedObjectContext,
+    pub key: &'a str,
+    pub opts: &'a ObjectOptions,
+    pub range: Option<HTTPRangeSpec>,
+    pub expected: &'a ObjectInfo,
+    pub max_bytes: usize,
+    pub principal: &'a SseKmsPrincipal,
+    pub request_id: &'a str,
 }
 
 impl DefaultObjectUsecase {
+    /// Bounded managed reads use local storage, the ordinary read admission, and SSE checks.
+    /// There is no missing-object fallback to an external source.
+    pub(super) fn managed_read_bytes_core<'a>(
+        &'a self,
+        input: ManagedReadInput<'a>,
+    ) -> BoxFuture<'a, Result<(ObjectInfo, Bytes), super::managed::ManagedObjectError>> {
+        async move {
+            use super::managed::ManagedObjectError;
+            use tokio::io::AsyncReadExt as _;
+            let ManagedReadInput {
+                context,
+                key,
+                opts,
+                range,
+                expected,
+                max_bytes,
+                principal,
+                request_id,
+            } = input;
+            let bucket = context.access.bucket().storage_bucket_id().as_str();
+            let mut opts = opts.clone();
+            if principal.is_managed_maintenance() {
+                opts.read_encryption_resolver =
+                    Some(crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
+                        bucket.to_owned(),
+                        key.to_owned(),
+                        principal.clone(),
+                    ));
+            }
+            let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id)?;
+            let manager = get_concurrency_manager();
+            let _admission = Self::acquire_get_object_io_planning(
+                manager,
+                Some(GetObjectRequestTimeout {
+                    wrapper: &bootstrap.wrapper,
+                    policy: &bootstrap.timeout_config,
+                }),
+                bucket,
+                key,
+            )
+            .await?;
+            let store = self
+                .object_store()
+                .ok_or_else(|| ApiError::invalid_request("object store is not initialized"))?;
+            let read = async {
+                let reader = store
+                    .get_object_reader(bucket, key, range.clone(), HeaderMap::new(), &opts)
+                    .await
+                    .map_err(ApiError::from)?;
+                let revision = expected
+                    .logical_body_revision()
+                    .ok_or(ManagedObjectError::MissingBodyRevision)?;
+                context
+                    .validate_object(&reader.object_info, key, Some(revision), principal)
+                    .await?;
+                let full_size = reader.object_info.get_actual_size().map_err(ApiError::from)?;
+                let selected_size = match range.as_ref() {
+                    Some(range) => range.get_offset_length(full_size).map_err(ApiError::from)?.1,
+                    None => full_size,
+                };
+                let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+                if selected_size > max_bytes {
+                    return Err(ManagedObjectError::SizeLimitExceeded);
+                }
+                let bytes = if let Some(bytes) = reader.buffered_body {
+                    bytes
+                } else {
+                    let limit = u64::try_from(selected_size)
+                        .map_err(|_| ManagedObjectError::SizeLimitExceeded)?
+                        .checked_add(1)
+                        .ok_or(ManagedObjectError::SizeLimitExceeded)?;
+                    let mut bytes = Vec::with_capacity(selected_size);
+                    let mut stream = reader.stream.take(limit);
+                    tokio::time::timeout(get_object_disk_read_timeout(), stream.read_to_end(&mut bytes))
+                        .await
+                        .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read timed out")))?
+                        .map_err(ApiError::from)?;
+                    Bytes::from(bytes)
+                };
+                if bytes.len() != selected_size {
+                    return Err(ApiError::from(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "managed object length differs from metadata",
+                    ))
+                    .into());
+                }
+                Ok((reader.object_info, bytes))
+            };
+            tokio::time::timeout(bootstrap.timeout_config.get_object_timeout, read)
+                .await
+                .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read budget expired")))?
+        }
+        .boxed()
+    }
+
     fn with_get_object_conditions<F: std::future::Future>(
-        req: &S3Request<GetObjectInput>,
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
         part_number: Option<usize>,
         read: F,
     ) -> impl std::future::Future<Output = F::Output> {
         // The concrete reader future is large; keep it out of the request's stack frame.
         let read = Box::pin(read);
-        let condition = if has_read_preconditions(&req.headers) {
+        let condition = if has_read_preconditions(envelope.headers()) {
             let mut headers = HeaderMap::with_capacity(4);
             for name in [
                 http::header::IF_MATCH,
@@ -2189,13 +2839,13 @@ impl DefaultObjectUsecase {
                 http::header::IF_NONE_MATCH,
                 http::header::IF_MODIFIED_SINCE,
             ] {
-                if let Some(value) = req.headers.get(&name) {
+                if let Some(value) = envelope.headers().get(&name) {
                     headers.insert(name, value.clone());
                 }
             }
             Some(Arc::new(ConditionalRead {
-                bucket: req.input.bucket.clone(),
-                object: rustfs_utils::path::encode_dir_object_ref(&req.input.key).into_owned(),
+                bucket: input.bucket.clone(),
+                object: rustfs_utils::path::encode_dir_object_ref(&input.key).into_owned(),
                 headers,
                 part_number,
             }))
@@ -2215,7 +2865,7 @@ impl DefaultObjectUsecase {
         response_content_length: i64,
         source: &'static str,
         lifecycle: GetObjectBodyLifecycle,
-    ) -> StreamingBlob {
+    ) -> GetObjectBody {
         let get_stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let memory_blob_start = get_stage_metrics_enabled.then(std::time::Instant::now);
         let handoff_start = get_stage_metrics_enabled.then(std::time::Instant::now);
@@ -2224,9 +2874,9 @@ impl DefaultObjectUsecase {
         let remaining = usize::try_from(response_content_length.max(0)).unwrap_or(usize::MAX);
         let blob = if is_get_small_body_once_enabled() && bytes_len == remaining {
             let owner = MemoryOnceBodyOwner::new(bytes, guard, lifecycle);
-            StreamingBlob::from_bytes(Bytes::from_owner(owner))
+            GetObjectBody::Bytes(Bytes::from_owner(owner))
         } else {
-            StreamingBlob::new(MemoryTrackedBytesStream::new(bytes, remaining, source, guard, lifecycle))
+            GetObjectBody::Stream(Box::pin(MemoryTrackedBytesStream::new(bytes, remaining, source, guard, lifecycle)))
         };
         if let Some(handoff_start) = handoff_start {
             rustfs_io_metrics::record_get_object_response_handoff(
@@ -2246,7 +2896,7 @@ impl DefaultObjectUsecase {
         response_content_length: i64,
         source: &'static str,
         lifecycle: GetObjectBodyLifecycle,
-    ) -> StreamingBlob {
+    ) -> GetObjectBody {
         Self::build_memory_bytes_blob(Bytes::from(buf), response_content_length, source, lifecycle)
     }
 
@@ -2279,7 +2929,7 @@ impl DefaultObjectUsecase {
         key: &str,
         lifecycle: GetObjectBodyLifecycle,
         resume: Option<GetObjectResumeControl<R>>,
-    ) -> S3Result<StreamingBlob>
+    ) -> S3Result<GetObjectBody>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
     {
@@ -2311,20 +2961,22 @@ impl DefaultObjectUsecase {
             lifecycle,
             resume,
         );
-        let mut prefix = [0_u8; 1];
-        let prefix_len = if expected == 0 {
-            0
+        let primed_byte = if expected == 0 {
+            None
         } else {
+            let mut prefix = [0_u8; 1];
             reader
                 .read_exact(&mut prefix)
                 .await
                 .map_err(|error| map_get_object_reader_error(StorageError::from(error)))?;
-            1
+            Some(prefix[0])
         };
-        let reader = std::io::Cursor::new(prefix).take(prefix_len).chain(reader);
-        let stream = GetObjectReaderStream::new(reader, stream_buffer_size, expected, stream_strategy.as_str(), buffer_source)
-            .with_diagnostics(bucket, key, request_id);
-        let blob = StreamingBlob::new(stream);
+        let mut stream =
+            GetObjectReaderStream::new(reader, stream_buffer_size, expected, stream_strategy.as_str(), buffer_source)
+                .with_diagnostics(bucket, key, request_id);
+        // Keep the preflight byte in the stream until the transport asks for it.
+        stream.primed_byte = primed_byte;
+        let blob = GetObjectBody::Stream(Box::pin(stream));
         if let Some(handoff_start) = handoff_start {
             rustfs_io_metrics::record_get_object_response_handoff(
                 stream_strategy.as_str(),
@@ -2378,32 +3030,74 @@ impl DefaultObjectUsecase {
             && part_number > 1
             && !info.parts.iter().any(|part| part.number == part_number)
         {
-            return Err(s3_error!(InvalidPart));
+            return Err(S3Error::with_default_message(S3ErrorCode::InvalidPart));
         }
         Ok(())
     }
 
+    /// Whether the request's `If-Range` validator still describes `info`.
+    ///
+    /// The response ETag is resolved because it is the one the client saw for this object; the
+    /// caller must have authorized the object's KMS key before this runs, because a sealed
+    /// response ETag may open the stored data key.
+    async fn if_range_permits(envelope: &RequestEnvelope, bucket: &str, key: &str, info: &ObjectInfo) -> bool {
+        let Some(value) = envelope.headers().get(http::header::IF_RANGE) else {
+            return true;
+        };
+        // A present but unreadable value is malformed, not absent: it cannot describe the
+        // representation and therefore drops the range like any other invalid validator.
+        let value = value.to_str().unwrap_or_default();
+        let trimmed = value.trim();
+        let etag = if trimmed.starts_with('"') || trimmed.starts_with("W/\"") {
+            crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref())
+                .await
+                .or_else(|| info.etag.clone())
+        } else {
+            info.etag.clone()
+        };
+        if_range_matches(value, etag.as_deref(), info.mod_time)
+    }
+
     async fn validate_get_object_before_body(
-        req: &S3Request<GetObjectInput>,
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
         bucket: &str,
         key: &str,
         part_number: Option<usize>,
         info: &ObjectInfo,
     ) -> S3Result<()> {
-        if info.delete_marker {
-            let code = if req.input.version_id.is_some() {
-                S3ErrorCode::MethodNotAllowed
-            } else {
-                S3ErrorCode::NoSuchKey
-            };
-            return Err(with_delete_marker_read_headers(S3Error::new(code), info, req.input.version_id.as_deref()));
+        if let Some(error) = local_replication_delete_error(info, input.version_id.as_deref()) {
+            return Err(error);
         }
-        let result =
-            check_preconditions(&req.headers, info).and_then(|()| Self::validate_get_object_part_number(part_number, info));
+        // An ETag condition is compared with the ETag the response carries,
+        // the only one a client has seen for this object, and a 304 carries
+        // that ETag whichever condition produced it. Resolving it can cost a
+        // key unwrap, so an unconditional request skips it.
+        let response_etag = if has_read_preconditions(envelope.headers()) {
+            crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await
+        } else {
+            None
+        };
+        let result = check_preconditions_with_etag(envelope.headers(), info, response_etag.as_deref().or(info.etag.as_deref()))
+            .map_err(|mut error| {
+                if error.message().is_none()
+                    && let Some(message) = error.code().default_message()
+                {
+                    error.set_message(message);
+                }
+                error
+            })
+            .and_then(|()| Self::validate_get_object_part_number(part_number, info));
         if result.is_err() {
-            let principal = SseKmsPrincipal::from_request(req);
-            crate::storage::sse::validate_conditional_read(bucket, key, &info.user_defined, &req.headers, principal.as_ref())
-                .await?;
+            let principal = SseKmsPrincipal::from_request(envelope);
+            crate::storage::sse::validate_conditional_read(
+                bucket,
+                key,
+                &info.user_defined,
+                envelope.headers(),
+                principal.as_ref(),
+            )
+            .await?;
         }
         result
     }
@@ -2505,9 +3199,9 @@ impl DefaultObjectUsecase {
     ) -> S3Result<Option<GetObjectDiskPermit>> {
         let permit_wait_start = std::time::Instant::now();
         let permit_wait_timeout = Self::disk_permit_wait_timeout();
-        // Permits are held for the whole body transfer, so slow clients can pin
-        // all of them while disks are idle. Bound the wait on the primary pool
-        // and, on timeout, admit from a bounded degraded overflow lane. Total
+        // Active readers own admission until EOF, drop, or watchdog retirement.
+        // Bound the wait on the primary pool and, on timeout, admit from a
+        // bounded degraded overflow lane. Total
         // concurrent disk-active GETs are hard-capped at
         // `primary_cap + degraded_cap`; once that cap is reached we reject with
         // `SlowDown` instead of reading without any admission token. Never
@@ -2548,16 +3242,19 @@ impl DefaultObjectUsecase {
         Ok(disk_permit.map(GetObjectDiskPermit::new))
     }
 
-    async fn acquire_cold_fill_io_planning(
+    fn acquire_cold_fill_io_planning<'a>(
         manager: &'static ConcurrencyManager,
-        bucket: &str,
-        key: &str,
-    ) -> Result<GetObjectIoPlanning, ColdFillError> {
-        match Self::acquire_get_object_io_planning(manager, None, bucket, key).await {
-            Ok(io) => Ok(io),
-            Err(err) if err.code() == &S3ErrorCode::SlowDown => Err(ColdFillError::Storage(StorageError::SlowDown)),
-            Err(_) => Err(ColdFillError::DiskAdmissionClosed),
+        bucket: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<GetObjectIoPlanning, ColdFillError>> {
+        async move {
+            match Self::acquire_get_object_io_planning(manager, None, bucket, key).await {
+                Ok(io) => Ok(io),
+                Err(err) if err.code() == &S3ErrorCode::SlowDown => Err(ColdFillError::Storage(StorageError::SlowDown)),
+                Err(_) => Err(ColdFillError::DiskAdmissionClosed),
+            }
         }
+        .boxed()
     }
 
     fn get_object_io_planning_without_disk(manager: &ConcurrencyManager) -> GetObjectIoPlanning {
@@ -2576,19 +3273,19 @@ impl DefaultObjectUsecase {
 
     /// Cheap request-shape validations, run before the bucket-existence store
     /// lookup so invalid requests keep their InvalidArgument precedence.
-    fn validate_get_object_request(req: &S3Request<GetObjectInput>) -> S3Result<GetObjectValidatedRequest> {
+    fn validate_get_object_request(input: &GetObjectFields) -> S3Result<GetObjectValidatedRequest> {
         // Clone only the fields this path needs instead of the whole input.
-        let bucket = req.input.bucket.clone();
-        let key = req.input.key.clone();
-        let version_id = req.input.version_id.clone();
-        let part_number = req.input.part_number;
-        let range = req.input.range;
+        let bucket = input.bucket.clone();
+        let key = input.key.clone();
+        let version_id = input.version_id.clone();
+        let part_number = input.part_number;
+        let range = input.range;
 
         validate_object_key(&key, "GET")?;
 
         let part_number = parse_part_number_i32_to_usize(part_number, "GET")?;
 
-        let rs = range.map(range_to_http_range_spec).transpose()?;
+        let rs = range.map(byte_range_to_http_range_spec).transpose()?;
 
         if rs.is_some() && part_number.is_some() {
             return Err(s3_error!(InvalidArgument, "range and part_number invalid"));
@@ -2615,9 +3312,15 @@ impl DefaultObjectUsecase {
             rs,
         } = validated;
 
-        let opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, headers)
+        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, headers)
             .await
             .map_err(ApiError::from)?;
+        if is_lockless_cache_bucket(&bucket) {
+            // Content-addressed cache objects never change once written, so the
+            // read needs neither the object read lock nor a fresh metadata quorum.
+            opts.no_lock = true;
+            opts.metadata_cache_safe = true;
+        }
 
         Ok(GetObjectRequestContext {
             version_id_for_event: version_id.unwrap_or_default(),
@@ -2629,10 +3332,57 @@ impl DefaultObjectUsecase {
         })
     }
 
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    fn ensure_rdma_token_fits_object(
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<()> {
+        if let Some(token) = rdma_token
+            && let Some(expected) = get_object_body_cache_plaintext_len(rs, opts, info)
+            && u64::try_from(expected).is_ok_and(|needed| needed > token.buffer_len)
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidRange,
+                format!(
+                    "rdma token buffer ({} bytes) is smaller than the response ({expected} bytes)",
+                    token.buffer_len
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    async fn prepare_rdma_sink_for_object(
+        bucket: &str,
+        key: &str,
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<(
+        Option<crate::app::storage_api::object_usecase::StorageGetObjectSink>,
+        Option<super::cuobject::StagingSinkHandle>,
+    )> {
+        let Some(token) = rdma_token else {
+            return Ok((None, None));
+        };
+        Self::ensure_rdma_token_fits_object(Some(token), rs, opts, info)?;
+        if info.is_compressed() || info.is_encrypted() {
+            return Ok((None, None));
+        }
+        let handle = super::cuobject::StagingSinkHandle::new(bucket, key, token).await?;
+        let sink = handle.sink().with_max_bytes(token.buffer_len);
+        Ok((Some(sink), Some(handle)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_get_object_read_execution(
         &self,
-        req: &S3Request<GetObjectInput>,
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
         manager: &'static ConcurrencyManager,
         store: Arc<ECStore>,
         wrapper: &RequestTimeoutWrapper,
@@ -2646,10 +3396,13 @@ impl DefaultObjectUsecase {
     ) -> S3Result<GetObjectPreparedRead> {
         let read_start = std::time::Instant::now();
         let read_stage_start = rustfs_io_metrics::get_stage_metrics_enabled().then_some(read_start);
-        let store_headers = project_ssec_transport_headers(&req.headers);
+        let store_headers = project_ssec_transport_headers(envelope.headers());
+        let read_principal = SseKmsPrincipal::from_request(envelope);
         let cache_adapter = self.object_data_cache();
-        let conditional = has_read_preconditions(&req.headers);
-        if cache_adapter.is_disabled() || !cache_adapter.materialize_fill_enabled() {
+        let conditional = has_read_preconditions(envelope.headers());
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_token = super::cuobject::rdma_token_for_request(envelope.headers());
+        if cache_adapter.is_disabled() {
             let io_planning = Self::acquire_get_object_io_planning(
                 manager,
                 Some(GetObjectRequestTimeout {
@@ -2660,19 +3413,78 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
-            let reader = track_object_read_setup(
+            let mut prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
-                    req,
+                    envelope,
+                    input,
                     part_number,
-                    store.get_object_reader(bucket, key, rs.clone(), store_headers, opts),
+                    store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
                 ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
-            let read_setup =
-                Self::finish_get_object_read(req, manager, bucket, key, rs, part_number, read_start, reader, true).await?;
-            return Ok(GetObjectPreparedRead { io_planning, read_setup });
+            // Authorize `kms:Decrypt` on the prepared metadata snapshot before
+            // entering `into_reader()`, which unwraps the stored DEK inside
+            // ecstore without a request principal (rustfs/backlog#2702).
+            authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            let mut rs = rs;
+            if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, prepared.object_info()).await {
+                // A stale validator drops the range: serving bytes from the representation the
+                // client did not hold is the spliced download If-Range exists to prevent.
+                rs = None;
+                prepared = track_object_read_setup(
+                    object_traffic_health.as_deref(),
+                    Self::with_get_object_conditions(
+                        envelope,
+                        input,
+                        part_number,
+                        store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+                    ),
+                )
+                .await
+                .map_err(map_get_object_reader_error)?;
+                authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            }
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let (sink, rdma_sink) =
+                Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = prepared.with_sink(sink);
+            let reader = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    prepared.with_headers(store_headers).into_reader(),
+                ),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            let read_setup = Self::finish_get_object_read(
+                envelope,
+                input,
+                manager,
+                bucket,
+                key,
+                rs,
+                part_number,
+                read_start,
+                reader,
+                true,
+                read_principal.as_ref(),
+            )
+            .await?;
+            return Ok(GetObjectPreparedRead {
+                io_planning,
+                read_setup,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_sink,
+            });
         }
 
         // Preserve the legacy metadata-fanout bound without making followers
@@ -2689,17 +3501,36 @@ impl DefaultObjectUsecase {
             )
             .await?,
         );
-        let initial_metadata = track_object_read_setup(
+        let mut initial_metadata = track_object_read_setup(
             object_traffic_health.as_deref(),
             store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
         )
         .await
         .map_err(map_get_object_reader_error)?;
+        // Authorize `kms:Decrypt` before conditional checks, cache hits, cold
+        // fills, or `into_reader()` DEK unwrapping (rustfs/backlog#2702).
+        authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
+        let mut rs = rs;
+        if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, initial_metadata.object_info()).await {
+            // A stale validator drops the range: serving bytes from the representation the client
+            // did not hold is the spliced download If-Range exists to prevent.
+            rs = None;
+            initial_metadata = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
+        }
         let mut cache_fill_allowed = true;
         let mut legacy_hook_missed = false;
         if conditional {
-            Self::validate_get_object_before_body(req, bucket, key, part_number, initial_metadata.object_info()).await?;
+            Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, initial_metadata.object_info())
+                .await?;
         }
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        Self::ensure_rdma_token_fits_object(rdma_token.as_ref(), &rs, opts, initial_metadata.object_info())?;
         let mut prepared = Some(initial_metadata);
         'snapshot: {
             let info = prepared
@@ -2747,11 +3578,25 @@ impl DefaultObjectUsecase {
                     .ok_or_else(|| s3_error!(InternalError, "prepared cache-hit reader is unavailable"))?
                     .into_object_info();
                 let reader = GetObjectReader::from_cache_body(info, body).map_err(ApiError::from)?;
-                let read_setup =
-                    Self::finish_get_object_read(req, manager, bucket, key, rs, part_number, read_start, reader, true).await?;
+                let read_setup = Self::finish_get_object_read(
+                    envelope,
+                    input,
+                    manager,
+                    bucket,
+                    key,
+                    rs,
+                    part_number,
+                    read_start,
+                    reader,
+                    true,
+                    read_principal.as_ref(),
+                )
+                .await?;
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
             if matches!(legacy_probe, GetObjectBodyCacheHookLookup::Miss) {
@@ -2766,14 +3611,31 @@ impl DefaultObjectUsecase {
                     .ok_or_else(|| s3_error!(InternalError, "prepared cache-hit reader is unavailable"))?
                     .into_object_info();
                 let reader = GetObjectReader::from_cache_body(info, body).map_err(ApiError::from)?;
-                let read_setup =
-                    Self::finish_get_object_read(req, manager, bucket, key, rs, part_number, read_start, reader, true).await?;
+                let read_setup = Self::finish_get_object_read(
+                    envelope,
+                    input,
+                    manager,
+                    bucket,
+                    key,
+                    rs,
+                    part_number,
+                    read_start,
+                    reader,
+                    true,
+                    read_principal.as_ref(),
+                )
+                .await?;
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
 
+            if !cache_adapter.materialize_fill_enabled() {
+                break 'snapshot;
+            }
             let GetObjectBodyCachePlan::Cacheable(engine_plan) = &cache_plan else {
                 break 'snapshot;
             };
@@ -2798,6 +3660,7 @@ impl DefaultObjectUsecase {
                 let store = &store;
                 let range = &rs;
                 let object_traffic_health = &object_traffic_health;
+                let producer_principal = read_principal.clone();
                 move |producer| {
                     let adapter = Arc::clone(adapter);
                     let engine_plan = engine_plan.clone();
@@ -2806,8 +3669,15 @@ impl DefaultObjectUsecase {
                     let range = range.clone();
                     let bucket = bucket.to_owned();
                     let key = key.to_owned();
-                    let opts = opts.clone();
+                    let mut opts = opts.clone();
+                    // The cold-fill producer materializes the body it reads, so it
+                    // must drain the pipeline itself: a caller sink (cuObject
+                    // S3-over-RDMA) would swallow the bytes and leave the
+                    // materialization short. The RDMA reply is then served from
+                    // the materialized body like any cache hit.
+                    opts.get_object_sink = None;
                     let object_traffic_health = object_traffic_health.as_ref().map(Arc::clone);
+                    let producer_principal = producer_principal.clone();
                     async move {
                         let producer_deadline = producer.deadline();
                         let cancellation = producer.cancellation_token();
@@ -2899,6 +3769,15 @@ impl DefaultObjectUsecase {
                         else {
                             return;
                         };
+                        let Some(producer) = authorize_cold_fill_producer_or_bypass(
+                            producer,
+                            producer_principal.as_ref(),
+                            &prepared.object_info().user_defined,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
 
                         #[cfg(test)]
                         record_body_cache_fill_call_for_test(&engine_plan, true);
@@ -2938,12 +3817,25 @@ impl DefaultObjectUsecase {
                         }
                     };
                     let reader = GetObjectReader::from_cache_body(info, body).map_err(ApiError::from)?;
-                    let read_setup =
-                        Self::finish_get_object_read(req, manager, bucket, key, rs, part_number, read_start, reader, true)
-                            .await?;
+                    let read_setup = Self::finish_get_object_read(
+                        envelope,
+                        input,
+                        manager,
+                        bucket,
+                        key,
+                        rs,
+                        part_number,
+                        read_start,
+                        reader,
+                        true,
+                        read_principal.as_ref(),
+                    )
+                    .await?;
                     return Ok(GetObjectPreparedRead {
                         io_planning: Self::get_object_io_planning_without_disk(manager),
                         read_setup,
+                        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                        rdma_sink: None,
                     });
                 }
                 ColdFillCoordinateOutcome::Bypass => {
@@ -2954,13 +3846,28 @@ impl DefaultObjectUsecase {
             }
         }
 
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_sink;
         let (mut io_planning, reader) = if let Some(prepared) = prepared.take() {
             let io_planning = metadata_admission
                 .take()
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
+            };
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
-                Self::with_get_object_conditions(req, part_number, prepared.with_headers(store_headers).into_reader()),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    prepared.with_headers(store_headers).into_reader(),
+                ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
@@ -2976,36 +3883,56 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
-            let reader = if legacy_hook_missed {
-                let prepared = track_object_read_setup(
-                    object_traffic_health.as_deref(),
+            let prepared = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
                     store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
-                )
-                .await
-                .map_err(map_get_object_reader_error)?;
-                track_object_read_setup(
-                    object_traffic_health.as_deref(),
-                    Self::with_get_object_conditions(req, part_number, prepared.with_headers(store_headers).into_reader()),
-                )
-                .await
-                .map_err(map_get_object_reader_error)?
-            } else {
-                track_object_read_setup(
-                    object_traffic_health.as_deref(),
-                    Self::with_get_object_conditions(
-                        req,
-                        part_number,
-                        store.get_object_reader(bucket, key, rs.clone(), store_headers, opts),
-                    ),
-                )
-                .await
-                .map_err(map_get_object_reader_error)?
+                ),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
             };
+            let reader = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    prepared.with_headers(store_headers).into_reader(),
+                ),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
             (io_planning, reader)
         };
-        let read_setup =
-            Self::finish_get_object_read(req, manager, bucket, key, rs, part_number, read_start, reader, cache_fill_allowed)
-                .await?;
+        let read_setup = Self::finish_get_object_read(
+            envelope,
+            input,
+            manager,
+            bucket,
+            key,
+            rs,
+            part_number,
+            read_start,
+            reader,
+            cache_fill_allowed,
+            read_principal.as_ref(),
+        )
+        .await?;
         // The buffered body has completed storage reads. Release admission
         // before output planning so downstream response work cannot occupy a
         // disk slot; streaming bodies retain the permit below until EOF/drop.
@@ -3017,12 +3944,18 @@ impl DefaultObjectUsecase {
                 read_stage_start.elapsed().as_secs_f64(),
             );
         }
-        Ok(GetObjectPreparedRead { io_planning, read_setup })
+        Ok(GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn finish_get_object_read(
-        req: &S3Request<GetObjectInput>,
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
         manager: &ConcurrencyManager,
         bucket: &str,
         key: &str,
@@ -3031,6 +3964,7 @@ impl DefaultObjectUsecase {
         read_start: std::time::Instant,
         reader: GetObjectReader,
         cache_fill_allowed: bool,
+        read_principal: Option<&SseKmsPrincipal>,
     ) -> S3Result<GetObjectReadSetup> {
         // ODC-16: capture whether the ecstore cache hook already probed this
         // read, so the app layer does not repeat the lookup it ran after fresh
@@ -3041,7 +3975,7 @@ impl DefaultObjectUsecase {
         let stream = reader.stream;
         let buffered_body = reader.buffered_body;
 
-        Self::validate_get_object_before_body(req, bucket, key, part_number, &info).await?;
+        Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, &info).await?;
         let read_duration = read_start.elapsed();
 
         // Conditional metrics recording to reduce overhead
@@ -3062,7 +3996,7 @@ impl DefaultObjectUsecase {
         }
 
         let content_type = if let Some(content_type) = &info.content_type {
-            match ContentType::from_str(content_type) {
+            match content_type.parse::<mime_guess::Mime>() {
                 Ok(res) => Some(res),
                 Err(err) => {
                     error!(content_type, error = ?err, "GET object content-type parse failed");
@@ -3072,7 +4006,7 @@ impl DefaultObjectUsecase {
         } else {
             None
         };
-        let last_modified = info.mod_time.map(Timestamp::from);
+        let last_modified = info.mod_time;
 
         if let Some(part_number) = part_number
             && rs.is_none()
@@ -3090,7 +4024,7 @@ impl DefaultObjectUsecase {
             );
         }
 
-        validate_sse_headers_for_read(&info.user_defined, &req.headers)?;
+        validate_sse_headers_for_read(&info.user_defined, envelope.headers())?;
 
         let mut content_length = info.get_actual_size().map_err(ApiError::from)?;
         let (resume_range_start, resume_range_end, content_range) = if let Some(rs) = &rs {
@@ -3113,17 +4047,16 @@ impl DefaultObjectUsecase {
         debug!(
             "GET object metadata check: parts={}, provided_sse_key={:?}",
             info.parts.len(),
-            req.input.sse_customer_key.is_some()
+            input.sse_customer_key.is_some()
         );
 
-        let read_principal = SseKmsPrincipal::from_request(req);
         let decryption_request = DecryptionRequest {
             bucket,
             key,
             metadata: &info.user_defined,
-            sse_customer_key: req.input.sse_customer_key.as_ref(),
-            sse_customer_key_md5: req.input.sse_customer_key_md5.as_ref(),
-            principal: read_principal.as_ref(),
+            sse_customer_key: input.sse_customer_key.as_ref(),
+            sse_customer_key_md5: input.sse_customer_key_md5.as_ref(),
+            principal: read_principal,
         };
 
         let response_content_length = content_length;
@@ -3141,7 +4074,10 @@ impl DefaultObjectUsecase {
             // resolver; only the response headers, authorization and audit
             // summary are derived here, without a second KMS unwrap.
             Some(headers) => (
-                Some(headers.server_side_encryption),
+                headers
+                    .sse_customer_algorithm
+                    .is_none()
+                    .then_some(headers.server_side_encryption),
                 headers.sse_customer_algorithm,
                 headers.sse_customer_key_md5,
                 headers.ssekms_key_id,
@@ -3286,9 +4222,13 @@ impl DefaultObjectUsecase {
         part_number: Option<usize>,
         rs: Option<&HTTPRangeSpec>,
     ) -> S3Result<ResponseChecksums> {
+        // `Range` and `partNumber` are already rejected as mutually exclusive in
+        // `validate_get_object_request`. For `GET ?partNumber=N`, `finish_get_object_read`
+        // synthesizes an `HTTPRangeSpec` solely to format `Content-Range`, so part reads
+        // must still return per-part checksums when `x-amz-checksum-mode: ENABLED`.
         if let Some(checksum_mode) = headers.get(AMZ_CHECKSUM_MODE)
             && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
-            && rs.is_none()
+            && (rs.is_none() || part_number.is_some())
         {
             let (decrypted_checksums, is_multipart) = info.decrypt_checksums(part_number.unwrap_or(0), headers).map_err(|e| {
                 error!(error = %e, "GetObject checksum decryption failed");
@@ -3319,7 +4259,7 @@ impl DefaultObjectUsecase {
         key: &str,
         mut lifecycle: GetObjectBodyLifecycle,
         resume: F,
-    ) -> S3Result<StreamingBlob>
+    ) -> S3Result<GetObjectBody>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
         F: FnOnce(&ObjectInfo) -> Option<GetObjectResumeControl<R>>,
@@ -3471,7 +4411,7 @@ impl DefaultObjectUsecase {
         key: &str,
         mut lifecycle: GetObjectBodyLifecycle,
         resume: F,
-    ) -> S3Result<StreamingBlob>
+    ) -> S3Result<GetObjectBody>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
         F: FnOnce(&ObjectInfo) -> Option<GetObjectResumeControl<R>>,
@@ -3783,27 +4723,33 @@ impl DefaultObjectUsecase {
         method: &hyper::Method,
         headers: &HeaderMap,
         event_info: Option<ObjectInfo>,
+        effective_ec_block_size: Option<usize>,
         version_id_for_event: String,
-        output: GetObjectOutput,
+        output: GetObjectOutputFacts,
         extra_checksum_headers: Vec<(&'static str, String)>,
-    ) -> S3Result<S3Response<GetObjectOutput>> {
+    ) -> S3Result<Answered<GetObjectOutputFacts>> {
         let helper = match event_info {
             Some(event_info) => helper.object(event_info),
             None => helper,
         };
         let helper = helper.version_id(version_id_for_event);
         let cors_wrap_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let mut response = wrap_response_with_cors(bucket, method, headers, output).await;
+        let mut response = read_answer(bucket, method, headers, output).await;
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_CORS_WRAP, cors_wrap_start);
         let header_inject_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         inject_accept_ranges_header(&mut response.headers);
-        // Emit XXHash3/64/128 and SHA-512 checksums that s3s GetObjectOutput cannot
+        // Emit XXHash3/64/128 and SHA-512 checksums that GetObjectOutput cannot
         // carry (#1257). This is the download-side integrity path AWS SDKs verify.
         inject_additional_checksum_headers(&mut response.headers, &extra_checksum_headers);
+        if let Some(block_size) = effective_ec_block_size
+            && let Ok(value) = HeaderValue::from_str(&block_size.to_string())
+        {
+            response.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
+        }
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_HEADER_INJECT, header_inject_start);
         let result = Ok(response);
         let event_complete_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let _ = helper.complete(&result);
+        complete_read(helper, &result);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_EVENT_COMPLETE, event_complete_start);
         result
     }
@@ -3811,10 +4757,14 @@ impl DefaultObjectUsecase {
     #[allow(clippy::too_many_arguments)]
     async fn build_get_object_output_context<F>(
         &self,
-        req: &S3Request<GetObjectInput>,
+        envelope: &RequestEnvelope,
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))] rdma_sink: Option<
+            super::cuobject::StagingSinkHandle,
+        >,
         manager: &ConcurrencyManager,
         bucket: &str,
         key: &str,
+        version_requested: bool,
         info: ObjectInfo,
         event_info: Option<ObjectInfo>,
         final_stream: DynReader,
@@ -3823,15 +4773,15 @@ impl DefaultObjectUsecase {
         cache_hook_probed: bool,
         cache_fill_allowed: bool,
         rs: Option<HTTPRangeSpec>,
-        content_type: Option<ContentType>,
-        last_modified: Option<Timestamp>,
+        content_type: Option<mime_guess::Mime>,
+        last_modified: Option<OffsetDateTime>,
         response_content_length: i64,
         content_range: Option<String>,
         request_id: &str,
-        server_side_encryption: Option<ServerSideEncryption>,
-        sse_customer_algorithm: Option<SSECustomerAlgorithm>,
-        sse_customer_key_md5: Option<SSECustomerKeyMD5>,
-        ssekms_key_id: Option<SSEKMSKeyId>,
+        server_side_encryption: Option<String>,
+        sse_customer_algorithm: Option<String>,
+        sse_customer_key_md5: Option<String>,
+        ssekms_key_id: Option<String>,
         encryption_applied: bool,
         permit_wait_duration: Duration,
         queue_utilization: f64,
@@ -3844,6 +4794,7 @@ impl DefaultObjectUsecase {
     where
         F: FnOnce(&ObjectInfo) -> Option<GetObjectResumeControl<DynReader>>,
     {
+        let effective_ec_block_size = info.effective_ec_block_size();
         let strategy_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let strategy = self.finalize_get_object_strategy(
             manager,
@@ -3864,99 +4815,200 @@ impl DefaultObjectUsecase {
             enable_readahead,
         } = strategy;
         let cache_adapter = self.object_data_cache();
-
         let body_build_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let body = Self::build_get_object_body_with_cache(
-            &cache_adapter,
-            final_stream,
-            &info,
-            response_content_length,
-            request_id,
-            content_range.as_deref(),
-            optimal_buffer_size,
-            enable_readahead,
-            concurrent_requests,
-            part_number,
-            rs.is_some(),
-            encryption_applied,
-            buffered_body,
-            cache_hook_served,
-            cache_hook_probed,
-            cache_fill_allowed,
-            bucket,
-            key,
-            lifecycle,
-            resume,
-        )
-        .await?;
+        // Extra response headers beyond what `GetObjectOutput` carries.
+        #[cfg_attr(
+            not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")),
+            allow(unused_mut, reason = "mutated only by the cuObject RDMA branch")
+        )]
+        let mut extra_headers: Vec<(&'static str, String)> = Vec::new();
+        #[cfg_attr(
+            not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")),
+            allow(unused_mut, reason = "mutated only by the cuObject RDMA branch")
+        )]
+        let mut http_content_length = response_content_length;
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_token = super::cuobject::rdma_token_for_request(envelope.headers());
+        #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+        let rdma_token: Option<std::convert::Infallible> = None;
+        let body = match rdma_token {
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            Some(token) => {
+                // S3-over-RDMA: the object bytes go straight into the client's
+                // registered (GPU or host) memory; the HTTP response carries no body.
+                let mut lifecycle = lifecycle;
+                let transfer = match rdma_sink {
+                    Some(handle) if handle.was_used() => {
+                        super::cuobject::finish_get_through_sink(final_stream, response_content_length, handle).await
+                    }
+                    _ => {
+                        super::cuobject::serve_get_over_rdma(
+                            final_stream,
+                            buffered_body,
+                            response_content_length,
+                            bucket,
+                            key,
+                            &token,
+                        )
+                        .await
+                    }
+                };
+                let moved = match transfer {
+                    Ok(moved) => moved,
+                    Err(error) => {
+                        lifecycle.finish_err();
+                        return Err(error);
+                    }
+                };
+                lifecycle.finish_ok();
+                extra_headers.push((
+                    crate::app::object::cuobject::RDMA_REPLY_HEADER,
+                    if rs.is_some() { "206" } else { "200" }.to_owned(),
+                ));
+                if moved > 0 {
+                    extra_headers.push((crate::app::object::cuobject::RDMA_BYTES_TRANSFERRED_HEADER, moved.to_string()));
+                }
+                http_content_length = 0;
+                GetObjectBody::Bytes(Bytes::new())
+            }
+            #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+            Some(never) => match never {},
+            None => {
+                Self::build_get_object_body_with_cache(
+                    &cache_adapter,
+                    final_stream,
+                    &info,
+                    response_content_length,
+                    request_id,
+                    content_range.as_deref(),
+                    optimal_buffer_size,
+                    enable_readahead,
+                    concurrent_requests,
+                    part_number,
+                    rs.is_some(),
+                    encryption_applied,
+                    buffered_body,
+                    cache_hook_served,
+                    cache_hook_probed,
+                    cache_fill_allowed,
+                    bucket,
+                    key,
+                    lifecycle,
+                    resume,
+                )
+                .await?
+            }
+        };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_BODY_BUILD, body_build_start);
 
         let checksum_headers_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let checksums = Self::build_get_object_checksums(&info, &req.headers, part_number, rs.as_ref())?;
+        let checksums = Self::build_get_object_checksums(&info, envelope.headers(), part_number, rs.as_ref())?;
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_CHECKSUM_HEADERS, checksum_headers_start);
 
         let output_version_id = s3_response_version_id(info.version_id);
 
+        let has_amz_meta = info.user_defined.len() > 8
+            || info
+                .user_defined
+                .keys()
+                .any(|k| rustfs_utils::http::starts_with_ignore_ascii_case(k, "x-amz-"));
+        let has_std_resp_meta = info.user_defined.len() > 8
+            || info
+                .user_defined
+                .keys()
+                .any(|k| matches!(k.as_str(), "cache-control" | "content-disposition" | "content-language"));
+
         // x-amz-restore: extract from object metadata
-        let restore = info.user_defined.get(X_AMZ_RESTORE.as_str()).and_then(|v| {
-            let rs = parse_restore_obj_status(v).ok()?;
-            Some(rs.to_string2())
-        });
+        let restore = has_amz_meta
+            .then(|| {
+                info.user_defined.get(AMZ_RESTORE).and_then(|v| {
+                    let rs = parse_restore_obj_status(v).ok()?;
+                    Some(rs.to_string2())
+                })
+            })
+            .flatten();
 
         // x-amz-expiration: predict from lifecycle configuration
         let lifecycle_expiration_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let expiration = resolve_put_object_expiration(bucket, &info).await;
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_LIFECYCLE_EXPIRATION, lifecycle_expiration_start);
-        let storage_class = response_storage_class(&info, &info.user_defined);
-        let cache_control = info.user_defined.get("cache-control").cloned();
-        let content_disposition = info.user_defined.get("content-disposition").cloned();
+        let storage_class = response_storage_class_name(&info, &info.user_defined);
+        let expires = info
+            .expires
+            .map(|value| value.format(RFC1123).map_err(S3Error::internal_error))
+            .transpose()?;
+        let (cache_control, content_disposition, content_language) = if has_std_resp_meta {
+            (
+                info.user_defined.get("cache-control").cloned(),
+                info.user_defined.get("content-disposition").cloned(),
+                info.user_defined.get("content-language").cloned(),
+            )
+        } else {
+            (None, None, None)
+        };
 
         let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let metadata = filter_object_metadata(&info.user_defined);
+        let metadata = collect_object_metadata_btree(&info.user_defined);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
-        let output = GetObjectOutput {
+        let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
+        let replication_check = replication_request_authorized(envelope)
+            && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+        let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
+        let output = GetObjectOutputFacts {
             body: Some(body),
-            content_length: Some(response_content_length),
-            last_modified,
-            content_type,
-            content_encoding: info.content_encoding.clone(),
-            content_language: info.user_defined.get("content-language").cloned(),
-            cache_control,
-            content_disposition,
-            content_range,
-            parts_count,
-            e_tag: info.etag.map(|etag| to_s3s_etag(&etag)),
-            metadata,
-            website_redirect_location: req
-                .extensions
-                .get::<crate::app::metadata_route::WebsiteRead>()
-                .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned()),
-            server_side_encryption,
-            sse_customer_algorithm,
-            sse_customer_key_md5,
-            ssekms_key_id,
-            checksum_crc32: checksums.crc32,
-            checksum_crc32c: checksums.crc32c,
-            checksum_sha1: checksums.sha1,
-            checksum_sha256: checksums.sha256,
-            checksum_crc64nvme: checksums.crc64nvme,
-            checksum_type: checksums.checksum_type,
-            version_id: output_version_id,
-            restore,
-            expiration,
-            storage_class,
-            ..Default::default()
+            etag: response_etag.as_deref().map(ResponseEtag::from_stored),
+            dto: gateway_dto::GetObjectOutput {
+                tag_count,
+                content_length: Some(http_content_length),
+                last_modified: last_modified.map(timestamp),
+                content_type: content_type.map(|value| value.to_string()),
+                content_encoding: info.content_encoding.clone(),
+                content_language,
+                cache_control,
+                expires: expires.map(Into::into),
+                content_disposition,
+                content_range,
+                parts_count,
+                metadata,
+                website_redirect_location: has_amz_meta
+                    .then(|| {
+                        envelope
+                            .website_read()
+                            .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
+                    })
+                    .flatten(),
+                server_side_encryption: server_side_encryption.map(gateway_dto::ServerSideEncryption::custom),
+                sse_customer_algorithm,
+                sse_customer_key_md5,
+                ssekms_key_id,
+                checksum_crc32: checksums.crc32,
+                checksum_crc32c: checksums.crc32c,
+                checksum_sha1: checksums.sha1,
+                checksum_sha256: checksums.sha256,
+                checksum_crc64nvme: checksums.crc64nvme,
+                checksum_type: checksums.checksum_type.map(gateway_dto::ChecksumType::custom),
+                version_id: output_version_id,
+                restore,
+                expiration: expiration.map(Into::into),
+                storage_class: storage_class.map(gateway_dto::StorageClass::custom),
+                ..Default::default()
+            },
         };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_OUTPUT_STRUCT_BUILD, output_struct_start);
 
         Ok(GetObjectOutputContext {
             output,
             event_info,
+            effective_ec_block_size,
             response_content_length,
             optimal_buffer_size,
-            extra_checksum_headers: checksums.extra,
+            extra_checksum_headers: {
+                let mut extra_checksum_headers = checksums.extra;
+                extra_checksum_headers.extend(extra_headers);
+                extra_checksum_headers
+            },
         })
     }
 
@@ -3964,95 +5016,109 @@ impl DefaultObjectUsecase {
     /// bucket's replication targets (MinIO `proxyGetToReplicationTarget`,
     /// backlog#1675 P1-5). Returns None when no target can serve the object;
     /// the caller then returns the original local error.
-    async fn proxy_get_object_to_replication_targets(
-        req: &S3Request<GetObjectInput>,
-        bucket: &str,
-        key: &str,
-        opts: &ObjectOptions,
-    ) -> Option<GetObjectOutput> {
-        let targets = get_read_proxy_targets(bucket, key, opts).await;
-        if targets.is_empty() {
-            return None;
-        }
-        let extra_headers = Self::proxy_read_passthrough_headers(&req.headers);
-        let range = req
-            .headers
-            .get(http::header::RANGE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let part_number = req.input.part_number;
+    fn proxy_get_object_to_replication_targets<'a>(
+        store: &'a ECStore,
+        envelope: &'a RequestEnvelope,
+        input: &'a GetObjectFields,
+        bucket: &'a str,
+        key: &'a str,
+        opts: &'a ObjectOptions,
+    ) -> BoxFuture<'a, Result<Option<GetObjectOutputFacts>, ReplicationProxyBlocked>> {
+        async move {
+            let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            let extra_headers = Self::proxy_read_passthrough_headers(envelope.headers());
+            let range = envelope
+                .headers()
+                .get(http::header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let part_number = input.part_number;
 
-        for target in targets {
-            match target
-                .get_object(
-                    &target.bucket,
-                    key,
-                    opts.version_id.clone(),
-                    range.clone(),
-                    part_number,
-                    extra_headers.clone(),
-                )
-                .await
-            {
-                Ok(remote) => {
-                    // MinIO-aligned accounting: one total per proxy attempt
-                    // (targets were available), one failed when no target
-                    // served it — never per target.
-                    record_replication_proxy(bucket, "GetObject", false).await;
-                    return Some(Self::proxy_sdk_get_output_to_s3s(remote));
-                }
-                Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
-                    debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
-                }
-                Err(err) => {
-                    warn!(bucket, key, arn = %target.arn, error = %err, "read proxy: GET against replication target failed");
+            for target in targets {
+                match target
+                    .get_object(
+                        &target.bucket,
+                        key,
+                        opts.version_id.clone(),
+                        range.clone(),
+                        part_number,
+                        extra_headers.clone(),
+                    )
+                    .await
+                {
+                    Ok(remote) => {
+                        // MinIO-aligned accounting: one total per proxy attempt
+                        // (targets were available), one failed when no target
+                        // served it — never per target.
+                        record_replication_proxy(bucket, "GetObject", false).await;
+                        return Ok(Some(Self::proxy_sdk_get_output(remote)));
+                    }
+                    Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
+                        debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
+                    }
+                    Err(err) => {
+                        warn!(bucket, key, arn = %target.arn, error = %err, "read proxy: GET against replication target failed");
+                    }
                 }
             }
+            record_replication_proxy(bucket, "GetObject", true).await;
+            Ok(None)
         }
-        record_replication_proxy(bucket, "GetObject", true).await;
-        None
+        .boxed()
     }
 
-    /// Translate a proxied SDK GET response into the s3s output, forwarding
+    /// Translate a proxied SDK GET response into native output facts, forwarding
     /// the body as a stream (no buffering, no local persistence).
-    fn proxy_sdk_get_output_to_s3s(remote: aws_sdk_s3::operation::get_object::GetObjectOutput) -> GetObjectOutput {
+    fn proxy_sdk_get_output(remote: aws_sdk_s3::operation::get_object::GetObjectOutput) -> GetObjectOutputFacts {
         let body = remote.body;
         let body_stream = tokio_util::io::ReaderStream::with_capacity(body.into_async_read(), 64 * 1024);
-        GetObjectOutput {
-            body: Some(StreamingBlob::wrap(body_stream)),
-            content_length: remote.content_length,
-            content_range: remote.content_range,
-            content_type: remote.content_type.as_deref().and_then(|v| ContentType::from_str(v).ok()),
-            content_encoding: remote.content_encoding,
-            content_disposition: remote.content_disposition,
-            content_language: remote.content_language,
-            cache_control: remote.cache_control,
-            e_tag: remote.e_tag.as_deref().and_then(|v| ETag::from_str(v).ok()),
-            last_modified: remote
-                .last_modified
-                .and_then(|dt| OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanos()).ok())
-                .map(Timestamp::from),
-            metadata: remote.metadata,
-            version_id: remote.version_id,
-            server_side_encryption: remote
-                .server_side_encryption
-                .map(|sse| ServerSideEncryption::from(sse.as_str().to_string())),
-            sse_customer_algorithm: remote.sse_customer_algorithm,
-            sse_customer_key_md5: remote.sse_customer_key_md5,
-            ssekms_key_id: remote.ssekms_key_id,
-            parts_count: remote.parts_count,
-            tag_count: remote.tag_count,
-            storage_class: remote.storage_class.map(|sc| StorageClass::from(sc.as_str().to_string())),
-            expiration: remote.expiration,
-            restore: remote.restore,
-            website_redirect_location: remote.website_redirect_location,
-            checksum_crc32: remote.checksum_crc32,
-            checksum_crc32c: remote.checksum_crc32_c,
-            checksum_crc64nvme: remote.checksum_crc64_nvme,
-            checksum_sha1: remote.checksum_sha1,
-            checksum_sha256: remote.checksum_sha256,
-            checksum_type: remote.checksum_type.map(|ct| ChecksumType::from(ct.as_str().to_string())),
-            ..Default::default()
+        GetObjectOutputFacts {
+            body: Some(GetObjectBody::stream(body_stream)),
+            etag: remote.e_tag.as_deref().and_then(ResponseEtag::from_proxy),
+            dto: gateway_dto::GetObjectOutput {
+                content_length: remote.content_length,
+                content_range: remote.content_range,
+                content_type: remote
+                    .content_type
+                    .as_deref()
+                    .and_then(|v| v.parse::<mime_guess::Mime>().ok().map(|value| value.to_string())),
+                content_encoding: remote.content_encoding,
+                content_disposition: remote.content_disposition,
+                content_language: remote.content_language,
+                cache_control: remote.cache_control,
+                last_modified: remote
+                    .last_modified
+                    .and_then(|dt| OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanos()).ok())
+                    .map(timestamp),
+                metadata: remote.metadata.unwrap_or_default().into_iter().collect(),
+                version_id: remote.version_id,
+                server_side_encryption: remote
+                    .server_side_encryption
+                    .map(|sse| gateway_dto::ServerSideEncryption::custom(sse.as_str().to_owned())),
+                sse_customer_algorithm: remote.sse_customer_algorithm,
+                sse_customer_key_md5: remote.sse_customer_key_md5,
+                ssekms_key_id: remote.ssekms_key_id,
+                parts_count: remote.parts_count,
+                tag_count: remote.tag_count,
+                storage_class: remote
+                    .storage_class
+                    .map(|sc| gateway_dto::StorageClass::custom(sc.as_str().to_owned())),
+                expiration: remote.expiration.map(Into::into),
+                restore: remote.restore,
+                website_redirect_location: remote.website_redirect_location,
+                checksum_crc32: remote.checksum_crc32,
+                checksum_crc32c: remote.checksum_crc32_c,
+                checksum_crc64nvme: remote.checksum_crc64_nvme,
+                checksum_sha1: remote.checksum_sha1,
+                checksum_sha256: remote.checksum_sha256,
+                checksum_type: remote
+                    .checksum_type
+                    .map(|ct| gateway_dto::ChecksumType::custom(ct.as_str().to_owned())),
+                ..Default::default()
+            },
         }
     }
 
@@ -4061,92 +5127,148 @@ impl DefaultObjectUsecase {
     /// missed. `None` means the runtime does not intervene and the caller
     /// keeps its original 404.
     #[allow(clippy::too_many_arguments)]
-    async fn on_demand_migration_get(
-        &self,
-        req: &S3Request<GetObjectInput>,
-        store: &Arc<ECStore>,
-        bucket: &str,
-        key: &str,
-        range: Option<&HTTPRangeSpec>,
-        opts: &ObjectOptions,
+    fn on_demand_migration_get<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
+        store: &'a Arc<ECStore>,
+        bucket: &'a str,
+        key: &'a str,
+        range: Option<&'a HTTPRangeSpec>,
+        opts: &'a ObjectOptions,
         part_number: Option<usize>,
-    ) -> Option<OdmGetOutcome> {
-        if !odm_get_may_consult_source(opts, part_number) {
-            return None;
-        }
-        let sys = OnDemandMigrationSys::get();
-        if !sys.is_module_enabled() {
-            return None;
-        }
-        let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
-        let policy = &state.config().policy;
-        // The read path reports a latest delete marker as a plain 404, so the
-        // marker is classified here, and only where one can exist.
-        if policy.respect_local_delete_marker && (opts.versioned || opts.version_suspended) {
-            let lookup = store.get_object_info(bucket, key, opts).await;
-            match odm_local_miss(lookup.as_ref()) {
-                Some(miss) if odm_policy_admits_miss(policy, miss) => {}
-                Some(_) => return None,
-                // The object appeared meanwhile, or the lookup failed for a
-                // reason the source cannot answer: the local read decides.
-                None => return Some(OdmGetOutcome::RetryLocal),
+        known_local_deletion: bool,
+    ) -> BoxFuture<'a, Option<OdmGetOutcome>> {
+        async move {
+            if !odm_get_may_consult_source(opts, part_number) {
+                return None;
             }
-        }
-        let expected_incarnation = match odm_read_generation(req, bucket) {
-            Ok(Some(incarnation)) => incarnation,
-            Ok(None) => return None,
-            Err(err) => return Some(OdmGetOutcome::Respond(Err(err))),
-        };
-        match store.bucket_incarnation_id(bucket).await {
-            Ok(current) if current == expected_incarnation => {}
-            Ok(_) => return None,
-            Err(err) => return Some(OdmGetOutcome::Respond(Err(ApiError::from(err).into()))),
-        }
-        if !sys.is_module_enabled() {
-            return None;
-        }
-        let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
-        let (state, client) = match odm_get_verdict(lookup) {
-            OdmGetVerdict::Fail(err) => return Some(OdmGetOutcome::Respond(Err(err))),
-            OdmGetVerdict::Consult { state, client } => (state, client),
-        };
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let reply = odm_get_from_source(&state, client.as_ref(), &req.headers, key, range, request_context).await;
-        Some(match reply {
-            OdmGetReply::Served { output, backfill } => {
-                if let Some(reason) = backfill {
-                    // Queue outcomes are the queue's own accounting
-                    // (`queue_full`); the response does not depend on them.
-                    let _ = state.enqueue_pull(key, reason);
+            let sys = OnDemandMigrationSys::get();
+            if !sys.is_module_enabled() {
+                return None;
+            }
+            let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
+            let policy = &state.config().policy;
+            if policy.respect_local_delete_marker && known_local_deletion {
+                return None;
+            }
+            if policy.respect_local_delete_marker && (opts.versioned || opts.version_suspended) {
+                // The failed read may have discarded marker metadata.
+                let lookup = store
+                    .get_object_info_for_delete(bucket, key, &internal_object_info_lookup_opts(opts.clone()))
+                    .await;
+                match odm_local_miss(lookup.as_ref()) {
+                    Some(miss) if odm_policy_admits_miss(policy, miss) => {}
+                    Some(_) => return None,
+                    // The object appeared meanwhile, or the lookup failed for a
+                    // reason the source cannot answer: the local read decides.
+                    None => return Some(OdmGetOutcome::RetryLocal),
                 }
-                OdmGetOutcome::Respond(Ok(output))
             }
-            OdmGetReply::Error(err) => OdmGetOutcome::Respond(Err(err)),
-            OdmGetReply::RetryLocal => OdmGetOutcome::RetryLocal,
-        })
+            let expected_incarnation = match odm_read_generation(envelope, bucket) {
+                Ok(Some(incarnation)) => incarnation,
+                Ok(None) => return None,
+                Err(err) => return Some(OdmGetOutcome::Respond(Err(err))),
+            };
+            match store.bucket_incarnation_id(bucket).await {
+                Ok(current) if current == expected_incarnation => {}
+                Ok(_) => return None,
+                Err(err) => return Some(OdmGetOutcome::Respond(Err(ApiError::from(err).into()))),
+            }
+            if !sys.is_module_enabled() {
+                return None;
+            }
+            let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
+            let (state, client) = match odm_get_verdict(lookup) {
+                OdmGetVerdict::Fail(err) => return Some(OdmGetOutcome::Respond(Err(err))),
+                OdmGetVerdict::Consult { state, client } => (state, client),
+            };
+            let request_context = envelope.request_context().cloned();
+            let reply = odm_get_from_source(&state, client.as_ref(), envelope.headers(), key, range, request_context).await;
+            Some(match reply {
+                OdmGetReply::Served { output, backfill } => {
+                    if let Some(reason) = backfill {
+                        // Queue outcomes are the queue's own accounting
+                        // (`queue_full`); the response does not depend on them.
+                        let _ = state.enqueue_pull(key, reason);
+                    }
+                    OdmGetOutcome::Respond(Ok(output))
+                }
+                OdmGetReply::Error(err) => OdmGetOutcome::Respond(Err(err)),
+                OdmGetReply::RetryLocal => OdmGetOutcome::RetryLocal,
+            })
+        }
+        .boxed()
     }
 
-    #[instrument(name = "execute_get_object", level = "trace", skip(self, req))]
-    #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
-    pub async fn execute_get_object(&self, req: S3Request<GetObjectInput>) -> S3Result<S3Response<GetObjectOutput>> {
-        self.execute_get_object_boxed(req).await
-    }
-
-    fn execute_get_object_boxed(
+    pub(crate) async fn execute_gateway_get_object(
         &self,
-        req: S3Request<GetObjectInput>,
-    ) -> impl std::future::Future<Output = S3Result<S3Response<GetObjectOutput>>> + Send + '_ {
-        Box::pin(self.execute_get_object_inner(req))
+        mut envelope: RequestEnvelope,
+        input: gateway_dto::GetObjectInput,
+    ) -> S3Result<Answered<GetObjectOutputFacts>> {
+        envelope.check_list_bucket_on_missing_key = input.version_id.is_none();
+        self.execute_get_object(envelope, input.into()).await
     }
 
-    fn complete_get_object_error<T>(helper: OperationHelper, err: S3Error) -> S3Result<S3Response<T>> {
+    #[instrument(name = "execute_get_object", level = "trace", skip(self, envelope, input))]
+    #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
+    pub(crate) async fn execute_get_object(
+        &self,
+        envelope: RequestEnvelope,
+        input: GetObjectFields,
+    ) -> S3Result<Answered<GetObjectOutputFacts>> {
+        self.execute_get_object_inner(envelope, input).boxed().await
+    }
+
+    fn complete_get_object_error<T>(helper: OperationHelper, err: S3Error) -> S3Result<Answered<T>> {
         let result = Err(err);
-        let _ = helper.complete(&result);
+        complete_read(helper, &result);
         result
     }
 
-    async fn execute_get_object_inner(&self, mut req: S3Request<GetObjectInput>) -> S3Result<S3Response<GetObjectOutput>> {
-        let helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject).suppress_event();
+    fn serve_veeam_sosapi_get<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
+        input: &'a GetObjectFields,
+        store: &'a Arc<ECStore>,
+        kind: veeam_sosapi::SosapiKind,
+        part_number: Option<usize>,
+        range: Option<&'a HTTPRangeSpec>,
+    ) -> BoxFuture<'a, S3Result<Answered<GetObjectOutputFacts>>> {
+        async move {
+            let representation =
+                veeam_sosapi::read_representation(store, &input.bucket, kind, envelope.headers(), part_number, range).await?;
+            let content_type = veeam_sosapi::CONTENT_TYPE
+                .parse::<mime_guess::Mime>()
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid SOSAPI content type"))?;
+            let ranged = representation.content_range.is_some();
+            let output = GetObjectOutputFacts {
+                body: Some(GetObjectBody::Bytes(representation.body)),
+                etag: Some(ResponseEtag::from_stored(&representation.etag_hex)),
+                dto: gateway_dto::GetObjectOutput {
+                    content_length: Some(representation.content_length),
+                    content_type: Some(content_type.to_string()),
+                    content_range: representation.content_range,
+                    last_modified: Some(timestamp(representation.last_modified)),
+                    accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
+                    ..Default::default()
+                },
+            };
+            let mut response = read_answer(&input.bucket, envelope.method(), envelope.headers(), output).await;
+            if ranged {
+                response.status = Some(StatusCode::PARTIAL_CONTENT);
+            }
+            Ok(response)
+        }
+        .boxed()
+    }
+
+    async fn execute_get_object_inner(
+        &self,
+        mut envelope: RequestEnvelope,
+        input: GetObjectFields,
+    ) -> S3Result<Answered<GetObjectOutputFacts>> {
+        let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectAccessedGet, S3Operation::GetObject)
+            .suppress_event();
 
         if let Some(context) = &self.context {
             let _ = context.object_store();
@@ -4154,7 +5276,7 @@ impl DefaultObjectUsecase {
 
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let request_shape_start = stage_metrics_enabled.then(std::time::Instant::now);
-        let inbound_request_context = req.extensions.get::<request_context::RequestContext>();
+        let inbound_request_context = envelope.request_context();
         let request_id = inbound_request_context
             .map(|ctx| ctx.request_id.clone())
             .unwrap_or_else(|| request_context::RequestContext::fallback().request_id);
@@ -4167,7 +5289,7 @@ impl DefaultObjectUsecase {
                 context.start_time.elapsed().as_secs_f64(),
             );
         }
-        let bootstrap = match self.init_get_object_bootstrap(&req.input.bucket, &req.input.key, &request_id) {
+        let bootstrap = match self.init_get_object_bootstrap(&input.bucket, &input.key, &request_id) {
             Ok(bootstrap) => bootstrap,
             Err(err) => return Self::complete_get_object_error(helper, err),
         };
@@ -4183,7 +5305,7 @@ impl DefaultObjectUsecase {
         // Cheap request-shape validations run first so invalid requests keep
         // their InvalidArgument precedence over bucket existence.
         let request_validation_start = stage_metrics_enabled.then(std::time::Instant::now);
-        let validated = match Self::validate_get_object_request(&req) {
+        let validated = match Self::validate_get_object_request(&input) {
             Ok(validated) => validated,
             Err(err) => {
                 lifecycle.finish_err();
@@ -4204,10 +5326,7 @@ impl DefaultObjectUsecase {
         let store_lookup_start = stage_metrics_enabled.then(std::time::Instant::now);
         let Some(store) = self.object_store() else {
             lifecycle.finish_err();
-            return Self::complete_get_object_error(
-                helper,
-                S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()),
-            );
+            return Self::complete_get_object_error(helper, S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
         };
         if let Some(store_lookup_start) = store_lookup_start {
             rustfs_io_metrics::record_get_object_stage_duration(
@@ -4217,22 +5336,42 @@ impl DefaultObjectUsecase {
             );
         }
         let bucket_validation_start = stage_metrics_enabled.then(std::time::Instant::now);
-        if let Err(err) = validate_bucket_exists(&store, &req.input.bucket).await {
+        if let Err(err) = validate_bucket_exists(&store, &input.bucket).await {
             lifecycle.finish_err();
             return Self::complete_get_object_error(helper, err);
         }
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_BUCKET_VALIDATION, bucket_validation_start);
 
+        if validated.version_id.is_none()
+            && let Some(kind) = veeam_sosapi::handled_kind(&validated.key)
+        {
+            let served = self
+                .serve_veeam_sosapi_get(&envelope, &input, &store, kind, validated.part_number, validated.rs.as_ref())
+                .await;
+            match served {
+                Ok(response) => {
+                    lifecycle.finish_ok();
+                    let result = Ok(response);
+                    complete_read(helper, &result);
+                    return result;
+                }
+                Err(err) => {
+                    lifecycle.finish_err();
+                    return Self::complete_get_object_error(helper, err);
+                }
+            }
+        }
+
         let request_context_start = stage_metrics_enabled.then(std::time::Instant::now);
-        let request_context = match Self::prepare_get_object_request_context(validated, &req.headers).await {
+        let request_context = match Self::prepare_get_object_request_context(validated, envelope.headers()).await {
             Ok(request_context) => request_context,
             Err(err) => {
                 lifecycle.finish_err();
                 return Self::complete_get_object_error(helper, err);
             }
         };
-        let bucket = req.input.bucket.clone();
-        prepare_odm_read_generation(&store, &mut req, &bucket).await;
+        let bucket = input.bucket.clone();
+        prepare_odm_read_generation(&store, &mut envelope, &bucket).await;
         if let Some(request_context_start) = request_context_start {
             rustfs_io_metrics::record_get_object_stage_duration(
                 "s3_handler",
@@ -4253,9 +5392,10 @@ impl DefaultObjectUsecase {
         let manager = get_concurrency_manager();
 
         let prepare_read_start = stage_metrics_enabled.then(std::time::Instant::now);
-        let mut prepared_read = self
+        let prepared_read = self
             .prepare_get_object_read_execution(
-                &req,
+                &envelope,
+                &input,
                 manager,
                 store.clone(),
                 &wrapper,
@@ -4271,79 +5411,118 @@ impl DefaultObjectUsecase {
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_PREPARE_READ_EXECUTION, prepare_read_start);
         // An object missing locally (and only missing — other errors keep
         // their semantics) may still be served by a remote copy.
-        if let Err(err) = &prepared_read
-            && matches!(*err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion)
-        {
-            // Active-active replication lag window: proxy the GET to a
-            // replication target (backlog#1675 P1-5).
-            if let Some(mut output) = Self::proxy_get_object_to_replication_targets(&req, &bucket, &key, &opts).await {
-                if req.extensions.get::<crate::app::metadata_route::WebsiteRead>().is_none() {
-                    output.website_redirect_location = None;
-                }
-                lifecycle.finish_ok();
-                let mut response = wrap_response_with_cors(&bucket, &req.method, &req.headers, output).await;
-                inject_accept_ranges_header(&mut response.headers);
-                let result = Ok(response);
-                let _ = helper.version_id(version_id_for_event).complete(&result);
-                return result;
-            }
-            // On-demand migration source (rustfs/backlog#2156): the
-            // authoritative external copy, after the cheaper replication
-            // proxy.
-            match self
-                .on_demand_migration_get(&req, &store, &bucket, &key, rs.as_ref(), &opts, part_number)
-                .await
+        let prepared_read = match prepared_read {
+            Err(err)
+                if matches!(*err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion)
+                    && envelope.object_tag_conditions().is_none() =>
             {
-                None => {}
-                Some(OdmGetOutcome::Respond(Ok(mut output))) => {
-                    if req.extensions.get::<crate::app::metadata_route::WebsiteRead>().is_none() {
-                        output.website_redirect_location = None;
+                // Active-active replication lag window: proxy the GET to a
+                // replication target (backlog#1675 P1-5).
+                let known_purge = is_local_purge_read_error(&err);
+                let marker_error = if known_purge {
+                    None
+                } else {
+                    match Self::proxy_get_object_to_replication_targets(&store, &envelope, &input, &bucket, &key, &opts).await {
+                        Ok(Some(mut output)) => {
+                            if envelope.website_read().is_none() {
+                                output.dto.website_redirect_location = None;
+                            }
+                            lifecycle.finish_ok();
+                            let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
+                            inject_accept_ranges_header(&mut response.headers);
+                            let result = Ok(response);
+                            complete_read(helper.version_id(version_id_for_event), &result);
+                            return result;
+                        }
+                        Ok(None) => None,
+                        Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
+                        Err(blocked) => {
+                            lifecycle.finish_err();
+                            let error = blocked.into_error(|| err);
+                            return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
+                        }
                     }
-                    lifecycle.finish_ok();
-                    let mut response = wrap_response_with_cors(&bucket, &req.method, &req.headers, *output).await;
-                    inject_accept_ranges_header(&mut response.headers);
-                    mark_on_demand_migration_response(&mut response.headers);
-                    let result = Ok(response);
-                    let _ = helper.version_id(version_id_for_event).complete(&result);
-                    return result;
-                }
-                Some(OdmGetOutcome::Respond(Err(err))) => {
-                    lifecycle.finish_err();
-                    return Self::complete_get_object_error(helper.version_id(version_id_for_event), err);
-                }
-                Some(OdmGetOutcome::RetryLocal) => {
-                    let prepare_read_retry_start = stage_metrics_enabled.then(std::time::Instant::now);
-                    prepared_read = self
-                        .prepare_get_object_read_execution(
-                            &req,
-                            manager,
-                            store.clone(),
-                            &wrapper,
-                            &timeout_config,
-                            &bucket,
-                            &key,
-                            rs,
-                            &opts,
-                            part_number,
-                            object_traffic_health,
-                        )
-                        .await;
-                    record_get_object_s3_handler_stage_duration(
-                        GET_OBJECT_STAGE_PREPARE_READ_EXECUTION,
-                        prepare_read_retry_start,
-                    );
+                };
+                // On-demand migration source (rustfs/backlog#2156): the
+                // authoritative external copy, after the cheaper replication
+                // proxy.
+                match self
+                    .on_demand_migration_get(
+                        &envelope,
+                        &store,
+                        &bucket,
+                        &key,
+                        rs.as_ref(),
+                        &opts,
+                        part_number,
+                        known_purge || marker_error.is_some(),
+                    )
+                    .await
+                {
+                    None => {
+                        if let Some(error) = marker_error {
+                            lifecycle.finish_err();
+                            return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
+                        }
+                        Err(err)
+                    }
+                    Some(OdmGetOutcome::Respond(Ok(mut output))) => {
+                        if envelope.website_read().is_none() {
+                            output.dto.website_redirect_location = None;
+                        }
+                        lifecycle.finish_ok();
+                        let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
+                        mark_on_demand_migration_response(&mut response.headers);
+                        let result = Ok(response);
+                        complete_read(helper.version_id(version_id_for_event), &result);
+                        return result;
+                    }
+                    Some(OdmGetOutcome::Respond(Err(err))) => {
+                        lifecycle.finish_err();
+                        return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
+                    }
+                    Some(OdmGetOutcome::RetryLocal) => {
+                        let prepare_read_retry_start = stage_metrics_enabled.then(std::time::Instant::now);
+                        let prepared_read = self
+                            .prepare_get_object_read_execution(
+                                &envelope,
+                                &input,
+                                manager,
+                                store.clone(),
+                                &wrapper,
+                                &timeout_config,
+                                &bucket,
+                                &key,
+                                rs,
+                                &opts,
+                                part_number,
+                                object_traffic_health,
+                            )
+                            .await;
+                        record_get_object_s3_handler_stage_duration(
+                            GET_OBJECT_STAGE_PREPARE_READ_EXECUTION,
+                            prepare_read_retry_start,
+                        );
+                        prepared_read
+                    }
                 }
             }
-        }
+            result => result,
+        };
         let prepared_read = match prepared_read {
             Ok(prepared_read) => prepared_read,
             Err(err) => {
                 let err = enrich_delete_marker_read_error(&store, &bucket, &key, &opts, err).await;
                 lifecycle.finish_err();
-                return Self::complete_get_object_error(helper.version_id(version_id_for_event), err);
+                return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
             }
         };
-        let GetObjectPreparedRead { io_planning, read_setup } = prepared_read;
+        let GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        } = prepared_read;
         let GetObjectIoPlanning {
             disk_permit,
             permit_wait_duration,
@@ -4384,10 +5563,13 @@ impl DefaultObjectUsecase {
         let output_build_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let output_context = self
             .build_get_object_output_context(
-                &req,
+                &envelope,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_sink,
                 manager,
                 &bucket,
                 &key,
+                input.version_id.is_some(),
                 info,
                 event_info,
                 final_stream,
@@ -4414,16 +5596,19 @@ impl DefaultObjectUsecase {
                 lifecycle,
                 |info| {
                     should_attach_get_object_resume(info).then(|| {
-                        get_object_resume_control(GetObjectResumeContext::new(
-                            store,
-                            &bucket,
-                            &key,
-                            opts,
-                            &req.headers,
-                            info,
-                            resume_range_start,
-                            resume_range_end,
-                        ))
+                        get_object_resume_control(
+                            GetObjectResumeContext::new(
+                                store,
+                                &bucket,
+                                &key,
+                                opts,
+                                envelope.headers(),
+                                info,
+                                resume_range_start,
+                                resume_range_end,
+                            )
+                            .with_principal(SseKmsPrincipal::from_request(&envelope)),
+                        )
                     })
                 },
             )
@@ -4442,6 +5627,7 @@ impl DefaultObjectUsecase {
         let GetObjectOutputContext {
             output,
             event_info,
+            effective_ec_block_size,
             response_content_length,
             optimal_buffer_size,
             extra_checksum_headers,
@@ -4460,9 +5646,10 @@ impl DefaultObjectUsecase {
         let response = Self::finalize_get_object_response(
             helper,
             &bucket,
-            &req.method,
-            &req.headers,
+            envelope.method(),
+            envelope.headers(),
             event_info,
+            effective_ec_block_size,
             version_id_for_event,
             output,
             extra_checksum_headers,
@@ -4471,221 +5658,6 @@ impl DefaultObjectUsecase {
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_FINALIZE, response_finalize_start);
         response
     }
-
-    pub async fn execute_get_object_attributes(
-        &self,
-        req: S3Request<GetObjectAttributesInput>,
-    ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
-        let mut helper =
-            OperationHelper::new(&req, EventName::ObjectAccessedAttributes, S3Operation::GetObjectAttributes).suppress_event();
-        let GetObjectAttributesInput {
-            bucket,
-            key,
-            max_parts,
-            object_attributes,
-            part_number_marker,
-            version_id,
-            sse_customer_key,
-            sse_customer_key_md5,
-            ..
-        } = req.input;
-
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-
-        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), None, &req.headers)
-            .await
-            .map_err(ApiError::from)?;
-        opts.include_part_checksums = object_attributes_requested(&object_attributes, ObjectAttributes::OBJECT_PARTS);
-
-        let info = match store.get_object_info(&bucket, &key, &opts).await {
-            Ok(info) => info,
-            Err(err) => {
-                if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
-                    if is_dir_object(&key) {
-                        let has_children = match probe_prefix_has_children(store, &bucket, &key, false).await {
-                            Ok(has_children) => has_children,
-                            Err(e) => {
-                                error!(
-                                    "Failed to probe children for object attributes (bucket: {}, key: {}): {}",
-                                    bucket, key, e
-                                );
-                                false
-                            }
-                        };
-                        let msg = head_prefix_not_found_message(&bucket, &key, has_children);
-                        return Err(S3Error::with_message(S3ErrorCode::NoSuchKey, msg));
-                    }
-                    return Err(S3Error::new(S3ErrorCode::NoSuchKey));
-                }
-                return Err(ApiError::from(err).into());
-            }
-        };
-
-        if info.delete_marker {
-            if opts.version_id.is_none() {
-                return Err(S3Error::new(S3ErrorCode::NoSuchKey));
-            }
-            return Err(S3Error::new(S3ErrorCode::MethodNotAllowed));
-        }
-
-        validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;
-
-        let metadata_map = info.user_defined.clone();
-        debug!(
-            "GetObjectAttributes raw object_attributes={:?}",
-            object_attributes.iter().map(|value| value.as_str()).collect::<Vec<_>>()
-        );
-
-        let requested = |name: &'static str| -> bool { object_attributes_requested(&object_attributes, name) };
-        let storage_class =
-            response_storage_class_for_object_attributes(&info, &metadata_map, requested(ObjectAttributes::STORAGE_CLASS));
-
-        let e_tag = if requested(ObjectAttributes::ETAG) {
-            info.etag.as_ref().map(|etag| to_s3s_etag(etag))
-        } else {
-            None
-        };
-
-        let object_size = if requested(ObjectAttributes::OBJECT_SIZE) {
-            Some(info.get_actual_size().map_err(ApiError::from)?)
-        } else {
-            None
-        };
-
-        let checksum = if requested(ObjectAttributes::CHECKSUM) {
-            let (checksums, is_multipart) = info.decrypt_checksums(0, &req.headers).map_err(ApiError::from)?;
-            // GetObjectAttributes returns checksums in the XML body, and s3s's Checksum
-            // type has no field for the additional algorithms, so `extra` cannot be
-            // surfaced here (unlike the header-based GET/HEAD paths) — an s3s limitation
-            // tracked for when it gains typed fields.
-            let ResponseChecksums {
-                crc32: checksum_crc32,
-                crc32c: checksum_crc32c,
-                sha1: checksum_sha1,
-                sha256: checksum_sha256,
-                crc64nvme: checksum_crc64nvme,
-                checksum_type,
-                ..
-            } = classify_response_checksums(checksums, is_multipart);
-
-            Some(Checksum {
-                checksum_crc32,
-                checksum_crc32c,
-                checksum_sha1,
-                checksum_sha256,
-                checksum_crc64nvme,
-                checksum_type,
-                ..Default::default()
-            })
-        } else {
-            None
-        };
-        let object_parts = if requested(ObjectAttributes::OBJECT_PARTS) && info.is_multipart() {
-            let params = parse_list_parts_params(part_number_marker, max_parts)?;
-            let mut parts = Vec::new();
-            let mut marker = params.part_number_marker;
-            let max_parts = params.max_parts;
-            let mut start_at = 0usize;
-
-            if let Some(marker_value) = marker {
-                if let Some(index) = info.parts.iter().position(|part| part.number == marker_value) {
-                    start_at = index + 1;
-                } else {
-                    marker = None;
-                }
-            }
-
-            let max_parts: i32 = max_parts.try_into().map_err(|_| {
-                S3Error::with_message(S3ErrorCode::InvalidArgument, "max-parts value is out of range".to_string())
-            })?;
-            let end = (start_at + params.max_parts).min(info.parts.len());
-            let is_truncated = end < info.parts.len();
-
-            for part in &info.parts[start_at..end] {
-                let (checksums, is_multipart) = info.decrypt_checksums(part.number, &req.headers).map_err(ApiError::from)?;
-                // Additional algorithms cannot be surfaced in the ObjectPart XML body
-                // (s3s has no field); same limitation as the object-level attributes above.
-                let ResponseChecksums {
-                    crc32: checksum_crc32,
-                    crc32c: checksum_crc32c,
-                    sha1: checksum_sha1,
-                    sha256: checksum_sha256,
-                    crc64nvme: checksum_crc64nvme,
-                    ..
-                } = classify_response_checksums(checksums, is_multipart);
-
-                let part_size = if part.actual_size > 0 {
-                    part.actual_size
-                } else {
-                    part.size.try_into().map_err(|_| {
-                        S3Error::with_message(S3ErrorCode::InvalidArgument, "Part size value is out of range".to_string())
-                    })?
-                };
-
-                parts.push(ObjectPart {
-                    checksum_crc32,
-                    checksum_crc32c,
-                    checksum_sha1,
-                    checksum_sha256,
-                    checksum_crc64nvme,
-                    part_number: i32::try_from(part.number).ok(),
-                    size: Some(part_size),
-                    ..Default::default()
-                });
-            }
-
-            let part_number_marker = marker.and_then(|v| i32::try_from(v).ok());
-            let next_part_number_marker = parts.last().and_then(|part| part.part_number);
-
-            Some(GetObjectAttributesParts {
-                is_truncated: Some(is_truncated),
-                max_parts: Some(max_parts),
-                next_part_number_marker,
-                part_number_marker,
-                parts: Some(parts),
-                total_parts_count: Some(i32::try_from(info.parts.len()).map_err(|_| {
-                    S3Error::with_message(S3ErrorCode::InvalidArgument, "Part count is out of range".to_string())
-                })?),
-            })
-        } else {
-            None
-        };
-
-        let version_id = s3_response_version_id(info.version_id);
-
-        let output = GetObjectAttributesOutput {
-            checksum,
-            delete_marker: if info.delete_marker { Some(true) } else { None },
-            e_tag,
-            last_modified: info.mod_time.map(Timestamp::from),
-            object_parts,
-            object_size,
-            storage_class,
-            version_id: version_id.clone(),
-            ..Default::default()
-        };
-
-        helper = helper.object(info).version_id(version_id.unwrap_or_default());
-
-        let result = Ok(S3Response::new(output));
-        let _ = helper.complete(&result);
-        result
-    }
-}
-
-fn object_attributes_requested(object_attributes: &[ObjectAttributes], name: &'static str) -> bool {
-    object_attributes.iter().any(|value| {
-        value.as_str().split(',').any(|part| {
-            part.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-                .eq_ignore_ascii_case(name)
-        })
-    })
 }
 
 /// Bytes the inline tee may queue for the write-back ahead of the client.
@@ -4734,7 +5706,7 @@ pub(super) enum OdmGetReply {
     /// Stream this source-backed body to the client; `backfill` names the
     /// background pull to queue once the response is on its way.
     Served {
-        output: Box<GetObjectOutput>,
+        output: Box<GetObjectOutputFacts>,
         backfill: Option<PullReason>,
     },
     Error(S3Error),
@@ -4744,7 +5716,7 @@ pub(super) enum OdmGetReply {
 
 /// What the GET handler does after the on-demand migration branch.
 pub(super) enum OdmGetOutcome {
-    Respond(S3Result<Box<GetObjectOutput>>),
+    Respond(S3Result<Box<GetObjectOutputFacts>>),
     RetryLocal,
 }
 
@@ -4771,7 +5743,7 @@ pub(super) fn odm_get_verdict(lookup: OdmLookup) -> OdmGetVerdict {
     match &lookup {
         OdmLookup::NegativeCached { .. } => {
             stats.record_request(OdmOp::Get, OdmOutcome::NegativeCached);
-            OdmGetVerdict::Fail(S3Error::new(S3ErrorCode::NoSuchKey))
+            OdmGetVerdict::Fail(S3Error::with_default_message(S3ErrorCode::NoSuchKey))
         }
         OdmLookup::BreakerOpen { .. } => {
             stats.record_request(OdmOp::Get, OdmOutcome::BreakerOpen);
@@ -4809,7 +5781,7 @@ fn odm_get_source_failure(state: &BucketOdmState, err: &SourceError) -> S3Error 
     match err {
         SourceError::NotFound => {
             stats.record_request(OdmOp::Get, OdmOutcome::SourceMiss);
-            S3Error::new(S3ErrorCode::NoSuchKey)
+            S3Error::with_default_message(S3ErrorCode::NoSuchKey)
         }
         SourceError::Unsupported(_) => {
             stats.record_request(OdmOp::Get, OdmOutcome::Unsupported);
@@ -4827,45 +5799,71 @@ fn odm_content_length(size: u64) -> S3Result<i64> {
         .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "source object size exceeds the content-length range"))
 }
 
-/// Maps a source body onto the s3s output. Only what the source can vouch
+/// Maps a source body onto the GET output. Only what the source can vouch
 /// for is returned: the ETag and Last-Modified are the source's (the object
 /// is not local yet); no version id, SSE headers, storage class or checksums.
-fn odm_get_output(head: &SourceHead, content_length: i64, content_range: Option<String>, body: StreamingBlob) -> GetObjectOutput {
-    GetObjectOutput {
+fn odm_get_output(
+    head: &SourceHead,
+    content_length: i64,
+    content_range: Option<String>,
+    body: GetObjectBody,
+) -> GetObjectOutputFacts {
+    GetObjectOutputFacts {
         body: Some(body),
-        content_length: Some(content_length),
-        content_range,
-        content_type: head.content_type.as_deref().and_then(|v| ContentType::from_str(v).ok()),
-        content_encoding: head.content_encoding.clone(),
-        content_disposition: head.content_disposition.clone(),
-        content_language: head.content_language.clone(),
-        cache_control: head.cache_control.clone(),
-        expires: head.expires.clone(),
-        accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
-        e_tag: head.etag.as_deref().map(to_s3s_etag),
-        last_modified: head.last_modified.map(OffsetDateTime::from).map(Timestamp::from),
-        metadata: (!head.user_metadata.is_empty()).then(|| head.user_metadata.clone()),
-        website_redirect_location: head.website_redirect_location.clone(),
-        ..Default::default()
+        etag: head.etag.as_deref().map(ResponseEtag::from_stored),
+        dto: gateway_dto::GetObjectOutput {
+            content_length: Some(content_length),
+            content_range,
+            content_type: head
+                .content_type
+                .as_deref()
+                .and_then(|v| v.parse::<mime_guess::Mime>().ok().map(|value| value.to_string())),
+            content_encoding: head.content_encoding.clone(),
+            content_disposition: head.content_disposition.clone(),
+            content_language: head.content_language.clone(),
+            cache_control: head.cache_control.clone(),
+            expires: head.expires.clone().map(Into::into),
+            accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
+            last_modified: head.last_modified.map(OffsetDateTime::from).map(timestamp),
+            metadata: head.user_metadata.clone().into_iter().collect(),
+            website_redirect_location: head.website_redirect_location.clone(),
+            ..Default::default()
+        },
     }
 }
 
-/// Feeds the tee primary to the client through a channel: the primary owns a
-/// `!Sync` boxed source while the response body must be `Sync`. Dropping the
-/// body ends the pump, which drops the primary and hands the remaining
-/// source bytes to the tee's drain task (`drain_on_primary_drop`).
-fn odm_inline_client_body(primary: TeePrimary) -> StreamingBlob {
+// These downstream budgets are independent of source idle progress. In
+// particular, reading a little before each idle timeout cannot retain a pull
+// slot indefinitely. Timeout drops the primary and lets the tee drain to disk.
+const ODM_INLINE_CLIENT_IDLE_BUDGET: Duration = Duration::from_secs(30);
+const ODM_INLINE_CLIENT_TOTAL_BUDGET: Duration = Duration::from_secs(120);
+/// An honest client is granted at least this rate before the total budget ends
+/// its inline body; the flat floor above still applies to small objects.
+const ODM_INLINE_CLIENT_MIN_BYTES_PER_SEC: u64 = 64 * 1024;
+
+fn odm_inline_client_total_budget(size_bytes: u64) -> Duration {
+    ODM_INLINE_CLIENT_TOTAL_BUDGET.max(Duration::from_secs(size_bytes.div_ceil(ODM_INLINE_CLIENT_MIN_BYTES_PER_SEC)))
+}
+
+/// Feeds the tee primary through a channel because its source is `!Sync`.
+/// Dropping the body or exhausting a downstream budget drops the primary and
+/// hands remaining bytes to the tee's drain task (`drain_on_primary_drop`).
+fn odm_inline_client_body(primary: TeePrimary, idle_budget: Duration, total_budget: Duration) -> GetObjectBody {
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(ODM_INLINE_CLIENT_CHANNEL_CHUNKS);
     spawn_traced(async move {
-        let mut chunks = tokio_util::io::ReaderStream::with_capacity(primary, ODM_SOURCE_BODY_CHUNK_BYTES);
-        while let Some(chunk) = chunks.next().await {
-            let failed = chunk.is_err();
-            if tx.send(chunk).await.is_err() || failed {
-                break;
+        let pump = async move {
+            let mut chunks = tokio_util::io::ReaderStream::with_capacity(primary, ODM_SOURCE_BODY_CHUNK_BYTES);
+            while let Some(chunk) = chunks.next().await {
+                let failed = chunk.is_err();
+                if !matches!(tokio::time::timeout(idle_budget, tx.send(chunk)).await, Ok(Ok(()))) || failed {
+                    break;
+                }
             }
-        }
+        };
+        // This task is scheduled independently of response body polling.
+        let _ = tokio::time::timeout(total_budget, pump).await;
     });
-    StreamingBlob::wrap(ReceiverStream::new(rx))
+    GetObjectBody::stream(ReceiverStream::new(rx))
 }
 
 /// Streams one source GET straight to the client (no local persistence);
@@ -4892,7 +5890,7 @@ async fn odm_get_passthrough<S: OdmGetSource>(
             return OdmGetReply::Error(err);
         }
     };
-    let body = StreamingBlob::wrap(tokio_util::io::ReaderStream::with_capacity(
+    let body = GetObjectBody::stream(tokio_util::io::ReaderStream::with_capacity(
         get.body.into_async_read(),
         ODM_SOURCE_BODY_CHUNK_BYTES,
     ));
@@ -4956,7 +5954,7 @@ async fn odm_get_inline<S: OdmGetSource>(
                 return OdmGetReply::Error(err);
             }
         };
-        let body = StreamingBlob::wrap(tokio_util::io::ReaderStream::with_capacity(
+        let body = GetObjectBody::stream(tokio_util::io::ReaderStream::with_capacity(
             body.into_async_read(),
             ODM_SOURCE_BODY_CHUNK_BYTES,
         ));
@@ -4984,7 +5982,12 @@ async fn odm_get_inline<S: OdmGetSource>(
     let (guarded, idle) = idle_guarded_body(source_body, Duration::from_millis(policy.source_timeout.idle_ms));
     let (primary, secondary) =
         tee_reader_with_options(Box::pin(tokio_util::io::StreamReader::new(guarded)), ODM_INLINE_TEE_BUFFER_BYTES, options);
-    let output = Box::new(odm_get_output(&head, content_length, content_range, odm_inline_client_body(primary)));
+    let output = Box::new(odm_get_output(
+        &head,
+        content_length,
+        content_range,
+        odm_inline_client_body(primary, ODM_INLINE_CLIENT_IDLE_BUDGET, odm_inline_client_total_budget(head.size)),
+    ));
     let commit_state = Arc::clone(state);
     let commit_key = key.to_string();
     spawn_background_with_context(request_context, async move {
@@ -5032,11 +6035,12 @@ pub(super) async fn odm_get_from_source<S: OdmGetSource>(
     if head.size > policy.inline_max_bytes {
         return odm_get_passthrough(state, source, headers, key, None, Some(PullReason::LargeObject)).await;
     }
-    let slot = match state.acquire_pull_slot(key).await {
-        Ok(slot) => slot,
-        // The bucket state was torn down under this request: serve it
-        // without queueing anything on the old state.
-        Err(_) => return odm_get_passthrough(state, source, headers, key, None, None).await,
+    let permit_budget = Duration::from_millis(policy.source_timeout.first_byte_ms).min(Duration::from_secs(1));
+    let slot = match tokio::time::timeout(permit_budget, state.acquire_pull_slot(key)).await {
+        Ok(Ok(slot)) => slot,
+        // A saturated or retired bucket state must not hold the response
+        // indefinitely. Dropping acquisition removes its singleflight entry.
+        Ok(Err(_)) | Err(_) => return odm_get_passthrough(state, source, headers, key, None, None).await,
     };
     match slot {
         PullSlot::Leader(leader) => odm_get_inline(state, source, headers, key, leader, request_context).await,
@@ -5053,9 +6057,44 @@ pub(super) async fn odm_get_from_source<S: OdmGetSource>(
     }
 }
 
+impl rustfs_gateway_stream::PayloadStream for MemoryTrackedBytesStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<rustfs_gateway_stream::PayloadRead, rustfs_gateway_stream::StreamError>> {
+        super::get_response::poll_stream(self, cx)
+    }
+    fn caps(&self) -> rustfs_gateway_stream::PayloadCaps {
+        rustfs_gateway_stream::PayloadCaps::PUSH | rustfs_gateway_stream::PayloadCaps::KNOWN_LENGTH
+    }
+    fn len_hint(&self) -> Option<u64> {
+        Some(if self.emitted || self.bytes.is_none() {
+            0
+        } else {
+            self.expected as u64
+        })
+    }
+}
+
+impl<R: AsyncRead + Send> rustfs_gateway_stream::PayloadStream for GetObjectReaderStream<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<rustfs_gateway_stream::PayloadRead, rustfs_gateway_stream::StreamError>> {
+        super::get_response::poll_stream(self, cx)
+    }
+    fn caps(&self) -> rustfs_gateway_stream::PayloadCaps {
+        rustfs_gateway_stream::PayloadCaps::PUSH | rustfs_gateway_stream::PayloadCaps::KNOWN_LENGTH
+    }
+    fn len_hint(&self) -> Option<u64> {
+        Some(self.remaining as u64)
+    }
+}
+
 #[cfg(test)]
 mod on_demand_migration_tests {
     use super::*;
+    use crate::app::test_seams::{get_http_body, read_get_body};
     use crate::on_demand_migration::{
         BREAKER_FAILURE_THRESHOLD, BreakerState, FilterConfig, OdmStateError, OnDemandMigrationConfig, PathStyle, PolicyConfig,
         Provider, SourceConfig, SourceCredentials, SourceErrorPolicy, TlsConfig,
@@ -5065,6 +6104,7 @@ mod on_demand_migration_tests {
     };
     use async_trait::async_trait;
     use aws_sdk_s3::primitives::ByteStream as AwsByteStream;
+    use http_body_util::BodyExt;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
     use std::time::SystemTime;
@@ -5294,20 +6334,15 @@ mod on_demand_migration_tests {
         }
     }
 
-    async fn collect_body(output: &mut GetObjectOutput) -> Vec<u8> {
-        let mut body = output.body.take().expect("source-backed output carries a body");
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.next().await {
-            bytes.extend_from_slice(&chunk.expect("body chunk"));
-        }
-        bytes
+    async fn collect_body(output: &mut GetObjectOutputFacts) -> Bytes {
+        read_get_body(output.body.take().expect("source-backed output carries a body")).await
     }
 
     fn get_count(state: &BucketOdmState, outcome: OdmOutcome) -> u64 {
         state.stats().snapshot(state.breaker().state()).requests_total["get"][outcome.as_str()]
     }
 
-    fn served(reply: OdmGetReply) -> (GetObjectOutput, Option<PullReason>) {
+    fn served(reply: OdmGetReply) -> (GetObjectOutputFacts, Option<PullReason>) {
         match reply {
             OdmGetReply::Served { output, backfill } => (*output, backfill),
             OdmGetReply::Error(err) => panic!("expected Served, got {err:?}"),
@@ -5357,6 +6392,86 @@ mod on_demand_migration_tests {
     }
 
     #[tokio::test]
+    async fn odm_get_permit_wait_is_bounded_and_removes_the_abandoned_slot() {
+        let mut policy = PolicyConfig {
+            max_concurrent_pulls: 1,
+            ..Default::default()
+        };
+        policy.source_timeout.first_byte_ms = 100;
+        let rt = runtime("permit-budget", policy).await;
+        let state = rt.state("permit-budget");
+        let held = state.acquire_pull_slot("held").await.expect("occupy the only permit");
+        let data = payload(1024);
+        let source = ScriptedSource::for_object(&data);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            odm_get_from_source(&state, &source, &HeaderMap::new(), KEY, None, None),
+        )
+        .await
+        .expect("saturated inline permits must fall back to passthrough");
+        let (mut output, backfill) = served(reply);
+        assert_eq!(backfill, None);
+        assert_eq!(collect_body(&mut output).await, data);
+        assert_eq!(state.inflight_keys(), 1, "timed-out waiter must not strand a singleflight entry");
+        assert!(rt.write_back.puts().is_empty(), "fallback must not start another inline pull");
+        drop(held);
+        assert_eq!(state.inflight_keys(), 0);
+    }
+
+    #[tokio::test]
+    async fn odm_client_backpressure_and_trickle_cannot_retain_a_pull_slot() {
+        for trickle in [false, true] {
+            let rt = runtime("client-budget", PolicyConfig::default()).await;
+            let state = rt.state("client-budget");
+            let leader = match state.acquire_pull_slot(KEY).await.expect("leader") {
+                PullSlot::Leader(leader) => leader,
+                PullSlot::Follower(_) => panic!("fresh key must lead"),
+            };
+            let data = payload(4 * 1024 * 1024);
+            let head = source_head(&data);
+            let source: SourceBody = Box::pin(futures::stream::iter([Ok(Bytes::from(data.clone()))]));
+            let (guarded, idle) = idle_guarded_body(source, Duration::from_secs(5));
+            let (primary, secondary) = tee_reader_with_options(
+                Box::pin(tokio_util::io::StreamReader::new(guarded)),
+                ODM_INLINE_TEE_BUFFER_BYTES,
+                TeeOptions {
+                    drain_on_primary_drop: true,
+                    max_drain_bytes: data.len(),
+                },
+            );
+            let mut client =
+                get_http_body(odm_inline_client_body(primary, Duration::from_millis(100), Duration::from_millis(250)));
+            let commit_state = Arc::clone(&state);
+            let commit = tokio::spawn(async move {
+                let result = commit_inline(&commit_state, KEY, head, None, Box::pin(secondary.into_stream()), &idle).await;
+                leader.complete(result.map(|outcome| PullOutcome {
+                    etag: outcome.etag,
+                    size: outcome.size,
+                }));
+            });
+            let received = if trickle {
+                let mut received = 0;
+                // Progress is faster than the idle budget but cannot reset the absolute budget.
+                while let Some(frame) = client.frame().await {
+                    received += frame.expect("client chunk").into_data().expect("object data frame").len();
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                received
+            } else {
+                0
+            };
+            tokio::time::timeout(Duration::from_secs(3), commit)
+                .await
+                .expect("client pacing cannot stall write-back")
+                .expect("write-back task");
+            assert_eq!(state.inflight_keys(), 0, "permit released while the unread response is still alive");
+            assert_eq!(rt.write_back.puts()[0].1, data, "drain must preserve the entire source object");
+            assert!(received < data.len(), "timed-out response must not pretend to deliver the full object");
+            drop(client);
+        }
+    }
+
+    #[tokio::test]
     async fn odm_get_inline_streams_to_client_and_commits_the_same_bytes() {
         let rt = runtime("b", PolicyConfig::default()).await;
         let state = rt.state("b");
@@ -5365,18 +6480,19 @@ mod on_demand_migration_tests {
 
         let (mut output, backfill) = served(odm_get_from_source(&state, &source, &HeaderMap::new(), KEY, None, None).await);
         assert_eq!(backfill, None, "inline objects are stored by the tee, not queued");
-        assert_eq!(output.content_length, Some(data.len() as i64));
-        assert_eq!(output.e_tag, Some(to_s3s_etag(source_head(&data).etag.as_deref().unwrap())));
+        assert_eq!(output.dto.content_length, Some(data.len() as i64));
         assert_eq!(
-            output.content_type.as_ref().map(|v| v.to_string()),
-            Some("application/octet-stream".to_string())
+            output.etag.as_ref().map(|tag| (tag.weak, tag.opaque.as_str())),
+            Some((false, "b79ea70797fef4f144daad8687c5a2fd"))
         );
-        assert_eq!(output.cache_control.as_deref(), Some("max-age=60"));
-        assert_eq!(output.metadata, Some(HashMap::from([("owner".to_string(), "alice".to_string())])));
-        assert_eq!(output.version_id, None, "no x-amz-version-id for a source answer");
-        assert_eq!(output.server_side_encryption, None);
-        assert_eq!(output.storage_class, None);
-        assert_eq!(output.checksum_sha256, None);
+        assert_eq!(output.dto.content_type.as_deref(), Some("application/octet-stream"));
+        assert_eq!(output.dto.cache_control.as_deref(), Some("max-age=60"));
+        assert_eq!(output.dto.metadata.len(), 1);
+        assert_eq!(output.dto.metadata.get("owner").map(String::as_str), Some("alice"));
+        assert_eq!(output.dto.version_id, None, "no x-amz-version-id for a source answer");
+        assert_eq!(output.dto.server_side_encryption, None);
+        assert_eq!(output.dto.storage_class, None);
+        assert_eq!(output.dto.checksum_sha256, None);
         assert_eq!(collect_body(&mut output).await, data, "the client receives the source bytes");
 
         let (request, stored) = rt.write_back.wait_for_put().await;
@@ -5431,10 +6547,16 @@ mod on_demand_migration_tests {
         let source = ScriptedSource::for_object(&data);
 
         let (mut output, _) = served(odm_get_from_source(&state, &source, &HeaderMap::new(), KEY, None, None).await);
-        let mut body = output.body.take().expect("body");
+        let mut body = get_http_body(output.body.take().expect("body"));
         let mut received = 0usize;
         while received < data.len() / 10 {
-            let chunk = body.next().await.expect("body chunk").expect("body chunk");
+            let chunk = body
+                .frame()
+                .await
+                .expect("body chunk")
+                .expect("body chunk")
+                .into_data()
+                .expect("object data frame");
             received += chunk.len();
         }
         drop(body);
@@ -5486,7 +6608,7 @@ mod on_demand_migration_tests {
 
         let (mut output, backfill) = served(odm_get_from_source(&state, &source, &HeaderMap::new(), KEY, None, None).await);
         assert_eq!(backfill, Some(PullReason::LargeObject));
-        assert_eq!(output.content_length, Some(4096));
+        assert_eq!(output.dto.content_length, Some(4096));
         assert_eq!(collect_body(&mut output).await, data);
         assert_eq!(source.ranges(), vec![None], "the whole object is streamed");
         assert_eq!(source.get_calls(), 1);
@@ -5520,8 +6642,8 @@ mod on_demand_migration_tests {
         let (mut output, backfill) =
             served(odm_get_from_source(&state, &source, &HeaderMap::new(), KEY, Some(&range), None).await);
         assert_eq!(backfill, Some(PullReason::RangeGet), "serve_and_backfill queues the whole object");
-        assert_eq!(output.content_range.as_deref(), Some("bytes 10-19/10000"));
-        assert_eq!(output.content_length, Some(10));
+        assert_eq!(output.dto.content_range.as_deref(), Some("bytes 10-19/10000"));
+        assert_eq!(output.dto.content_length, Some(10));
         assert_eq!(collect_body(&mut output).await, slice);
         assert_eq!(source.ranges(), vec![Some((false, 10, 19))], "the Range is passed through");
         assert_eq!(source.get_calls(), 1);
@@ -5654,10 +6776,12 @@ mod on_demand_migration_tests {
 
         let err = failed(odm_get_from_source(&state, &source, &HeaderMap::new(), KEY, None, None).await);
         assert_eq!(err.code(), &S3ErrorCode::NoSuchKey);
+        assert_eq!(err.message(), Some("The specified key does not exist."));
         assert_eq!(get_count(&state, OdmOutcome::SourceMiss), 1);
 
         let err = fail(&rt.sys, "n");
         assert_eq!(err.code(), &S3ErrorCode::NoSuchKey);
+        assert_eq!(err.message(), Some("The specified key does not exist."));
         assert_eq!(get_count(&state, OdmOutcome::NegativeCached), 1);
         assert_eq!(source.head_calls(), 1, "the negative cache stops the second miss");
         assert!(matches!(rt.sys.resolve("n", "other"), Some(OdmLookup::Ready { .. })));
@@ -5857,5736 +6981,9 @@ mod on_demand_migration_tests {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use http::{HeaderMap, HeaderValue, Method};
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, ReadBuf};
-
-    #[tokio::test]
-    async fn conditional_reader_scope_keeps_large_futures_off_the_request_stack() {
-        let mut req = build_request(GetObjectInput::default(), Method::GET);
-        for conditional in [false, true] {
-            if conditional {
-                req.headers
-                    .insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("\"etag\""));
-            }
-            let payload = [0u8; 64 * 1024];
-            let read = async move {
-                std::hint::black_box(payload);
-                std::future::ready(()).await;
-            };
-            let read = DefaultObjectUsecase::with_get_object_conditions(&req, None, read);
-            assert!(
-                std::mem::size_of_val(&read) < 2048,
-                "reader scope must not embed the concrete reader future"
-            );
-            read.await;
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cold_fill_disk_admission_preserves_slow_down() {
-        let manager = Box::leak(Box::new(ConcurrencyManager::with_disk_read_caps_for_test(1, 1)));
-        let primary = match manager.admit_disk_read(Duration::from_millis(1)).await.unwrap() {
-            DiskReadAdmission::Primary(permit) => permit,
-            other => panic!("expected primary admission, got {other:?}"),
-        };
-        let degraded = match manager.admit_disk_read(Duration::from_millis(1)).await.unwrap() {
-            DiskReadAdmission::Degraded(permit) => permit,
-            other => panic!("expected degraded admission, got {other:?}"),
-        };
-
-        let result = DefaultObjectUsecase::acquire_cold_fill_io_planning(manager, "bucket", "object").await;
-        assert!(matches!(result, Err(ColdFillError::Storage(StorageError::SlowDown))));
-
-        drop(degraded);
-        drop(primary);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn conditional_get_304_uses_metadata_without_decoding_damaged_data() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-        let (store, ambient) = real_cold_fill_test_context().await;
-        let context = temp_env::with_vars([(rustfs_config::ENV_OBJECT_DATA_CACHE_ENABLE, Some("false"))], || {
-            Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()))
-        });
-        assert!(context.object_data_cache().is_disabled());
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let (disk_paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
-        let bucket = format!("conditional-metadata-{}", Uuid::new_v4());
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("create test bucket");
-        for (object, length) in [("inline.bin", 4096), ("shards.bin", 1_300_000)] {
-            let payload = vec![b'c'; length];
-            let info = put_real_cold_fill_object(&store, &bucket, object, &payload).await;
-            let etag = info.etag.as_deref().expect("committed ETag");
-            for disk in &disk_paths {
-                let object_path = disk.join(&bucket).join(object);
-                if length == 4096 {
-                    let meta_path = object_path.join("xl.meta");
-                    let mut metadata = tokio::fs::read(&meta_path).await.expect("read inline metadata");
-                    *metadata.last_mut().expect("inline data bytes") ^= 1;
-                    tokio::fs::write(&meta_path, metadata).await.expect("damage inline payload");
-                } else {
-                    // Discover version data dirs by listing the object directory
-                    // (matching delete_object_part_shards) instead of constructing
-                    // the path from info.data_dir, whose UUID string form may not
-                    // match the on-disk directory name.
-                    let mut entries = tokio::fs::read_dir(&object_path).await.expect("read object dir");
-                    while let Some(entry) = entries.next_entry().await.expect("read object dir entry") {
-                        if entry.file_type().await.expect("entry file type").is_dir() {
-                            tokio::fs::remove_dir_all(entry.path())
-                                .await
-                                .expect("remove object data shards");
-                        }
-                    }
-                }
-            }
-            let resolved = store
-                .get_object_info(&bucket, object, &ObjectOptions::default())
-                .await
-                .expect("metadata remains readable");
-            assert_eq!(resolved.etag.as_deref(), Some(etag));
-            let mut req = build_request(
-                GetObjectInput::builder()
-                    .bucket(bucket.clone())
-                    .key(object.to_owned())
-                    .build()
-                    .expect("GET input"),
-                Method::GET,
-            );
-            req.headers.insert(
-                http::header::IF_NONE_MATCH,
-                HeaderValue::from_str(&format!("W/\"{etag}\"")).expect("ETag header"),
-            );
-            let error = usecase
-                .execute_get_object(req)
-                .await
-                .expect_err("matching condition returns 304");
-            assert_eq!(error.code(), &S3ErrorCode::NotModified);
-            assert_eq!(error.headers().expect("304 validators")["etag"], format!("\"{etag}\""));
-
-            let mut req = build_request(
-                HeadObjectInput::builder()
-                    .bucket(bucket.clone())
-                    .key(object.to_owned())
-                    .build()
-                    .expect("HEAD input"),
-                Method::HEAD,
-            );
-            req.headers.insert(
-                http::header::IF_NONE_MATCH,
-                HeaderValue::from_str(&format!("\"{etag}\"")).expect("ETag header"),
-            );
-            let error = usecase
-                .execute_head_object(req)
-                .await
-                .expect_err("conditional HEAD returns 304");
-            assert_eq!(error.code(), &S3ErrorCode::NotModified);
-            assert_eq!(error.headers().expect("HEAD validators")["etag"], format!("\"{etag}\""));
-
-            let req = build_request(
-                GetObjectInput::builder()
-                    .bucket(bucket.clone())
-                    .key(object.to_owned())
-                    .build()
-                    .expect("GET input"),
-                Method::GET,
-            );
-            if let Ok(mut response) = usecase.execute_get_object(req).await {
-                let mut body = response.output.body.take().expect("body for damaged GET");
-                let mut failed = false;
-                while let Some(chunk) = body.next().await {
-                    if chunk.is_err() {
-                        failed = true;
-                        break;
-                    }
-                }
-                assert!(failed, "ordinary GET must still reject damaged data");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn conditional_read_checks_encryption_before_not_modified() {
-        let mut info = ObjectInfo {
-            etag: Some("abc".to_owned()),
-            ..Default::default()
-        };
-        info.user_defined = std::collections::HashMap::from([(
-            "x-amz-server-side-encryption-customer-algorithm".to_owned(),
-            "AES256".to_owned(),
-        )])
-        .into();
-        let mut req = build_request(
-            GetObjectInput::builder()
-                .bucket("bucket".to_owned())
-                .key("key".to_owned())
-                .build()
-                .expect("GET input"),
-            Method::GET,
-        );
-        req.headers
-            .insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("\"abc\""));
-        let error = DefaultObjectUsecase::validate_get_object_before_body(&req, "bucket", "key", None, &info)
-            .await
-            .expect_err("SSE-C key is mandatory before 304");
-        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn conditional_get_miss_preserves_full_and_range_bodies() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-        let (store, ambient) = real_cold_fill_test_context().await;
-        let context = temp_env::with_vars([(rustfs_config::ENV_OBJECT_DATA_CACHE_ENABLE, Some("false"))], || {
-            Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()))
-        });
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let bucket = format!("conditional-miss-{}", Uuid::new_v4());
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("create bucket");
-        let payload: Vec<u8> = (0..1_300_000)
-            .map(|index| u8::try_from(index % 251).expect("pattern byte"))
-            .collect();
-        put_real_cold_fill_object(&store, &bucket, "object", &payload).await;
-        for ranged in [false, true] {
-            let input = GetObjectInput::builder()
-                .bucket(bucket.clone())
-                .key("object".to_owned())
-                .range(ranged.then_some(Range::Int {
-                    first: 10,
-                    last: Some(29),
-                }))
-                .build()
-                .expect("GET input");
-            let mut req = build_request(input, Method::GET);
-            req.headers
-                .insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
-            if ranged {
-                req.headers
-                    .insert(http::header::RANGE, HeaderValue::from_static("bytes=10-29"));
-            }
-            let mut response = usecase
-                .execute_get_object(req)
-                .await
-                .expect("unmatched condition serves body");
-            let expected = if ranged { &payload[10..30] } else { payload.as_slice() };
-            assert_eq!(
-                response.output.content_length,
-                Some(i64::try_from(expected.len()).expect("test body length"))
-            );
-            assert_eq!(response.output.content_range.as_deref(), ranged.then_some("bytes 10-29/1300000"));
-            let mut body = response.output.body.take().expect("GET body");
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk.expect("body chunk"));
-            }
-            assert_eq!(bytes, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn cold_fill_closed_disk_admission_is_not_slow_down() {
-        let manager = Box::leak(Box::new(ConcurrencyManager::with_disk_read_caps_for_test(1, 1)));
-        manager.close_disk_read_admission_for_test();
-
-        let result = DefaultObjectUsecase::acquire_cold_fill_io_planning(manager, "bucket", "object").await;
-        assert!(matches!(result, Err(ColdFillError::DiskAdmissionClosed)));
-    }
-
-    #[tokio::test]
-    async fn finalize_get_object_response_injects_accept_ranges_header() {
-        let req = build_request(GetObjectInput::default(), Method::GET);
-        let helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject).suppress_event();
-        let response = DefaultObjectUsecase::finalize_get_object_response(
-            helper,
-            "bucket",
-            &req.method,
-            &req.headers,
-            None,
-            String::new(),
-            GetObjectOutput::default(),
-            Vec::new(),
-        )
-        .await
-        .expect("finalize response");
-
-        assert_eq!(response.headers.get(http::header::ACCEPT_RANGES).unwrap(), ACCEPT_RANGES_BYTES);
-    }
-
-    #[test]
-    fn should_buffer_get_object_in_memory_respects_hard_safety_cap() {
-        let info = ObjectInfo::default();
-        let configured_threshold = 20_i64 * 1024 * 1024 * 1024;
-        let response_len = 80_i64 * 1024 * 1024;
-        let should_buffer =
-            should_buffer_get_object_in_memory_with_threshold(&info, response_len, None, false, configured_threshold, 1, true);
-
-        assert!(
-            !should_buffer,
-            "64MiB hard cap must force streaming when response exceeds cap even if configured threshold is much higher"
-        );
-    }
-
-    #[test]
-    fn should_buffer_get_object_in_memory_allows_small_non_range_requests() {
-        let info = ObjectInfo::default();
-        let configured_threshold = 10_i64 * 1024 * 1024;
-
-        assert!(should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            1024 * 1024,
-            None,
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            1024 * 1024,
-            Some(1),
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            1024 * 1024,
-            None,
-            true,
-            configured_threshold,
-            1,
-            true
-        ));
-    }
-
-    #[test]
-    fn should_buffer_get_object_in_memory_requires_seek_buffer_opt_in() {
-        let info = ObjectInfo::default();
-        let configured_threshold = 10_i64 * 1024 * 1024;
-
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            1024,
-            None,
-            false,
-            configured_threshold,
-            1,
-            false
-        ));
-    }
-
-    #[test]
-    fn should_buffer_get_object_in_memory_respects_configured_threshold_below_cap() {
-        let info = ObjectInfo::default();
-        let configured_threshold = 10_i64 * 1024 * 1024;
-
-        assert!(should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            configured_threshold,
-            None,
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            configured_threshold + 1,
-            None,
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-    }
-
-    #[test]
-    fn should_buffer_get_object_in_memory_rejects_unknown_lengths_and_disabled_thresholds() {
-        let info = ObjectInfo::default();
-        let configured_threshold = 10_i64 * 1024 * 1024;
-
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            0,
-            None,
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            -1,
-            None,
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-        assert!(!should_buffer_get_object_in_memory_with_threshold(&info, 1024, None, false, 0, 1, true));
-    }
-
-    #[test]
-    fn should_buffer_get_object_in_memory_reduces_threshold_under_concurrency() {
-        let info = ObjectInfo::default();
-        let configured_threshold = 10_i64 * 1024 * 1024;
-
-        assert!(should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            configured_threshold,
-            None,
-            false,
-            configured_threshold,
-            1,
-            true
-        ));
-        assert!(!should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            configured_threshold,
-            None,
-            false,
-            configured_threshold,
-            32,
-            true
-        ));
-        assert!(should_buffer_get_object_in_memory_with_threshold(
-            &info,
-            4_i64 * 1024 * 1024,
-            None,
-            false,
-            configured_threshold,
-            rustfs_config::DEFAULT_OBJECT_HIGH_CONCURRENCY_THRESHOLD,
-            true
-        ));
-    }
-
-    /// Polls the cache until the detached fill (ODC-15) populates the entry, so
-    /// a follow-up GET is a deterministic hit rather than racing the fill task.
-    async fn wait_for_cache_hit(
-        adapter: &crate::app::object_data_cache::ObjectDataCacheAdapter,
-        bucket: &str,
-        object: &str,
-        etag: &str,
-        size: u64,
-    ) {
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket,
-            object,
-            version_id: None,
-            etag,
-            size,
-            data_dir_u128: None,
-            mod_time_unix_nanos: 0,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        for _ in 0..400 {
-            if matches!(adapter.lookup_body(&plan).await, rustfs_object_data_cache::ObjectDataCacheLookup::Hit(_)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("detached fill did not populate the cache within the timeout");
-    }
-
-    struct ReadProbeReader {
-        reads: Arc<AtomicUsize>,
-    }
-
-    impl AsyncRead for ReadProbeReader {
-        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            self.reads.fetch_add(1, AtomicOrdering::Relaxed);
-            if buf.remaining() > 0 {
-                buf.put_slice(b"x");
-            }
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct DataProbeReader {
-        reads: Arc<AtomicUsize>,
-        data: std::io::Cursor<Vec<u8>>,
-    }
-
-    struct ColdFillMatrixReader {
-        inner: tokio::io::DuplexStream,
-        first_poll_recorded: bool,
-        completion_recorded: bool,
-        first_polls: Arc<AtomicUsize>,
-        completed: Arc<AtomicUsize>,
-        bytes_read: Arc<AtomicUsize>,
-    }
-
-    impl AsyncRead for ColdFillMatrixReader {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            if !self.first_poll_recorded {
-                self.first_poll_recorded = true;
-                self.first_polls.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            let before = buf.filled().len();
-            match Pin::new(&mut self.inner).poll_read(cx, buf) {
-                Poll::Ready(Ok(())) => {
-                    let read = buf.filled().len().saturating_sub(before);
-                    self.bytes_read.fetch_add(read, AtomicOrdering::Relaxed);
-                    if read == 0 && !self.completion_recorded {
-                        self.completion_recorded = true;
-                        self.completed.fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    Poll::Ready(Ok(()))
-                }
-                other => other,
-            }
-        }
-    }
-
-    impl AsyncRead for DataProbeReader {
-        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            self.reads.fetch_add(1, AtomicOrdering::Relaxed);
-
-            let remaining = buf.remaining();
-            if remaining == 0 {
-                return Poll::Ready(Ok(()));
-            }
-
-            let position = usize::try_from(self.data.position()).unwrap_or(usize::MAX);
-            let source = self.data.get_ref();
-            if position >= source.len() {
-                return Poll::Ready(Ok(()));
-            }
-
-            let end = position.saturating_add(remaining).min(source.len());
-            buf.put_slice(&source[position..end]);
-            self.data.set_position(u64::try_from(end).unwrap_or(u64::MAX));
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct PendingReader;
-
-    impl AsyncRead for PendingReader {
-        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    // Emits `fail_after` bytes from `data`, then returns a hard read error. Used
-    // to inject the "read K bytes then Err" partial-read case (#1324).
-    struct ErrAfterReader {
-        data: std::io::Cursor<Vec<u8>>,
-        fail_after: usize,
-        emitted: usize,
-    }
-
-    impl AsyncRead for ErrAfterReader {
-        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            if self.emitted >= self.fail_after {
-                return Poll::Ready(Err(std::io::Error::other("injected mid-stream read error")));
-            }
-            let remaining = buf.remaining();
-            if remaining == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            let want = (self.fail_after - self.emitted).min(remaining);
-            let position = usize::try_from(self.data.position()).unwrap_or(usize::MAX);
-            let source = self.data.get_ref();
-            let end = position.saturating_add(want).min(source.len());
-            if end <= position {
-                return Poll::Ready(Err(std::io::Error::other("injected mid-stream read error")));
-            }
-            let chunk_len = end - position;
-            buf.put_slice(&source[position..end]);
-            self.data.set_position(u64::try_from(end).unwrap_or(u64::MAX));
-            self.emitted += chunk_len;
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    fn cursor_reader(bytes: &[u8]) -> std::io::Cursor<Vec<u8>> {
-        std::io::Cursor::new(bytes.to_vec())
-    }
-
-    // #1324: the strict materialization helper is the shared exact-length gate
-    // for the encrypted, seek, and cache memory branches. For a declared length N
-    // only an exact N-byte read succeeds; a short read (N-1), an over-long read
-    // (N+1), and a mid-stream read error all hard-fail. This is the reversal
-    // guard for every one of those sources at once: restoring WARN-and-serve or a
-    // partial fallback would flip the short/over-long/error assertions to Ok.
-    #[tokio::test]
-    async fn strict_materialize_object_body_requires_exact_length() {
-        // Exact length: the only accepted outcome.
-        let buf = strict_materialize_object_body(cursor_reader(b"hello"), 5, GET_OBJECT_STAGE_BODY_SEEK_BUFFER_READ)
-            .await
-            .expect("exact-length read must materialize");
-        assert_eq!(buf, b"hello");
-        assert_eq!(buf.capacity(), 5, "exact materialization must allocate only the declared body length");
-
-        let exact_large = vec![7_u8; 64 * 1024];
-        let buf = strict_materialize_object_body(
-            std::io::Cursor::new(exact_large.clone()),
-            exact_large.len(),
-            GET_OBJECT_STAGE_BODY_SEEK_BUFFER_READ,
-        )
-        .await
-        .expect("64 KiB exact-length read must materialize");
-        assert_eq!(buf.capacity(), exact_large.len());
-
-        let mut overlong_large = exact_large;
-        overlong_large.push(9);
-        let overlong = strict_materialize_object_body(
-            std::io::Cursor::new(overlong_large),
-            64 * 1024,
-            GET_OBJECT_STAGE_BODY_SEEK_BUFFER_READ,
-        )
-        .await;
-        assert!(matches!(
-            overlong,
-            Err(StrictMaterializeError::LengthMismatch {
-                expected: 65_536,
-                actual: 65_537
-            })
-        ));
-
-        // Short read (actual = expected - 1): a clean EOF before the declared
-        // length must be a hard error, never a truncated served body.
-        let short = strict_materialize_object_body(cursor_reader(b"hell"), 5, GET_OBJECT_STAGE_BODY_SEEK_BUFFER_READ).await;
-        assert!(
-            matches!(
-                short,
-                Err(StrictMaterializeError::LengthMismatch {
-                    expected: 5,
-                    actual: 4,
-                    ..
-                })
-            ),
-            "short read must fail with a length mismatch, got {short:?}",
-            short = short.as_ref().map(|b| b.len())
-        );
-
-        // Over-long read (actual = expected + 1): must fail rather than silently
-        // truncate to the committed Content-Length.
-        let long = strict_materialize_object_body(cursor_reader(b"hello!"), 5, GET_OBJECT_STAGE_BODY_SEEK_BUFFER_READ).await;
-        assert!(
-            matches!(long, Err(StrictMaterializeError::LengthMismatch { expected: 5, actual: 6 })),
-            "over-long read must fail with a length mismatch, got {long:?}",
-            long = long.as_ref().map(|b| b.len())
-        );
-
-        // Read K bytes then Err: must surface the read error and never return the
-        // partially consumed buffer (which the caller could otherwise re-stream).
-        let reader = ErrAfterReader {
-            data: cursor_reader(b"hello"),
-            fail_after: 3,
-            emitted: 0,
-        };
-        let errored = strict_materialize_object_body(reader, 5, GET_OBJECT_STAGE_BODY_SEEK_BUFFER_READ).await;
-        assert!(
-            matches!(errored, Err(StrictMaterializeError::Read { consumed: 3, .. })),
-            "a mid-stream read error must be reported as a read failure"
-        );
-    }
-
-    #[test]
-    fn cold_fill_zero_timeout_policy_disables_deadline() {
-        let policy = GetObjectTimeoutPolicy {
-            get_object_timeout: Duration::ZERO,
-            ..GetObjectTimeoutPolicy::default()
-        };
-        let wrapper = RequestTimeoutWrapper::with_request_id(policy.clone(), "cold-fill-zero-timeout");
-        assert!(cold_fill_deadline(&wrapper, &policy, 1).is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cold_fill_producer_deadline_is_capped_at_ten_minutes() {
-        let disabled = GetObjectTimeoutPolicy {
-            get_object_timeout: Duration::ZERO,
-            ..GetObjectTimeoutPolicy::default()
-        };
-        let now = tokio::time::Instant::now();
-        assert_eq!(cold_fill_producer_deadline(&disabled, 1) - now, Duration::from_secs(600));
-
-        let long = GetObjectTimeoutPolicy {
-            get_object_timeout: Duration::from_secs(3600),
-            enable_dynamic_timeout: false,
-            ..GetObjectTimeoutPolicy::default()
-        };
-        let now = tokio::time::Instant::now();
-        assert_eq!(cold_fill_producer_deadline(&long, 1) - now, Duration::from_secs(600));
-    }
-
-    #[tokio::test]
-    async fn cold_fill_startup_wait_stops_when_last_consumer_cancels() {
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let waiting = tokio::spawn({
-            let cancellation = cancellation.clone();
-            async move { await_cold_fill_startup(std::future::pending::<()>(), &cancellation, None).await }
-        });
-        tokio::task::yield_now().await;
-
-        cancellation.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("startup wait must observe cancellation")
-            .expect("startup wait task must not panic");
-        assert!(matches!(result, Err(ColdFillStartupWaitError::Cancelled)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cold_fill_startup_wait_with_deadline_still_observes_cancellation() {
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let waiting = tokio::spawn({
-            let cancellation = cancellation.clone();
-            async move { await_cold_fill_startup(std::future::pending::<()>(), &cancellation, Some(deadline)).await }
-        });
-        tokio::task::yield_now().await;
-
-        cancellation.cancel();
-
-        let result = waiting.await.expect("startup wait task must not panic");
-        assert!(matches!(result, Err(ColdFillStartupWaitError::Cancelled)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cold_fill_startup_wait_reports_deadline_exceeded() {
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
-
-        let result = await_cold_fill_startup(std::future::pending::<()>(), &cancellation, Some(deadline)).await;
-
-        assert!(matches!(result, Err(ColdFillStartupWaitError::DeadlineExceeded)));
-    }
-
-    #[tokio::test]
-    async fn cold_fill_late_miss_second_chance_hits_without_reader() {
-        let adapter = ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-            mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-            max_bytes: 1024 * 1024,
-            max_memory_percent: 0,
-            max_entry_bytes: 1024,
-            min_free_memory_percent: 0,
-            fill_concurrency_max: 1,
-            ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-        })
-        .expect("second-chance cache config must be valid");
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "late-bucket",
-            object: "late-object",
-            version_id: None,
-            etag: "late-etag",
-            size: 4,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        assert!(matches!(
-            adapter.lookup_body(&plan).await,
-            rustfs_object_data_cache::ObjectDataCacheLookup::Miss
-        ));
-        let request_lookups = adapter.cache().stats().lookups;
-        assert_eq!(request_lookups, 1, "the authoritative request lookup must be counted once");
-
-        let reservation = adapter.reserve_body(&plan).expect("late producer must reserve");
-        let reserved = reservation.wrap_bytes(Bytes::from_static(b"body"));
-        let _ = adapter.fill_reserved_body(&plan, reserved).await;
-        let coordinator = adapter.cold_fill_coordinator();
-        let cache_key = plan.key().cloned().expect("late plan must be cacheable");
-        let adapter = Arc::new(adapter);
-        let readers = Arc::new(AtomicUsize::new(0));
-        let outcome = coordinate_cold_fill(&coordinator, cache_key, None, None, {
-            let adapter = Arc::clone(&adapter);
-            let readers = Arc::clone(&readers);
-            move |producer| {
-                let adapter = Arc::clone(&adapter);
-                let plan = plan.clone();
-                let readers = Arc::clone(&readers);
-                async move {
-                    if let Some(body) = lookup_cold_fill_second_chance(&adapter, &plan).await {
-                        producer.finish_shared(Ok(body));
-                        return;
-                    }
-                    readers.fetch_add(1, AtomicOrdering::Relaxed);
-                    producer.bypass();
-                }
-            }
-        })
-        .await;
-        let ColdFillCoordinateOutcome::Ready(Ok(body)) = outcome else {
-            panic!("late request must observe the completed fill, got {outcome:?}");
-        };
-        assert_eq!(body, Bytes::from_static(b"body"));
-        assert_eq!(
-            adapter.cache().stats().lookups,
-            request_lookups,
-            "the producer second chance must not count another request lookup"
-        );
-        assert_eq!(readers.load(AtomicOrdering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_timeout_is_shared_and_releases_resources() {
-        let adapter = Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("timeout cache config must be valid"),
-        );
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "timeout-bucket",
-            object: "timeout-object",
-            version_id: None,
-            etag: "timeout-etag",
-            size: 1,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let key = plan.key().cloned().expect("timeout body must be cacheable");
-        let coordinator = adapter.cold_fill_coordinator();
-        let ColdFillRole::Produce(mut producer) = coordinator.join(key.clone()) else {
-            panic!("first timeout request must produce");
-        };
-        let leader = producer.waiter();
-        let reservation = adapter.reserve_body(&plan);
-        let disk_permits = Arc::new(tokio::sync::Semaphore::new(1));
-        let disk_gate = Arc::clone(&disk_permits);
-        let readers = Arc::new(AtomicUsize::new(0));
-        let reader_count = Arc::clone(&readers);
-        let producer_task = tokio::spawn(start_cold_fill_producer(
-            producer,
-            reservation,
-            move || async move {
-                let permit = disk_gate
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ColdFillError::DiskAdmissionClosed)?;
-                let mut io = DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager());
-                io.disk_permit = Some(permit.into());
-                Ok(io)
-            },
-            move || async move {
-                reader_count.fetch_add(1, AtomicOrdering::Relaxed);
-                Ok(GetObjectReader {
-                    stream: Box::new(PendingReader),
-                    object_info: ObjectInfo {
-                        size: 1,
-                        actual_size: 1,
-                        ..Default::default()
-                    },
-                    buffered_body: None,
-                    body_source: GetObjectBodySource::HookMissed,
-                })
-            },
-            ColdFillProducerExecution {
-                expected: 1,
-                deadline: Some(tokio::time::Instant::now() + Duration::from_millis(20)),
-                adapter: Arc::clone(&adapter),
-                engine_plan: plan.clone(),
-            },
-        ));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while readers.load(AtomicOrdering::Relaxed) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("producer reader must open");
-        let ColdFillRole::Wait(follower) = coordinator.join(key.clone()) else {
-            panic!("second timeout request must follow");
-        };
-
-        let (leader_result, follower_result) =
-            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(leader.wait(), follower.wait()) })
-                .await
-                .expect("typed timeout must wake all waiters");
-        assert!(matches!(
-            leader_result,
-            ColdFillWaitOutcome::Ready(Err(ColdFillError::Storage(StorageError::Timeout)))
-        ));
-        assert!(matches!(
-            follower_result,
-            ColdFillWaitOutcome::Ready(Err(ColdFillError::Storage(StorageError::Timeout)))
-        ));
-        assert_eq!(readers.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(disk_permits.available_permits(), 1);
-        assert_eq!(coordinator.global_waiter_count_for_test(), 0);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-        assert!(matches!(
-            adapter.lookup_body(&plan).await,
-            rustfs_object_data_cache::ObjectDataCacheLookup::Miss
-        ));
-        producer_task.await.expect("producer task must join");
-        assert!(adapter.reserve_body(&plan).is_some(), "timeout must release the body reservation");
-        let ColdFillRole::Produce(successor) = coordinator.join(key) else {
-            panic!("timeout must release the session for a successor");
-        };
-        drop(successor);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_survives_leader_request_cancellation_without_second_producer() {
-        let adapter = Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("cancellation cache config must be valid"),
-        );
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "cancel-bucket",
-            object: "cancel-object",
-            version_id: None,
-            etag: "cancel-etag",
-            size: 4,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let key = plan.key().cloned().expect("cancellation body must be cacheable");
-        let coordinator = adapter.cold_fill_coordinator();
-        let ColdFillRole::Produce(mut producer) = coordinator.join(key.clone()) else {
-            panic!("first cancellation request must produce");
-        };
-        let leader = producer.waiter();
-        let reservation = adapter.reserve_body(&plan);
-        let readers = Arc::new(AtomicUsize::new(0));
-        let reader_count = Arc::clone(&readers);
-        let writer_slot = Arc::new(Mutex::new(None));
-        let writer_output = Arc::clone(&writer_slot);
-        let producer_task = tokio::spawn(start_cold_fill_producer(
-            producer,
-            reservation,
-            || async { Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager())) },
-            move || async move {
-                reader_count.fetch_add(1, AtomicOrdering::Relaxed);
-                let (writer, reader) = tokio::io::duplex(16);
-                *writer_output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(writer);
-                Ok(GetObjectReader {
-                    stream: Box::new(reader),
-                    object_info: ObjectInfo {
-                        size: 4,
-                        actual_size: 4,
-                        ..Default::default()
-                    },
-                    buffered_body: None,
-                    body_source: GetObjectBodySource::HookMissed,
-                })
-            },
-            ColdFillProducerExecution {
-                expected: 4,
-                deadline: None,
-                adapter: Arc::clone(&adapter),
-                engine_plan: plan.clone(),
-            },
-        ));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while readers.load(AtomicOrdering::Relaxed) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("cancellation producer reader must open");
-        let ColdFillRole::Wait(follower) = coordinator.join(key.clone()) else {
-            panic!("second cancellation request must follow");
-        };
-        drop(leader);
-        assert_eq!(readers.load(AtomicOrdering::Relaxed), 1);
-        let ColdFillRole::Wait(late) = coordinator.join(key) else {
-            panic!("leader cancellation must not open a successor session");
-        };
-        drop(late);
-
-        let mut writer = writer_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .expect("reader factory must publish writer");
-        tokio::io::AsyncWriteExt::write_all(&mut writer, b"body")
-            .await
-            .expect("body write must succeed");
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .expect("body writer must close");
-        let ColdFillWaitOutcome::Ready(result) = follower.wait().await else {
-            panic!("follower must receive producer result");
-        };
-        assert_eq!(result.expect("surviving producer must succeed"), Bytes::from_static(b"body"));
-        producer_task.await.expect("producer task must join");
-        assert_eq!(readers.load(AtomicOrdering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_reservation_rejection_streams_without_materializing() {
-        let coordinator = Arc::new(crate::app::object_data_cache::ColdFillCoordinator::default());
-        let plan = rustfs_object_data_cache::ObjectDataCacheGetPlan::Disabled;
-        let ColdFillRole::Produce(mut producer) = coordinator.join(rustfs_object_data_cache::ObjectDataCacheKey::new(
-            "bucket",
-            "object",
-            None,
-            "etag",
-            4,
-            rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        )) else {
-            panic!("first rejected reservation request must produce");
-        };
-        let leader = producer.waiter();
-        let permits = Arc::new(AtomicUsize::new(0));
-        let readers = Arc::new(AtomicUsize::new(0));
-        let permit_count = Arc::clone(&permits);
-        let reader_count = Arc::clone(&readers);
-        start_cold_fill_producer(
-            producer,
-            None,
-            move || async move {
-                permit_count.fetch_add(1, AtomicOrdering::Relaxed);
-                Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager()))
-            },
-            move || async move {
-                reader_count.fetch_add(1, AtomicOrdering::Relaxed);
-                Err(StorageError::other("reader must not open"))
-            },
-            ColdFillProducerExecution {
-                expected: 4,
-                deadline: None,
-                adapter: Arc::new(ObjectDataCacheAdapter::disabled()),
-                engine_plan: plan,
-            },
-        )
-        .await;
-        assert!(matches!(leader.wait().await, ColdFillWaitOutcome::Bypass));
-        assert_eq!(permits.load(AtomicOrdering::Relaxed), 0);
-        assert_eq!(readers.load(AtomicOrdering::Relaxed), 0);
-
-        let fallback_reads = Arc::new(AtomicUsize::new(0));
-        let fallback_reader = DataProbeReader {
-            reads: Arc::clone(&fallback_reads),
-            data: std::io::Cursor::new(b"body".to_vec()),
-        };
-        let info = ObjectInfo {
-            size: 4,
-            actual_size: 4,
-            ..Default::default()
-        };
-        let mut fallback_body = DefaultObjectUsecase::build_get_object_body(
-            fallback_reader,
-            &info,
-            4,
-            "req-cold-fill",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            "bucket",
-            "object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("reservation bypass must construct the normal streaming fallback");
-        let mut received = Vec::new();
-        while let Some(chunk) = fallback_body.next().await {
-            received.extend_from_slice(&chunk.expect("fallback stream must not fail"));
-        }
-        assert_eq!(received, b"body");
-        assert!(fallback_reads.load(AtomicOrdering::Relaxed) > 0);
-        assert_eq!(readers.load(AtomicOrdering::Relaxed), 0, "cold-fill materialization must remain unopened");
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_internal_movement_and_restore_reads_never_join_sessions() {
-        let coordinator = Arc::new(crate::app::object_data_cache::ColdFillCoordinator::default());
-        let info = ObjectInfo {
-            size: 4,
-            actual_size: 4,
-            ..Default::default()
-        };
-        let mut restore = ObjectOptions::default();
-        restore.transition.restore_request.days = Some(1);
-        let cases = [
-            ObjectOptions {
-                raw_data_movement_read: true,
-                ..Default::default()
-            },
-            ObjectOptions {
-                data_movement: true,
-                ..Default::default()
-            },
-            restore,
-        ];
-
-        for opts in &cases {
-            assert!(matches!(
-                lookup_get_object_body_cache_hook("bucket", "object", &None, opts, &info).await,
-                GetObjectBodyCacheHookLookup::Ineligible
-            ));
-            assert_eq!(coordinator.active_session_count_for_test(), 0);
-        }
-
-        let delete_marker = ObjectInfo {
-            delete_marker: true,
-            etag: Some("delete-marker-etag".to_string()),
-            ..Default::default()
-        };
-        let delete_marker_part = ObjectOptions {
-            part_number: Some(2),
-            ..Default::default()
-        };
-        assert!(matches!(
-            lookup_get_object_body_cache_hook("bucket", "object", &None, &delete_marker_part, &delete_marker).await,
-            GetObjectBodyCacheHookLookup::Ineligible
-        ));
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_generation_change_bypasses_before_opening_body() {
-        let adapter = Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("generation retry cache config must be valid"),
-        );
-        let request = |data_dir_u128| rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "generation-bucket",
-            object: "generation-object",
-            version_id: None,
-            etag: "generation-etag",
-            size: 4,
-            data_dir_u128: Some(data_dir_u128),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        };
-        let initial_plan = adapter.plan_get(request(1));
-        let changed_plan = GetObjectBodyCachePlan::Cacheable(adapter.plan_get(request(2)));
-        let cache_key = initial_plan.key().cloned().expect("initial generation must be cacheable");
-        let coordinator = adapter.cold_fill_coordinator();
-        let body_opens = Arc::new(AtomicUsize::new(0));
-        let producer_attempts = Arc::new(AtomicUsize::new(0));
-
-        let outcome = coordinate_cold_fill(&coordinator, cache_key, None, None, {
-            let body_opens = Arc::clone(&body_opens);
-            let producer_attempts = Arc::clone(&producer_attempts);
-            move |producer| {
-                let body_opens = Arc::clone(&body_opens);
-                let producer_attempts = Arc::clone(&producer_attempts);
-                let changed_plan = changed_plan.clone();
-                let initial_plan = initial_plan.clone();
-                async move {
-                    producer_attempts.fetch_add(1, AtomicOrdering::Relaxed);
-                    let Some(producer) = retain_cold_fill_producer_for_matching_plan(producer, &changed_plan, &initial_plan)
-                    else {
-                        return;
-                    };
-                    body_opens.fetch_add(1, AtomicOrdering::Relaxed);
-                    producer.bypass();
-                }
-            }
-        })
-        .await;
-
-        assert!(matches!(outcome, ColdFillCoordinateOutcome::Bypass));
-        assert_eq!(producer_attempts.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(body_opens.load(AtomicOrdering::Relaxed), 0);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn execute_get_object_rejects_conditions_before_joining_cold_fill() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-
-        let (store, context) = real_cold_fill_test_context().await;
-        let bucket = format!("cold-condition-{}", Uuid::new_v4());
-        let object = "object.bin";
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("real cold-fill condition bucket must be created");
-        let body = vec![b'a'; 1_300_000];
-        let info = put_real_cold_fill_object(&store, &bucket, object, &body).await;
-        let adapter = context.object_data_cache();
-        let plan = real_cold_fill_plan(&adapter, &bucket, object, &info);
-        let coordinator = adapter.cold_fill_coordinator();
-        let ColdFillRole::Produce(producer) =
-            coordinator.join(plan.key().cloned().expect("real cold-fill plan must expose its key"))
-        else {
-            panic!("test must reserve the initial cold-fill producer");
-        };
-
-        let input = GetObjectInput::builder()
-            .bucket(bucket)
-            .key(object.to_string())
-            .build()
-            .expect("real cold-fill GET input must build");
-        let mut req = build_request(input, Method::GET);
-        let etag = info.etag.expect("real cold-fill test object must have an ETag");
-        req.headers.insert(
-            http::header::IF_NONE_MATCH,
-            HeaderValue::from_str(&format!("\"{etag}\"")).expect("ETag header must be valid"),
-        );
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let result = tokio::time::timeout(Duration::from_secs(2), usecase.execute_get_object(req))
-            .await
-            .expect("conditional GET must not wait for the reserved cold-fill session")
-            .expect_err("matching If-None-Match must reject the GET");
-
-        assert_eq!(result.code(), &S3ErrorCode::NotModified);
-        assert_eq!(coordinator.global_waiter_count_for_test(), 0);
-        drop(producer);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn conditional_get_terminal_response_skips_cache_fill_calls_with_live_positive_control() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-        struct ResetProbes;
-        impl Drop for ResetProbes {
-            fn drop(&mut self) {
-                *BODY_CACHE_FILL_PROBE
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .expect("cache-fill probe") = None;
-                *COLD_FILL_READER_OPEN_PROBE
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .expect("reader-open probe") = None;
-            }
-        }
-        let (store, context) = real_cold_fill_test_context().await;
-        let bucket = format!("conditional-fill-calls-{}", Uuid::new_v4());
-        let object = "object.bin";
-        let payload: Vec<_> = (0..1_300_000)
-            .map(|index| u8::try_from(index % 251).expect("pattern byte"))
-            .collect();
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("create bucket");
-        let info = put_real_cold_fill_object(&store, &bucket, object, &payload).await;
-        let adapter = context.object_data_cache();
-        let plan = real_cold_fill_plan(&adapter, &bucket, object, &info);
-        let key = plan.key().expect("cacheable key").clone();
-        let fills = Arc::new(BodyCacheFillCalls::default());
-        let reader_opens = Arc::new(AtomicU64::new(0));
-        let _reset = ResetProbes;
-        *BODY_CACHE_FILL_PROBE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .expect("cache-fill probe") = Some((key.clone(), Arc::clone(&fills)));
-        *COLD_FILL_READER_OPEN_PROBE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .expect("reader-open probe") = Some((key, Arc::clone(&reader_opens)));
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let input = GetObjectInput::builder()
-            .bucket(bucket)
-            .key(object.to_owned())
-            .build()
-            .expect("GET input");
-        for (header, value, expected) in [
-            (
-                http::header::IF_NONE_MATCH,
-                format!("\"{}\"", info.etag.as_deref().expect("ETag")),
-                S3ErrorCode::NotModified,
-            ),
-            (http::header::IF_MATCH, "\"other-etag\"".to_owned(), S3ErrorCode::PreconditionFailed),
-        ] {
-            let mut req = build_request(input.clone(), Method::GET);
-            req.headers.insert(header, HeaderValue::from_str(&value).expect("condition"));
-            let error = usecase.execute_get_object(req).await.expect_err("terminal condition");
-            assert_eq!(error.code(), &expected);
-            assert_eq!(reader_opens.load(Ordering::Relaxed), 0, "no cold-fill body factory call");
-            assert_eq!(fills.reservations.load(Ordering::Relaxed), 0, "no cache-fill reservation call");
-            assert_eq!(fills.fills.load(Ordering::Relaxed), 0, "no cache-fill publish call");
-            assert_eq!(adapter.cold_fill_coordinator().active_session_count_for_test(), 0);
-        }
-
-        let mut response = usecase
-            .execute_get_object(build_request(input, Method::GET))
-            .await
-            .expect("positive-control GET");
-        let mut body = response.output.body.take().expect("body");
-        let mut actual = Vec::new();
-        while let Some(chunk) = body.next().await {
-            actual.extend_from_slice(&chunk.expect("positive-control chunk"));
-        }
-        assert_eq!(actual, payload);
-        assert!(
-            reader_opens.load(Ordering::Relaxed) > 0,
-            "the same factory probe observes the positive control"
-        );
-        assert!(
-            fills.reservations.load(Ordering::Relaxed) > 0,
-            "the same reservation probe observes the positive control"
-        );
-        assert!(
-            fills.fills.load(Ordering::Relaxed) > 0,
-            "the same fill probe observes the positive control"
-        );
-        assert!(
-            matches!(adapter.lookup_body(&plan).await, rustfs_object_data_cache::ObjectDataCacheLookup::Hit(_)),
-            "the positive control really populated the cache"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn execute_get_object_maps_cold_fill_session_rejection_to_slow_down_without_opening_reader() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-
-        let (store, context) = real_cold_fill_test_context().await;
-        let bucket = format!("cold-rejected-{}", Uuid::new_v4());
-        let object = "object.bin";
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("real cold-fill rejection bucket must be created");
-        let body = vec![b'a'; 1_300_000];
-        let info = put_real_cold_fill_object(&store, &bucket, object, &body).await;
-        let adapter = context.object_data_cache();
-        let plan = real_cold_fill_plan(&adapter, &bucket, object, &info);
-        let cache_key = plan.key().cloned().expect("real cold-fill plan must expose its key");
-        let coordinator = adapter.cold_fill_coordinator();
-        let mut held_producers = Vec::new();
-        for index in 0..2048 {
-            let saturation_key = rustfs_object_data_cache::ObjectDataCacheKey::new(
-                "cold-fill-saturation",
-                format!("object-{index}"),
-                None,
-                "etag",
-                4,
-                rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-            );
-            match coordinator.join(saturation_key) {
-                ColdFillRole::Produce(producer) => held_producers.push(producer),
-                ColdFillRole::Rejected => break,
-                ColdFillRole::Wait(_) | ColdFillRole::Bypass => panic!("unique saturation keys must produce or reject"),
-            }
-        }
-        assert_eq!(coordinator.active_session_count_for_test(), held_producers.len());
-        assert!(!held_producers.is_empty(), "saturation must reserve cold-fill sessions");
-
-        let reader_opens = Arc::new(AtomicU64::new(0));
-        *COLD_FILL_READER_OPEN_PROBE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((cache_key, Arc::clone(&reader_opens)));
-        let input = GetObjectInput::builder()
-            .bucket(bucket)
-            .key(object.to_string())
-            .build()
-            .expect("real cold-fill rejection GET input must build");
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let result = tokio::time::timeout(Duration::from_secs(2), usecase.execute_get_object(build_request(input, Method::GET)))
-            .await
-            .expect("rejected real GET must not wait for a cold-fill session")
-            .expect_err("rejected real GET must return an S3 error");
-        *COLD_FILL_READER_OPEN_PROBE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-
-        assert_eq!(result.code(), &S3ErrorCode::SlowDown);
-        assert_eq!(reader_opens.load(Ordering::Relaxed), 0, "rejected GET must not open its body reader");
-        assert_eq!(coordinator.active_session_count_for_test(), held_producers.len());
-        drop(held_producers);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn execute_get_object_generation_change_bypasses_old_cold_fill_plan() {
-        run_conditional_generation_change(false).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(body_cache_hook)]
-    async fn conditional_get_rechecks_generation_before_fallback_body() {
-        run_conditional_generation_change(true).await;
-    }
-
-    async fn run_conditional_generation_change(conditional: bool) {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-
-        let (store, context) = real_cold_fill_test_context().await;
-        let bucket = format!("cold-generation-{}", Uuid::new_v4());
-        let object = "object.bin";
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("real cold-fill generation bucket must be created");
-        let initial_body = vec![b'a'; 1_300_000];
-        let changed_body = vec![b'b'; initial_body.len()];
-        let condition_etag = if conditional {
-            Some(
-                put_real_cold_fill_object(&store, &bucket, object, &changed_body)
-                    .await
-                    .etag
-                    .expect("replacement ETag"),
-            )
-        } else {
-            None
-        };
-        let initial_info = put_real_cold_fill_object(&store, &bucket, object, &initial_body).await;
-        let adapter = context.object_data_cache();
-        let initial_plan = real_cold_fill_plan(&adapter, &bucket, object, &initial_info);
-        let coordinator = adapter.cold_fill_coordinator();
-        let ColdFillRole::Produce(producer) =
-            coordinator.join(initial_plan.key().cloned().expect("real cold-fill plan must expose its key"))
-        else {
-            panic!("test must reserve the initial cold-fill producer");
-        };
-
-        let input = GetObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .build()
-            .expect("real cold-fill GET input must build");
-        // The request is intentionally held behind the first producer while a
-        // 1.3 MiB replacement write changes its generation. Disable dynamic
-        // sizing for this test so runner I/O load cannot consume the five-second
-        // production minimum before the behavior under test is released.
-        let usecase = DefaultObjectUsecase::with_context_and_get_object_timeout_policy(
-            Some(context),
-            GetObjectTimeoutPolicy {
-                enable_dynamic_timeout: false,
-                ..GetObjectTimeoutPolicy::default()
-            },
-        );
-        let mut req = build_request(input, Method::GET);
-        if let Some(etag) = &condition_etag {
-            req.headers.insert(
-                http::header::IF_NONE_MATCH,
-                HeaderValue::from_str(&format!("\"{etag}\"")).expect("replacement condition"),
-            );
-        }
-        let request = tokio::spawn(async move { usecase.execute_get_object(req).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while coordinator.global_waiter_count_for_test() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("real GET must join the reserved cold-fill session");
-
-        let changed_info = put_real_cold_fill_object(&store, &bucket, object, &changed_body).await;
-        assert_ne!(initial_info.etag, changed_info.etag);
-        if conditional {
-            let (paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
-            for path in paths {
-                tokio::fs::remove_dir_all(
-                    path.join(&bucket)
-                        .join(object)
-                        .join(changed_info.data_dir.expect("replacement data directory").to_string()),
-                )
-                .await
-                .expect("remove replacement shards before fallback");
-            }
-        }
-        producer.relinquish_or_finish(ColdFillError::Storage(StorageError::Timeout));
-
-        let result = tokio::time::timeout(Duration::from_secs(10), request)
-            .await
-            .expect("generation-changing GET must complete")
-            .expect("generation-changing GET task must join");
-        if conditional {
-            let error = result.expect_err("fallback must recheck the replacement ETag before body access");
-            assert_eq!(error.code(), &S3ErrorCode::NotModified);
-            assert_eq!(coordinator.global_waiter_count_for_test(), 0);
-            assert_eq!(coordinator.active_session_count_for_test(), 0);
-            return;
-        }
-        let mut response = result.expect("generation-changing GET must fall back successfully");
-        let mut response_body = response.output.body.take().expect("GET response must include a body");
-        let mut actual = Vec::with_capacity(changed_body.len());
-        while let Some(chunk) = response_body.next().await {
-            actual.extend_from_slice(&chunk.expect("fallback body chunk must be readable"));
-        }
-
-        assert_eq!(actual, changed_body);
-        assert!(matches!(
-            adapter.lookup_body(&initial_plan).await,
-            rustfs_object_data_cache::ObjectDataCacheLookup::Miss
-        ));
-        assert_eq!(coordinator.global_waiter_count_for_test(), 0);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_open_error_retries_once_then_single_successor_succeeds() {
-        let adapter = Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("open retry cache config must be valid"),
-        );
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "open-retry-bucket",
-            object: "open-retry-object",
-            version_id: None,
-            etag: "open-retry-etag",
-            size: 4,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let cache_key = plan.key().cloned().expect("open retry plan must be cacheable");
-        let coordinator = adapter.cold_fill_coordinator();
-        let open_attempts = Arc::new(AtomicUsize::new(0));
-        let open_attempts_for_start = Arc::clone(&open_attempts);
-
-        let outcome = coordinate_cold_fill(&coordinator, cache_key, None, None, move |producer| {
-            let reservation = adapter.reserve_body(&plan);
-            let adapter = Arc::clone(&adapter);
-            let plan = plan.clone();
-            let open_attempts = Arc::clone(&open_attempts_for_start);
-            async move {
-                start_cold_fill_producer(
-                    producer,
-                    reservation,
-                    || async { Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager())) },
-                    move || async move {
-                        let attempt = open_attempts.fetch_add(1, AtomicOrdering::Relaxed);
-                        if attempt == 0 {
-                            return Err(StorageError::other("first open fails"));
-                        }
-                        Ok(GetObjectReader {
-                            stream: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
-                            object_info: ObjectInfo {
-                                size: 4,
-                                actual_size: 4,
-                                ..Default::default()
-                            },
-                            buffered_body: Some(Bytes::from_static(b"body")),
-                            body_source: GetObjectBodySource::HookMissed,
-                        })
-                    },
-                    ColdFillProducerExecution {
-                        expected: 4,
-                        deadline: None,
-                        adapter,
-                        engine_plan: plan,
-                    },
-                )
-                .await
-            }
-        })
-        .await;
-
-        let ColdFillCoordinateOutcome::Ready(Ok(body)) = outcome else {
-            panic!("the unique successor must publish the body");
-        };
-        assert_eq!(body, Bytes::from_static(b"body"));
-        assert_eq!(open_attempts.load(AtomicOrdering::Relaxed), 2);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_open_timeout_retries_once_then_is_terminal() {
-        tokio::time::pause();
-        let adapter = Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("open timeout cache config must be valid"),
-        );
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "open-timeout-bucket",
-            object: "open-timeout-object",
-            version_id: None,
-            etag: "open-timeout-etag",
-            size: 4,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let cache_key = plan.key().cloned().expect("open timeout plan must be cacheable");
-        let coordinator = adapter.cold_fill_coordinator();
-        let open_attempts = Arc::new(AtomicUsize::new(0));
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-        let task = tokio::spawn({
-            let adapter = Arc::clone(&adapter);
-            let coordinator = Arc::clone(&coordinator);
-            let plan = plan.clone();
-            let open_attempts = Arc::clone(&open_attempts);
-            async move {
-                coordinate_cold_fill(&coordinator, cache_key, None, Some(deadline), move |producer| {
-                    let adapter = Arc::clone(&adapter);
-                    let plan = plan.clone();
-                    let open_attempts = Arc::clone(&open_attempts);
-                    let reservation = adapter.reserve_body(&plan);
-                    let producer_deadline = producer.deadline();
-                    async move {
-                        start_cold_fill_producer(
-                            producer,
-                            reservation,
-                            || async { Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager())) },
-                            move || async move {
-                                open_attempts.fetch_add(1, AtomicOrdering::Relaxed);
-                                std::future::pending::<Result<GetObjectReader, StorageError>>().await
-                            },
-                            ColdFillProducerExecution {
-                                expected: 4,
-                                deadline: producer_deadline,
-                                adapter,
-                                engine_plan: plan,
-                            },
-                        )
-                        .await
-                    }
-                })
-                .await
-            }
-        });
-        while open_attempts.load(AtomicOrdering::Relaxed) == 0 {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::advance(Duration::from_millis(11)).await;
-        let outcome = task.await.expect("open timeout task must join");
-        assert!(matches!(
-            outcome,
-            ColdFillCoordinateOutcome::Ready(Err(ColdFillError::Storage(StorageError::Timeout)))
-        ));
-
-        assert_eq!(open_attempts.load(AtomicOrdering::Relaxed), 2);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    #[tokio::test]
-    async fn cold_fill_pre_reader_failure_promotes_one_of_two_thousand_waiters() {
-        const REQUESTS: usize = 2000;
-        let adapter = Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("successor cache config must be valid"),
-        );
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "successor-bucket",
-            object: "successor-object",
-            version_id: None,
-            etag: "successor-etag",
-            size: 4,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let cache_key = plan.key().cloned().expect("successor plan must be cacheable");
-        let coordinator = adapter.cold_fill_coordinator();
-        let admission_attempts = Arc::new(AtomicUsize::new(0));
-        let open_attempts = Arc::new(AtomicUsize::new(0));
-        let first_open_release = Arc::new(tokio::sync::Semaphore::new(0));
-        let mut tasks = tokio::task::JoinSet::new();
-
-        for _ in 0..REQUESTS {
-            let adapter = Arc::clone(&adapter);
-            let coordinator = Arc::clone(&coordinator);
-            let cache_key = cache_key.clone();
-            let plan = plan.clone();
-            let admission_attempts = Arc::clone(&admission_attempts);
-            let open_attempts = Arc::clone(&open_attempts);
-            let first_open_release = Arc::clone(&first_open_release);
-            tasks.spawn(async move {
-                coordinate_cold_fill(&coordinator, cache_key, None, None, move |producer| {
-                    let reservation = adapter.reserve_body(&plan);
-                    let adapter = Arc::clone(&adapter);
-                    let plan = plan.clone();
-                    let admission_attempts = Arc::clone(&admission_attempts);
-                    let open_attempts = Arc::clone(&open_attempts);
-                    let first_open_release = Arc::clone(&first_open_release);
-                    async move {
-                        start_cold_fill_producer(
-                            producer,
-                            reservation,
-                            move || async move {
-                                admission_attempts.fetch_add(1, AtomicOrdering::Relaxed);
-                                Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager()))
-                            },
-                            move || async move {
-                                if open_attempts.fetch_add(1, AtomicOrdering::Relaxed) == 0 {
-                                    first_open_release
-                                        .acquire()
-                                        .await
-                                        .expect("first open release gate must remain open")
-                                        .forget();
-                                    return Err(StorageError::other("first open fails"));
-                                }
-                                Ok(GetObjectReader {
-                                    stream: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
-                                    object_info: ObjectInfo {
-                                        size: 4,
-                                        actual_size: 4,
-                                        ..Default::default()
-                                    },
-                                    buffered_body: Some(Bytes::from_static(b"body")),
-                                    body_source: GetObjectBodySource::HookMissed,
-                                })
-                            },
-                            ColdFillProducerExecution {
-                                expected: 4,
-                                deadline: None,
-                                adapter,
-                                engine_plan: plan,
-                            },
-                        )
-                        .await
-                    }
-                })
-                .await
-            });
-        }
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if coordinator.global_waiter_count_for_test() == REQUESTS - 1 && open_attempts.load(AtomicOrdering::Relaxed) == 1
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("all followers must join before the first open fails");
-        first_open_release.add_permits(1);
-
-        while let Some(result) = tasks.join_next().await {
-            let ColdFillCoordinateOutcome::Ready(Ok(body)) = result.expect("successor request task must join") else {
-                panic!("all followers must receive the successor body");
-            };
-            assert_eq!(body, Bytes::from_static(b"body"));
-        }
-        assert_eq!(admission_attempts.load(AtomicOrdering::Relaxed), 2);
-        assert_eq!(open_attempts.load(AtomicOrdering::Relaxed), 2);
-        assert_eq!(coordinator.global_waiter_count_for_test(), 0);
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-    }
-
-    fn install_cold_fill_publication_barrier(
-        plan: &rustfs_object_data_cache::ObjectDataCacheGetPlan,
-    ) -> Arc<ColdFillPublicationBarrier> {
-        let barrier = Arc::new(ColdFillPublicationBarrier {
-            reached: tokio::sync::Semaphore::new(0),
-            release: tokio::sync::Semaphore::new(0),
-        });
-        let key = plan.key().cloned().expect("publication barrier plan must be cacheable");
-        *COLD_FILL_PUBLICATION_BARRIER
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((key, Arc::clone(&barrier)));
-        barrier
-    }
-
-    fn clear_cold_fill_publication_barrier() {
-        *COLD_FILL_PUBLICATION_BARRIER
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
-    fn publication_test_adapter() -> Arc<ObjectDataCacheAdapter> {
-        Arc::new(
-            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 1024 * 1024,
-                max_memory_percent: 0,
-                max_entry_bytes: 1024,
-                min_free_memory_percent: 0,
-                fill_concurrency_max: 1,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("publication cache config must be valid"),
-        )
-    }
-
-    fn publication_test_plan(adapter: &ObjectDataCacheAdapter, object: &str) -> rustfs_object_data_cache::ObjectDataCacheGetPlan {
-        adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "publication-bucket",
-            object,
-            version_id: None,
-            etag: "publication-etag",
-            size: 4,
-            data_dir_u128: Some(1),
-            mod_time_unix_nanos: 1,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        })
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(cold_fill_publication_barrier)]
-    async fn cold_fill_last_consumer_cancel_releases_session_before_publication_barrier() {
-        let adapter = publication_test_adapter();
-        let plan = publication_test_plan(&adapter, "cancel");
-        let barrier = install_cold_fill_publication_barrier(&plan);
-        let coordinator = adapter.cold_fill_coordinator();
-        let key = plan.key().cloned().expect("publication plan must be cacheable");
-        let ColdFillRole::Produce(mut producer) = coordinator.join(key) else {
-            panic!("publication request must produce");
-        };
-        let leader = producer.waiter();
-        let reservation = adapter.reserve_body(&plan);
-        let disk_permits = Arc::new(tokio::sync::Semaphore::new(1));
-        let disk_gate = Arc::clone(&disk_permits);
-        let producer_task = tokio::spawn(scope_cold_fill_disk_permit_owner_for_test(
-            ColdFillDiskPermitOwner::Producer,
-            start_cold_fill_producer(
-                producer,
-                reservation,
-                move || async move {
-                    let permit = disk_gate
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| ColdFillError::DiskAdmissionClosed)?;
-                    let mut io = DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager());
-                    io.disk_permit = Some(permit.into());
-                    Ok(io)
-                },
-                || async {
-                    Ok(GetObjectReader {
-                        stream: Box::new(std::io::Cursor::new(b"body".to_vec())),
-                        object_info: ObjectInfo {
-                            size: 4,
-                            actual_size: 4,
-                            ..Default::default()
-                        },
-                        buffered_body: None,
-                        body_source: GetObjectBodySource::HookMissed,
-                    })
-                },
-                ColdFillProducerExecution {
-                    expected: 4,
-                    deadline: None,
-                    adapter: Arc::clone(&adapter),
-                    engine_plan: plan.clone(),
-                },
-            ),
-        ));
-
-        let reached = barrier.reached.acquire().await.expect("publication barrier must remain open");
-        reached.forget();
-        assert_eq!(
-            disk_permits.available_permits(),
-            1,
-            "the producer disk permit and its gauge guard must end before publication"
-        );
-        let clear_adapter = Arc::clone(&adapter);
-        let clear = tokio::spawn(async move {
-            clear_adapter
-                .clear(rustfs_object_data_cache::ObjectDataCacheInvalidationReason::Manual)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!clear.is_finished(), "clear must wait while publication owns its reservation");
-        drop(leader);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while coordinator.active_session_count_for_test() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("last-consumer cancellation must release the session immediately");
-        tokio::time::timeout(Duration::from_secs(1), clear)
-            .await
-            .expect("clear must finish after publication cancellation")
-            .expect("clear task must join");
-        producer_task.await.expect("producer task must join");
-
-        barrier.release.add_permits(1);
-        clear_cold_fill_publication_barrier();
-        drop(adapter.reserve_body(&plan).expect("publication reservation must be released"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    #[serial_test::serial(cold_fill_publication_barrier)]
-    async fn cold_fill_hard_deadline_releases_session_at_publication_barrier() {
-        let adapter = publication_test_adapter();
-        let plan = publication_test_plan(&adapter, "deadline");
-        let barrier = install_cold_fill_publication_barrier(&plan);
-        let coordinator = adapter.cold_fill_coordinator();
-        let key = plan.key().cloned().expect("publication plan must be cacheable");
-        let ColdFillRole::Produce(mut producer) = coordinator.join(key) else {
-            panic!("publication request must produce");
-        };
-        let leader = producer.waiter();
-        let reservation = adapter.reserve_body(&plan);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
-        let producer_task = tokio::spawn(start_cold_fill_producer(
-            producer,
-            reservation,
-            || async { Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager())) },
-            || async {
-                Ok(GetObjectReader {
-                    stream: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
-                    object_info: ObjectInfo {
-                        size: 4,
-                        actual_size: 4,
-                        ..Default::default()
-                    },
-                    buffered_body: Some(Bytes::from_static(b"body")),
-                    body_source: GetObjectBodySource::HookMissed,
-                })
-            },
-            ColdFillProducerExecution {
-                expected: 4,
-                deadline: Some(deadline),
-                adapter: Arc::clone(&adapter),
-                engine_plan: plan.clone(),
-            },
-        ));
-
-        let reached = barrier.reached.acquire().await.expect("publication barrier must remain open");
-        reached.forget();
-        tokio::time::advance(Duration::from_millis(20)).await;
-        assert!(matches!(
-            leader.wait().await,
-            ColdFillWaitOutcome::Ready(Err(ColdFillError::Storage(StorageError::Timeout)))
-        ));
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-        producer_task.await.expect("producer task must join");
-
-        barrier.release.add_permits(1);
-        clear_cold_fill_publication_barrier();
-        drop(
-            adapter
-                .reserve_body(&plan)
-                .expect("deadline must release the publication reservation"),
-        );
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            adapter.clear(rustfs_object_data_cache::ObjectDataCacheInvalidationReason::Manual),
-        )
-        .await
-        .expect("clear must complete after publication deadline");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cold_fill_without_request_timeout_stops_at_ten_minute_hard_cap() {
-        let adapter = publication_test_adapter();
-        let plan = publication_test_plan(&adapter, "hard-cap");
-        let coordinator = adapter.cold_fill_coordinator();
-        let key = plan.key().cloned().expect("hard-cap plan must be cacheable");
-        let ColdFillRole::Produce(mut producer) = coordinator.join(key) else {
-            panic!("hard-cap request must produce");
-        };
-        let leader = producer.waiter();
-        let reservation = adapter.reserve_body(&plan);
-        let producer_task = tokio::spawn(start_cold_fill_producer(
-            producer,
-            reservation,
-            || async { Ok(DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager())) },
-            || async {
-                Ok(GetObjectReader {
-                    stream: Box::new(PendingReader),
-                    object_info: ObjectInfo {
-                        size: 4,
-                        actual_size: 4,
-                        ..Default::default()
-                    },
-                    buffered_body: None,
-                    body_source: GetObjectBodySource::HookMissed,
-                })
-            },
-            ColdFillProducerExecution {
-                expected: 4,
-                deadline: None,
-                adapter: Arc::clone(&adapter),
-                engine_plan: plan.clone(),
-            },
-        ));
-        let wait = tokio::spawn(async move { leader.wait().await });
-
-        tokio::time::advance(Duration::from_secs(599)).await;
-        tokio::task::yield_now().await;
-        assert!(!wait.is_finished(), "hard cap must not fire before 600 seconds");
-        assert!(adapter.reserve_body(&plan).is_none(), "reservation must remain owned before the hard cap");
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(matches!(
-            wait.await.expect("hard-cap waiter must join"),
-            ColdFillWaitOutcome::Ready(Err(ColdFillError::Storage(StorageError::Timeout)))
-        ));
-        producer_task.await.expect("producer task must join");
-        assert_eq!(coordinator.active_session_count_for_test(), 0);
-        drop(
-            adapter
-                .reserve_body(&plan)
-                .expect("hard cap must release the body reservation"),
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_same_key_cold_fill_consumes_one_reader() {
-        const REQUESTS: usize = 2000;
-        const BODY_BYTES: usize = 64 * 1024;
-        const BODY_BYTES_U64: u64 = 64 * 1024;
-        const BODY_BYTES_I64: i64 = 64 * 1024;
-
-        for key_count in [1_usize, 4, 32] {
-            let adapter = Arc::new(
-                ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                    mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                    max_bytes: 128 * 1024 * 1024,
-                    max_memory_percent: 0,
-                    max_entry_bytes: 1024 * 1024,
-                    min_free_memory_percent: 0,
-                    fill_concurrency_per_cpu: 64,
-                    fill_concurrency_max: 64,
-                    ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-                })
-                .expect("matrix cache config must be valid"),
-            );
-            let coordinator = adapter.cold_fill_coordinator();
-            let disk_permits = Arc::new(tokio::sync::Semaphore::new(key_count));
-            let writers = Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(key_count)));
-            let permit_acquires = Arc::new(AtomicUsize::new(0));
-            let reader_factories = Arc::new(AtomicUsize::new(0));
-            let first_polls = Arc::new(AtomicUsize::new(0));
-            let completed = Arc::new(AtomicUsize::new(0));
-            let bytes_read = Arc::new(AtomicUsize::new(0));
-            let mut tasks = tokio::task::JoinSet::new();
-
-            for request in 0..REQUESTS {
-                let key_index = request % key_count;
-                let object = format!("matrix-object-{key_index}");
-                let engine_plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-                    bucket: "matrix-bucket",
-                    object: &object,
-                    version_id: None,
-                    etag: "matrix-etag",
-                    size: BODY_BYTES_U64,
-                    data_dir_u128: Some(u128::try_from(key_index).unwrap_or(u128::MAX) + 1),
-                    mod_time_unix_nanos: 1,
-                    body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-                });
-                let cache_key = engine_plan.key().cloned().expect("matrix body must be cacheable");
-                let adapter = Arc::clone(&adapter);
-                let coordinator = Arc::clone(&coordinator);
-                let disk_permits = Arc::clone(&disk_permits);
-                let writers = Arc::clone(&writers);
-                let permit_acquires = Arc::clone(&permit_acquires);
-                let reader_factories = Arc::clone(&reader_factories);
-                let first_polls = Arc::clone(&first_polls);
-                let completed = Arc::clone(&completed);
-                let bytes_read = Arc::clone(&bytes_read);
-                tasks.spawn(async move {
-                    let outcome = coordinate_cold_fill(&coordinator, cache_key, None, None, move |producer| {
-                        let reservation = adapter.reserve_body(&engine_plan);
-                        let adapter = Arc::clone(&adapter);
-                        let disk_permits = Arc::clone(&disk_permits);
-                        let writers = Arc::clone(&writers);
-                        let permit_acquires = Arc::clone(&permit_acquires);
-                        let reader_factories = Arc::clone(&reader_factories);
-                        let first_polls = Arc::clone(&first_polls);
-                        let completed = Arc::clone(&completed);
-                        let bytes_read = Arc::clone(&bytes_read);
-                        let fill_plan = engine_plan.clone();
-                        async move {
-                            start_cold_fill_producer(
-                                producer,
-                                reservation,
-                                || async move {
-                                    permit_acquires.fetch_add(1, AtomicOrdering::Relaxed);
-                                    let permit = disk_permits
-                                        .acquire_owned()
-                                        .await
-                                        .map_err(|_| ColdFillError::DiskAdmissionClosed)?;
-                                    let mut io =
-                                        DefaultObjectUsecase::get_object_io_planning_without_disk(get_concurrency_manager());
-                                    io.disk_permit = Some(permit.into());
-                                    Ok(io)
-                                },
-                                || async move {
-                                    reader_factories.fetch_add(1, AtomicOrdering::Relaxed);
-                                    let (writer, reader) = tokio::io::duplex(BODY_BYTES * 2);
-                                    writers.lock().await.push(writer);
-                                    Ok(GetObjectReader {
-                                        stream: Box::new(ColdFillMatrixReader {
-                                            inner: reader,
-                                            first_poll_recorded: false,
-                                            completion_recorded: false,
-                                            first_polls,
-                                            completed,
-                                            bytes_read,
-                                        }),
-                                        object_info: ObjectInfo {
-                                            size: BODY_BYTES_I64,
-                                            actual_size: BODY_BYTES_I64,
-                                            ..Default::default()
-                                        },
-                                        buffered_body: None,
-                                        body_source: GetObjectBodySource::HookMissed,
-                                    })
-                                },
-                                ColdFillProducerExecution {
-                                    expected: BODY_BYTES,
-                                    deadline: None,
-                                    adapter,
-                                    engine_plan: fill_plan,
-                                },
-                            )
-                            .await
-                        }
-                    })
-                    .await;
-                    let ColdFillCoordinateOutcome::Ready(Ok(body)) = outcome else {
-                        panic!("matrix request must receive the shared body, got {outcome:?}");
-                    };
-                    assert_eq!(body.len(), BODY_BYTES);
-                    assert!(body.iter().all(|byte| *byte == 7));
-                    (key_index, body.as_ptr() as usize)
-                });
-            }
-
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if writers.lock().await.len() == key_count
-                        && coordinator.global_waiter_count_for_test() == REQUESTS - key_count
-                        && first_polls.load(AtomicOrdering::Relaxed) == key_count
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("all matrix followers must join before releasing bodies");
-
-            let mut body_writers = std::mem::take(&mut *writers.lock().await);
-            let body = vec![7_u8; BODY_BYTES];
-            for writer in &mut body_writers {
-                tokio::io::AsyncWriteExt::write_all(writer, &body)
-                    .await
-                    .expect("matrix body write must succeed");
-                tokio::io::AsyncWriteExt::shutdown(writer)
-                    .await
-                    .expect("matrix body writer must close");
-            }
-            let mut backing_pointers = std::collections::HashMap::<usize, std::collections::HashSet<usize>>::new();
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while let Some(result) = tasks.join_next().await {
-                    let (key_index, body_pointer) = result.expect("matrix GET task must complete");
-                    backing_pointers.entry(key_index).or_default().insert(body_pointer);
-                }
-            })
-            .await
-            .expect("matrix GET tasks must complete before the watchdog");
-
-            assert_eq!(permit_acquires.load(AtomicOrdering::Relaxed), key_count);
-            assert_eq!(reader_factories.load(AtomicOrdering::Relaxed), key_count);
-            assert_eq!(first_polls.load(AtomicOrdering::Relaxed), key_count);
-            assert_eq!(completed.load(AtomicOrdering::Relaxed), key_count);
-            assert_eq!(bytes_read.load(AtomicOrdering::Relaxed), key_count * BODY_BYTES);
-            assert_eq!(backing_pointers.len(), key_count);
-            assert!(
-                backing_pointers.values().all(|pointers| pointers.len() == 1),
-                "all followers of one key must share one backing allocation"
-            );
-            assert_eq!(
-                backing_pointers
-                    .values()
-                    .flatten()
-                    .copied()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len(),
-                key_count
-            );
-            assert_eq!(coordinator.global_waiter_count_for_test(), 0);
-            assert_eq!(coordinator.active_session_count_for_test(), 0);
-            assert_eq!(disk_permits.available_permits(), key_count);
-
-            for key_index in 0..key_count {
-                let object = format!("matrix-object-{key_index}");
-                let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-                    bucket: "matrix-bucket",
-                    object: &object,
-                    version_id: None,
-                    etag: "matrix-etag",
-                    size: BODY_BYTES_U64,
-                    data_dir_u128: Some(u128::try_from(key_index).unwrap_or(u128::MAX) + 1),
-                    mod_time_unix_nanos: 1,
-                    body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-                });
-                assert!(matches!(
-                    adapter.lookup_body(&plan).await,
-                    rustfs_object_data_cache::ObjectDataCacheLookup::Hit(_)
-                ));
-            }
-        }
-    }
-
-    // #1324: the in-memory (buffered/cache) source is guarded by
-    // MemoryTrackedBytesStream. A buffer whose length disagrees with the declared
-    // content length must yield a stream error on first poll instead of a clean
-    // short body or an over-long body. Reverting to the old warn-and-serve
-    // behavior would make these assertions observe Ok chunks.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn memory_tracked_bytes_stream_fails_short_body() {
-        let mut stream = MemoryTrackedBytesStream::new(
-            Bytes::from_static(b"test"),
-            5,
-            GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-            None,
-            GetObjectBodyLifecycle::disabled(),
-        );
-        let err = stream
-            .next()
-            .await
-            .expect("mismatched memory body must yield an item")
-            .expect_err("a short memory body must fail the stream instead of serving a truncated body");
-        assert_eq!(
-            err.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
-            Some(std::io::ErrorKind::InvalidData)
-        );
-        assert!(stream.next().await.is_none(), "stream must terminate after the error");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn memory_tracked_bytes_stream_fails_over_long_body() {
-        let mut stream = MemoryTrackedBytesStream::new(
-            Bytes::from_static(b"hello!"),
-            5,
-            GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-            None,
-            GetObjectBodyLifecycle::disabled(),
-        );
-        let err = stream
-            .next()
-            .await
-            .expect("mismatched memory body must yield an item")
-            .expect_err("an over-long memory body must fail the stream instead of serving mismatched bytes");
-        assert_eq!(
-            err.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
-            Some(std::io::ErrorKind::InvalidData)
-        );
-    }
-
-    #[test]
-    fn memory_blob_preserves_exact_remaining_length() {
-        let blob = DefaultObjectUsecase::build_memory_bytes_blob(
-            Bytes::from_static(b"hello"),
-            5,
-            GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-            GetObjectBodyLifecycle::disabled(),
-        );
-
-        assert_eq!(blob.remaining_length().exact(), Some(5));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn memory_blob_once_fast_path_holds_guard_until_bytes_drop() {
-        temp_env::with_var(ENV_RUSTFS_GET_SMALL_BODY_ONCE_ENABLE, Some("true"), || {
-            let initial = GetObjectGuard::concurrent_count();
-            let guard = GetObjectGuard::new();
-            assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-
-            let blob = DefaultObjectUsecase::build_memory_bytes_blob(
-                Bytes::from_static(b"hello"),
-                5,
-                GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-                GetObjectBodyLifecycle::tracked(guard),
-            );
-            let mut body = s3s::Body::from(blob);
-            let bytes = body.take_bytes().expect("opt-in exact memory body should stay on Body::Once");
-
-            assert_eq!(bytes, Bytes::from_static(b"hello"));
-            assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-            drop(bytes);
-            assert_eq!(GetObjectGuard::concurrent_count(), initial);
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn memory_blob_once_fast_path_rejects_length_mismatch() {
-        temp_env::with_var(ENV_RUSTFS_GET_SMALL_BODY_ONCE_ENABLE, Some("true"), || {
-            let blob = DefaultObjectUsecase::build_memory_bytes_blob(
-                Bytes::from_static(b"test"),
-                5,
-                GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-                GetObjectBodyLifecycle::disabled(),
-            );
-            let mut body = s3s::Body::from(blob);
-
-            assert!(body.take_bytes().is_none(), "mismatched memory body must keep the guarded stream path");
-        });
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_times_out_when_body_stalls() {
-        let reader = GetObjectStreamingReader::new(
-            PendingReader,
-            "test-bucket",
-            "stalled-object",
-            "req-stalled-stream",
-            None,
-            1,
-            Duration::from_millis(1),
-            GetObjectBodyLifecycle::disabled(),
-            None,
-        );
-        let mut stream = ReaderStream::with_capacity(reader, 1024);
-
-        let err = stream
-            .next()
-            .await
-            .expect("reader stream should yield timeout")
-            .expect_err("stalled reader should return an error");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_fails_closed_without_active_reader() {
-        use tokio::io::AsyncReadExt;
-
-        let mut reader = GetObjectStreamingReader::new(
-            cursor_reader(b"x"),
-            "test-bucket",
-            "missing-reader-object",
-            "req-missing-reader",
-            None,
-            1,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            None,
-        );
-        reader.inner.take();
-
-        let err = reader
-            .read_to_end(&mut Vec::new())
-            .await
-            .expect_err("an impossible missing active reader must fail closed");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        assert_eq!(err.to_string(), "get object streaming reader lost its active read outside resume");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_streaming_reader_holds_request_guard_until_eof() {
-        use tokio::io::AsyncReadExt;
-
-        let initial = GetObjectGuard::concurrent_count();
-        let guard = GetObjectGuard::new();
-        assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-
-        let mut reader = GetObjectStreamingReader::new(
-            std::io::Cursor::new(b"hello".to_vec()),
-            "test-bucket",
-            "complete-object",
-            "req-complete-stream",
-            None,
-            5,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::tracked(guard),
-            None,
-        );
-        let mut out = Vec::new();
-
-        reader
-            .read_to_end(&mut out)
-            .await
-            .expect("complete streaming body should read successfully");
-
-        assert_eq!(out, b"hello");
-        assert_eq!(GetObjectGuard::concurrent_count(), initial);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_streaming_reader_errors_on_short_eof() {
-        use tokio::io::AsyncReadExt;
-
-        // The inner reader delivers 5 bytes then a clean EOF, but the advertised
-        // Content-Length is 10. The reader must surface an error rather than a clean EOF, so
-        // the client sees a failed transfer instead of silently persisting a truncated body
-        // (the "incomplete data mirroring" of #2955).
-        let initial = GetObjectGuard::concurrent_count();
-        let guard = GetObjectGuard::new();
-        assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-
-        let mut reader = GetObjectStreamingReader::new(
-            std::io::Cursor::new(b"short".to_vec()),
-            "test-bucket",
-            "truncated-object",
-            "req-short-eof",
-            None,
-            10,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::tracked(guard),
-            None,
-        );
-        let mut out = Vec::new();
-        let err = reader
-            .read_to_end(&mut out)
-            .await
-            .expect_err("short body under a larger Content-Length must fail the stream");
-        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
-        let incomplete_body = err
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<rustfs_rio::IncompleteBody>())
-            .expect("short eof should include remaining bytes as IncompleteBody");
-        assert_eq!(incomplete_body.remaining, 5);
-        assert_eq!(out, b"short", "bytes read before the short EOF are still delivered");
-
-        drop(reader);
-        assert_eq!(GetObjectGuard::concurrent_count(), initial);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn get_object_streaming_reader_releases_request_guard_when_dropped_incomplete() {
-        let initial = GetObjectGuard::concurrent_count();
-        let guard = GetObjectGuard::new();
-        assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-
-        let reader = GetObjectStreamingReader::new(
-            std::io::Cursor::new(b"short".to_vec()),
-            "test-bucket",
-            "dropped-object",
-            "req-dropped-stream",
-            None,
-            10,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::tracked(guard),
-            None,
-        );
-        drop(reader);
-
-        assert_eq!(GetObjectGuard::concurrent_count(), initial);
-    }
-
-    // Emits all of `data`, then either the injected error or a clean EOF. Drives
-    // the mid-stream resume state machine through its typed-error and
-    // premature-EOF triggers without a store.
-    struct FailAtEndReader {
-        data: std::io::Cursor<Vec<u8>>,
-        error: Option<std::io::Error>,
-    }
-
-    impl FailAtEndReader {
-        fn new(data: &[u8], error: Option<std::io::Error>) -> Self {
-            Self {
-                data: std::io::Cursor::new(data.to_vec()),
-                error,
-            }
-        }
-    }
-
-    impl AsyncRead for FailAtEndReader {
-        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            let position = usize::try_from(self.data.position()).unwrap_or(usize::MAX);
-            let source_len = self.data.get_ref().len();
-            if position >= source_len {
-                return match self.error.take() {
-                    Some(error) => Poll::Ready(Err(error)),
-                    None => Poll::Ready(Ok(())),
-                };
-            }
-            let want = buf.remaining().min(source_len - position);
-            if want == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            buf.put_slice(&self.data.get_ref()[position..position + want]);
-            self.data.set_position(u64::try_from(position + want).unwrap_or(u64::MAX));
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct PendingAfterReader {
-        data: std::io::Cursor<Vec<u8>>,
-        pending_after_data: bool,
-    }
-
-    impl PendingAfterReader {
-        fn new(data: &[u8], pending_after_data: bool) -> Self {
-            Self {
-                data: std::io::Cursor::new(data.to_vec()),
-                pending_after_data,
-            }
-        }
-    }
-
-    impl AsyncRead for PendingAfterReader {
-        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-            let position = usize::try_from(self.data.position()).unwrap_or(usize::MAX);
-            let source_len = self.data.get_ref().len();
-            if position >= source_len {
-                if self.pending_after_data {
-                    return Poll::Pending;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            let want = buf.remaining().min(source_len - position);
-            if want == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            buf.put_slice(&self.data.get_ref()[position..position + want]);
-            self.data.set_position(u64::try_from(position + want).unwrap_or(u64::MAX));
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    fn relocation_read_error() -> std::io::Error {
-        std::io::Error::other(StorageError::FileNotFound)
-    }
-
-    fn counting_resume_control(
-        reopen_count: Arc<AtomicUsize>,
-        mut reopen: impl FnMut(usize) -> Result<FailAtEndReader, GetObjectResumeFailure> + Send + Sync + 'static,
-    ) -> GetObjectResumeControl<FailAtEndReader> {
-        let reopen: GetObjectReopen<FailAtEndReader> = Box::new(move |emitted| {
-            reopen_count.fetch_add(1, Ordering::Relaxed);
-            let outcome = reopen(emitted);
-            Box::pin(async move { outcome })
-        });
-        GetObjectResumeControl::new(
-            reopen,
-            RetryTimer::new(
-                GET_OBJECT_RESUME_MAX_ATTEMPTS,
-                Duration::from_millis(1),
-                Duration::from_millis(2),
-                rustfs_utils::retry::NO_JITTER,
-                0,
-            ),
-        )
-    }
-
-    #[tokio::test]
-    async fn build_reader_blob_rejects_quorum_failure_before_handoff() {
-        let result = DefaultObjectUsecase::build_reader_blob(
-            FailAtEndReader::new(
-                b"",
-                Some(std::io::Error::other(StorageError::InsufficientReadQuorum(
-                    "test-bucket".to_string(),
-                    "unavailable-object".to_string(),
-                ))),
-            ),
-            5,
-            "req-preheader-quorum",
-            None,
-            64,
-            GetObjectStreamStrategy::Standard,
-            "test-bucket",
-            "unavailable-object",
-            GetObjectBodyLifecycle::disabled(),
-            None,
-        )
-        .await;
-
-        let error = result.expect_err("a read quorum failure before the first byte must reject response construction");
-        assert_eq!(error.code(), &S3ErrorCode::Custom("SlowDownRead".into()));
-        assert_eq!(error.status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
-        assert_eq!(error.message(), Some("Resource requested is unreadable, please reduce your request rate"));
-    }
-
-    #[tokio::test]
-    async fn build_reader_blob_preserves_primed_byte_for_full_and_range() {
-        for (request_id, content_range) in [("req-preheader-full", None), ("req-preheader-range", Some("bytes 10-14/100"))] {
-            let reads = Arc::new(AtomicUsize::new(0));
-            let mut body = DefaultObjectUsecase::build_reader_blob(
-                DataProbeReader {
-                    reads: Arc::clone(&reads),
-                    data: std::io::Cursor::new(b"hello".to_vec()),
-                },
-                5,
-                request_id,
-                content_range,
-                64,
-                GetObjectStreamStrategy::Standard,
-                "test-bucket",
-                "test-object",
-                GetObjectBodyLifecycle::disabled(),
-                None,
-            )
-            .await
-            .expect("the first byte should be available before response handoff");
-
-            assert_eq!(reads.load(AtomicOrdering::Relaxed), 1, "response construction must prime one byte");
-            let mut received = Vec::new();
-            while let Some(chunk) = body.next().await {
-                received.extend_from_slice(&chunk.expect("the primed body should remain readable"));
-            }
-            assert_eq!(received, b"hello", "the primed byte must be delivered exactly once");
-        }
-    }
-
-    #[tokio::test]
-    async fn build_reader_blob_does_not_poll_empty_object() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let mut body = DefaultObjectUsecase::build_reader_blob(
-            ReadProbeReader {
-                reads: Arc::clone(&reads),
-            },
-            0,
-            "req-empty-object",
-            None,
-            64,
-            GetObjectStreamStrategy::Standard,
-            "test-bucket",
-            "empty-object",
-            GetObjectBodyLifecycle::disabled(),
-            None,
-        )
-        .await
-        .expect("an empty response should not require a storage read");
-
-        assert_eq!(reads.load(AtomicOrdering::Relaxed), 0);
-        assert!(body.next().await.is_none());
-        assert_eq!(reads.load(AtomicOrdering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn build_reader_blob_leaves_later_failure_in_body_stream() {
-        let mut body = DefaultObjectUsecase::build_reader_blob(
-            FailAtEndReader::new(b"h", Some(std::io::Error::other("failure after handoff"))),
-            5,
-            "req-postheader-failure",
-            None,
-            64,
-            GetObjectStreamStrategy::Standard,
-            "test-bucket",
-            "later-failure-object",
-            GetObjectBodyLifecycle::disabled(),
-            None,
-        )
-        .await
-        .expect("the available first byte should allow response handoff");
-
-        let first = body
-            .next()
-            .await
-            .expect("the primed byte must be present")
-            .expect("the primed byte must be successful");
-        assert_eq!(first, Bytes::from_static(b"h"));
-        let error = body
-            .next()
-            .await
-            .expect("the later read must produce a body result")
-            .expect_err("a failure after the first byte must stay in the body stream");
-        assert!(error.to_string().contains("failure after handoff"));
-    }
-
-    #[tokio::test]
-    async fn build_reader_blob_resume_offset_includes_primed_byte() {
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |emitted| {
-            assert_eq!(emitted, 1, "resume must start after the byte consumed before response handoff");
-            Ok(FailAtEndReader::new(b"ello", None))
-        });
-        let mut body = DefaultObjectUsecase::build_reader_blob(
-            FailAtEndReader::new(b"h", Some(relocation_read_error())),
-            5,
-            "req-preheader-resume-offset",
-            None,
-            64,
-            GetObjectStreamStrategy::Standard,
-            "test-bucket",
-            "relocated-object",
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        )
-        .await
-        .expect("the first byte should permit response handoff before relocation");
-
-        let mut received = Vec::new();
-        while let Some(chunk) = body.next().await {
-            received.extend_from_slice(&chunk.expect("resume should complete the body"));
-        }
-        assert_eq!(received, b"hello");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_resumes_after_relocation_error() {
-        use tokio::io::AsyncReadExt;
-
-        // Every typed relocation variant the codec read path can surface
-        // mid-body must arm the resume flow.
-        for variant in [
-            StorageError::FileNotFound,
-            StorageError::ObjectNotFound("test-bucket".to_string(), "relocated-object".to_string()),
-            StorageError::InsufficientReadQuorum("test-bucket".to_string(), "relocated-object".to_string()),
-            StorageError::ErasureReadQuorum,
-            StorageError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "relocated shard disappeared")),
-        ] {
-            let reopen_count = Arc::new(AtomicUsize::new(0));
-            let control = counting_resume_control(Arc::clone(&reopen_count), |emitted| {
-                assert_eq!(emitted, 6, "resume must reopen at the emitted offset");
-                Ok(FailAtEndReader::new(b"world", None))
-            });
-            let mut reader = GetObjectStreamingReader::new(
-                FailAtEndReader::new(b"hello ", Some(std::io::Error::other(variant))),
-                "test-bucket",
-                "relocated-object",
-                "req-resume-typed-error",
-                None,
-                11,
-                Duration::ZERO,
-                GetObjectBodyLifecycle::disabled(),
-                Some(control),
-            );
-            let mut out = Vec::new();
-            reader
-                .read_to_end(&mut out)
-                .await
-                .expect("a resumed body must deliver the full committed content");
-
-            assert_eq!(out, b"hello world");
-            assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn get_object_streaming_reader_resumes_after_body_stall() {
-        use tokio::io::AsyncReadExt;
-
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let reopen: GetObjectReopen<PendingAfterReader> = Box::new({
-            let reopen_count = Arc::clone(&reopen_count);
-            move |emitted| {
-                assert_eq!(emitted, 6, "resume must continue at the delivered byte offset");
-                reopen_count.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { Ok(PendingAfterReader::new(b"world", false)) })
-            }
-        });
-        let control = GetObjectResumeControl::new(
-            reopen,
-            RetryTimer::new(
-                GET_OBJECT_RESUME_MAX_ATTEMPTS,
-                Duration::from_millis(1),
-                Duration::from_millis(2),
-                rustfs_utils::retry::NO_JITTER,
-                0,
-            ),
-        );
-        let mut reader = GetObjectStreamingReader::new(
-            PendingAfterReader::new(b"hello ", true),
-            "test-bucket",
-            "stalled-object",
-            "req-resume-stall",
-            None,
-            11,
-            Duration::from_secs(1),
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-
-        let mut first = [0; 6];
-        assert_eq!(reader.read(&mut first).await.expect("initial bytes must be readable"), 6);
-        assert_eq!(&first, b"hello ");
-
-        let mut tail = Vec::new();
-        let read_to_end = reader.read_to_end(&mut tail);
-        tokio::pin!(read_to_end);
-        assert!(
-            futures::poll!(&mut read_to_end).is_pending(),
-            "the body should stall before the watchdog fires"
-        );
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(3)).await;
-
-        read_to_end
-            .await
-            .expect("a timed-out source read must resume from the same object version");
-        assert_eq!(tail, b"world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn get_object_streaming_reader_releases_failed_disk_permit_before_reopen() {
-        use tokio::io::AsyncReadExt;
-
-        let manager = Arc::new(ConcurrencyManager::with_disk_read_caps_for_test(1, 0));
-        let initial_permit = match manager
-            .admit_disk_read(Duration::ZERO)
-            .await
-            .expect("test disk admission must remain open")
-        {
-            DiskReadAdmission::Primary(permit) => permit,
-            other => panic!("initial read must hold the only primary permit, got {other:?}"),
-        };
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let reopen: GetObjectReopen<DiskReadPermitReader<FailAtEndReader>> = Box::new({
-            let manager = Arc::clone(&manager);
-            let reopen_count = Arc::clone(&reopen_count);
-            move |emitted| {
-                assert_eq!(emitted, 6, "resume must reopen at the emitted offset");
-                reopen_count.fetch_add(1, Ordering::Relaxed);
-                let manager = Arc::clone(&manager);
-                Box::pin(async move {
-                    match manager
-                        .admit_disk_read(Duration::from_millis(1))
-                        .await
-                        .map_err(|_| GetObjectResumeFailure::Fatal)?
-                    {
-                        DiskReadAdmission::Primary(permit) => {
-                            Ok(DiskReadPermitReader::new(FailAtEndReader::new(b"world", None), permit.into()))
-                        }
-                        _ => Err(GetObjectResumeFailure::Retryable),
-                    }
-                })
-            }
-        });
-        let control = GetObjectResumeControl::new(
-            reopen,
-            RetryTimer::new(
-                GET_OBJECT_RESUME_MAX_ATTEMPTS,
-                Duration::from_millis(1),
-                Duration::from_millis(2),
-                rustfs_utils::retry::NO_JITTER,
-                0,
-            ),
-        );
-        let initial_reader =
-            DiskReadPermitReader::new(FailAtEndReader::new(b"hello ", Some(relocation_read_error())), initial_permit.into());
-        let mut reader = GetObjectStreamingReader::new(
-            initial_reader,
-            "test-bucket",
-            "relocated-object",
-            "req-resume-single-permit",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-
-        reader
-            .read_to_end(&mut out)
-            .await
-            .expect("resume must not wait on the failed reader's permit");
-
-        assert_eq!(out, b"hello world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            manager.io_queue_status().permits_in_use,
-            0,
-            "the replacement reader must release its permit at EOF"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_resumes_after_premature_eof() {
-        use tokio::io::AsyncReadExt;
-
-        // The legacy duplex read path surfaces vanished object data as a clean
-        // EOF before the committed length; the resume flow must treat it like
-        // the typed relocation error.
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |emitted| {
-            assert_eq!(emitted, 6, "resume must reopen at the emitted offset");
-            Ok(FailAtEndReader::new(b"world", None))
-        });
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello ", None),
-            "test-bucket",
-            "truncated-object",
-            "req-resume-short-eof",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        reader
-            .read_to_end(&mut out)
-            .await
-            .expect("a resumed body must deliver the full committed content");
-
-        assert_eq!(out, b"hello world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_resumes_after_short_eof_error() {
-        use tokio::io::AsyncReadExt;
-
-        // The remote-disk path can retire a peer stream with an UnexpectedEof
-        // once its bounded fresh-open recovery is exhausted. The S3 body still
-        // has enough identity to reopen the object and continue from the bytes
-        // already sent to the client.
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |emitted| {
-            assert_eq!(emitted, 6, "resume must reopen at the emitted offset");
-            Ok(FailAtEndReader::new(b"world", None))
-        });
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(
-                b"hello ",
-                Some(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "remote read ended before requested length",
-                )),
-            ),
-            "test-bucket",
-            "remote-eof-object",
-            "req-resume-remote-eof",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        reader
-            .read_to_end(&mut out)
-            .await
-            .expect("a short EOF from a retired remote shard must resume the committed body");
-
-        assert_eq!(out, b"hello world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_clean_eof_does_not_resume() {
-        use tokio::io::AsyncReadExt;
-
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |_| {
-            panic!("a cleanly completed body must never reopen");
-        });
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello world", None),
-            "test-bucket",
-            "complete-object",
-            "req-resume-clean-eof",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        reader.read_to_end(&mut out).await.expect("complete body must read");
-
-        assert_eq!(out, b"hello world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_fatal_resume_failure_returns_original_error() {
-        use tokio::io::AsyncReadExt;
-
-        // A fatal reopen failure (the reopened object is a different version)
-        // must surface the original trigger error after exactly one attempt,
-        // with only the originally emitted prefix delivered.
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |_| Err(GetObjectResumeFailure::Fatal));
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello ", Some(relocation_read_error())),
-            "test-bucket",
-            "replaced-object",
-            "req-resume-fatal",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        let err = reader
-            .read_to_end(&mut out)
-            .await
-            .expect_err("a fatal resume failure must fail the body with the original error");
-
-        assert!(
-            err.get_ref().is_some_and(|inner| inner.is::<StorageError>()),
-            "the surfaced error must be the original typed trigger, got: {err}"
-        );
-        assert_eq!(out, b"hello ");
-        assert_eq!(
-            reopen_count.load(Ordering::Relaxed),
-            1,
-            "a fatal failure must short-circuit the retry budget"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_exhausts_resume_budget() {
-        use tokio::io::AsyncReadExt;
-
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |_| Err(GetObjectResumeFailure::Retryable));
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello ", Some(relocation_read_error())),
-            "test-bucket",
-            "vanished-object",
-            "req-resume-budget",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        let err = reader
-            .read_to_end(&mut out)
-            .await
-            .expect_err("an exhausted resume budget must fail the body with the original error");
-
-        assert!(
-            err.get_ref().is_some_and(|inner| inner.is::<StorageError>()),
-            "the surfaced error must be the original typed trigger, got: {err}"
-        );
-        assert_eq!(out, b"hello ");
-        assert_eq!(
-            reopen_count.load(Ordering::Relaxed),
-            usize::try_from(GET_OBJECT_RESUME_MAX_ATTEMPTS).expect("resume budget fits usize"),
-            "resume must stop after its reopen budget"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_rearms_resume_after_a_successful_resume() {
-        use tokio::io::AsyncReadExt;
-
-        // A successful resume restores the armed state: a second mid-stream
-        // relocation error on the replacement stream must resume again.
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |emitted| match emitted {
-            6 => Ok(FailAtEndReader::new(b"wo", Some(relocation_read_error()))),
-            8 => Ok(FailAtEndReader::new(b"rld", None)),
-            other => panic!("unexpected reopen offset {other}"),
-        });
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello ", Some(relocation_read_error())),
-            "test-bucket",
-            "twice-relocated-object",
-            "req-resume-rearm",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        reader
-            .read_to_end(&mut out)
-            .await
-            .expect("a re-armed resume must deliver the full committed content");
-
-        assert_eq!(out, b"hello world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_resume_budget_is_per_body() {
-        use tokio::io::AsyncReadExt;
-
-        // The retry budget is consumed across the whole body, not reset per
-        // error: one successful resume plus two failed reopens exhausts it.
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |emitted| match emitted {
-            6 => Ok(FailAtEndReader::new(b"wo", Some(relocation_read_error()))),
-            _ => Err(GetObjectResumeFailure::Retryable),
-        });
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello ", Some(relocation_read_error())),
-            "test-bucket",
-            "budget-shared-object",
-            "req-resume-budget-per-body",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        let err = reader
-            .read_to_end(&mut out)
-            .await
-            .expect_err("the shared budget must exhaust and surface the latest trigger error");
-
-        assert!(
-            err.get_ref().is_some_and(|inner| inner.is::<StorageError>()),
-            "the surfaced error must be the typed trigger, got: {err}"
-        );
-        assert_eq!(out, b"hello wo");
-        assert_eq!(
-            reopen_count.load(Ordering::Relaxed),
-            usize::try_from(GET_OBJECT_RESUME_MAX_ATTEMPTS).expect("resume budget fits usize"),
-            "the budget spans every resume of the same body"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_non_relocation_error_passes_through() {
-        use tokio::io::AsyncReadExt;
-
-        for error in [
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt"),
-            std::io::Error::other(StorageError::FileCorrupt),
-            std::io::Error::other(StorageError::FileAccessDenied),
-            std::io::Error::other(StorageError::ErasureWriteQuorum),
-            std::io::Error::other("erasure read quorum"),
-        ] {
-            let kind = error.kind();
-            let message = error.to_string();
-            let reopen_count = Arc::new(AtomicUsize::new(0));
-            let control = counting_resume_control(Arc::clone(&reopen_count), |_| {
-                panic!("a non-relocation read error must not reopen");
-            });
-            let mut reader = GetObjectStreamingReader::new(
-                FailAtEndReader::new(b"hello ", Some(error)),
-                "test-bucket",
-                "corrupt-object",
-                "req-resume-passthrough",
-                None,
-                11,
-                Duration::ZERO,
-                GetObjectBodyLifecycle::disabled(),
-                Some(control),
-            );
-            let mut out = Vec::new();
-            let err = reader
-                .read_to_end(&mut out)
-                .await
-                .expect_err("a non-relocation error must fail the body unchanged");
-
-            assert_eq!(err.kind(), kind);
-            assert_eq!(err.to_string(), message);
-            assert_eq!(out, b"hello ");
-            assert_eq!(reopen_count.load(Ordering::Relaxed), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn get_object_streaming_reader_error_after_full_delivery_does_not_resume() {
-        use tokio::io::AsyncReadExt;
-
-        // The committed length is already delivered when the inner stream
-        // errors, so the error must keep the existing fail-loud behavior
-        // instead of arming a resume.
-        let reopen_count = Arc::new(AtomicUsize::new(0));
-        let control = counting_resume_control(Arc::clone(&reopen_count), |_| {
-            panic!("an error after full delivery must not reopen");
-        });
-        let mut reader = GetObjectStreamingReader::new(
-            FailAtEndReader::new(b"hello world", Some(relocation_read_error())),
-            "test-bucket",
-            "fully-delivered-object",
-            "req-resume-after-full",
-            None,
-            11,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::disabled(),
-            Some(control),
-        );
-        let mut out = Vec::new();
-        let err = reader
-            .read_to_end(&mut out)
-            .await
-            .expect_err("a post-completion inner error still surfaces instead of being swallowed");
-
-        assert!(
-            err.get_ref().is_some_and(|inner| inner.is::<StorageError>()),
-            "the surfaced error must be the inner typed error, got: {err}"
-        );
-        assert_eq!(out, b"hello world");
-        assert_eq!(reopen_count.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn get_object_resume_only_attaches_for_recoverable_layouts() {
-        let single_disk = ObjectInfo {
-            data_blocks: 1,
-            parity_blocks: 0,
-            ..Default::default()
-        };
-        assert!(!should_attach_get_object_resume(&single_disk));
-
-        let erasure = ObjectInfo {
-            data_blocks: 2,
-            parity_blocks: 1,
-            ..Default::default()
-        };
-        assert!(should_attach_get_object_resume(&erasure));
-
-        let transitioned = ObjectInfo {
-            data_blocks: 1,
-            parity_blocks: 0,
-            transitioned_object: crate::storage_api::server::event::contract::lifecycle::TransitionedObject {
-                tier: "remote-tier".to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(should_attach_get_object_resume(&transitioned));
-    }
-
-    #[test]
-    fn get_object_resume_identity_requires_same_version() {
-        let version_id = Uuid::from_u128(0x1234);
-        let mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
-        let later_mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_100).expect("valid timestamp");
-        let identity = GetObjectResumeIdentity {
-            version_id: Some(version_id),
-            mod_time: Some(mod_time),
-            size: 11,
-            etag: Some("etag-a".to_string()),
-            range_dependent_size: false,
-        };
-        let info = ObjectInfo {
-            version_id: Some(version_id),
-            mod_time: Some(mod_time),
-            size: 11,
-            etag: Some("etag-a".to_string()),
-            ..Default::default()
-        };
-        assert!(identity.matches(&info, 0));
-        assert!(identity.matches(&info, 6), "a plain read reports the range-invariant oi.size");
-        // Rebalance regenerates data_dir for the same version: identity must
-        // still match so a relocated read can resume.
-        assert!(identity.matches(
-            &ObjectInfo {
-                data_dir: Some(Uuid::from_u128(0xbeef)),
-                ..info.clone()
-            },
-            0
-        ));
-        assert!(!identity.matches(
-            &ObjectInfo {
-                version_id: Some(Uuid::from_u128(0x5678)),
-                ..info.clone()
-            },
-            0
-        ));
-        assert!(!identity.matches(
-            &ObjectInfo {
-                version_id: None,
-                ..info.clone()
-            },
-            0
-        ));
-        assert!(!identity.matches(
-            &ObjectInfo {
-                mod_time: Some(later_mod_time),
-                ..info.clone()
-            },
-            0
-        ));
-        assert!(!identity.matches(
-            &ObjectInfo {
-                size: 12,
-                ..info.clone()
-            },
-            0
-        ));
-        assert!(!identity.matches(
-            &ObjectInfo {
-                etag: Some("etag-b".to_string()),
-                ..info.clone()
-            },
-            0
-        ));
-        assert!(!identity.matches(&ObjectInfo { etag: None, ..info }, 0));
-    }
-
-    #[test]
-    fn get_object_resume_identity_normalizes_range_dependent_size() {
-        // Encrypted and compressed reads report the per-read delivered length
-        // as object_info.size, so the reopened subrange reports size - emitted
-        // for the same version.
-        let version_id = Uuid::from_u128(0x1234);
-        let mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
-        let identity = GetObjectResumeIdentity {
-            version_id: Some(version_id),
-            mod_time: Some(mod_time),
-            size: 11,
-            etag: Some("etag-a".to_string()),
-            range_dependent_size: true,
-        };
-        let reopened = ObjectInfo {
-            version_id: Some(version_id),
-            mod_time: Some(mod_time),
-            size: 5,
-            etag: Some("etag-a".to_string()),
-            ..Default::default()
-        };
-        assert!(identity.matches(&reopened, 6), "the reopened subrange reports size - emitted");
-        assert!(identity.matches(
-            &ObjectInfo {
-                size: 11,
-                ..reopened.clone()
-            },
-            0
-        ));
-        assert!(
-            !identity.matches(
-                &ObjectInfo {
-                    size: 11,
-                    ..reopened.clone()
-                },
-                6
-            ),
-            "an unshrunk range-dependent size after emitted bytes is a different object"
-        );
-        assert!(!identity.matches(&ObjectInfo { size: 4, ..reopened }, 6));
-    }
-
-    #[test]
-    fn get_object_resume_range_offsets() {
-        // A full-object read that emitted nothing reopens range-free so the
-        // replacement stream keeps the codec fast path.
-        assert!(GetObjectResumeContext::resume_range(0, -1, 0).is_none());
-
-        // Mid-stream full-object resume: open-ended from the emitted offset.
-        let range = GetObjectResumeContext::resume_range(0, -1, 6).expect("a mid-stream resume must carry a range");
-        assert!(!range.is_suffix_length);
-        assert_eq!((range.start, range.end), (6, -1));
-
-        // Ranged reads resume at absolute offsets with the committed end
-        // preserved (suffix ranges and partNumber GETs are resolved to absolute
-        // offsets before these values are captured).
-        let range = GetObjectResumeContext::resume_range(10, 19, 0).expect("a ranged resume must carry a range");
-        assert!(!range.is_suffix_length);
-        assert_eq!((range.start, range.end), (10, 19));
-        let range = GetObjectResumeContext::resume_range(10, 19, 5).expect("a ranged resume must carry a range");
-        assert_eq!((range.start, range.end), (15, 19));
-    }
-
-    async fn real_get_resume_test_context() -> (Vec<std::path::PathBuf>, Arc<ECStore>, Arc<AppContext>) {
-        let (disk_paths, store) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
-        if current_app_context().is_none() {
-            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
-        }
-        let ambient = current_app_context().expect("resume wiring tests require an ambient AppContext");
-        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
-        (disk_paths, store, context)
-    }
-
-    // Uploads a real multipart object through the store and returns the
-    // concatenated body, so resume wiring tests can verify byte-exact delivery
-    // against on-disk part files.
-    async fn put_real_multipart_object(
-        store: &Arc<ECStore>,
-        bucket: &str,
-        object: &str,
-        part_size: usize,
-        part_count: usize,
-        fill: u8,
-    ) -> Vec<u8> {
-        use crate::app::storage_api::multipart_usecase::contract::multipart::{CompletePart, MultipartOperations as _};
-
-        let upload = store
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("create multipart upload");
-        let mut parts = Vec::new();
-        let mut body = Vec::with_capacity(part_size * part_count);
-        for part_id in 1..=part_count {
-            let part_fill = fill.wrapping_add(u8::try_from(part_id - 1).expect("test part index must fit u8"));
-            let part_body = vec![part_fill; part_size];
-            body.extend_from_slice(&part_body);
-            let mut reader = PutObjReader::from_vec(part_body);
-            let part = store
-                .put_object_part(bucket, object, &upload.upload_id, part_id, &mut reader, &ObjectOptions::default())
-                .await
-                .expect("upload multipart part");
-            parts.push(CompletePart {
-                part_num: part_id,
-                etag: part.etag,
-                ..Default::default()
-            });
-        }
-        store
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &ObjectOptions::default())
-            .await
-            .expect("complete multipart upload");
-        body
-    }
-
-    // An erasure-coded write returns once write-quorum disks commit, so a
-    // lagging disk can legally still be missing its xl.meta when the write
-    // call returns. Fixtures that iterate every disk of the owning pool must
-    // wait for full materialization first, or they race the trailing disk
-    // writes under CI load (issue #6703). Bounded so a genuinely failed disk
-    // write still surfaces as a test failure instead of a hang.
-    async fn wait_for_object_on_every_disk(disk_paths: &[std::path::PathBuf], bucket: &str, object: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if disk_paths
-                .iter()
-                .all(|path| path.join(bucket).join(object).join("xl.meta").is_file())
-            {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "object {bucket}/{object} must materialize xl.meta on every pool disk within the readiness window"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    }
-
-    // Deletes the given part files from every version data dir present on the
-    // disks, simulating rebalance removing the object data while xl.meta stays
-    // readable. Returns the number of version dirs visited and files removed.
-    fn delete_object_part_shards(
-        disk_paths: &[std::path::PathBuf],
-        bucket: &str,
-        object: &str,
-        part_numbers: &[usize],
-    ) -> (usize, usize) {
-        let mut version_dirs = 0;
-        let mut deleted = 0;
-        for disk_path in disk_paths {
-            let object_dir = disk_path.join(bucket).join(object);
-            let entries = match std::fs::read_dir(&object_dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => panic!("object directory must be readable: {error}"),
-            };
-            for entry in entries {
-                let entry = entry.expect("object directory entry must read");
-                if !entry.file_type().expect("entry file type must read").is_dir() {
-                    continue;
-                }
-                version_dirs += 1;
-                for part_number in part_numbers {
-                    let part_file = entry.path().join(format!("part.{part_number}"));
-                    if part_file.exists() {
-                        std::fs::remove_file(&part_file).expect("part shard must be removable");
-                        deleted += 1;
-                    }
-                }
-            }
-        }
-        (version_dirs, deleted)
-    }
-
-    // The surfaced mid-stream failure must be the original trigger: a typed
-    // relocation StorageError from the codec read path, or an IncompleteBody
-    // (UnexpectedEof) from the duplex path. The resume flow must never
-    // fabricate a different error.
-    fn assert_original_trigger_error(error: &(dyn std::error::Error + Send + Sync + 'static)) {
-        let Some(io_error) = error.downcast_ref::<std::io::Error>() else {
-            panic!("body error must be an io::Error, got: {error}");
-        };
-        let is_trigger = io_error.kind() == std::io::ErrorKind::UnexpectedEof || is_object_relocation_error(io_error);
-        assert!(is_trigger, "body error must be the original relocation trigger, got: {error}");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    // SAFETY: the test mutates one process env var before any use; nextest runs
-    // each test in its own process, so the mutation cannot race another test.
-    #[allow(unsafe_code)]
-    async fn execute_get_object_resume_exhausts_budget_when_object_data_vanishes() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-
-        // The resume phase runs inside the body stall budget (default 10s),
-        // and three real reopen attempts against missing shards approach it on
-        // loaded CI disks; widen the budget so this test asserts the resume
-        // outcome instead of racing the stall timer.
-        unsafe { std::env::set_var(rustfs_config::ENV_OBJECT_DISK_READ_TIMEOUT, "120") };
-
-        let (disk_paths, store, context) = real_get_resume_test_context().await;
-        let bucket = format!("resume-vanish-{}", Uuid::new_v4());
-        let object = "object.bin";
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("create resume failure-path bucket");
-        let part_size = 6 * 1024 * 1024;
-        let body = put_real_multipart_object(&store, &bucket, object, part_size, 3, 0xAA).await;
-
-        // Remove the part.2/part.3 shards on every disk before the GET starts,
-        // so no file descriptor for them can exist: the stream must fail at the
-        // part-2 boundary, and every reopen resolves intact metadata whose data
-        // is gone, so the whole resume budget burns down.
-        let (version_dirs, deleted) = delete_object_part_shards(&disk_paths, &bucket, object, &[2, 3]);
-        assert!(version_dirs > 0, "the multipart object must have at least one version data directory");
-        assert_eq!(deleted, version_dirs * 2);
-
-        let input = GetObjectInput::builder()
-            .bucket(bucket)
-            .key(object.to_string())
-            .build()
-            .expect("resume failure-path GET input must build");
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let attempts_before = GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.load(Ordering::Relaxed);
-        let mut response = usecase
-            .execute_get_object(build_request(input, Method::GET))
-            .await
-            .expect("the GET commits a response; the body fails mid-stream");
-        let mut response_body = response.output.body.take().expect("GET response must include a body");
-        let mut collected = Vec::new();
-        let mut stream_error = None;
-        while let Some(chunk) = response_body.next().await {
-            match chunk {
-                Ok(bytes) => collected.extend_from_slice(&bytes),
-                Err(error) => {
-                    stream_error = Some(error);
-                    break;
-                }
-            }
-        }
-
-        assert_eq!(
-            collected,
-            &body[..part_size],
-            "only the first part can be delivered before the object data vanishes"
-        );
-        assert_original_trigger_error(
-            stream_error
-                .as_deref()
-                .expect("the body stream must fail at the missing part"),
-        );
-        let attempts = GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.load(Ordering::Relaxed) - attempts_before;
-        assert_eq!(
-            attempts,
-            usize::try_from(GET_OBJECT_RESUME_MAX_ATTEMPTS).expect("resume budget fits usize"),
-            "resume must exhaust its reopen budget before failing"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn execute_get_object_resumes_from_relocated_pool_without_splicing_body() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-
-        let (temp_dir, pool_disk_paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
-        if current_app_context().is_none() {
-            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
-        }
-        let ambient = current_app_context().expect("multi-pool resume test requires an ambient AppContext");
-        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
-        let bucket = format!("resume-relocate-{}", Uuid::new_v4());
-        let object = "object.bin";
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("create multi-pool resume bucket");
-        let part_size = 24 * 1024 * 1024;
-        let body = put_real_multipart_object(&store, &bucket, object, part_size, 3, 0xA5).await;
-        let upload_pool = pool_disk_paths
-            .iter()
-            .position(|paths| {
-                paths
-                    .iter()
-                    .any(|path| path.join(&bucket).join(object).join("xl.meta").is_file())
-            })
-            .expect("multipart object must be placed in one source pool");
-        wait_for_object_on_every_disk(&pool_disk_paths[upload_pool], &bucket, object).await;
-        if upload_pool != 0 {
-            let mut normalized_disks = 0;
-            for (source_disk, target_disk) in pool_disk_paths[upload_pool].iter().zip(&pool_disk_paths[0]) {
-                let source_object = source_disk.join(&bucket).join(object);
-                // The multipart commit succeeds on write quorum, so under suite
-                // IO load a lagging disk of the erasure set can legitimately
-                // hold no object directory (#6701). Normalize the disks that
-                // do hold it; the reader tolerates the same minority gap.
-                if !source_object.exists() {
-                    continue;
-                }
-                let target_bucket = target_disk.join(&bucket);
-                std::fs::create_dir_all(&target_bucket).expect("create normalized target bucket directory");
-                std::fs::rename(source_object, target_bucket.join(object)).expect("normalize the test object into the old pool");
-                normalized_disks += 1;
-            }
-            assert!(
-                normalized_disks > pool_disk_paths[upload_pool].len() / 2,
-                "a write-quorum majority of the upload pool's disks must hold the multipart object to normalize"
-            );
-        }
-        let source_pool = 0;
-        let target_pool = 1;
-
-        let input = GetObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .build()
-            .expect("multi-pool resume GET input must build");
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let mut response = usecase
-            .execute_get_object(build_request(input, Method::GET))
-            .await
-            .expect("multi-pool GET must commit its response");
-        let mut response_body = response
-            .output
-            .body
-            .take()
-            .expect("multi-pool GET response must include a body");
-
-        // Open the source reader before publishing the relocated object. Build
-        // each replica outside the bucket and rename it into place atomically so
-        // background maintenance never observes a metadata-less target object.
-        let mut staged_targets = Vec::with_capacity(pool_disk_paths[target_pool].len());
-        for (source_disk, target_disk) in pool_disk_paths[source_pool].iter().zip(&pool_disk_paths[target_pool]) {
-            let source_dir = source_disk.join(&bucket).join(object);
-            // The same write-quorum minority gap tolerated above (#6701) can
-            // leave a lagging source-pool disk without the object; skip it and
-            // stage the replicas that exist — the reader tolerates the gap.
-            if !source_dir.join("xl.meta").is_file() {
-                continue;
-            }
-            let target_dir = target_disk.join(&bucket).join(object);
-            let staging_dir = temp_dir.path().join(format!("resume-relocate-{}", Uuid::new_v4()));
-            std::fs::create_dir_all(&staging_dir).expect("create relocated target staging directory");
-            for entry in std::fs::read_dir(&source_dir).expect("read source object directory") {
-                let entry = entry.expect("read source object entry");
-                if !entry.file_type().expect("read source object entry type").is_dir() {
-                    continue;
-                }
-                let target_entry = staging_dir.join(entry.file_name());
-                std::fs::create_dir_all(&target_entry).expect("create relocated target data directory");
-                for child in std::fs::read_dir(entry.path()).expect("read source object data directory") {
-                    let child = child.expect("read source object data entry");
-                    std::fs::copy(child.path(), target_entry.join(child.file_name())).expect("copy relocated object data entry");
-                }
-            }
-            std::fs::copy(source_dir.join("xl.meta"), staging_dir.join("xl.meta")).expect("stage relocated object metadata");
-            staged_targets.push((staging_dir, target_dir, source_dir.join("xl.meta")));
-        }
-        assert!(
-            staged_targets.len() > pool_disk_paths[source_pool].len() / 2,
-            "a write-quorum majority of the source pool's disks must hold the object to stage the relocation"
-        );
-        let (version_dirs, deleted) = delete_object_part_shards(&pool_disk_paths[source_pool], &bucket, object, &[2, 3]);
-        assert!(version_dirs > 0, "the source pool must have at least one version data directory");
-        assert_eq!(deleted, version_dirs * 2);
-
-        for (staging_dir, target_dir, source_meta) in staged_targets {
-            std::fs::rename(staging_dir, target_dir).expect("publish relocated target object");
-            std::fs::remove_file(source_meta).expect("remove relocated source object metadata");
-        }
-        store
-            .get_object_info(&bucket, object, &ObjectOptions::default())
-            .await
-            .expect("the relocated object must resolve from the target pool");
-
-        let attempts_before = GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.load(Ordering::Relaxed);
-        let mut collected = Vec::new();
-        while let Some(chunk) = response_body.next().await {
-            match chunk {
-                Ok(chunk) => collected.extend_from_slice(&chunk),
-                Err(err) => panic!(
-                    "relocated GET from pool {source_pool} must resume from pool {target_pool} after {} attempts: {err:?}",
-                    GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.load(Ordering::Relaxed) - attempts_before
-                ),
-            }
-        }
-
-        assert_eq!(collected, body, "resumed production GET must preserve the complete body byte-for-byte");
-        assert_eq!(
-            GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.load(Ordering::Relaxed) - attempts_before,
-            1,
-            "the relocated body must reopen exactly once"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_resume_reopen_rejects_a_replaced_object_version() {
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-        use tokio::io::AsyncReadExt as _;
-
-        let (_disk_paths, store, _context) = real_get_resume_test_context().await;
-        let bucket = format!("resume-identity-{}", Uuid::new_v4());
-        let object = "object.bin";
-        store
-            .make_bucket(&bucket, &MakeBucketOptions::default())
-            .await
-            .expect("create resume identity bucket");
-        let body = vec![0xAA; 1024 * 1024];
-        put_real_cold_fill_object(&store, &bucket, object, &body).await;
-        let info = store
-            .get_object_info(&bucket, object, &ObjectOptions::default())
-            .await
-            .expect("read the committed object metadata");
-
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            &bucket,
-            object,
-            ObjectOptions::default(),
-            &HeaderMap::new(),
-            &info,
-            0,
-            -1,
-        );
-
-        // Positive control: the same version reopens and streams the body.
-        let manager = get_concurrency_manager();
-        let permits_before = manager.io_queue_status().permits_in_use;
-        let mut reader = ctx.reopen(0).await.expect("reopening the same version must succeed");
-        assert_eq!(
-            manager.io_queue_status().permits_in_use,
-            permits_before + 1,
-            "the resumed stream must hold disk-read admission like the initial read"
-        );
-        let mut reopened_body = Vec::new();
-        reader
-            .read_to_end(&mut reopened_body)
-            .await
-            .expect("the reopened reader must stream the body");
-        assert_eq!(reopened_body, body);
-        // The reopened reader holds the object read lock; drop it before the
-        // delete below requests the write lock.
-        drop(reader);
-        assert_eq!(
-            manager.io_queue_status().permits_in_use,
-            permits_before,
-            "dropping the resumed stream must release its disk-read admission"
-        );
-
-        // A nonzero-offset reopen must splice the remaining bytes exactly.
-        let mut reader = ctx.reopen(1024).await.expect("reopening at a nonzero offset must succeed");
-        let mut tail = Vec::new();
-        reader
-            .read_to_end(&mut tail)
-            .await
-            .expect("the offset reader must stream the remaining body");
-        assert_eq!(tail, body[1024..], "the resumed stream must continue from the emitted offset exactly");
-        drop(reader);
-
-        // Delete and re-PUT the key, then the stale context must refuse to
-        // splice the replacement version into the committed response.
-        store
-            .delete_object(&bucket, object, ObjectOptions::default())
-            .await
-            .expect("delete the original object");
-        let replacement_body = vec![0xBB; 2 * 1024 * 1024];
-        put_real_cold_fill_object(&store, &bucket, object, &replacement_body).await;
-        let result = ctx.reopen(0).await;
-        assert!(
-            matches!(result, Err(GetObjectResumeFailure::Fatal)),
-            "reopening a replaced version must fail closed"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_resume_context_pins_latest_read_to_resolved_version() {
-        let (_disk_paths, store, _context) = real_get_resume_test_context().await;
-        let resolved_version = Uuid::new_v4();
-        let info = ObjectInfo {
-            version_id: Some(resolved_version),
-            ..Default::default()
-        };
-
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            "bucket",
-            "object.bin",
-            ObjectOptions::default(),
-            &HeaderMap::new(),
-            &info,
-            0,
-            -1,
-        );
-        assert_eq!(
-            ctx.opts.version_id,
-            Some(resolved_version.to_string()),
-            "latest GET resume must reopen the initially resolved version, not the moving latest"
-        );
-
-        let explicit_version = Uuid::new_v4().to_string();
-        let explicit_opts = ObjectOptions {
-            version_id: Some(explicit_version.clone()),
-            ..Default::default()
-        };
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            "bucket",
-            "object.bin",
-            explicit_opts,
-            &HeaderMap::new(),
-            &info,
-            0,
-            -1,
-        );
-        assert_eq!(
-            ctx.opts.version_id.as_deref(),
-            Some(explicit_version.as_str()),
-            "an explicit request version must stay authoritative"
-        );
-
-        let unversioned_info = ObjectInfo::default();
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            "bucket",
-            "object.bin",
-            ObjectOptions::default(),
-            &HeaderMap::new(),
-            &unversioned_info,
-            0,
-            -1,
-        );
-        assert_eq!(ctx.opts.version_id, None, "unversioned reads have no version to pin");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_resume_context_redacts_ssec_headers_and_flags_range_dependent_size() {
-        let (_disk_paths, store, _context) = real_get_resume_test_context().await;
-
-        let mut request_headers = HeaderMap::new();
-        request_headers.insert(SSEC_ALGORITHM_HEADER, HeaderValue::from_static("AES256"));
-        request_headers.insert(SSEC_KEY_HEADER, HeaderValue::from_static("dGVzdC1rZXk="));
-        request_headers.insert(SSEC_KEY_MD5_HEADER, HeaderValue::from_static("bWQ1"));
-        request_headers.insert(http::header::AUTHORIZATION, HeaderValue::from_static("AWS4-HMAC-SHA256 Credential=test"));
-        request_headers.insert("x-amz-security-token", HeaderValue::from_static("session-token"));
-        let store_headers = project_ssec_transport_headers(&request_headers);
-        assert_eq!(store_headers.len(), 3, "only store-consumed SSE-C headers are forwarded");
-        assert!(store_headers.values().all(HeaderValue::is_sensitive));
-        assert!(store_headers.get(http::header::AUTHORIZATION).is_none());
-        assert!(store_headers.get("x-amz-security-token").is_none());
-        assert!(!format!("{store_headers:?}").contains("dGVzdC1rZXk="));
-        let plain_info = ObjectInfo {
-            size: 11,
-            ..Default::default()
-        };
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            "bucket",
-            "object.bin",
-            ObjectOptions::default(),
-            &request_headers,
-            &plain_info,
-            0,
-            -1,
-        );
-        for name in [SSEC_ALGORITHM_HEADER, SSEC_KEY_HEADER, SSEC_KEY_MD5_HEADER] {
-            let value = ctx.ssec_headers.get(name).expect("the SSE-C trio is retained");
-            assert!(value.is_sensitive(), "store spans record headers at debug; {name} must be redacted there");
-        }
-        assert_eq!(
-            ctx.ssec_headers.len(),
-            3,
-            "only the SSE-C trio may be retained; credential headers must never be replayed into store spans"
-        );
-        assert!(!ctx.identity.range_dependent_size, "plain reads report the range-invariant oi.size");
-
-        let encrypted_info = ObjectInfo {
-            size: 11,
-            user_defined: Arc::new(
-                [("x-amz-server-side-encryption".to_string(), "aws:kms".to_string())]
-                    .into_iter()
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            "bucket",
-            "object.bin",
-            ObjectOptions::default(),
-            &HeaderMap::new(),
-            &encrypted_info,
-            0,
-            -1,
-        );
-        assert!(ctx.identity.range_dependent_size, "encrypted reads report the per-read delivered length");
-
-        let compressed_info = ObjectInfo {
-            size: 11,
-            user_defined: Arc::new(
-                [("x-rustfs-internal-compression".to_string(), "snappy".to_string())]
-                    .into_iter()
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-        let ctx = GetObjectResumeContext::new(
-            Arc::clone(&store),
-            "bucket",
-            "object.bin",
-            ObjectOptions::default(),
-            &HeaderMap::new(),
-            &compressed_info,
-            0,
-            -1,
-        );
-        assert!(ctx.identity.range_dependent_size, "compressed reads report the per-read delivered length");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn memory_tracked_bytes_stream_releases_request_guard_after_emit() {
-        let initial = GetObjectGuard::concurrent_count();
-        let guard = GetObjectGuard::new();
-        assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-
-        let mut stream = MemoryTrackedBytesStream::new(
-            Bytes::from_static(b"hello"),
-            5,
-            GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-            None,
-            GetObjectBodyLifecycle::tracked(guard),
-        );
-        let chunk = stream
-            .next()
-            .await
-            .expect("memory body should emit one chunk")
-            .expect("memory body chunk should be readable");
-
-        assert_eq!(chunk.as_ref(), b"hello");
-        assert_eq!(GetObjectGuard::concurrent_count(), initial);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn memory_tracked_bytes_stream_releases_request_guard_for_zero_length_without_poll() {
-        let initial = GetObjectGuard::concurrent_count();
-        let guard = GetObjectGuard::new();
-        assert_eq!(GetObjectGuard::concurrent_count(), initial + 1);
-
-        let stream = MemoryTrackedBytesStream::new(
-            Bytes::new(),
-            0,
-            GET_MEMORY_BODY_SOURCE_BUFFERED_BODY,
-            None,
-            GetObjectBodyLifecycle::tracked(guard),
-        );
-        drop(stream);
-
-        assert_eq!(GetObjectGuard::concurrent_count(), initial);
-    }
-
-    #[tokio::test]
-    async fn disk_read_permit_reader_holds_permit_until_reader_is_dropped() {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("test semaphore should grant owned permit");
-
-        let reader = DiskReadPermitReader::new(std::io::Cursor::new(Vec::<u8>::new()), permit.into());
-        assert_eq!(semaphore.available_permits(), 0);
-
-        drop(reader);
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn buffered_body_releases_disk_permit_before_output_planning() {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("test semaphore should grant owned permit");
-        let mut disk_permit = Some(permit.into());
-        release_disk_read_permit_if_buffered(&mut disk_permit, Some(&Bytes::from_static(b"body")));
-        assert_eq!(semaphore.available_permits(), 1);
-        assert!(disk_permit.is_none());
-    }
-
-    #[tokio::test]
-    async fn streaming_body_retains_disk_permit_for_output_planning() {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("test semaphore should grant owned permit");
-        let mut disk_permit = Some(permit.into());
-
-        release_disk_read_permit_if_buffered(&mut disk_permit, None);
-        assert_eq!(semaphore.available_permits(), 0);
-        assert!(disk_permit.is_some());
-
-        drop(disk_permit);
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(cold_fill_metrics_gate)]
-    async fn cold_fill_follower_disk_permit_metric_tracks_actual_permit_lifetime() {
-        COLD_FILL_FOLLOWER_DISK_PERMITS_FOR_TEST.store(0, Ordering::Relaxed);
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        scope_cold_fill_disk_permit_owner_for_test(ColdFillDiskPermitOwner::Follower, async {
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("follower test semaphore must grant an owned permit");
-            let tracked = GetObjectDiskPermit::new(permit);
-            assert_eq!(semaphore.available_permits(), 0);
-            assert_eq!(COLD_FILL_FOLLOWER_DISK_PERMITS_FOR_TEST.load(Ordering::Relaxed), 1);
-
-            drop(tracked);
-            assert_eq!(semaphore.available_permits(), 1);
-            assert_eq!(COLD_FILL_FOLLOWER_DISK_PERMITS_FOR_TEST.load(Ordering::Relaxed), 0);
-        })
-        .await;
-    }
-
-    #[test]
-    #[serial_test::serial(cold_fill_metrics_gate)]
-    fn cold_fill_disk_permit_metrics_obey_gate_and_return_to_zero() {
-        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-
-        let metrics_was_enabled = rustfs_io_metrics::metrics_enabled();
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("metric test runtime must build");
-        metrics::with_local_recorder(&recorder, || {
-            runtime.block_on(async {
-                rustfs_io_metrics::set_metrics_enabled(false);
-                let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-                scope_cold_fill_disk_permit_owner_for_test(ColdFillDiskPermitOwner::Follower, async {
-                    let permit = semaphore
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("metric test permit must be available");
-                    let tracked = GetObjectDiskPermit::new(permit);
-                    rustfs_io_metrics::set_metrics_enabled(true);
-                    drop(tracked);
-                })
-                .await;
-                assert!(
-                    snapshotter.snapshot().into_vec().into_iter().all(|(composite, _, _, _)| {
-                        !composite.key().name().starts_with("rustfs_object_data_cache_cold_fill_")
-                    }),
-                    "a permit acquired while metrics were disabled must not record an unmatched decrement"
-                );
-
-                scope_cold_fill_disk_permit_owner_for_test(ColdFillDiskPermitOwner::Producer, async {
-                    let permit = semaphore
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("metric test permit must be available");
-                    let tracked = GetObjectDiskPermit::new(permit);
-                    rustfs_io_metrics::set_metrics_enabled(false);
-                    drop(tracked);
-                })
-                .await;
-                rustfs_io_metrics::set_metrics_enabled(true);
-                scope_cold_fill_disk_permit_owner_for_test(ColdFillDiskPermitOwner::Follower, async {
-                    let permit = semaphore.acquire_owned().await.expect("metric test permit must be available");
-                    let tracked = GetObjectDiskPermit::new(permit);
-                    let _replacement = crate::app::object_data_cache::ColdFillCoordinator::default();
-                    drop(tracked);
-                })
-                .await;
-            });
-        });
-
-        let values = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter_map(|(composite, _unit, _description, value)| {
-                composite
-                    .key()
-                    .name()
-                    .starts_with("rustfs_object_data_cache_cold_fill_")
-                    .then_some((composite.key().name().to_string(), value))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(values.len(), 2);
-        for name in [
-            "rustfs_object_data_cache_cold_fill_producer_disk_permits",
-            "rustfs_object_data_cache_cold_fill_follower_disk_permits",
-        ] {
-            let DebugValue::Gauge(value) = values.get(name).unwrap_or_else(|| panic!("missing {name} gauge")) else {
-                panic!("{name} must be a gauge");
-            };
-            assert_eq!(value.into_inner(), 0.0, "{name} must return to zero after permit drop");
-        }
-        rustfs_io_metrics::set_metrics_enabled(metrics_was_enabled);
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_primes_large_stream_before_handoff() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 18_i64 * 1024 * 1024 * 1024,
-            ..Default::default()
-        };
-
-        let _body = DefaultObjectUsecase::build_get_object_body(
-            reader,
-            &info,
-            18_i64 * 1024 * 1024 * 1024,
-            "req-large-object",
-            None,
-            128 * 1024,
-            true,
-            1,
-            None,
-            false,
-            false,
-            None,
-            "test-bucket",
-            "large-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("build_get_object_body should succeed for streaming path");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            1,
-            "large-object response construction should prime exactly one byte"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_primes_large_encrypted_stream_before_handoff() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 18_i64 * 1024 * 1024 * 1024,
-            ..Default::default()
-        };
-
-        let _body = DefaultObjectUsecase::build_get_object_body(
-            reader,
-            &info,
-            18_i64 * 1024 * 1024 * 1024,
-            "req-large-encrypted-object",
-            None,
-            128 * 1024,
-            true,
-            1,
-            None,
-            false,
-            true,
-            None,
-            "test-bucket",
-            "large-encrypted-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("build_get_object_body should succeed for encrypted streaming path");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            1,
-            "large encrypted object response construction should prime exactly one byte"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_uses_buffered_body_without_reader_preread() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 4,
-            ..Default::default()
-        };
-
-        let _body = DefaultObjectUsecase::build_get_object_body(
-            reader,
-            &info,
-            4,
-            "req-direct-memory-object",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            Some(Bytes::from_static(b"test")),
-            "test-bucket",
-            "direct-memory-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| panic!("a buffered body must not initialize streaming resume state"),
-        )
-        .await
-        .expect("build_get_object_body should consume buffered body");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "buffered GetObject body must not be read from the fallback reader"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_uses_cached_body_without_reader_preread() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
-                max_bytes: 8_388_608,
-                // Fill must not depend on the live memory reading (host vs container).
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("fill-enabled cache adapter should initialize");
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "test-bucket",
-            object: "cached-object",
-            version_id: None,
-            etag: "etag",
-            size: 5,
-            data_dir_u128: None,
-            mod_time_unix_nanos: 0,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let fill = adapter.cache().fill_body(&plan, Bytes::from_static(b"hello")).await;
-
-        assert_eq!(fill, rustfs_object_data_cache::ObjectDataCacheFillResult::Inserted);
-
-        let _body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-cached-object",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "cached-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| panic!("a cache hit must not initialize streaming resume state"),
-        )
-        .await
-        .expect("cache hit body handoff should succeed");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "cache hit body handoff must not read from the fallback reader"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_rejects_size_mismatch_fill() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
-                max_bytes: 8_388_608,
-                // Fill must not depend on the live memory reading (host vs container).
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("fill-enabled cache adapter should initialize");
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "test-bucket",
-            object: "cached-object",
-            version_id: None,
-            etag: "etag",
-            size: 5,
-            data_dir_u128: None,
-            mod_time_unix_nanos: 0,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let fill = adapter.cache().fill_body(&plan, Bytes::from_static(b"oops")).await;
-
-        let _body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-rejects-size-mismatch-fill",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "cached-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("size-mismatched direct fill should not create a cache hit");
-        let lookup_after_mismatch = adapter.lookup_body(&plan).await;
-
-        assert_eq!(fill, rustfs_object_data_cache::ObjectDataCacheFillResult::SkippedSizeMismatch);
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            1,
-            "size-mismatched rejected fill should prime the fallback stream before handoff"
-        );
-        assert!(
-            matches!(lookup_after_mismatch, rustfs_object_data_cache::ObjectDataCacheLookup::Miss),
-            "size-mismatched fill must not leave a reusable cache entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_fills_from_buffered_body_without_reader_preread() {
-        let first_reads = Arc::new(AtomicUsize::new(0));
-        let first_reader = ReadProbeReader {
-            reads: Arc::clone(&first_reads),
-        };
-        let second_reads = Arc::new(AtomicUsize::new(0));
-        let second_reader = ReadProbeReader {
-            reads: Arc::clone(&second_reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
-                max_bytes: 8_388_608,
-                // Fill must not depend on the live memory reading (host vs container).
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("fill-enabled cache adapter should initialize");
-
-        let _first_body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            first_reader,
-            &info,
-            5,
-            "req-cache-fill-first",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            Some(Bytes::from_static(b"hello")),
-            false,
-            false,
-            true,
-            "test-bucket",
-            "cached-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("buffered-body handoff should succeed");
-
-        // ODC-15: the fill is detached from the response path, so wait for it to
-        // populate the cache before the follow-up GET to keep the hit deterministic.
-        wait_for_cache_hit(&adapter, "test-bucket", "cached-object", "etag", 5).await;
-
-        let _second_body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            second_reader,
-            &info,
-            5,
-            "req-cache-fill-second",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "cached-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("follow-up cache hit should succeed");
-
-        assert_eq!(
-            first_reads.load(AtomicOrdering::Relaxed),
-            0,
-            "buffered-body fill path must not read from the fallback reader"
-        );
-        assert_eq!(
-            second_reads.load(AtomicOrdering::Relaxed),
-            0,
-            "cache hit after buffered-body fill must not read from the fallback reader"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_skips_buffered_fill_on_size_mismatch() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
-                max_bytes: 8_388_608,
-                // Fill must not depend on the live memory reading (host vs container).
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("fill-enabled cache adapter should initialize");
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "test-bucket",
-            object: "cached-object",
-            version_id: None,
-            etag: "etag",
-            size: 5,
-            data_dir_u128: None,
-            mod_time_unix_nanos: 0,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-
-        let _body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-rejects-buffered-size-mismatch",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            Some(Bytes::from_static(b"oops")),
-            false,
-            false,
-            true,
-            "test-bucket",
-            "cached-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("size-mismatched buffered-body handoff should still return a response body");
-        let lookup = adapter.lookup_body(&plan).await;
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "buffered-body handoff must not read from the fallback reader"
-        );
-        assert!(
-            matches!(lookup, rustfs_object_data_cache::ObjectDataCacheLookup::Miss),
-            "size-mismatched buffered body must not be filled into cache"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_hook_served_records_no_second_lookup() {
-        // ODC-16 (backlog#1121): a hook-served GET must record exactly one
-        // lookup — the ecstore hook's. The app layer, handed the cache body as
-        // buffered_body with cache_hook_served=true, must serve it directly
-        // without a second lookup (which would double the hits and hit_bytes).
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
-                max_bytes: 8_388_608,
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("fill-enabled cache adapter should initialize");
-        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
-            bucket: "test-bucket",
-            object: "hook-served",
-            version_id: None,
-            etag: "etag",
-            size: 5,
-            data_dir_u128: None,
-            mod_time_unix_nanos: 0,
-            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
-        });
-        let hit_body = Bytes::from_static(b"hello");
-        assert_eq!(
-            adapter.cache().fill_body(&plan, hit_body.clone()).await,
-            rustfs_object_data_cache::ObjectDataCacheFillResult::Inserted
-        );
-
-        // Simulate the ecstore hook: it performs exactly one lookup after fresh
-        // metadata resolution, hits, and hands the body forward as buffered_body.
-        assert!(matches!(
-            adapter.lookup_body(&plan).await,
-            rustfs_object_data_cache::ObjectDataCacheLookup::Hit(_)
-        ));
-        let lookups_after_hook = adapter.cache().stats().lookups;
-        assert_eq!(lookups_after_hook, 1, "the hook performs exactly one lookup");
-
-        let _body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-hook-served",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            Some(hit_body),
-            /* cache_hook_served */ true,
-            /* cache_hook_probed */ true,
-            /* cache_fill_allowed */ true,
-            "test-bucket",
-            "hook-served",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("hook-served body handoff should succeed");
-
-        assert_eq!(
-            adapter.cache().stats().lookups,
-            lookups_after_hook,
-            "a hook-served GET must not record a second lookup in the app layer"
-        );
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "hook-served body handoff must not read from the fallback reader"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_hook_miss_skips_app_lookup() {
-        // ODC-16: when the hook probed and missed, its miss is authoritative
-        // (it ran after fresh metadata resolution), so the app layer must not
-        // run a second lookup — it only fills from the buffered body.
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
-                max_bytes: 8_388_608,
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("fill-enabled cache adapter should initialize");
-
-        let lookups_before = adapter.cache().stats().lookups;
-        let _body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-hook-missed",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            Some(Bytes::from_static(b"hello")),
-            /* cache_hook_served */ false,
-            /* cache_hook_probed */ true,
-            /* cache_fill_allowed */ true,
-            "test-bucket",
-            "hook-missed",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("hook-miss buffered-body handoff should succeed");
-
-        assert_eq!(
-            adapter.cache().stats().lookups,
-            lookups_before,
-            "a hook-probed miss must not trigger an app-layer lookup"
-        );
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "buffered-body handoff must not read from the fallback reader"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_materializes_once_and_hits_later() {
-        let first_reads = Arc::new(AtomicUsize::new(0));
-        let first_reader = DataProbeReader {
-            reads: Arc::clone(&first_reads),
-            data: std::io::Cursor::new(b"hello".to_vec()),
-        };
-        let second_reads = Arc::new(AtomicUsize::new(0));
-        let second_reader = ReadProbeReader {
-            reads: Arc::clone(&second_reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 8_388_608,
-                // Fill must not depend on the live memory reading (host vs container).
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("materialize-fill cache adapter should initialize");
-
-        let _first_body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            first_reader,
-            &info,
-            5,
-            "req-materialize-first",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "materialized-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("materialize-fill handoff should succeed");
-
-        // ODC-15: the fill is detached from the response path, so wait for it to
-        // populate the cache before the follow-up GET to keep the hit deterministic.
-        wait_for_cache_hit(&adapter, "test-bucket", "materialized-object", "etag", 5).await;
-
-        let _second_body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            second_reader,
-            &info,
-            5,
-            "req-materialize-second",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "materialized-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("follow-up cache hit should succeed");
-
-        assert_eq!(
-            first_reads.load(AtomicOrdering::Relaxed),
-            2,
-            "materialize-fill path should read the source stream once to data and once for EOF"
-        );
-        assert_eq!(
-            second_reads.load(AtomicOrdering::Relaxed),
-            0,
-            "cache hit after materialize-fill must not read from the fallback reader"
-        );
-    }
-
-    // ODC-07: a materialize read that yields more than the declared content
-    // length must be a hard error, not a warn-and-serve, matching the
-    // direct-memory GET path. The bounded `take` reads one byte past capacity so
-    // the over-long stream is detected without buffering it unbounded.
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_materialize_rejects_length_mismatch() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        // Declared content length is 5, but the stream yields 6 bytes.
-        let reader = DataProbeReader {
-            reads: Arc::clone(&reads),
-            data: std::io::Cursor::new(b"hello!".to_vec()),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 8_388_608,
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("materialize-fill cache adapter should initialize");
-
-        let result = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-materialize-mismatch",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "mismatch-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "an over-long materialize read must be a hard error, not a truncated served body"
-        );
-    }
-
-    // #1324: a materialize-fill read that ends short of the declared content
-    // length (clean EOF at N-1 for a declared N) must hard-fail, matching the
-    // over-long case above. Reverting to warn-and-serve would return Ok with a
-    // truncated body.
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_materialize_rejects_short_read() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        // Declared content length is 5, but the stream only yields 4 bytes.
-        let reader = DataProbeReader {
-            reads: Arc::clone(&reads),
-            data: std::io::Cursor::new(b"hell".to_vec()),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 8_388_608,
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("materialize-fill cache adapter should initialize");
-
-        let result = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-materialize-short",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "short-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "a short materialize read must be a hard error, not a truncated served body"
-        );
-    }
-
-    // #1324: a materialize-fill read that fails after draining K bytes must
-    // propagate the read error and must NOT fall back to streaming the same
-    // (partially consumed) reader, which would ship a prefix-misaligned body.
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_materialize_rejects_partial_read_error() {
-        let reader = ErrAfterReader {
-            data: std::io::Cursor::new(b"hello".to_vec()),
-            fail_after: 3,
-            emitted: 0,
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 8_388_608,
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("materialize-fill cache adapter should initialize");
-
-        let result = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-materialize-partial",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "partial-read-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "a partial-read error during materialization must fail the request, not stream a prefix-misaligned body"
-        );
-    }
-
-    // #1324: the buffered-body (direct-memory / cache-served) source must also
-    // enforce the exact-length contract. A buffered body shorter than the
-    // declared content length is a hard error before headers.
-    #[tokio::test]
-    async fn build_get_object_body_rejects_short_buffered_body() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            ..Default::default()
-        };
-
-        let result = DefaultObjectUsecase::build_get_object_body(
-            reader,
-            &info,
-            5,
-            "req-short-buffered-object",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            // Declared length 5 but only 4 buffered bytes.
-            Some(Bytes::from_static(b"hell")),
-            "test-bucket",
-            "short-buffered-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await;
-
-        assert!(result.is_err(), "a buffered body shorter than the declared content length must hard-fail");
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "the mismatch must be caught without touching the fallback reader"
-        );
-    }
-
-    // #1324 compatibility boundary: a legacy/backfilled object whose decoded
-    // bytes exactly equal its declared content length must still serve cleanly.
-    // The strict contract keys off actual-vs-declared equality only, so it never
-    // flips a legitimate exact-length object into a hard failure — it only
-    // rejects genuine short/over-long/errored reads.
-    #[tokio::test]
-    async fn build_get_object_body_serves_exact_length_buffered_body() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            ..Default::default()
-        };
-
-        let _body = DefaultObjectUsecase::build_get_object_body(
-            reader,
-            &info,
-            5,
-            "req-exact-buffered-object",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            Some(Bytes::from_static(b"hello")),
-            "test-bucket",
-            "exact-buffered-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| panic!("an exact-length buffered body must not initialize streaming resume state"),
-        )
-        .await
-        .expect("an exact-length buffered body must serve without error");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            0,
-            "an exact-length buffered body must not read from the fallback reader"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_with_cache_skips_materialize_when_too_large_for_cache() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = DataProbeReader {
-            reads: Arc::clone(&reads),
-            data: std::io::Cursor::new(b"hello".to_vec()),
-        };
-        let info = ObjectInfo {
-            size: 5,
-            etag: Some("etag".to_string()),
-            ..Default::default()
-        };
-        let adapter =
-            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
-                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
-                max_bytes: 8_388_608,
-                max_entry_bytes: 4,
-                // Fill must not depend on the live memory reading (host vs container).
-                min_free_memory_percent: 0,
-                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
-            })
-            .expect("materialize-fill cache adapter should initialize");
-
-        let _body = DefaultObjectUsecase::build_get_object_body_with_cache(
-            &adapter,
-            reader,
-            &info,
-            5,
-            "req-materialize-too-large",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            false,
-            false,
-            true,
-            "test-bucket",
-            "too-large-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("too-large cache candidate should use streaming fallback");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            1,
-            "too-large materialize-fill candidate must prime the streaming fallback"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_get_object_body_keeps_small_plain_objects_on_streaming_path_by_default() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = ReadProbeReader {
-            reads: Arc::clone(&reads),
-        };
-        let info = ObjectInfo {
-            size: 4,
-            ..Default::default()
-        };
-
-        let _body = DefaultObjectUsecase::build_get_object_body(
-            reader,
-            &info,
-            4,
-            "req-small-plain-object",
-            None,
-            128 * 1024,
-            false,
-            1,
-            None,
-            false,
-            false,
-            None,
-            "test-bucket",
-            "small-plain-object",
-            GetObjectBodyLifecycle::disabled(),
-            |_| None,
-        )
-        .await
-        .expect("build_get_object_body should keep small plain object on streaming path");
-
-        assert_eq!(
-            reads.load(AtomicOrdering::Relaxed),
-            1,
-            "default GetObject response construction should prime exactly one byte"
-        );
-    }
-
-    #[test]
-    fn select_stream_buffer_strategy_expands_large_sequential_gets() {
-        let (buffer_size, strategy) =
-            DefaultObjectUsecase::select_stream_buffer_strategy(2_i64 * 1024 * 1024 * 1024, 2 * MI_B, true, false);
-
-        assert_eq!(strategy, GetObjectStreamStrategy::LargeSequentialReadahead);
-        assert_eq!(buffer_size, 4 * MI_B);
-    }
-
-    #[test]
-    fn select_stream_buffer_strategy_keeps_ranges_and_small_gets_standard() {
-        let (range_buffer_size, range_strategy) =
-            DefaultObjectUsecase::select_stream_buffer_strategy(2_i64 * 1024 * 1024 * 1024, 2 * MI_B, true, true);
-        assert_eq!(range_strategy, GetObjectStreamStrategy::Standard);
-        assert_eq!(range_buffer_size, 2 * MI_B);
-
-        let (small_buffer_size, small_strategy) =
-            DefaultObjectUsecase::select_stream_buffer_strategy(64 * 1024 * 1024, 512 * 1024, true, false);
-        assert_eq!(small_strategy, GetObjectStreamStrategy::Standard);
-        assert_eq!(small_buffer_size, 512 * 1024);
-    }
-
-    #[test]
-    fn tune_reader_stream_buffer_size_raises_large_standard_streams_only() {
-        assert_eq!(
-            tune_reader_stream_buffer_size(128 * 1024, 10 * MI_B as i64, GetObjectStreamStrategy::Standard),
-            LARGE_BODY_READER_STREAM_BUFFER_FLOOR_BYTES
-        );
-        assert_eq!(
-            tune_reader_stream_buffer_size(512 * 1024, 10 * MI_B as i64, GetObjectStreamStrategy::Standard),
-            LARGE_BODY_READER_STREAM_BUFFER_FLOOR_BYTES
-        );
-        assert_eq!(
-            tune_reader_stream_buffer_size(2 * MI_B, 10 * MI_B as i64, GetObjectStreamStrategy::Standard),
-            2 * MI_B
-        );
-        assert_eq!(
-            tune_reader_stream_buffer_size(128 * 1024, MI_B as i64, GetObjectStreamStrategy::Standard),
-            MID_BODY_READER_STREAM_BUFFER_FLOOR_BYTES
-        );
-        assert_eq!(
-            tune_reader_stream_buffer_size(256 * 1024, 2 * MI_B as i64, GetObjectStreamStrategy::Standard),
-            MID_BODY_READER_STREAM_BUFFER_FLOOR_BYTES
-        );
-        assert_eq!(
-            tune_reader_stream_buffer_size(128 * 1024, 10 * MI_B as i64, GetObjectStreamStrategy::LargeSequentialReadahead),
-            128 * 1024
-        );
-    }
-
-    #[test]
-    fn resolve_reader_stream_buffer_size_keeps_selected_default() {
-        let (buffer_size, source) = resolve_reader_stream_buffer_size(128 * 1024, None);
-
-        assert_eq!(buffer_size, 128 * 1024);
-        assert_eq!(source, GET_READER_STREAM_BUFFER_SOURCE_SELECTED);
-    }
-
-    #[test]
-    fn resolve_reader_stream_buffer_size_applies_positive_override() {
-        let (buffer_size, source) = resolve_reader_stream_buffer_size(128 * 1024, Some(MI_B));
-
-        assert_eq!(buffer_size, MI_B);
-        assert_eq!(source, GET_READER_STREAM_BUFFER_SOURCE_ENV_OVERRIDE);
-    }
-
-    #[test]
-    fn resolve_reader_stream_buffer_size_ignores_zero_override() {
-        let (buffer_size, source) = resolve_reader_stream_buffer_size(128 * 1024, Some(0));
-
-        assert_eq!(buffer_size, 128 * 1024);
-        assert_eq!(source, GET_READER_STREAM_BUFFER_SOURCE_SELECTED);
-    }
-
-    #[tokio::test]
-    async fn get_object_reader_stream_tracks_remaining_length() {
-        let mut stream = GetObjectReaderStream::new(
-            std::io::Cursor::new(b"hello".to_vec()),
-            2,
-            5,
-            GetObjectStreamStrategy::Standard.as_str(),
-            GET_READER_STREAM_BUFFER_SOURCE_SELECTED,
-        );
-
-        assert_eq!(stream.remaining_length().exact(), Some(5));
-
-        let first = stream
-            .next()
-            .await
-            .expect("reader stream should emit first chunk")
-            .expect("first chunk should read");
-
-        assert_eq!(first.as_ref(), b"he");
-        assert_eq!(stream.remaining_length().exact(), Some(3));
-    }
-
-    #[tokio::test]
-    async fn get_object_reader_stream_truncates_to_expected_length() {
-        let stream = GetObjectReaderStream::new(
-            std::io::Cursor::new(b"hello!".to_vec()),
-            64,
-            5,
-            GetObjectStreamStrategy::Standard.as_str(),
-            GET_READER_STREAM_BUFFER_SOURCE_SELECTED,
-        );
-
-        let chunks = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect("reader stream should read");
-        let body = chunks.into_iter().fold(Vec::new(), |mut acc, chunk| {
-            acc.extend_from_slice(&chunk);
-            acc
-        });
-
-        assert_eq!(body, b"hello");
-    }
-
-    #[tokio::test]
-    async fn get_object_reader_stream_bounds_read_buffer_to_remaining() {
-        struct RecordingReader {
-            data: &'static [u8],
-            pos: usize,
-            observed_remaining: Arc<Mutex<Vec<usize>>>,
-        }
-
-        impl AsyncRead for RecordingReader {
-            fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-                let requested = buf.remaining();
-                self.observed_remaining
-                    .lock()
-                    .expect("observed buffer sizes should not poison")
-                    .push(requested);
-                let available = self.data.len().saturating_sub(self.pos);
-                let to_copy = requested.min(available);
-                if to_copy > 0 {
-                    let end = self.pos + to_copy;
-                    buf.put_slice(&self.data[self.pos..end]);
-                    self.pos = end;
-                }
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        let observed_remaining = Arc::new(Mutex::new(Vec::new()));
-        let stream = GetObjectReaderStream::new(
-            RecordingReader {
-                data: b"hello",
-                pos: 0,
-                observed_remaining: Arc::clone(&observed_remaining),
-            },
-            64,
-            5,
-            GetObjectStreamStrategy::Standard.as_str(),
-            GET_READER_STREAM_BUFFER_SOURCE_SELECTED,
-        );
-
-        let chunks = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect("reader stream should read exact payload");
-        assert_eq!(chunks, vec![Bytes::from_static(b"hello")]);
-        assert_eq!(
-            *observed_remaining.lock().expect("observed buffer sizes should not poison"),
-            vec![5],
-            "stream should not ask the reader for more bytes than the response has left"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_object_reader_stream_bounds_multi_chunk_final_read() {
-        let stream = GetObjectReaderStream::new(
-            std::io::Cursor::new(vec![b'a'; 66]),
-            64,
-            65,
-            GetObjectStreamStrategy::Standard.as_str(),
-            GET_READER_STREAM_BUFFER_SOURCE_SELECTED,
-        );
-
-        let chunks = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect("reader stream should ignore bytes past declared length");
-        let chunk_lengths = chunks.iter().map(Bytes::len).collect::<Vec<_>>();
-        let body = chunks.into_iter().fold(Vec::new(), |mut acc, chunk| {
-            acc.extend_from_slice(&chunk);
-            acc
-        });
-
-        assert_eq!(chunk_lengths, vec![64, 1]);
-        assert_eq!(body, vec![b'a'; 65]);
-    }
-
-    // Serial with the capture test below: both drive the same short-EOF log
-    // callsite, and `tracing` caches callsite interest process-wide. Running
-    // this one concurrently on a thread with no subscriber re-caches that
-    // callsite as "never interested" and blinds the capture.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_reader_stream_errors_on_short_eof() {
-        let stream = GetObjectReaderStream::new(
-            std::io::Cursor::new(b"he".to_vec()),
-            64,
-            5,
-            GetObjectStreamStrategy::Standard.as_str(),
-            GET_READER_STREAM_BUFFER_SOURCE_SELECTED,
-        );
-
-        let err = stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect_err("short reader should fail the streaming body");
-
-        assert_eq!(
-            err.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
-            Some(std::io::ErrorKind::UnexpectedEof)
-        );
-    }
-
-    /// Collects the structured fields of every event emitted while installed,
-    /// so a test can assert what an operator would actually read in the log
-    /// rather than only that an error value was returned.
-    type CapturedFieldMap = std::collections::HashMap<String, String>;
-
-    type CapturedEventLog = Arc<Mutex<Vec<CapturedFieldMap>>>;
-
-    struct CapturedEvents(CapturedEventLog);
-
-    struct CapturedFields(CapturedFieldMap);
-
-    impl tracing::field::Visit for CapturedFields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.insert(field.name().to_string(), format!("{value:?}"));
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedEvents {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let mut fields = CapturedFields(CapturedFieldMap::new());
-            event.record(&mut fields);
-            self.0.lock().expect("captured events should not poison").push(fields.0);
-        }
-    }
-
-    fn capture_events() -> (CapturedEventLog, tracing::subscriber::DefaultGuard) {
-        use tracing_subscriber::{Registry, prelude::*};
-
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = Registry::default().with(CapturedEvents(Arc::clone(&captured)));
-        let guard = tracing::subscriber::set_default(subscriber);
-        // `tracing` caches per-callsite interest process-wide, so a subscriber
-        // installed by a test running in parallel can leave the log sites below
-        // cached as "never interested" and this capture would silently see
-        // nothing. Force the callsites to re-ask the subscriber we just
-        // installed.
-        tracing::callsite::rebuild_interest_cache();
-        (captured, guard)
-    }
-
-    fn find_stream_body_event(captured: &CapturedEventLog, state: &str) -> CapturedFieldMap {
-        let events = captured.lock().expect("captured events should not poison");
-        events
-            .iter()
-            .find(|fields| fields.get("state").is_some_and(|value| value == state))
-            .unwrap_or_else(|| {
-                panic!(
-                    "a `{state}` streaming body failure must be logged, not only counted in a metric. \
-                     Captured {} event(s): {:?}",
-                    events.len(),
-                    events
-                )
-            })
-            .clone()
-    }
-
-    /// rustfs#4784: a GET body that ends short of its committed Content-Length
-    /// is the fault that breaks every downstream copier (replication, site
-    /// replication, `rclone sync`), yet this layer only fed a metric counter —
-    /// its log line was compiled out unless the `tracing-chunk-debug` feature
-    /// was on, so operators saw nothing on the source side.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_reader_stream_short_eof_names_the_object() {
-        let (captured, _guard) = capture_events();
-
-        let stream = GetObjectReaderStream::new(
-            std::io::Cursor::new(b"he".to_vec()),
-            64,
-            5,
-            GetObjectStreamStrategy::Standard.as_str(),
-            GET_READER_STREAM_BUFFER_SOURCE_SELECTED,
-        )
-        .with_diagnostics("restic-paperless", "index/41b5a4c2344edb90", "req-reader-stream-short-eof");
-
-        stream
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .expect_err("short reader should fail the streaming body");
-
-        let event = find_stream_body_event(&captured, "reader_stream_short_eof");
-        assert_eq!(event.get("bucket").map(String::as_str), Some("restic-paperless"));
-        assert_eq!(event.get("object").map(String::as_str), Some("index/41b5a4c2344edb90"));
-        assert_eq!(event.get("request_id").map(String::as_str), Some("req-reader-stream-short-eof"));
-        assert_eq!(event.get("expected").map(String::as_str), Some("5"));
-        assert_eq!(event.get("emitted").map(String::as_str), Some("2"));
-        assert_eq!(event.get("remaining").map(String::as_str), Some("3"));
-    }
-
-    /// The inner reader already logged mid-stream failures, but only under a
-    /// request_id — which cannot be resolved back to an object once the request
-    /// is gone. Without the identity the report in #4784 was unactionable.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn get_object_streaming_reader_short_eof_names_the_object() {
-        use tokio::io::AsyncReadExt;
-
-        let (captured, _guard) = capture_events();
-
-        let mut reader = GetObjectStreamingReader::new(
-            std::io::Cursor::new(b"short".to_vec()),
-            "restic-paperless",
-            "index/41b5a4c2344edb90",
-            "req-streaming-short-eof",
-            None,
-            10,
-            Duration::ZERO,
-            GetObjectBodyLifecycle::tracked(GetObjectGuard::new()),
-            None,
-        );
-
-        let mut out = Vec::new();
-        reader
-            .read_to_end(&mut out)
-            .await
-            .expect_err("short body under a larger Content-Length must fail the stream");
-
-        let event = find_stream_body_event(&captured, "short_eof");
-        assert_eq!(event.get("bucket").map(String::as_str), Some("restic-paperless"));
-        assert_eq!(event.get("object").map(String::as_str), Some("index/41b5a4c2344edb90"));
-        assert_eq!(event.get("request_id").map(String::as_str), Some("req-streaming-short-eof"));
-    }
-
-    #[test]
-    fn get_object_stream_failure_labels_are_low_cardinality() {
-        assert_eq!(get_object_stream_failure_reason("short_eof"), GET_STREAMING_BODY_FAILURE_REASON_SHORT_EOF);
-        assert_eq!(
-            get_object_stream_failure_reason("timeout"),
-            GET_STREAMING_BODY_FAILURE_REASON_READER_ERROR
-        );
-        assert_eq!(
-            get_object_stream_size_bucket(4 * 1024 * 1024),
-            rustfs_io_metrics::GET_OBJECT_SIZE_BUCKET_GT_1_MIB
-        );
-    }
-
-    #[tokio::test]
-    async fn disk_read_permit_reader_releases_permit_at_eof() {
-        use tokio::io::AsyncReadExt;
-
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = semaphore.clone().acquire_owned().await.expect("acquire permit");
-        assert_eq!(semaphore.available_permits(), 0);
-
-        let mut reader = DiskReadPermitReader::new(std::io::Cursor::new(b"hello".to_vec()), permit.into());
-        let mut body = Vec::new();
-        reader.read_to_end(&mut body).await.expect("read body");
-        assert_eq!(body, b"hello");
-
-        // The reader is still alive (client hasn't dropped the body), but EOF
-        // was observed, so the permit must already be back in the semaphore.
-        assert_eq!(semaphore.available_permits(), 1);
-        drop(reader);
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn build_get_object_output_context_returns_standard_headers() {
-        for (content_language, user_language) in [
-            (Some("zh-CN"), None),
-            (None, None),
-            (Some(""), None),
-            (Some("zh-CN"), Some("fr-FR")),
-            (None, Some("fr-FR")),
-        ] {
-            let mut metadata = HashMap::new();
-            metadata.insert("cache-control".to_string(), "public, max-age=259200".to_string());
-            metadata.insert("content-disposition".to_string(), "attachment; filename=\"demo.png\"".to_string());
-            if let Some(language) = content_language {
-                metadata.insert("content-language".to_string(), language.to_string());
-            }
-            if let Some(language) = user_language {
-                metadata.insert("x-amz-meta-content-language".to_string(), language.to_string());
-            }
-
-            let info = ObjectInfo {
-                bucket: "test-bucket".to_string(),
-                name: "path/raw".to_string(),
-                user_defined: Arc::new(metadata),
-                ..Default::default()
-            };
-
-            let input = GetObjectInput::builder()
-                .bucket("test-bucket".to_string())
-                .key("path/raw".to_string())
-                .build()
-                .unwrap();
-            let req = build_request(input, Method::GET);
-            let usecase = DefaultObjectUsecase::without_context();
-            let queue_status = concurrency::IoQueueStatus::default();
-
-            let context = usecase
-                .build_get_object_output_context(
-                    &req,
-                    get_concurrency_manager(),
-                    "test-bucket",
-                    "path/raw",
-                    info.clone(),
-                    Some(info),
-                    wrap_reader(tokio::io::empty()),
-                    Some(Bytes::new()),
-                    false,
-                    false,
-                    true,
-                    None,
-                    None,
-                    None,
-                    0,
-                    None,
-                    "req-output-content-disposition",
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    Duration::ZERO,
-                    0.0,
-                    &queue_status,
-                    1,
-                    None,
-                    GetObjectBodyLifecycle::disabled(),
-                    |_| panic!("a buffered output must not initialize streaming resume state"),
-                )
-                .await
-                .expect("get object output context");
-
-            assert_eq!(context.output.cache_control.as_deref(), Some("public, max-age=259200"));
-            assert_eq!(context.output.content_disposition.as_deref(), Some("attachment; filename=\"demo.png\""));
-            assert_eq!(context.output.content_language.as_deref(), content_language);
-            assert_eq!(
-                context
-                    .output
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("content-language"))
-                    .map(String::as_str),
-                user_language,
-            );
-            assert!(
-                !context
-                    .output
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.contains_key("cache-control"))
-            );
-            assert!(
-                !context
-                    .output
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.contains_key("content-disposition"))
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn execute_get_object_rejects_zero_part_number() {
-        let input = GetObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .part_number(Some(0))
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultObjectUsecase::without_context();
-
-        let err = Box::pin(usecase.execute_get_object(req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn parse_get_object_part_number_rejects_above_s3_max() {
-        let err = parse_part_number_i32_to_usize(Some(10001), "GET").expect_err("partNumber above S3 max must fail");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), Some("GET: partNumber must be between 1 and 10000"));
-    }
-
-    #[test]
-    fn validate_get_object_part_number_rejects_missing_part() {
-        let info = ObjectInfo {
-            parts: Arc::new(vec![rustfs_filemeta::ObjectPartInfo {
-                number: 1,
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-
-        let err =
-            DefaultObjectUsecase::validate_get_object_part_number(Some(2), &info).expect_err("missing requested part must fail");
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidPart);
-        assert!(DefaultObjectUsecase::validate_get_object_part_number(Some(1), &info).is_ok());
-    }
-
-    #[test]
-    fn get_object_reports_parts_count_for_multipart_objects() {
-        fn info_with_parts(count: usize, etag: &str) -> ObjectInfo {
-            ObjectInfo {
-                parts: Arc::new(
-                    (1..=count)
-                        .map(|number| rustfs_filemeta::ObjectPartInfo {
-                            number,
-                            ..Default::default()
-                        })
-                        .collect(),
-                ),
-                etag: Some(etag.to_string()),
-                ..Default::default()
-            }
-        }
-
-        // A multipart object, asked for by part: the count is what lets the
-        // client know three more parts follow.
-        let multipart = info_with_parts(4, "d41d8cd98f00b204e9800998ecf8427e-4");
-        assert!(multipart.is_multipart());
-        assert_eq!(DefaultObjectUsecase::get_object_parts_count(Some(1), &multipart), Some(4));
-
-        // Not asked for by part: s3 omits the header entirely.
-        assert_eq!(DefaultObjectUsecase::get_object_parts_count(None, &multipart), None);
-
-        // A plain PutObject is stored as one part and carries a bare 32-char
-        // etag, so it is not multipart and is owed no count.
-        let single = info_with_parts(1, "d41d8cd98f00b204e9800998ecf8427e");
-        assert!(!single.is_multipart());
-        assert_eq!(DefaultObjectUsecase::get_object_parts_count(Some(1), &single), None);
-
-        // A multipart upload that happened to have one part still carries the
-        // `-1` etag suffix, so it is multipart and reports a count of 1.
-        let single_part_multipart = info_with_parts(1, "d41d8cd98f00b204e9800998ecf8427e-1");
-        assert!(single_part_multipart.is_multipart());
-        assert_eq!(DefaultObjectUsecase::get_object_parts_count(Some(1), &single_part_multipart), Some(1));
-    }
-
-    #[tokio::test]
-    async fn execute_get_object_rejects_range_with_part_number() {
-        let input = GetObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .part_number(Some(1))
-            .range(Some(Range::Int { first: 0, last: Some(1) }))
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultObjectUsecase::without_context();
-
-        let err = Box::pin(usecase.execute_get_object(req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn execute_get_object_attributes_returns_internal_error_when_store_uninitialized() {
-        let input = GetObjectAttributesInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
-        let usecase = DefaultObjectUsecase::without_context();
-
-        let err = usecase.execute_get_object_attributes(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-    }
-
-    #[test]
-    fn object_attributes_requested_with_single_value() {
-        let object_attributes = vec![ObjectAttributes::from_static(ObjectAttributes::ETAG)];
-
-        assert!(object_attributes_requested(&object_attributes, ObjectAttributes::ETAG));
-        assert!(!object_attributes_requested(&object_attributes, ObjectAttributes::OBJECT_SIZE));
-    }
-
-    #[test]
-    fn object_attributes_requested_with_comma_separated_values() {
-        let object_attributes = vec![
-            ObjectAttributes::from_static("ObjectParts,etag"),
-            ObjectAttributes::from_static("StorageClass"),
-        ];
-
-        assert!(object_attributes_requested(&object_attributes, ObjectAttributes::OBJECT_PARTS));
-        assert!(object_attributes_requested(&object_attributes, ObjectAttributes::ETAG));
-        assert!(!object_attributes_requested(&object_attributes, ObjectAttributes::OBJECT_SIZE));
-    }
-
-    #[test]
-    fn object_attributes_requested_with_quotes_and_spaces() {
-        let object_attributes = vec![ObjectAttributes::from_static("'ObjectSize', \"Checksum\" , \"Etag\"")];
-
-        assert!(object_attributes_requested(&object_attributes, ObjectAttributes::OBJECT_SIZE));
-        assert!(object_attributes_requested(&object_attributes, ObjectAttributes::CHECKSUM));
-        assert!(object_attributes_requested(&object_attributes, ObjectAttributes::ETAG));
-    }
-
-    #[test]
-    fn object_attributes_requested_returns_false_for_missing_name() {
-        let object_attributes = vec![ObjectAttributes::from_static("Checksum")];
-
-        assert!(!object_attributes_requested(&object_attributes, ObjectAttributes::OBJECT_SIZE));
-    }
-}
+#[path = "get_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "get_response_test.rs"]
+mod response_tests;

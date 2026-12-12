@@ -1,0 +1,942 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    num::{NonZeroU8, NonZeroU32, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
+
+use futures::future::BoxFuture;
+use rand::{TryRng as _, rngs::SysRng};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    storage_api::vector::{BucketHandle, ManagedObjectAccess, ManagedTableId},
+    table_catalog::{
+        CatalogCommitId, CatalogCommitParts, CatalogName, CatalogResourceIdentity, Namespace, ObjectTableCatalogStore,
+        TableCatalogObjectBackend, TableCatalogStoreError, VectorCatalogEntry, VectorCatalogOperationGuard,
+        VectorEffectiveEncryptionV1, VectorIndexCreateRequest, VectorIndexCreateReservation, VectorIndexDefinitionV1,
+    },
+};
+
+use super::{
+    engine::{
+        self, ManagedVectorObjects, ProjectedVector, QueryMatch, VectorDatasetError, VectorEngine, VectorEngineCache,
+        VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext, VectorPrepareRequest, VectorProjection,
+        VectorRecord, VectorSnapshot, VectorSnapshotOps as _, decode_initialization_payload, default_catalog_format,
+        encode_initialization_payload, index_from_catalog, plan_initial_manifest, validate_record_keys,
+    },
+    filter::{FilterError, ValidatedFilter},
+    model::{VectorDistanceMetric, VectorInputError, validate_non_filterable_keys},
+    pagination::{
+        self, PaginationError, PaginationSession, ParsedToken, SessionBinding, SessionResults, SessionState, StoredMatch,
+    },
+    protocol::{Operation, ProtocolError, Request, Response, dto},
+};
+
+mod pages;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VectorRequestId(Uuid);
+
+impl VectorRequestId {
+    pub(crate) fn try_new(value: Uuid) -> Result<Self, VectorServiceError> {
+        if value.is_nil() {
+            return Err(VectorServiceError::InvalidContext("request ID must be non-nil"));
+        }
+        Ok(Self(value))
+    }
+    pub(crate) fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VectorServiceError {
+    #[error("Vector request validation failed")]
+    Protocol(#[from] ProtocolError),
+    #[error("Vector Catalog operation failed")]
+    Catalog(#[from] TableCatalogStoreError),
+    #[error("Vector manifest operation failed")]
+    Manifest(#[from] VectorManifestError),
+    #[error("Vector Dataset operation failed")]
+    Dataset(#[from] VectorDatasetError),
+    #[error("Vector value validation failed")]
+    Input(#[from] VectorInputError),
+    #[error("Vector filter validation failed")]
+    Filter(#[from] FilterError),
+    #[error("Vector pagination failed")]
+    Pagination(#[from] PaginationError),
+    #[error("Vector metadata at position {position} must be an object")]
+    InvalidMetadataShape { position: usize },
+    #[error("Vector request context is invalid: {0}")]
+    InvalidContext(&'static str),
+    #[error("Vector {operation} bridge failed")]
+    Bridge {
+        operation: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Vector operation {0:?} has no connected service path")]
+    OperationUnavailable(Operation),
+}
+
+pub(crate) struct ManagedDatasetAccess {
+    pub access: ManagedObjectAccess,
+    pub objects: Arc<dyn ManagedVectorObjects>,
+}
+
+/// Supplies the authenticated request, identity resolution, authorization and Managed I/O.
+#[async_trait::async_trait]
+pub(crate) trait VectorRequestAccess: Send + Sync {
+    fn request(&self) -> &Request;
+    fn request_id(&self) -> VectorRequestId;
+    fn bucket(&self) -> &BucketHandle;
+    fn index_name(&self) -> &CatalogName;
+
+    fn pagination_principal(&self) -> Result<[u8; 32], VectorServiceError>;
+
+    fn pagination_now(&self) -> i64 {
+        time::OffsetDateTime::now_utc().unix_timestamp()
+    }
+
+    /// Check the main and additional actions against this guarded current definition.
+    /// QueryVectors with a filter or returnMetadata also requires GetVectors.
+    /// Finish these checks before granting Managed dataset access.
+    async fn authorize_index(
+        &self,
+        request: &Request,
+        resource: &CatalogResourceIdentity,
+        definition: &VectorIndexDefinitionV1,
+        operation: Option<&VectorCatalogOperationGuard>,
+    ) -> Result<(), VectorServiceError>;
+
+    /// Resolve approved inheritance and explicit encryption using the actual bucket configuration.
+    async fn resolve_index_definition(
+        &self,
+        input: &dto::CreateIndexInput,
+    ) -> Result<VectorIndexDefinitionV1, VectorServiceError>;
+
+    /// Accepted owned writes must retain this entire guard until their storage tail drains.
+    async fn managed_dataset(
+        &self,
+        guard: Arc<VectorCatalogOperationGuard>,
+        definition: &VectorIndexDefinitionV1,
+    ) -> Result<ManagedDatasetAccess, VectorServiceError>;
+
+    /// Grant the query-results prefix independently from Dataset access, under the same owner.
+    async fn managed_query_results(
+        &self,
+        guard: Arc<VectorCatalogOperationGuard>,
+        definition: &VectorIndexDefinitionV1,
+    ) -> Result<ManagedDatasetAccess, VectorServiceError>;
+}
+
+pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
+    catalog: Arc<ObjectTableCatalogStore<B>>,
+    limits: VectorIoLimits,
+    max_write_attempts: NonZeroUsize,
+    numeric_proof_cache: Arc<VectorEngineCache>,
+}
+
+pub(crate) enum VectorExecution<B: TableCatalogObjectBackend> {
+    Complete(Response),
+    QueryVectors(PreparedVectorQuery<B>),
+}
+
+pub(crate) struct PreparedVectorQuery<B: TableCatalogObjectBackend> {
+    pub snapshot: VectorSnapshot<B>,
+    /// Preserve exact scores and ordering until conversion to the protocol Float.
+    pub candidates: Vec<QueryMatch>,
+    pub metadata_rows: Option<Vec<ProjectedVector>>,
+    pub return_distance: bool,
+    pub next_token: Option<String>,
+}
+
+impl<B: TableCatalogObjectBackend> PreparedVectorQuery<B> {
+    pub(crate) fn into_output(self) -> Result<dto::QueryVectorsOutput, VectorServiceError> {
+        if self.candidates.len() > pagination::QUERY_PAGE_SIZE {
+            return Err(VectorServiceError::InvalidContext("prepared query exceeds its page size"));
+        }
+        if let Some(rows) = &self.metadata_rows
+            && (rows.len() != self.candidates.len()
+                || rows
+                    .iter()
+                    .zip(&self.candidates)
+                    .any(|(row, candidate)| row.key != candidate.key))
+        {
+            return Err(VectorServiceError::InvalidContext("query metadata differs from its fixed candidates"));
+        }
+        let distance_metric = public_metric(self.snapshot.distance_metric());
+        let mut metadata_rows = self.metadata_rows.into_iter().flatten();
+        let vectors = self
+            .candidates
+            .into_iter()
+            .map(|candidate| dto::QueryOutputVector {
+                key: candidate.key,
+                distance: self.return_distance.then(|| {
+                    if candidate.distance_f64 > f64::from(f32::MAX) {
+                        f32::INFINITY
+                    } else {
+                        candidate.distance_f64 as f32
+                    }
+                }),
+                metadata: metadata_rows.next().and_then(|row| row.metadata).map(Value::Object),
+            })
+            .collect();
+        Ok(dto::QueryVectorsOutput {
+            vectors,
+            distance_metric,
+            next_token: self.next_token,
+        })
+    }
+}
+
+struct BoundIndex<B: TableCatalogObjectBackend> {
+    entry: VectorCatalogEntry,
+    guard: Arc<VectorCatalogOperationGuard>,
+    access: ManagedObjectAccess,
+    engine: VectorEngine<B>,
+}
+
+type BegunVectorIndex = (Arc<VectorCatalogOperationGuard>, VectorCatalogEntry);
+
+impl<B: TableCatalogObjectBackend> VectorService<B> {
+    pub(crate) fn new(
+        catalog: Arc<ObjectTableCatalogStore<B>>,
+        limits: VectorIoLimits,
+        max_write_attempts: NonZeroUsize,
+    ) -> Self {
+        Self {
+            catalog,
+            limits,
+            max_write_attempts,
+            numeric_proof_cache: Arc::new(VectorEngineCache::default()),
+        }
+    }
+
+    pub(crate) fn with_numeric_proof_cache(mut self, cache: Arc<VectorEngineCache>) -> Self {
+        self.numeric_proof_cache = cache;
+        self
+    }
+
+    pub(crate) fn execute<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+    ) -> BoxFuture<'a, Result<VectorExecution<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let response = match context.request() {
+                Request::CreateIndex(input) => Response::CreateIndex(self.create_index(context, input).await?),
+                Request::DeleteIndex(_) => {
+                    self.delete_index(context).await?;
+                    Response::DeleteIndex(dto::DeleteIndexOutput {})
+                }
+                Request::GetIndex(_) => Response::GetIndex(self.get_index(context).await?),
+                Request::PutVectors(input) => {
+                    self.put_vectors(context, input).await?;
+                    Response::PutVectors(dto::PutVectorsOutput {})
+                }
+                Request::DeleteVectors(input) => {
+                    self.delete_vectors(context, &input.keys).await?;
+                    Response::DeleteVectors(dto::DeleteVectorsOutput {})
+                }
+                Request::GetVectors(input) => Response::GetVectors(self.get_vectors(context, input).await?),
+                Request::ListVectors(input) => Response::ListVectors(self.list_vectors(context, input).await?),
+                Request::QueryVectors(input) => {
+                    return Ok(VectorExecution::QueryVectors(self.query_vectors(context, input).await?));
+                }
+                Request::ListTagsForResource(_) => {
+                    let (guard, entry) = self.begin_index(context, None).await?;
+                    guard.check_held()?;
+                    Response::ListTagsForResource(dto::ListTagsForResourceOutput {
+                        tags: entry.definition().tags.clone(),
+                    })
+                }
+                Request::TagResource(input) => {
+                    self.update_index_tags(context, crate::table_catalog::VectorTagUpdate::Set(input.tags.clone()))
+                        .await?;
+                    Response::TagResource(dto::TagResourceOutput {})
+                }
+                Request::UntagResource(input) => {
+                    self.update_index_tags(
+                        context,
+                        crate::table_catalog::VectorTagUpdate::Remove(input.tag_keys.iter().cloned().collect()),
+                    )
+                    .await?;
+                    Response::UntagResource(dto::UntagResourceOutput {})
+                }
+                Request::UpdateIndexMode(input) => {
+                    if input.index_mode != dto::IndexMode::Enhanced {
+                        return Err(ProtocolError::validation("indexMode", "only ENHANCED is supported").into());
+                    }
+                    let (guard, entry) = self.begin_index(context, None).await?;
+                    // Decoding the current descriptor proves this is a supported Index.
+                    index_from_catalog::<B>(&entry)?;
+                    guard.check_held()?;
+                    Response::UpdateIndexMode(dto::UpdateIndexModeOutput {})
+                }
+                request => return Err(VectorServiceError::OperationUnavailable(request.operation())),
+            };
+            Ok(VectorExecution::Complete(response))
+        })
+    }
+
+    fn begin_index<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        expected_resource: Option<&'a CatalogResourceIdentity>,
+    ) -> BoxFuture<'a, Result<BegunVectorIndex, VectorServiceError>> {
+        Box::pin(async move {
+            let namespace = index_namespace()?;
+            let (guard, entry) = self
+                .catalog
+                .begin_vector_operation(context.bucket(), &namespace, context.index_name())
+                .await?;
+            if expected_resource.is_some_and(|expected| expected != guard.resource_identity()) {
+                return Err(VectorManifestError::ResourceMismatch {
+                    reason: "Vector retry resource identity changed",
+                }
+                .into());
+            }
+            context
+                .authorize_index(context.request(), guard.resource_identity(), entry.definition(), Some(&guard))
+                .await?;
+            guard.check_held()?;
+            Ok((Arc::new(guard), entry))
+        })
+    }
+
+    fn update_index_tags<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        update: crate::table_catalog::VectorTagUpdate,
+    ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            let (guard, entry) = self.begin_index(context, None).await?;
+            if let crate::table_catalog::VectorTagUpdate::Set(tags) = &update {
+                let existing = &entry.definition().tags;
+                let additional = tags.keys().filter(|key| !existing.contains_key(*key)).count();
+                if existing.len() + additional > 50 {
+                    return Err(ProtocolError::validation("tags", "a resource may have at most 50 tags").into());
+                }
+            }
+            // Catalog metadata commits validate the referenced manifest through this owner.
+            let managed = context.managed_dataset(guard.clone(), entry.definition()).await?;
+            self.catalog
+                .update_vector_tags_with_guard(&guard, &entry, update, new_commit_id()?)
+                .await?;
+            drop(managed);
+            guard.check_held()?;
+            Ok(())
+        })
+    }
+
+    fn bind_index<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        expected_resource: Option<&'a CatalogResourceIdentity>,
+    ) -> BoxFuture<'a, Result<BoundIndex<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let (guard, entry) = self.begin_index(context, expected_resource).await?;
+            let index = index_from_catalog::<B>(&entry)?;
+            let managed = context.managed_dataset(guard.clone(), entry.definition()).await?;
+            let access = managed.access;
+            let engine = VectorEngine::new_guarded(
+                VectorOperationContext {
+                    catalog: self.catalog.clone(),
+                    objects: managed.objects,
+                    access: access.clone(),
+                    guard: guard.clone(),
+                    definition: entry.definition().clone(),
+                },
+                context.index_name().clone(),
+                index,
+                self.limits,
+                self.numeric_proof_cache.clone(),
+            )?;
+            Ok(BoundIndex {
+                entry,
+                guard,
+                access,
+                engine,
+            })
+        })
+    }
+
+    fn create_index<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        input: &'a dto::CreateIndexInput,
+    ) -> BoxFuture<'a, Result<dto::CreateIndexOutput, VectorServiceError>> {
+        Box::pin(async move {
+            if context.index_name().as_str() != input.index_name {
+                return Err(VectorServiceError::InvalidContext("resolved Index name differs from the request"));
+            }
+            let definition = context.resolve_index_definition(input).await?;
+            definition.validate()?;
+            if definition.tags != input.tags.clone().unwrap_or_default() {
+                return Err(VectorServiceError::InvalidContext("initial tags differ from the authorized request"));
+            }
+            let resource = CatalogResourceIdentity::try_new(
+                context.bucket().clone(),
+                ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|source| VectorServiceError::Bridge {
+                    operation: "allocate Index identity",
+                    source: Box::new(source),
+                })?,
+                default_catalog_format(),
+            )?;
+            context
+                .authorize_index(context.request(), &resource, &definition, None)
+                .await?;
+            let index = create_index_spec(input, &definition.effective_encryption)?;
+            let create_id = new_commit_id()?;
+            let plan = plan_initial_manifest(&resource, &index, &create_id).await?;
+            let request = VectorIndexCreateRequest {
+                resource_identity: resource,
+                namespace: index_namespace()?,
+                name: context.index_name().clone(),
+                create_id,
+                request_id: context.request_id().as_uuid(),
+                definition,
+                initialization_payload: encode_initialization_payload(&index)?,
+                planned_manifest: plan.reference.clone(),
+            };
+            let (reservation, guard) = self.catalog.reserve_vector_index(context.bucket(), request).await?;
+            self.publish_reserved_index(context, &reservation, Arc::new(guard)).await?;
+            Ok(dto::CreateIndexOutput {
+                index_arn: index_arn(context.bucket(), context.index_name()),
+            })
+        })
+    }
+
+    fn publish_reserved_index<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        reservation: &'a VectorIndexCreateReservation,
+        guard: Arc<VectorCatalogOperationGuard>,
+    ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            guard.check_held()?;
+            if reservation.published_entry().is_some() {
+                return Ok(());
+            }
+            let index = decode_initialization_payload(
+                reservation.initialization_payload(),
+                &reservation.definition().effective_encryption,
+            )?;
+            let managed = context.managed_dataset(guard.clone(), reservation.definition()).await?;
+            let engine = VectorEngine::new_guarded(
+                VectorOperationContext {
+                    catalog: self.catalog.clone(),
+                    objects: managed.objects,
+                    access: managed.access.clone(),
+                    guard: guard.clone(),
+                    definition: reservation.definition().clone(),
+                },
+                reservation.name().clone(),
+                index.clone(),
+                self.limits,
+                self.numeric_proof_cache.clone(),
+            )?;
+            let prepared = engine
+                .prepare_reserved_initial_manifest(
+                    &managed.access,
+                    VectorPrepareRequest {
+                        parts: CatalogCommitParts {
+                            resource_identity: reservation.resource_identity().clone(),
+                            namespace: reservation.namespace().clone(),
+                            name: reservation.name().clone(),
+                            expected_head: reservation.expected_head().clone(),
+                            commit_id: reservation.create_id().clone(),
+                            operation: "vector-create".into(),
+                            idempotency_key: None,
+                            writer: None,
+                        },
+                        index,
+                    },
+                    reservation.planned_manifest(),
+                )
+                .await?;
+            self.catalog
+                .publish_vector_index_initial_head(&guard, reservation, prepared)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn get_index<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+    ) -> BoxFuture<'a, Result<dto::GetIndexOutput, VectorServiceError>> {
+        Box::pin(async move {
+            let (guard, entry) = self.begin_index(context, None).await?;
+            let index = index_from_catalog::<B>(&entry)?;
+            let created = entry.created_at()?;
+            guard.check_held()?;
+            Ok(dto::GetIndexOutput {
+                index: dto::Index {
+                    vector_bucket_name: context.bucket().public_name().as_str().into(),
+                    index_name: context.index_name().as_str().into(),
+                    index_arn: index_arn(context.bucket(), context.index_name()),
+                    creation_time: created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
+                    data_type: dto::DataType::Float32,
+                    dimension: i32::try_from(index.dimension.get())
+                        .map_err(|_| VectorServiceError::InvalidContext("validated dimension exceeds protocol integer"))?,
+                    distance_metric: public_metric(index.distance_metric),
+                    metadata_configuration: (!index.non_filterable_metadata_keys.is_empty()).then(|| {
+                        dto::MetadataConfiguration {
+                            non_filterable_metadata_keys: index.non_filterable_metadata_keys.into_iter().collect(),
+                        }
+                    }),
+                    encryption_configuration: public_encryption(&entry.definition().effective_encryption),
+                    index_mode: Some(dto::IndexMode::Enhanced),
+                },
+            })
+        })
+    }
+
+    fn delete_index<'a>(&'a self, context: &'a dyn VectorRequestAccess) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            let (guard, entry) = self.begin_index(context, None).await?;
+            let managed = context.managed_dataset(guard.clone(), entry.definition()).await?;
+            self.catalog
+                .delete_vector_index_with_guard(&guard, &entry, new_commit_id()?)
+                .await?;
+            drop(managed);
+            Ok(())
+        })
+    }
+
+    fn put_vectors<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        input: &'a dto::PutVectorsInput,
+    ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            let records = input
+                .vectors
+                .iter()
+                .enumerate()
+                .map(|(position, vector)| {
+                    let metadata = match &vector.metadata {
+                        None => None,
+                        Some(Value::Object(metadata)) => Some(metadata.clone()),
+                        Some(_) => return Err(VectorServiceError::InvalidMetadataShape { position }),
+                    };
+                    Ok(VectorRecord {
+                        key: vector.key.clone(),
+                        data: vector.data.float32.clone(),
+                        metadata,
+                    })
+                })
+                .collect::<Result<Vec<_>, VectorServiceError>>()?;
+            validate_record_keys(&records)?;
+            let mut expected_resource = None;
+            for attempt in 0..self.max_write_attempts.get() {
+                let bound = self.bind_index(context, expected_resource.as_ref()).await?;
+                expected_resource.get_or_insert_with(|| bound.guard.resource_identity().clone());
+                let request = mutation_request(&bound, "put-vectors")?;
+                match bound.engine.put_vectors(&bound.access, request, &records).await {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
+                        tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(VectorServiceError::InvalidContext("write attempt budget must be positive"))
+        })
+    }
+
+    fn delete_vectors<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            let mut expected_resource = None;
+            for attempt in 0..self.max_write_attempts.get() {
+                let bound = self.bind_index(context, expected_resource.as_ref()).await?;
+                expected_resource.get_or_insert_with(|| bound.guard.resource_identity().clone());
+                let request = mutation_request(&bound, "delete-vectors")?;
+                match bound.engine.delete_vectors(&bound.access, request, keys).await {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
+                        tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(VectorServiceError::InvalidContext("write attempt budget must be positive"))
+        })
+    }
+
+    fn list_vectors<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        input: &'a dto::ListVectorsInput,
+    ) -> BoxFuture<'a, Result<dto::ListVectorsOutput, VectorServiceError>> {
+        Box::pin(async move {
+            let issued_at = context.pagination_now();
+            let bound = self.bind_index(context, None).await?;
+            let binding = self.page_binding(context, &bound)?;
+            let max_results = usize::try_from(input.max_results.unwrap_or(500))
+                .ok()
+                .filter(|count| (1..=1000).contains(count))
+                .ok_or_else(|| ProtocolError::validation("maxResults", "must be between 1 and 1000"))?;
+            let (segments, segment) = match (input.segment_count, input.segment_index) {
+                (None, None) => (NonZeroU8::MIN, 0_u64),
+                (Some(count), Some(index)) if (1..=16).contains(&count) && (0..count).contains(&index) => (
+                    u8::try_from(count)
+                        .ok()
+                        .and_then(NonZeroU8::new)
+                        .ok_or(VectorServiceError::InvalidContext("invalid segment count"))?,
+                    u64::try_from(index).map_err(|_| VectorServiceError::InvalidContext("invalid segment index"))?,
+                ),
+                _ => {
+                    return Err(ProtocolError::validation(
+                        "segmentIndex",
+                        "segmentCount and segmentIndex must form a valid pair",
+                    )
+                    .into());
+                }
+            };
+            let (session, snapshot, mut offset) = if let Some(token) = &input.next_token {
+                let (session, snapshot, position) = self.resume_page_session(context, &bound, token, &binding).await?;
+                if !matches!(session.state.results, SessionResults::List) || position == 0 {
+                    return Err(PaginationError::invalid_token().into());
+                }
+                (Some(session), snapshot, position)
+            } else {
+                (None, bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?, segment)
+            };
+            let return_data = input.return_data.unwrap_or(false);
+            let return_metadata = input.return_metadata.unwrap_or(false);
+            let mut stream = snapshot
+                .list_stream(
+                    offset,
+                    segments,
+                    VectorProjection {
+                        data: return_data,
+                        metadata: return_metadata,
+                    },
+                )
+                .await?;
+            let mut processed_bytes = 0_usize;
+            let mut vectors = Vec::with_capacity(max_results);
+            let mut more = false;
+            'scan: while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
+                for row in batch {
+                    if vectors.len() == max_results {
+                        more = true;
+                        break 'scan;
+                    }
+                    let vector = dto::ListOutputVector {
+                        key: row.key,
+                        data: if return_data {
+                            row.data.map(|float32| dto::VectorData { float32 })
+                        } else {
+                            None
+                        },
+                        metadata: if return_metadata {
+                            row.metadata.map(Value::Object)
+                        } else {
+                            None
+                        },
+                    };
+                    let row_bytes = serde_json::to_vec(&vector)
+                        .map_err(|source| VectorServiceError::Bridge {
+                            operation: "measure ListVectors processed data",
+                            source: Box::new(source),
+                        })?
+                        .len();
+                    let next_bytes = processed_bytes
+                        .checked_add(row_bytes)
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    if next_bytes > 1024 * 1024 {
+                        if vectors.is_empty() {
+                            return Err(VectorServiceError::InvalidContext(
+                                "one vector exceeds the ListVectors processing budget",
+                            ));
+                        }
+                        more = true;
+                        break 'scan;
+                    }
+                    processed_bytes = next_bytes;
+                    offset = offset
+                        .checked_add(u64::from(segments.get()))
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    vectors.push(vector);
+                }
+            }
+            let next_token = if more {
+                let session = match session {
+                    Some(session) => session,
+                    None => {
+                        let session = self.new_page_session(binding, &snapshot, issued_at, SessionResults::List)?;
+                        self.persist_page_session(context, &bound, &session).await?;
+                        session
+                    }
+                };
+                Some(session.token(offset)?)
+            } else {
+                None
+            };
+            bound.guard.check_held()?;
+            Ok(dto::ListVectorsOutput { vectors, next_token })
+        })
+    }
+
+    fn get_vectors<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        input: &'a dto::GetVectorsInput,
+    ) -> BoxFuture<'a, Result<dto::GetVectorsOutput, VectorServiceError>> {
+        Box::pin(async move {
+            let bound = self.bind_index(context, None).await?;
+            let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
+            let records = snapshot
+                .get(
+                    &input.keys,
+                    VectorProjection {
+                        data: input.return_data.unwrap_or(false),
+                        metadata: input.return_metadata.unwrap_or(false),
+                    },
+                )
+                .await?;
+            bound.guard.check_held()?;
+            Ok(dto::GetVectorsOutput {
+                vectors: records
+                    .into_iter()
+                    .map(|record| dto::GetOutputVector {
+                        key: record.key,
+                        data: record.data.map(|float32| dto::VectorData { float32 }),
+                        metadata: record.metadata.map(Value::Object),
+                    })
+                    .collect(),
+            })
+        })
+    }
+
+    fn query_vectors<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        input: &'a dto::QueryVectorsInput,
+    ) -> BoxFuture<'a, Result<PreparedVectorQuery<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let issued_at = context.pagination_now();
+            let bound = self.bind_index(context, None).await?;
+            let binding = self.page_binding(context, &bound)?;
+            let (snapshot, candidates, next_token) = if let Some(token) = &input.next_token {
+                let (session, snapshot, position) = self.resume_page_session(context, &bound, token, &binding).await?;
+                let SessionResults::Query { matches } = &session.state.results else {
+                    return Err(PaginationError::invalid_token().into());
+                };
+                let start = usize::try_from(position).map_err(|_| PaginationError::invalid_token())?;
+                if start == 0 || start >= matches.len() || !start.is_multiple_of(pagination::QUERY_PAGE_SIZE) {
+                    return Err(PaginationError::invalid_token().into());
+                }
+                let end = start.saturating_add(pagination::QUERY_PAGE_SIZE).min(matches.len());
+                let candidates = matches[start..end]
+                    .iter()
+                    .map(|item| QueryMatch {
+                        key: item.key.clone(),
+                        locator: item.locator,
+                        distance_f64: f64::from_bits(item.distance_bits),
+                    })
+                    .collect();
+                let next = if end < matches.len() {
+                    Some(session.token(end as u64)?)
+                } else {
+                    None
+                };
+                (snapshot, candidates, next)
+            } else {
+                let index = index_from_catalog::<B>(&bound.entry)?;
+                let filter = input
+                    .filter
+                    .as_ref()
+                    .map(|filter| ValidatedFilter::parse(filter, &index.non_filterable_metadata_keys))
+                    .transpose()?;
+                let top_k = usize::try_from(input.top_k)
+                    .ok()
+                    .filter(|count| *count <= 10_000)
+                    .and_then(NonZeroUsize::new)
+                    .ok_or_else(|| ProtocolError::validation("topK", "must be between 1 and 10000"))?;
+                let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
+                #[cfg(test)]
+                bound
+                    .engine
+                    .pause_query_snapshot(&snapshot, &bound.entry.head().expected_head())
+                    .await;
+                let mut candidates = snapshot.query_matches(&input.query_vector.float32, top_k, filter).await?;
+                let next = if candidates.len() > pagination::QUERY_PAGE_SIZE {
+                    let matches = candidates
+                        .iter()
+                        .map(|candidate| StoredMatch {
+                            key: candidate.key.clone(),
+                            locator: candidate.locator,
+                            distance_bits: candidate.distance_f64.to_bits(),
+                        })
+                        .collect();
+                    let session = self.new_page_session(binding, &snapshot, issued_at, SessionResults::Query { matches })?;
+                    self.persist_page_session(context, &bound, &session).await?;
+                    candidates.truncate(pagination::QUERY_PAGE_SIZE);
+                    Some(session.token(pagination::QUERY_PAGE_SIZE as u64)?)
+                } else {
+                    None
+                };
+                (snapshot, candidates, next)
+            };
+            let metadata_rows = if input.return_metadata.unwrap_or(false) {
+                let locators: Vec<engine::EngineRowLocator> = candidates.iter().map(|candidate| candidate.locator).collect();
+                let rows = snapshot
+                    .hydrate_rows(
+                        &locators,
+                        VectorProjection {
+                            data: false,
+                            metadata: true,
+                        },
+                    )
+                    .await?;
+                if rows.len() != candidates.len() || rows.iter().zip(&candidates).any(|(row, candidate)| row.key != candidate.key)
+                {
+                    return Err(VectorServiceError::InvalidContext("query row lookup differs from its fixed candidates"));
+                }
+                Some(rows)
+            } else {
+                None
+            };
+            bound.guard.check_held()?;
+            Ok(PreparedVectorQuery {
+                snapshot,
+                candidates,
+                metadata_rows,
+                return_distance: input.return_distance.unwrap_or(false),
+                next_token,
+            })
+        })
+    }
+}
+
+fn write_retry_backoff(retry_attempt: usize) -> Duration {
+    let mut byte = [0_u8; 1];
+    let jitter_ms = match SysRng.try_fill_bytes(&mut byte) {
+        Ok(()) => 5 + u64::from(byte[0] % 21),
+        Err(_) => 15,
+    };
+    let factor = u64::try_from(retry_attempt.max(1)).unwrap_or(u64::MAX);
+    Duration::from_millis(jitter_ms.saturating_mul(factor).min(250))
+}
+
+fn mutation_request<B: TableCatalogObjectBackend>(
+    bound: &BoundIndex<B>,
+    operation: &str,
+) -> Result<VectorPrepareRequest, VectorServiceError> {
+    Ok(VectorPrepareRequest {
+        parts: CatalogCommitParts {
+            resource_identity: bound.guard.resource_identity().clone(),
+            namespace: bound.guard.namespace().clone(),
+            name: bound.guard.name().clone(),
+            expected_head: bound.entry.head().expected_head(),
+            commit_id: new_commit_id()?,
+            operation: operation.into(),
+            idempotency_key: None,
+            writer: None,
+        },
+        index: index_from_catalog::<B>(&bound.entry)?,
+    })
+}
+
+fn index_namespace() -> Result<Namespace, VectorServiceError> {
+    Namespace::parse("indexes").map_err(|source| VectorServiceError::Bridge {
+        operation: "construct Index namespace",
+        source: Box::new(source),
+    })
+}
+
+fn new_commit_id() -> Result<CatalogCommitId, VectorServiceError> {
+    Ok(CatalogCommitId::try_new(Uuid::new_v4().to_string())?)
+}
+
+fn index_arn(bucket: &BucketHandle, name: &CatalogName) -> String {
+    format!(
+        "arn:aws:s3vectors:{}::bucket/{}/index/{}",
+        bucket.region(),
+        bucket.public_name().as_str(),
+        name.as_str()
+    )
+}
+
+fn create_index_spec(
+    input: &dto::CreateIndexInput,
+    encryption: &VectorEffectiveEncryptionV1,
+) -> Result<VectorIndexSpec, VectorServiceError> {
+    let dimension = u32::try_from(input.dimension)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .filter(|value| value.get() <= 4096)
+        .ok_or_else(|| ProtocolError::validation("dimension", "must be between 1 and 4096"))?;
+    let keys = input
+        .metadata_configuration
+        .as_ref()
+        .map(|config| validate_non_filterable_keys(&config.non_filterable_metadata_keys))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(VectorIndexSpec {
+        schema_version: 1,
+        dimension,
+        distance_metric: match input.distance_metric {
+            dto::DistanceMetric::Cosine => VectorDistanceMetric::Cosine,
+            dto::DistanceMetric::Euclidean => VectorDistanceMetric::Euclidean,
+        },
+        non_filterable_metadata_keys: keys,
+        encryption_descriptor_sha256: encryption.descriptor_sha256()?,
+    })
+}
+
+fn public_metric(metric: VectorDistanceMetric) -> dto::DistanceMetric {
+    match metric {
+        VectorDistanceMetric::Cosine => dto::DistanceMetric::Cosine,
+        VectorDistanceMetric::Euclidean => dto::DistanceMetric::Euclidean,
+    }
+}
+
+fn public_encryption(encryption: &VectorEffectiveEncryptionV1) -> Option<dto::EncryptionConfiguration> {
+    match encryption {
+        VectorEffectiveEncryptionV1::Unencrypted => None,
+        VectorEffectiveEncryptionV1::Aes256 => Some(dto::EncryptionConfiguration {
+            sse_type: Some(dto::SseType::Aes256),
+            kms_key_arn: None,
+        }),
+        VectorEffectiveEncryptionV1::AwsKms { kms_key_arn, .. } => Some(dto::EncryptionConfiguration {
+            sse_type: Some(dto::SseType::AwsKms),
+            kms_key_arn: Some(kms_key_arn.clone()),
+        }),
+    }
+}
+
+#[cfg(test)]
+#[path = "service/lance_service_tests.rs"]
+mod lance_service_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_retry_backoff_stays_within_scaled_bounded_window() {
+        for _ in 0..32 {
+            let first = write_retry_backoff(1).as_millis();
+            assert!((5..=25).contains(&first), "first retry {first}ms outside 5..=25ms");
+            let second = write_retry_backoff(2).as_millis();
+            assert!((10..=50).contains(&second), "second retry {second}ms outside 10..=50ms");
+            let capped = write_retry_backoff(100).as_millis();
+            assert!((250..=250).contains(&capped), "large retry {capped}ms must cap at 250ms");
+        }
+    }
+}

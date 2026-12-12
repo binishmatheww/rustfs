@@ -64,10 +64,18 @@ pub struct HealResultItem {
     /// and is intentionally in-process only.
     #[serde(skip)]
     pub metadata_verified: bool,
+    /// Incarnation stamped on every replica of the exact healthy delete marker.
+    /// This proof is local to storage and cannot be supplied by a peer result.
+    #[serde(skip)]
+    pub verified_delete_marker_incarnation: Option<[u8; 16]>,
     /// Storage-owner proof that metadata or a delete marker was committed by
     /// this heal. This is intentionally in-process only.
     #[serde(skip)]
     pub metadata_repair_verified: bool,
+    /// Storage-owner observation that canonical metadata has no independent
+    /// payload identity commitment. This alone does not authorize MRF pause.
+    #[serde(skip)]
+    pub legacy_identity_unverified: bool,
     #[serde(rename = "resultId")]
     pub result_index: usize,
     #[serde(rename = "type")]
@@ -82,6 +90,10 @@ pub struct HealResultItem {
     /// Wire-decoded and legacy results cannot supply this in-process proof.
     #[serde(skip)]
     pub resolved_version_id: Option<[u8; 16]>,
+    /// Data directory selected from quorum metadata during storage execution.
+    /// This is an in-process observation, not a lock or final-identity proof.
+    #[serde(skip)]
+    pub quorum_selected_data_dir: Option<[u8; 16]>,
     #[serde(rename = "detail")]
     pub detail: String,
     #[serde(default, rename = "deleteRecovery", skip_serializing_if = "Option::is_none")]
@@ -170,20 +182,32 @@ mod tests {
     fn resolved_heal_version_is_not_wire_proof() {
         let item = HealResultItem {
             resolved_version_id: Some([0; 16]),
+            quorum_selected_data_dir: Some([1; 16]),
+            legacy_identity_unverified: true,
             ..Default::default()
         };
         let mut wire = serde_json::to_value(&item).expect("heal result should serialize");
         assert!(wire.get("resolved_version_id").is_none());
         assert!(wire.get("resolvedVersionId").is_none());
+        assert!(wire.get("quorum_selected_data_dir").is_none());
+        assert!(wire.get("quorumSelectedDataDir").is_none());
         assert!(wire.get("repair_verified").is_none());
         assert!(wire.get("repairVerified").is_none());
         assert!(wire.get("metadata_verified").is_none());
         assert!(wire.get("metadataVerified").is_none());
         assert!(wire.get("metadata_repair_verified").is_none());
         assert!(wire.get("metadataRepairVerified").is_none());
+        assert!(wire.get("legacy_identity_unverified").is_none());
+        assert!(wire.get("legacyIdentityUnverified").is_none());
+        wire["legacy_identity_unverified"] = serde_json::json!(true);
+        wire["legacyIdentityUnverified"] = serde_json::json!(true);
         wire["resolved_version_id"] = serde_json::json!(vec![0; 16]);
+        wire["quorum_selected_data_dir"] = serde_json::json!(vec![1; 16]);
+        wire["quorumSelectedDataDir"] = serde_json::json!(vec![1; 16]);
         let decoded: HealResultItem = serde_json::from_value(wire).expect("legacy wire shape should remain readable");
         assert_eq!(decoded.resolved_version_id, None, "wire input cannot supply owner proof");
+        assert_eq!(decoded.quorum_selected_data_dir, None, "wire input cannot supply the local observation");
+        assert!(!decoded.legacy_identity_unverified, "wire input cannot supply owner classification");
     }
 
     fn drive(state: &str) -> HealDriveInfo {

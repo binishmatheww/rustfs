@@ -13,22 +13,26 @@
 // limitations under the License.
 #![allow(unused_variables, unused_mut, unused_must_use)]
 
-use crate::admin::runtime_sources::object_store_from_extensions;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::runtime_sources::TierConfigMgr;
+use crate::admin::storage_api::s3;
 use crate::admin::storage_api::tier::{
     AdminError, ClusterTierDailyStats, DailyAllTierStats, ECStore, ERR_TIER_ALREADY_EXISTS, ERR_TIER_BACKEND_IN_USE,
     ERR_TIER_BACKEND_NOT_EMPTY, ERR_TIER_CONNECT_ERR, ERR_TIER_INVALID_CONFIG, ERR_TIER_INVALID_CREDENTIALS,
     ERR_TIER_MISSING_CREDENTIALS, ERR_TIER_NAME_NOT_UPPERCASE, ERR_TIER_NOT_FOUND, ERR_TIER_RESERVED_NAME, TierConfig,
-    TierConfigUpdateError, TierCreds, TierType,
+    TierConfigUpdateError, TierCreds, TierType, retry_tier_free_version_cleanup,
 };
 use crate::{
     admin::runtime_sources::{current_daily_tier_stats, current_notification_system, current_tier_config_handle},
     admin::{
-        auth::authorize_admin_request,
-        router::{AdminOperation, Operation, S3Router},
+        auth::authorize_admin_envelope,
+        router::{AdminOperation, S3Router},
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, StatusCode, Uri};
 use hyper::Method;
 use matchit::Params;
@@ -36,11 +40,7 @@ use percent_encoding::percent_decode_str;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_data_usage::TierStats;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::{
-    Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
-    header::{CONTENT_LENGTH, CONTENT_TYPE},
-    s3_error,
-};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde_urlencoded::from_bytes;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -239,6 +239,16 @@ fn clear_tier_error_response(err: &AdminError) -> S3Error {
     S3Error::with_message(S3ErrorCode::Custom("TierClearFailed".into()), format!("tier clear failed. {err}"))
 }
 
+fn decode_mutation_tier_name(params: &Params<'_, '_>) -> S3Result<String> {
+    let name = params
+        .get("tiername")
+        .ok_or_else(|| s3_error!(InvalidArgument, "missing tier path parameter"))?;
+    percent_decode_str(name)
+        .decode_utf8()
+        .map(|decoded| decoded.into_owned())
+        .map_err(|_| s3_error!(InvalidArgument, "invalid tier path parameter"))
+}
+
 fn resolve_tier_name(uri: &Uri, params: &Params<'_, '_>) -> S3Result<String> {
     if let Some(tier) = params.get("tier") {
         let decoded = percent_decode_str(tier)
@@ -280,6 +290,18 @@ pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
     )?;
 
     r.insert(
+        Method::GET,
+        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tier}/deletion-check").as_str(),
+        AdminOperation(&CheckTierDeletion {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tier}/cleanup-retry").as_str(),
+        AdminOperation(&RetryTierCleanup {}),
+    )?;
+
+    r.insert(
         Method::DELETE,
         format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tiername}").as_str(),
         AdminOperation(&RemoveTier {}),
@@ -308,9 +330,9 @@ pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
 
 #[async_trait::async_trait]
 impl Operation for AddTier {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddTierQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -319,13 +341,13 @@ impl Operation for AddTier {
             }
         };
 
-        if req.credentials.is_none() {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
 
-        let mut input = req.input;
+        let mut input = req.take_body();
         let body = match input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await {
             Ok(b) => b,
             Err(e) => {
@@ -374,7 +396,7 @@ impl Operation for AddTier {
                 s3_error!(InvalidRequest, "invalid force flag")
             })?;
         }
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
 
@@ -435,16 +457,16 @@ impl Operation for AddTier {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
 pub struct EditTier {}
 #[async_trait::async_trait]
 impl Operation for EditTier {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddTierQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -453,13 +475,13 @@ impl Operation for EditTier {
             }
         };
 
-        if req.credentials.is_none() {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
 
-        let mut input = req.input;
+        let mut input = req.take_body();
         let body = match input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await {
             Ok(b) => b,
             Err(e) => {
@@ -479,7 +501,7 @@ impl Operation for EditTier {
         let creds: TierCreds = serde_json::from_slice(&body)
             .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid JSON: {e}")))?;
 
-        let tier_name = params.get("tiername").map(|s| s.to_string()).unwrap_or_default();
+        let tier_name = decode_mutation_tier_name(&params)?;
 
         debug!(
             event = EVENT_ADMIN_TIER_STATE,
@@ -491,7 +513,7 @@ impl Operation for EditTier {
             "admin tier state"
         );
 
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
 
@@ -527,7 +549,7 @@ impl Operation for EditTier {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
@@ -539,9 +561,9 @@ pub struct BucketQuery {
 pub struct ListTiers {}
 #[async_trait::async_trait]
 impl Operation for ListTiers {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: BucketQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get query failed"))?;
                 input
@@ -550,11 +572,11 @@ impl Operation for ListTiers {
             }
         };
 
-        if req.credentials.is_none() {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
 
         let tier_config_mgr_handle = current_tier_config_handle();
         let tier_config_mgr = tier_config_mgr_handle.read().await;
@@ -566,16 +588,16 @@ impl Operation for ListTiers {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
 pub struct RemoveTier {}
 #[async_trait::async_trait]
 impl Operation for RemoveTier {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddTierQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -584,11 +606,11 @@ impl Operation for RemoveTier {
             }
         };
 
-        if req.credentials.is_none() {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
 
         let mut force: bool = false;
         let force_str = query.force.clone().unwrap_or_default();
@@ -607,9 +629,9 @@ impl Operation for RemoveTier {
             })?;
         }
 
-        let tier_name = params.get("tiername").map(|s| s.to_string()).unwrap_or_default();
+        let tier_name = decode_mutation_tier_name(&params)?;
 
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
 
@@ -652,30 +674,86 @@ impl Operation for RemoveTier {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
+}
+
+pub struct CheckTierDeletion {}
+
+#[async_trait::async_trait]
+impl Operation for CheckTierDeletion {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(s3::error(S3ErrorCode::InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
+        let tier = resolve_tier_name(req.uri(), &params)?;
+        let store = object_store_from_envelope(req.envelope())
+            .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store is not initialized"))?;
+        let report = TierConfigMgr::deletion_check(&current_tier_config_handle(), store, &tier)
+            .await
+            .map_err(|error| tier_admin_custom_error_response(&error))?;
+        tier_diagnostic_response(StatusCode::OK, &report)
+    }
+}
+
+pub struct RetryTierCleanup {}
+
+#[async_trait::async_trait]
+impl Operation for RetryTierCleanup {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(s3::error(S3ErrorCode::InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+        let tier = resolve_tier_name(req.uri(), &params)?;
+        let store = object_store_from_envelope(req.envelope())
+            .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store is not initialized"))?;
+        let report = retry_tier_free_version_cleanup(store, &tier)
+            .await
+            .map_err(|error| tier_admin_custom_error_response(&error))?;
+        tier_diagnostic_response(StatusCode::ACCEPTED, &report)
+    }
+}
+
+fn tier_diagnostic_response<T: serde::Serialize>(status: StatusCode, report: &T) -> S3Result<AdminResponse> {
+    let data =
+        serde_json::to_vec(report).map_err(|_| s3::error(S3ErrorCode::InternalError, "failed to encode tier diagnostic"))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
+    headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+    Ok(AdminResponse::with_headers(status, Body::from(data), headers))
 }
 
 pub struct VerifyTier {}
 #[async_trait::async_trait]
 impl Operation for VerifyTier {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
 
-        let tier = resolve_tier_name(&req.uri, &params)?;
+        let tier = resolve_tier_name(req.uri(), &params)?;
         let tier_config_mgr_handle = current_tier_config_handle();
         TierConfigMgr::verify_without_manager_lock(&tier_config_mgr_handle, &tier)
             .await
             .map_err(map_tier_verify_error)?;
 
+        let tier_config = {
+            let tier_config_mgr = tier_config_mgr_handle.read().await;
+            tier_config_mgr
+                .get(&tier)
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::Custom("TierNotFound".into()), "tier not found!"))?
+        };
+        let data = serde_json::to_vec(&tier_config)
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("marshal tier err {e}")))?;
+
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        header.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -783,15 +861,15 @@ struct TierStatsBodyV2 {
 pub struct GetTierInfo {}
 #[async_trait::async_trait]
 impl Operation for GetTierInfo {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: TierStatsQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -809,7 +887,7 @@ impl Operation for GetTierInfo {
         let data = if tier_stats_wants_legacy_format(&query)? {
             serde_json::to_vec(&filter_tier_stats(current_daily_tier_stats(), tier_name))
         } else {
-            let store = object_store_from_extensions(&req.extensions);
+            let store = object_store_from_envelope(req.envelope());
             serde_json::to_vec(&tier_stats_body(store, tier_name).await)
         }
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("marshal tier err {e}")))?;
@@ -817,7 +895,7 @@ impl Operation for GetTierInfo {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -828,20 +906,22 @@ impl Operation for GetTierInfo {
 /// the members that answer. Neither source can stand in for the other, so a
 /// failure in one leaves the other's fields populated and says so in its own
 /// status.
-async fn tier_stats_body(store: Option<Arc<ECStore>>, tier_name: Option<&str>) -> TierStatsBodyV2 {
-    let (inventory_status, inventory) = tier_inventory(store).await;
-    let activity = cluster_tier_daily_stats().await;
-    let tier_types = {
-        let tier_config_mgr_handle = current_tier_config_handle();
-        let tier_config_mgr = tier_config_mgr_handle.read().await;
-        tier_config_mgr
-            .list_tiers()
-            .into_iter()
-            .map(|tier| (tier.name, tier.tier_type))
-            .collect()
-    };
+fn tier_stats_body<'a>(store: Option<Arc<ECStore>>, tier_name: Option<&'a str>) -> BoxFuture<'a, TierStatsBodyV2> {
+    Box::pin(async move {
+        let (inventory_status, inventory) = tier_inventory(store).await;
+        let activity = cluster_tier_daily_stats().await;
+        let tier_types = {
+            let tier_config_mgr_handle = current_tier_config_handle();
+            let tier_config_mgr = tier_config_mgr_handle.read().await;
+            tier_config_mgr
+                .list_tiers()
+                .into_iter()
+                .map(|tier| (tier.name, tier.tier_type))
+                .collect()
+        };
 
-    assemble_tier_stats_body(tier_types, inventory_status, inventory, activity, tier_name)
+        assemble_tier_stats_body(tier_types, inventory_status, inventory, activity, tier_name)
+    })
 }
 
 /// Join the configured tiers, the stored inventory and the rolling activity
@@ -907,66 +987,70 @@ fn tier_stats_wants_legacy_format(query: &TierStatsQuery) -> S3Result<bool> {
 /// Without a notification system this process is the whole cluster it can
 /// speak for, so its own ring is reported as a complete single-member result
 /// rather than as a cluster total it cannot prove.
-async fn cluster_tier_daily_stats() -> ClusterTierDailyStats {
-    let local = current_daily_tier_stats();
-    match current_notification_system() {
-        Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
-        None => ClusterTierDailyStats {
-            stats: local,
-            nodes_reporting: 1,
-            nodes_expected: 1,
-            unavailable_nodes: Vec::new(),
-        },
-    }
+fn cluster_tier_daily_stats() -> BoxFuture<'static, ClusterTierDailyStats> {
+    Box::pin(async move {
+        let local = current_daily_tier_stats();
+        match current_notification_system() {
+            Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
+            None => ClusterTierDailyStats {
+                stats: local,
+                nodes_reporting: 1,
+                nodes_expected: 1,
+                unavailable_nodes: Vec::new(),
+            },
+        }
+    })
 }
 
-async fn tier_inventory(store: Option<Arc<ECStore>>) -> (TierInventoryStatusBody, HashMap<String, TierStats>) {
-    let Some(store) = store else {
-        return (
-            TierInventoryStatusBody {
-                status: "unavailable",
-                updated_at: None,
-                detail: Some("object store is not initialized".to_string()),
-            },
-            HashMap::new(),
-        );
-    };
+fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
+    Box::pin(async move {
+        let Some(store) = store else {
+            return (
+                TierInventoryStatusBody {
+                    status: "unavailable",
+                    updated_at: None,
+                    detail: Some("object store is not initialized".to_string()),
+                },
+                HashMap::new(),
+            );
+        };
 
-    match crate::admin::storage_api::data_usage::load_admin_data_usage_from_backend_cached(store).await {
-        Err(err) => (
-            TierInventoryStatusBody {
-                status: "unavailable",
-                updated_at: None,
-                detail: Some(format!("usage snapshot could not be read: {err}")),
-            },
-            HashMap::new(),
-        ),
-        Ok(usage) => {
-            let updated_at = usage.last_update.and_then(|updated| {
-                OffsetDateTime::from(updated)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .ok()
-            });
-            match usage.tier_stats {
-                Some(tier_stats) => (
-                    TierInventoryStatusBody {
-                        status: "accounted",
-                        updated_at,
-                        detail: None,
-                    },
-                    tier_stats.tiers,
-                ),
-                None => (
-                    TierInventoryStatusBody {
-                        status: "not-accounted",
-                        updated_at,
-                        detail: Some("the persisted usage snapshot carries no per-tier accounting".to_string()),
-                    },
-                    HashMap::new(),
-                ),
+        match crate::admin::storage_api::data_usage::load_admin_data_usage_from_backend_cached(store).await {
+            Err(err) => (
+                TierInventoryStatusBody {
+                    status: "unavailable",
+                    updated_at: None,
+                    detail: Some(format!("usage snapshot could not be read: {err}")),
+                },
+                HashMap::new(),
+            ),
+            Ok(usage) => {
+                let updated_at = usage.last_update.and_then(|updated| {
+                    OffsetDateTime::from(updated)
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+                match usage.tier_stats {
+                    Some(tier_stats) => (
+                        TierInventoryStatusBody {
+                            status: "accounted",
+                            updated_at,
+                            detail: None,
+                        },
+                        tier_stats.tiers,
+                    ),
+                    None => (
+                        TierInventoryStatusBody {
+                            status: "not-accounted",
+                            updated_at,
+                            detail: Some("the persisted usage snapshot carries no per-tier accounting".to_string()),
+                        },
+                        HashMap::new(),
+                    ),
+                }
             }
         }
-    }
+    })
 }
 
 fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
@@ -1064,14 +1148,14 @@ fn parse_clear_tier_query(uri: &Uri) -> S3Result<ClearTierQuery> {
 pub struct ClearTier {}
 #[async_trait::async_trait]
 impl Operation for ClearTier {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let query = parse_clear_tier_query(&req.uri)?;
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let query = parse_clear_tier_query(req.uri())?;
 
-        if req.credentials.is_none() {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
 
         let mut force: bool = false;
         let force_str = query.force;
@@ -1098,7 +1182,7 @@ impl Operation for ClearTier {
             return Err(s3_error!(InvalidRequest, "invalid clear-tier confirmation token"));
         };
 
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
 
@@ -1149,7 +1233,7 @@ impl Operation for ClearTier {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
@@ -1367,6 +1451,39 @@ mod tests {
         .expect_err("save error should map to an S3 response");
         assert_eq!(save.code(), &S3ErrorCode::Custom("TierEditFailed".into()));
         assert_eq!(save.message(), Some("tier save failed"));
+    }
+
+    #[tokio::test]
+    async fn tier_deletion_diagnostics_require_credentials_before_storage_access() {
+        let mut router = Router::new();
+        router.insert("/{tier}", ()).expect("test route should insert");
+        for operation in [
+            &CheckTierDeletion {} as &dyn Operation,
+            &RetryTierCleanup {} as &dyn Operation,
+        ] {
+            let request =
+                crate::admin::operation::test_support::TestRequest::new(Method::POST, "/rustfs/admin/v3/tier/WARM/cleanup-retry")
+                    .headers(HeaderMap::new())
+                    .extensions(http::Extensions::new())
+                    .body(Body::empty())
+                    .build();
+            let error = operation
+                .call(request, router.at("/WARM").expect("test params").params)
+                .await
+                .expect_err("anonymous requests must not reach storage");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+            assert_eq!(error.message(), Some("authentication required"));
+        }
+    }
+
+    #[test]
+    fn tier_deletion_routes_register_with_existing_tier_routes() {
+        let mut router = S3Router::default();
+        register_tier_route(&mut router).expect("diagnostics must coexist with legacy verify, edit and remove routes");
+        assert!(router.contains_route(Method::GET, &format!("{ADMIN_PREFIX}/v3/tier/WARM/deletion-check")));
+        assert!(router.contains_route(Method::POST, &format!("{ADMIN_PREFIX}/v3/tier/WARM/cleanup-retry")));
+        assert!(router.contains_route(Method::GET, &format!("{ADMIN_PREFIX}/v3/tier/WARM")));
+        assert!(router.contains_route(Method::DELETE, &format!("{ADMIN_PREFIX}/v3/tier/WARM")));
     }
 
     #[test]
@@ -1736,18 +1853,12 @@ mod tests {
         stats
     }
 
-    fn credential_less_request(method: Method, uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn credential_less_request(method: Method, uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     async fn assert_missing_credentials(operation: &dyn Operation, method: Method, uri: &'static str, message: &str) {
@@ -1787,7 +1898,7 @@ mod tests {
 
     fn assert_shared_gate_wiring(block: &str, item: &str, actions: &[&str], binds_credentials: bool) {
         assert_eq!(
-            block.matches("authorize_admin_request(").count(),
+            block.matches("authorize_admin_envelope(").count(),
             1,
             "{item} must use exactly one shared gate"
         );
@@ -1800,7 +1911,7 @@ mod tests {
             assert!(block.contains(&format!("AdminAction::{action}")), "{item} must authorize with {action}");
         }
         assert_eq!(
-            block.contains("let cred = authorize_admin_request("),
+            block.contains("let cred = authorize_admin_envelope("),
             binds_credentials,
             "{item} credential binding must match its payload-processing contract"
         );
@@ -1819,6 +1930,8 @@ mod tests {
             ("ListTiers", "ListTierAction"),
             ("RemoveTier", "SetTierAction"),
             ("VerifyTier", "ListTierAction"),
+            ("CheckTierDeletion", "ListTierAction"),
+            ("RetryTierCleanup", "SetTierAction"),
             ("GetTierInfo", "ListTierAction"),
             ("ClearTier", "SetTierAction"),
         ] {

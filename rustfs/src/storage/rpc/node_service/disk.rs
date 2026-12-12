@@ -14,7 +14,12 @@
 
 use super::{LocalMutationTarget, NodeService};
 use crate::storage::storage_api::ecstore_disk::{
-    QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, is_quota_mutation_fence_path,
+    DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
+    MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, MultipartSourceRequest, MultipartSourceV2Operation,
+    MultipartSourceV2Request, MultipartSourceV2Response, POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+    PoolMetaNativeRecoveryRequest as NativeRecoveryRequest, QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET,
+    RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, is_quota_mutation_fence_path, require_source_condition,
+    validate_format_control_path,
 };
 use crate::storage::storage_api::rpc_consumer::node_service::{
     BatchReadVersionReq, BatchReadVersionResp, ConditionalFileUpdate, DeleteOptions, DiskError, DiskInfoOptions,
@@ -23,20 +28,24 @@ use crate::storage::storage_api::rpc_consumer::node_service::{
 };
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::storage_api::{
-    DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply, PartTransactionAction, RenameDataResp,
-    SnapshotLeaseToken, verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest,
+    BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryRpcOperation,
+    DeleteRecoveryRpcReply, PartTransactionAction, RenameDataResp, SnapshotLeaseToken, hash_canonical_body,
+    verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
+    verify_tonic_mutation_body_sha256,
 };
 use bytes::Bytes;
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use rustfs_filemeta::FileInfo;
+use rustfs_io_metrics::internode_metrics::InternodeRpcDurationGuard;
 use rustfs_io_metrics::internode_metrics::{
     INTERNODE_MSGPACK_CODEC_JSON, INTERNODE_MSGPACK_CODEC_MSGPACK, INTERNODE_MSGPACK_DIRECTION_REQUEST,
     INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION, INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
-    INTERNODE_OPERATION_GRPC_READ_ALL, INTERNODE_OPERATION_GRPC_READ_VERSION, INTERNODE_OPERATION_GRPC_WRITE_ALL,
-    INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ, INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE,
-    INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_JSON_ENCODE, INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_MSGPACK_ENCODE,
-    INTERNODE_STAGE_READ_VERSION_DISK_READ, INTERNODE_STAGE_READ_VERSION_REQUEST_DECODE,
-    INTERNODE_STAGE_READ_VERSION_RESPONSE_JSON_ENCODE, INTERNODE_STAGE_READ_VERSION_RESPONSE_MSGPACK_ENCODE,
-    INTERNODE_TRANSPORT_BACKEND_GRPC, global_internode_metrics,
+    INTERNODE_OPERATION_GRPC_READ_ALL, INTERNODE_OPERATION_GRPC_READ_MULTIPLE, INTERNODE_OPERATION_GRPC_READ_VERSION,
+    INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ,
+    INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE, INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_JSON_ENCODE,
+    INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_MSGPACK_ENCODE, INTERNODE_STAGE_READ_VERSION_DISK_READ,
+    INTERNODE_STAGE_READ_VERSION_REQUEST_DECODE, INTERNODE_STAGE_READ_VERSION_RESPONSE_JSON_ENCODE,
+    INTERNODE_STAGE_READ_VERSION_RESPONSE_MSGPACK_ENCODE, INTERNODE_TRANSPORT_BACKEND_GRPC, global_internode_metrics,
 };
 use rustfs_protos::proto_gen::node_service::*;
 use serde::de::DeserializeOwned;
@@ -71,6 +80,43 @@ fn startup_cas_rename_observation(
 }
 
 impl LocalMutationTarget {
+    fn object_requires_incarnation(&self, bucket: &str, object: &str) -> bool {
+        match self {
+            Self::Ready(store) => store.object_requires_incarnation(bucket, object),
+            Self::Bootstrap(_) | Self::Unbound => false,
+        }
+    }
+
+    async fn write_local_format_control(&self, disk_ref: &str, path: &str, data: Bytes) -> Result<(), DiskError> {
+        match self {
+            Self::Ready(store) => store.write_local_format_control(disk_ref, path, data).await,
+            Self::Bootstrap(target) => target.write_local_format_control(disk_ref, path, data).await,
+            Self::Unbound => Err(DiskError::DiskNotFound),
+        }
+    }
+
+    async fn recover_local_multipart_source(
+        &self,
+        disk_ref: &str,
+        source: MultipartSourceRequest,
+    ) -> Result<crate::storage::storage_api::ecstore_disk::MultipartSourceResponse, DiskError> {
+        match self {
+            Self::Ready(store) => store.recover_local_multipart_source(disk_ref, source).await,
+            Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
+        }
+    }
+
+    async fn recover_local_multipart_source_v2(
+        &self,
+        disk_ref: &str,
+        source: MultipartSourceV2Request,
+    ) -> Result<MultipartSourceV2Response, DiskError> {
+        match self {
+            Self::Ready(store) => store.recover_local_multipart_source_v2(disk_ref, source).await,
+            Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
+        }
+    }
+
     async fn rename_local_data(
         &self,
         disk_ref: &str,
@@ -220,6 +266,34 @@ fn decode_msgpack_or_json_with_source<T: DeserializeOwned>(
     }
 }
 
+fn decode_delete_versions_request_versions(
+    request: &DeleteVersionsRequest,
+) -> std::result::Result<Vec<FileInfoVersions>, DiskError> {
+    if request.versions_bin.is_empty() {
+        let mut versions = Vec::with_capacity(request.versions.len());
+        for version in &request.versions {
+            versions.push(decode_msgpack_or_json(&[], version, "FileInfoVersions")?);
+        }
+        return Ok(versions);
+    }
+
+    // The binary list owns both the batch length and its entries. A legacy
+    // JSON list may be absent or stale, so it cannot repair a malformed item.
+    let mut versions = Vec::with_capacity(request.versions_bin.len());
+    for version in &request.versions_bin {
+        if version.is_empty() {
+            global_internode_metrics().record_msgpack_json_decode_error(
+                INTERNODE_MSGPACK_DIRECTION_REQUEST,
+                "FileInfoVersions",
+                INTERNODE_MSGPACK_CODEC_MSGPACK,
+            );
+            return Err(DiskError::other("empty FileInfoVersions msgpack item"));
+        }
+        versions.push(decode_msgpack_or_json(version, "", "FileInfoVersions")?);
+    }
+    Ok(versions)
+}
+
 fn encode_msgpack_with_capacity<T: serde::Serialize>(
     value: &T,
     value_name: &str,
@@ -286,6 +360,16 @@ fn verify_disk_mutation_digest<T>(
     let canonical_body =
         canonical_body.map_err(|_| Status::invalid_argument(format!("{op} request length cannot be represented")))?;
     verify_tonic_mutation_body_digest(request, &canonical_body)
+        .map_err(|err| Status::permission_denied(format!("{op} authentication failed: {err}")))
+}
+
+fn verify_disk_mutation_sha256<T>(
+    request: &Request<T>,
+    sha256: std::result::Result<[u8; 32], std::num::TryFromIntError>,
+    op: &'static str,
+) -> std::result::Result<(), Status> {
+    let sha256 = sha256.map_err(|_| Status::invalid_argument(format!("{op} request length cannot be represented")))?;
+    verify_tonic_mutation_body_sha256(request, sha256)
         .map_err(|err| Status::permission_denied(format!("{op} authentication failed: {err}")))
 }
 
@@ -410,6 +494,53 @@ fn decode_rename_data_request_file_info(
     decode_msgpack_or_json_with_source(binary, json, "FileInfo")
 }
 
+fn decode_multipart_rename_request_file_info(binary: &[u8]) -> Result<DecodedRpcPayload<FileInfo>, DiskError> {
+    let decoded = (|| -> Result<FileInfo, DiskError> {
+        if binary.is_empty() || binary.len() > rustfs_protos::DEFAULT_GRPC_SERVER_MESSAGE_LEN {
+            return Err(DiskError::FileCorrupt);
+        }
+        let mut cursor = Cursor::new(binary);
+        let value = rmp_serde::from_read(&mut cursor).map_err(|_| DiskError::FileCorrupt)?;
+        if cursor.position() != u64::try_from(binary.len()).map_err(DiskError::other)? {
+            return Err(DiskError::FileCorrupt);
+        }
+        Ok(value)
+    })();
+    match decoded {
+        Ok(value) => {
+            global_internode_metrics().record_msgpack_json_decode(
+                INTERNODE_MSGPACK_DIRECTION_REQUEST,
+                "FileInfo",
+                INTERNODE_MSGPACK_CODEC_MSGPACK,
+            );
+            Ok(DecodedRpcPayload {
+                value,
+                from_msgpack: true,
+            })
+        }
+        Err(error) => {
+            global_internode_metrics().record_msgpack_json_decode_error(
+                INTERNODE_MSGPACK_DIRECTION_REQUEST,
+                "FileInfo",
+                INTERNODE_MSGPACK_CODEC_MSGPACK,
+            );
+            Err(error)
+        }
+    }
+}
+
+fn decode_batch_rename_file_info(binary: &[u8]) -> Result<FileInfo, DiskError> {
+    if binary.is_empty() || binary.len() > rustfs_protos::DEFAULT_GRPC_SERVER_MESSAGE_LEN {
+        return Err(DiskError::FileCorrupt);
+    }
+    let mut cursor = Cursor::new(binary);
+    let value = rmp_serde::from_read(&mut cursor).map_err(|_| DiskError::FileCorrupt)?;
+    if cursor.position() != u64::try_from(binary.len()).map_err(DiskError::other)? {
+        return Err(DiskError::FileCorrupt);
+    }
+    Ok(value)
+}
+
 fn encode_rename_data_response_payloads(
     rename_data_resp: &RenameDataResp,
     request_decoded_from_msgpack: bool,
@@ -418,6 +549,14 @@ fn encode_rename_data_response_payloads(
         .map_err(|err| DiskError::other(format!("encode RenameDataResp json failed: {err}")))?;
     let rename_data_resp_bin = encode_msgpack_named(rename_data_resp, "RenameDataResp")?;
     Ok((rename_data_resp_json, rename_data_resp_bin))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeleteVersionRpc {
+    Ordinary,
+    RetiredMarker,
+    PoolUndo,
+    FailedOverwrite,
 }
 
 impl NodeService {
@@ -480,7 +619,7 @@ impl NodeService {
             Some(store) => store.quota_mutation_fence_disk(&request.disk).await,
             None => self
                 .find_disk(&request.disk)
-                .await
+                .await?
                 .ok_or_else(|| DiskError::other("cannot find disk")),
         };
         let result = match disk {
@@ -502,7 +641,7 @@ impl NodeService {
         let request = request.into_inner();
         let token =
             SnapshotLeaseToken::from_slice(&request.token).map_err(|_| Status::invalid_argument("invalid lease token"))?;
-        let result = match self.find_disk(&request.disk).await {
+        let result = match self.find_disk(&request.disk).await? {
             Some(disk) => disk.renew_snapshot_lease(&request.volume, &request.path, token).await,
             None => Err(DiskError::other("cannot find disk")),
         };
@@ -535,7 +674,7 @@ impl NodeService {
             Some(store) => store.quota_mutation_fence_disk(&request.disk).await,
             None => self
                 .find_disk(&request.disk)
-                .await
+                .await?
                 .ok_or_else(|| DiskError::other("cannot find disk")),
         };
         let result = match disk {
@@ -555,8 +694,66 @@ impl NodeService {
     }
 
     pub(super) async fn handle_disk_info(&self, request: Request<DiskInfoRequest>) -> Result<Response<DiskInfoResponse>, Status> {
+        use crate::storage::storage_api::ecstore_disk::{
+            MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexRpcReply,
+            MultipartIndexRpcRequest,
+        };
+        // Keep ordinary DiskInfo unchanged. Only the explicit additive operation
+        // opts into a fresh, signed candidate page; it never uses the info cache.
+        let is_index_request = serde_json::from_str::<serde_json::Value>(&request.get_ref().opts)
+            .is_ok_and(|value| value.get("multipart_index").is_some());
+        if is_index_request {
+            if request.get_ref().opts.len() > MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES {
+                return Err(Status::resource_exhausted("multipart index options limit"));
+            }
+            // Decode the original bytes so duplicate fields also fail strict
+            // deserialization instead of being collapsed by a JSON value map.
+            let index_request: MultipartIndexRpcRequest = serde_json::from_str(&request.get_ref().opts)
+                .map_err(|_| Status::invalid_argument("invalid multipart index request"))?;
+            let canonical = index_request
+                .canonical_request(&request.get_ref().disk)
+                .map_err(|_| Status::invalid_argument("invalid multipart index request"))?;
+            verify_tonic_canonical_body_digest(&request, &canonical)
+                .map_err(|_| Status::unauthenticated("multipart index request authentication failed"))?;
+            let target = &request.get_ref().disk;
+            let Some(disk) = self.find_disk(target).await? else {
+                return Err(Status::not_found("multipart index disk unavailable"));
+            };
+            let query = &index_request.multipart_index;
+            let page = match disk.list_multipart_index_roots(&query.bucket, query.marker.as_deref()).await {
+                Ok(page) => page,
+                Err(error) => {
+                    return Ok(Response::new(DiskInfoResponse {
+                        success: false,
+                        disk_info: String::new(),
+                        error: Some(error.into()),
+                    }));
+                }
+            };
+            let body = index_request
+                .canonical_response(target, &page)
+                .map_err(|_| Status::internal("index response encoding failed"))?;
+            let proof = crate::storage::storage_api::sign_tonic_rpc_response_proof(&body)
+                .map_err(|_| Status::internal("index response authentication unavailable"))?;
+            let reply = MultipartIndexRpcReply {
+                operation: query.operation.clone(),
+                version: query.version,
+                challenge: query.challenge,
+                page,
+                proof,
+            };
+            let encoded = serde_json::to_string(&reply).map_err(|_| Status::internal("index response encoding failed"))?;
+            if encoded.len() > MULTIPART_INDEX_RPC_MAX_BYTES {
+                return Err(Status::resource_exhausted("multipart index response limit"));
+            }
+            return Ok(Response::new(DiskInfoResponse {
+                success: true,
+                disk_info: encoded,
+                error: None,
+            }));
+        }
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let opts = match serde_json::from_str::<DiskInfoOptions>(&request.opts) {
                 Ok(opts) => opts,
                 Err(err) => {
@@ -605,7 +802,7 @@ impl NodeService {
             "delete_volume",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_volume(&request.volume, request.force).await {
                 Ok(_) => Ok(Response::new(DeleteVolumeResponse {
                     success: true,
@@ -628,8 +825,9 @@ impl NodeService {
         &self,
         request: Request<ReadMultipleRequest>,
     ) -> Result<Response<ReadMultipleResponse>, Status> {
+        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_READ_MULTIPLE);
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let read_multiple_req = match decode_msgpack_or_json::<ReadMultipleReq>(
                 &request.read_multiple_req_bin,
                 &request.read_multiple_req,
@@ -688,6 +886,7 @@ impl NodeService {
         &self,
         request: Request<BatchReadVersionRequest>,
     ) -> Result<Response<BatchReadVersionResponse>, Status> {
+        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION);
         let attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let request = request.into_inner();
         if attribution_enabled {
@@ -706,7 +905,7 @@ impl NodeService {
                     .saturating_add(request.batch_read_version_req_bin.len()),
             );
         }
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let decode_started = internode_stage_timer(attribution_enabled);
             let decoded_batch_read_version_req: DecodedRpcPayload<BatchReadVersionReq> = match decode_msgpack_or_json_with_source(
                 &request.batch_read_version_req_bin,
@@ -798,7 +997,7 @@ impl NodeService {
         let request = request.into_inner();
         let disk = self
             .find_disk(&request.disk)
-            .await
+            .await?
             .ok_or_else(|| Status::not_found("cannot find disk"))?;
         if request.probe_only {
             if !request.payload.is_empty() || !request.volume.is_empty() {
@@ -846,22 +1045,18 @@ impl NodeService {
             "delete_versions",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
-            let mut versions = Vec::with_capacity(request.versions.len());
-            for (index, version) in request.versions.iter().enumerate() {
-                let version_bin = request.versions_bin.get(index).map(|b| b.as_ref()).unwrap_or(&[]);
-                match decode_msgpack_or_json::<FileInfoVersions>(version_bin, version, "FileInfoVersions") {
-                    Ok(version) => versions.push(version),
-                    Err(err) => {
-                        return Ok(Response::new(DeleteVersionsResponse {
-                            success: false,
-                            errors: Vec::new(),
-                            error: Some(DiskError::other(format!("decode FileInfoVersions failed: {err}")).into()),
-                            item_errors: Vec::new(),
-                        }));
-                    }
-                };
-            }
+        if let Some(disk) = self.find_disk(&request.disk).await? {
+            let versions = match decode_delete_versions_request_versions(&request) {
+                Ok(versions) => versions,
+                Err(err) => {
+                    return Ok(Response::new(DeleteVersionsResponse {
+                        success: false,
+                        errors: Vec::new(),
+                        error: Some(err.into()),
+                        item_errors: Vec::new(),
+                    }));
+                }
+            };
             let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
                 Ok(opts) => opts,
                 Err(err) => {
@@ -904,8 +1099,10 @@ impl NodeService {
     pub(super) async fn handle_delete_version(
         &self,
         request: Request<DeleteVersionRequest>,
-        require_marker_condition: bool,
+        method: DeleteVersionRpc,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
+        let require_marker_condition = method == DeleteVersionRpc::RetiredMarker;
+        let pool_meta_undo = method == DeleteVersionRpc::PoolUndo;
         if !request.get_ref().bucket_incarnation_id.is_empty()
             && !request
                 .metadata()
@@ -915,11 +1112,15 @@ impl NodeService {
         {
             return Err(Status::permission_denied("incarnation-bound delete requires a body-bound digest"));
         }
-        verify_disk_mutation_digest(
-            &request,
-            rustfs_protos::canonical_delete_version_request_body(request.get_ref()),
-            "delete_version",
-        )?;
+        let delete_sha256 =
+            hash_canonical_body(|sink| rustfs_protos::write_canonical_delete_version_request_body(request.get_ref(), sink));
+        if pool_meta_undo || method == DeleteVersionRpc::FailedOverwrite {
+            let sha256 = delete_sha256.map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
+            verify_tonic_canonical_body_sha256(&request, sha256)
+                .map_err(|_| Status::permission_denied("protected undo requires body-bound v2 authentication"))?;
+        } else {
+            verify_disk_mutation_sha256(&request, delete_sha256, "delete_version")?;
+        }
         if require_marker_condition
             && Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
                 .ok()
@@ -928,7 +1129,8 @@ impl NodeService {
         {
             return Err(Status::invalid_argument("retired marker deletion requires a non-nil bucket incarnation"));
         }
-        let request = request.into_inner();
+        let envelope = request;
+        let request = envelope.get_ref();
         let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
             Ok(file_info) => file_info,
             Err(err) => {
@@ -949,6 +1151,35 @@ impl NodeService {
                 }));
             }
         };
+        let has_pool_meta_cas =
+            rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, POOL_META_NATIVE_CAS_METADATA_SUFFIX);
+        if opts.original_overwrite.is_some() != (method == DeleteVersionRpc::FailedOverwrite) {
+            return Err(Status::invalid_argument("original failed-overwrite undo requires UndoFailedOverwrite"));
+        }
+        if opts.expected_overwrite.is_some() {
+            let sha256 = delete_sha256.map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
+            verify_tonic_canonical_body_sha256(&envelope, sha256)
+                .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
+        }
+        if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
+            return Err(Status::invalid_argument("overwrite repair requires a bucket incarnation"));
+        }
+        if has_pool_meta_cas != pool_meta_undo {
+            return Err(Status::invalid_argument("protected pool metadata undo requires UndoPoolMetaWrite"));
+        }
+        if pool_meta_undo
+            && (request.volume != RUSTFS_META_BUCKET
+                || request.path != "pool.bin"
+                || !opts.undo_write
+                || opts.undo_delete
+                || request.force_del_marker
+                || require_marker_condition
+                || !request.bucket_incarnation_id.is_empty()
+                || request.file_info_bin.is_empty()
+                || request.opts_bin.is_empty())
+        {
+            return Err(Status::invalid_argument("invalid native pool metadata undo scope"));
+        }
         if rejects_legacy_delete_transaction(&request.volume, &opts) {
             return Ok(Response::new(DeleteVersionResponse {
                 success: false,
@@ -998,7 +1229,7 @@ impl NodeService {
                     .undo_local_write(&request.disk, &request.volume, &request.path, file_info, opts)
                     .await
             }
-        } else if let Some(disk) = self.find_disk(&request.disk).await {
+        } else if let Some(disk) = self.find_disk(&request.disk).await? {
             disk.delete_version(&request.volume, &request.path, file_info, request.force_del_marker, opts)
                 .await
         } else {
@@ -1027,7 +1258,7 @@ impl NodeService {
 
     pub(super) async fn handle_read_xl(&self, request: Request<ReadXlRequest>) -> Result<Response<ReadXlResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.read_xl(&request.volume, &request.path, request.read_data).await {
                 Ok(raw_file_info) => {
                     let raw_file_info_json = compat_response_json(&raw_file_info, false);
@@ -1076,6 +1307,8 @@ impl NodeService {
     ) -> Result<Response<ReadVersionResponse>, Status> {
         let metrics = global_internode_metrics();
         let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
         if read_version_attribution_enabled {
             metrics.record_incoming_request_for_operation_and_backend(
@@ -1095,7 +1328,7 @@ impl NodeService {
                     .saturating_add(request.opts_bin.len()),
             );
         }
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let request_had_msgpack_payload = !request.opts_bin.is_empty();
             let decode_started = internode_stage_timer(read_version_attribution_enabled);
             let opts = match decode_msgpack_or_json::<ReadOptions>(&request.opts_bin, &request.opts, "ReadOptions") {
@@ -1119,6 +1352,14 @@ impl NodeService {
                     }));
                 }
             };
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::ReadVersion,
+                &request.volume,
+                &request.path,
+                request_id.as_deref(),
+            )
+            .await;
             let disk_read_started = internode_stage_timer(read_version_attribution_enabled);
             match disk
                 .read_version("", &request.volume, &request.path, &request.version_id, &opts)
@@ -1219,6 +1460,8 @@ impl NodeService {
             rustfs_protos::canonical_write_metadata_request_body(request.get_ref()),
             "write_metadata",
         )?;
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
         if !request.bucket_incarnation_id.is_empty() {
             let expected = Uuid::from_slice(&request.bucket_incarnation_id)
@@ -1230,6 +1473,14 @@ impl NodeService {
             };
             let value = decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo")
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::WriteMetadata,
+                &request.volume,
+                &request.path,
+                request_id.as_deref(),
+            )
+            .await;
             let result = store
                 .write_local_metadata_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
                 .await;
@@ -1238,7 +1489,7 @@ impl NodeService {
                 error: result.err().map(Into::into),
             }));
         }
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
                 Ok(file_info) => file_info,
                 Err(err) => {
@@ -1248,6 +1499,14 @@ impl NodeService {
                     }));
                 }
             };
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::WriteMetadata,
+                &request.volume,
+                &request.path,
+                request_id.as_deref(),
+            )
+            .await;
             match disk.write_metadata("", &request.volume, &request.path, file_info).await {
                 Ok(_) => Ok(Response::new(WriteMetadataResponse {
                     success: true,
@@ -1276,7 +1535,7 @@ impl NodeService {
             "update_metadata",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
                 Ok(file_info) => file_info,
                 Err(err) => {
@@ -1315,12 +1574,180 @@ impl NodeService {
         }
     }
 
+    pub(super) async fn handle_recover_multipart_source(
+        &self,
+        request: Request<RecoverMultipartSourceRequest>,
+    ) -> Result<Response<RecoverMultipartSourceResponse>, Status> {
+        if request.get_ref().operation.len() > MultipartSourceOperation::max_wire_payload_bytes() {
+            return Err(Status::resource_exhausted("multipart source recovery operation exceeds limit"));
+        }
+        let body = rustfs_protos::canonical_recover_multipart_source_request_body(request.get_ref())
+            .map_err(|_| Status::invalid_argument("invalid multipart source recovery body length"))?;
+        verify_tonic_canonical_body_digest(&request, &body)
+            .map_err(|_| Status::permission_denied("multipart source recovery requires body-bound v2 authentication"))?;
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
+        let request = request.into_inner();
+        if request.protocol_version == u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION) {
+            let operation: MultipartSourceV2Operation =
+                rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
+                    .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery operation"))?;
+            let source = MultipartSourceV2Request::new(request.path, operation);
+            source
+                .validate_wire()
+                .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery scope"))?;
+            let target = self.local_mutation_target();
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::RecoverMultipartSource,
+                RUSTFS_META_MULTIPART_BUCKET,
+                &source.path,
+                request_id.as_deref(),
+            )
+            .await;
+            #[cfg(feature = "e2e-test-hooks")]
+            if matches!(&source.operation, MultipartSourceV2Operation::DeleteAborted { .. }) {
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::DeleteAbortedMultipartSource,
+                    RUSTFS_META_MULTIPART_BUCKET,
+                    &source.path,
+                    request_id.as_deref(),
+                )
+                .await;
+            }
+            let result = target.recover_local_multipart_source_v2(&request.disk, source).await;
+            let result = result.and_then(|mut result| {
+                result.prepare_wire()?;
+                Ok(result)
+            });
+            return match result {
+                Ok(result) => {
+                    let result = rmp_serde::to_vec_named(&result)
+                        .map_err(|_| Status::internal("cannot encode multipart source v2 recovery response"))?;
+                    if result.len() > MultipartSourceV2Operation::max_wire_payload_bytes() {
+                        return Err(Status::resource_exhausted("multipart source v2 recovery response exceeds limit"));
+                    }
+                    Ok(Response::new(RecoverMultipartSourceResponse {
+                        success: true,
+                        protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                        result: result.into(),
+                        error: None,
+                    }))
+                }
+                Err(error) => Ok(Response::new(RecoverMultipartSourceResponse {
+                    success: false,
+                    protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                    result: Bytes::new(),
+                    error: Some(error.into()),
+                })),
+            };
+        }
+        if request.protocol_version != u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION) {
+            return Err(Status::unimplemented("incompatible multipart source recovery protocol"));
+        }
+        let operation: MultipartSourceOperation = rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
+            .map_err(|_| Status::invalid_argument("invalid multipart source recovery operation"))?;
+        let source = MultipartSourceRequest {
+            protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+            path: request.path,
+            operation,
+        };
+        source
+            .validate_wire()
+            .map_err(|_| Status::invalid_argument("invalid multipart source recovery scope"))?;
+        let target = self.local_mutation_target();
+        #[cfg(feature = "e2e-test-hooks")]
+        super::e2e_rpc_delay::disk(
+            super::e2e_rpc_delay::Method::RecoverMultipartSource,
+            RUSTFS_META_MULTIPART_BUCKET,
+            &source.path,
+            request_id.as_deref(),
+        )
+        .await;
+        #[cfg(feature = "e2e-test-hooks")]
+        if matches!(&source.operation, MultipartSourceOperation::DeleteAborted { .. }) {
+            // This phase follows the all-participant source close. Delaying
+            // Inspect or PrepareAbort instead would test a different contract.
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::DeleteAbortedMultipartSource,
+                RUSTFS_META_MULTIPART_BUCKET,
+                &source.path,
+                request_id.as_deref(),
+            )
+            .await;
+        }
+        let result = target.recover_local_multipart_source(&request.disk, source).await;
+        let result = result.and_then(|mut result| {
+            result.prepare_wire()?;
+            Ok(result)
+        });
+        match result {
+            Ok(result) => {
+                let result = rmp_serde::to_vec_named(&result)
+                    .map_err(|_| Status::internal("cannot encode multipart source recovery response"))?;
+                if result.len() > MultipartSourceOperation::max_wire_payload_bytes() {
+                    return Err(Status::resource_exhausted("multipart source recovery response exceeds limit"));
+                }
+                Ok(Response::new(RecoverMultipartSourceResponse {
+                    success: true,
+                    protocol_version: u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION),
+                    result: result.into(),
+                    error: None,
+                }))
+            }
+            Err(error) => Ok(Response::new(RecoverMultipartSourceResponse {
+                success: false,
+                protocol_version: u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION),
+                result: Bytes::new(),
+                error: Some(error.into()),
+            })),
+        }
+    }
+
+    pub(super) async fn handle_pool_meta_native_recovery(
+        &self,
+        request: Request<PoolMetaNativeRecoveryRequest>,
+    ) -> Result<Response<PoolMetaNativeRecoveryResponse>, Status> {
+        let body = rustfs_protos::canonical_pool_meta_native_recovery_request_body(request.get_ref())
+            .map_err(|_| Status::invalid_argument("invalid pool metadata recovery body length"))?;
+        verify_tonic_canonical_body_digest(&request, &body)
+            .map_err(|_| Status::permission_denied("pool metadata recovery requires body-bound v2 authentication"))?;
+        let request = request.into_inner();
+        let operation: NativeRecoveryRequest = rustfs_protos::decode_pool_meta_native_recovery_payload(&request.payload)
+            .map_err(|_| Status::invalid_argument("invalid native pool metadata recovery payload"))?;
+        let result = match self.find_disk(&request.disk).await? {
+            Some(disk) => {
+                crate::storage::storage_api::ecstore_disk::DiskAPI::pool_meta_native_recovery(disk.as_ref(), operation).await
+            }
+            None => Err(DiskError::DiskNotFound),
+        };
+        match result {
+            Ok(response) => {
+                let payload = rmp_serde::to_vec_named(&response)
+                    .map_err(|_| Status::internal("cannot encode native pool metadata recovery response"))?;
+                if payload.len() > rustfs_protos::POOL_META_NATIVE_RECOVERY_MAX_PAYLOAD_BYTES {
+                    return Err(Status::resource_exhausted("native pool metadata recovery response exceeds limit"));
+                }
+                Ok(Response::new(PoolMetaNativeRecoveryResponse {
+                    success: true,
+                    error: None,
+                    payload: payload.into(),
+                }))
+            }
+            Err(error) => Ok(Response::new(PoolMetaNativeRecoveryResponse {
+                success: false,
+                error: Some(error.into()),
+                payload: Bytes::new(),
+            })),
+        }
+    }
+
     pub(super) async fn handle_read_metadata(
         &self,
         request: Request<ReadMetadataRequest>,
     ) -> Result<Response<ReadMetadataResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.read_metadata(&request.volume, &request.path).await {
                 Ok(data) => Ok(Response::new(ReadMetadataResponse {
                     success: true,
@@ -1352,7 +1779,7 @@ impl NodeService {
             "delete_paths",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_paths(&request.volume, &request.paths).await {
                 Ok(_) => Ok(Response::new(DeletePathsResponse {
                     success: true,
@@ -1376,7 +1803,7 @@ impl NodeService {
         request: Request<StatVolumeRequest>,
     ) -> Result<Response<StatVolumeResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.stat_volume(&request.volume).await {
                 Ok(volume_info) => match serde_json::to_string(&volume_info) {
                     Ok(volume_info) => Ok(Response::new(StatVolumeResponse {
@@ -1410,7 +1837,7 @@ impl NodeService {
         request: Request<ListVolumesRequest>,
     ) -> Result<Response<ListVolumesResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.list_volumes().await {
                 Ok(volume_infos) => {
                     let volume_infos = volume_infos
@@ -1459,7 +1886,7 @@ impl NodeService {
             "make_volume",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.make_volume(&request.volume).await {
                 Ok(_) => Ok(Response::new(MakeVolumeResponse {
                     success: true,
@@ -1488,7 +1915,7 @@ impl NodeService {
             "make_volumes",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.make_volumes(request.volumes.iter().map(|s| &**s).collect()).await {
                 Ok(_) => Ok(Response::new(MakeVolumesResponse {
                     success: true,
@@ -1511,6 +1938,8 @@ impl NodeService {
         &self,
         request: Request<RenameDataRequest>,
         quota_fence: bool,
+        pool_meta_cas: bool,
+        multipart_rename: bool,
     ) -> Result<Response<RenameDataResponse>, Status> {
         let service_return_started = rustfs_io_metrics::put_stage_timer();
         let service_entry_started = rustfs_io_metrics::put_stage_timer();
@@ -1532,12 +1961,26 @@ impl NodeService {
                 return Err(Status::permission_denied("scanner publication lease rename requires a body-bound digest"));
             }
         }
-        let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
+        let quota_fence =
+            quota_fence || (multipart_rename && request.metadata().contains_key(rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER));
         let mut quota_topology = None;
-        let authenticated = if quota_fence {
+        let authenticated = if quota_fence && !pool_meta_cas {
+            let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
             verify_quota_mutation_digest(&request, body).map(|topology| quota_topology = Some(topology))
         } else {
-            verify_disk_mutation_digest(&request, body, "rename_data")
+            let sha256 =
+                hash_canonical_body(|sink| rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink));
+            if pool_meta_cas {
+                let sha256 = sha256.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
+                verify_tonic_canonical_body_sha256(&request, sha256)
+                    .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
+            } else if multipart_rename {
+                let sha256 = sha256.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
+                verify_tonic_canonical_body_sha256(&request, sha256)
+                    .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
+            } else {
+                verify_disk_mutation_sha256(&request, sha256, "rename_data")
+            }
         };
         if let Err(err) = authenticated {
             rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -1555,7 +1998,16 @@ impl NodeService {
             service_entry_started,
         );
         let before_handler_started = rustfs_io_metrics::put_stage_timer();
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
+        if multipart_rename
+            && (request.src_volume != RUSTFS_META_MULTIPART_BUCKET
+                || request.dst_volume == RUSTFS_META_MULTIPART_BUCKET
+                || request.dst_volume == RUSTFS_META_TMP_BUCKET)
+        {
+            return Err(Status::invalid_argument("invalid multipart rename scope"));
+        }
         let target = self.local_mutation_target();
         let bucket_incarnation = if request.bucket_incarnation_id.is_empty() {
             None
@@ -1581,13 +2033,21 @@ impl NodeService {
         };
         #[cfg(feature = "e2e-test-hooks")]
         super::rename_target_capture_test_hook::wait(&target, &request).await;
-        let decoded_file_info = match decode_rename_data_request_file_info(&request.file_info_bin, &request.file_info) {
+        let file_info = if multipart_rename {
+            decode_multipart_rename_request_file_info(&request.file_info_bin)
+        } else {
+            decode_rename_data_request_file_info(&request.file_info_bin, &request.file_info)
+        };
+        let decoded_file_info = match file_info {
             Ok(file_info) => file_info,
             Err(err) => {
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
                     before_handler_started,
                 );
+                if multipart_rename {
+                    return Err(Status::invalid_argument("invalid multipart rename FileInfo"));
+                }
                 let response_build_started = rustfs_io_metrics::put_stage_timer();
                 let response = Response::new(RenameDataResponse {
                     success: false,
@@ -1606,6 +2066,16 @@ impl NodeService {
                 return Ok(response);
             }
         };
+        if multipart_rename {
+            let condition = require_source_condition(&decoded_file_info.value)
+                .map_err(|_| Status::invalid_argument("multipart rename requires its captured source generation"))?;
+            if condition.lineage.path != request.src_path
+                || condition.lineage.bucket != request.dst_volume
+                || condition.lineage.object != request.dst_path
+            {
+                return Err(Status::invalid_argument("multipart rename source condition does not match its scope"));
+            }
+        }
         let scanner_publication_lease_token = if request.scanner_publication_lease_token.is_empty() {
             None
         } else {
@@ -1624,6 +2094,16 @@ impl NodeService {
             }
             Some(token)
         };
+        if multipart_rename
+            && rustfs_utils::http::metadata_compat::contains_key_str(
+                &decoded_file_info.value.metadata,
+                QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+            ) != quota_fence
+        {
+            return Err(Status::invalid_argument(
+                "multipart quota rename requires its topology-bound method scope",
+            ));
+        }
         if quota_fence {
             let token = rustfs_utils::http::metadata_compat::get_consistent_str(
                 &decoded_file_info.value.metadata,
@@ -1640,6 +2120,26 @@ impl NodeService {
         if let Some(topology) = quota_topology {
             self.quota_store_for_topology(&target, &topology)?;
         }
+        let has_pool_meta_cas = rustfs_utils::http::metadata_compat::contains_key_str(
+            &decoded_file_info.value.metadata,
+            POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+        );
+        if has_pool_meta_cas != pool_meta_cas {
+            return Err(Status::invalid_argument(
+                "protected pool metadata rename requires RenameDataWithPoolMetaCas",
+            ));
+        }
+        if pool_meta_cas
+            && (request.dst_volume != RUSTFS_META_BUCKET
+                || request.dst_path != "pool.bin"
+                || request.src_volume != ".rustfs.sys/tmp"
+                || !decoded_file_info.from_msgpack
+                || scanner_publication_lease_token.is_some()
+                || bucket_incarnation.is_some()
+                || quota_fence)
+        {
+            return Err(Status::invalid_argument("invalid native pool metadata CAS scope"));
+        }
         let request_decoded_from_msgpack = decoded_file_info.from_msgpack;
         #[cfg(feature = "e2e-test-hooks")]
         let observation = startup_cas_rename_observation(&target, &request, &decoded_file_info.value);
@@ -1647,6 +2147,18 @@ impl NodeService {
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
             before_handler_started,
         );
+        #[cfg(feature = "e2e-test-hooks")]
+        super::e2e_rpc_delay::disk(
+            if multipart_rename {
+                super::e2e_rpc_delay::Method::RenameMultipartData
+            } else {
+                super::e2e_rpc_delay::Method::RenameData
+            },
+            &request.dst_volume,
+            &request.dst_path,
+            request_id.as_deref(),
+        )
+        .await;
         let handler_await_started = rustfs_io_metrics::put_stage_timer();
         let result = target
             .rename_local_data(
@@ -1663,6 +2175,12 @@ impl NodeService {
             handler_await_started,
         );
         let after_handler_started = rustfs_io_metrics::put_stage_timer();
+        let result = result.and_then(|mut result| {
+            if let Some(publication) = result.multipart_source.as_mut() {
+                publication.prepare_wire()?;
+            }
+            Ok(result)
+        });
         #[cfg(feature = "e2e-test-hooks")]
         if let Some(mut observation) = observation {
             observation["ok"] = serde_json::json!(result.is_ok());
@@ -1713,9 +2231,155 @@ impl NodeService {
         Ok(response)
     }
 
+    pub(super) async fn handle_rename_data_batch(
+        &self,
+        request: Request<RenameDataBatchRequest>,
+    ) -> Result<Response<super::ResponseStream<RenameDataBatchResult>>, Status> {
+        const MAX_BATCH_ITEMS: usize = 16;
+
+        if request.get_ref().items.is_empty() || request.get_ref().items.len() > MAX_BATCH_ITEMS {
+            return Err(Status::invalid_argument("rename batch item count must be between 1 and 16"));
+        }
+        let canonical_body = rustfs_protos::canonical_rename_data_batch_request_body(request.get_ref())
+            .map_err(|_| Status::invalid_argument("rename batch body length cannot be represented"))?;
+        let has_body_digest = request
+            .metadata()
+            .get("x-rustfs-content-sha256")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| !value.is_empty() && value != "UNSIGNED-PAYLOAD");
+        if !has_body_digest {
+            return Err(Status::permission_denied("rename batch requires a body-bound digest"));
+        }
+        crate::storage::storage_api::verify_tonic_canonical_body_digest(&request, &canonical_body)
+            .map_err(|_| Status::permission_denied("rename batch requires body-bound authentication"))?;
+        let request = request.into_inner();
+        if request.src_volume == RUSTFS_META_MULTIPART_BUCKET {
+            return Err(Status::invalid_argument("multipart source requires RenameMultipartData"));
+        }
+
+        let target = self.local_mutation_target();
+        if target.object_requires_incarnation(&request.dst_volume, &request.dst_path) {
+            return Err(Status::failed_precondition(
+                "incarnation-bound rename cannot use ordinary batch transport",
+            ));
+        }
+        let mut seen_indexes = 0_u16;
+        let mut prepared = Vec::with_capacity(request.items.len());
+        for item in request.items {
+            let item_index =
+                usize::try_from(item.item_index).map_err(|_| Status::invalid_argument("invalid rename batch item index"))?;
+            if item_index >= MAX_BATCH_ITEMS || seen_indexes & (1_u16 << item_index) != 0 {
+                return Err(Status::invalid_argument("rename batch item indexes must be unique and below 16"));
+            }
+            seen_indexes |= 1_u16 << item_index;
+            if item.disk.is_empty() || prepared.iter().any(|(_, disk, _)| disk == &item.disk) {
+                return Err(Status::invalid_argument("rename batch disk references must be non-empty and unique"));
+            }
+            let file_info = decode_batch_rename_file_info(&item.file_info_msgpack)
+                .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo"))?;
+            if file_info.is_canonical_delete_marker() {
+                file_info
+                    .validate_for_metadata_read()
+                    .map_err(|_| Status::invalid_argument("invalid rename batch delete marker"))?;
+            } else {
+                file_info
+                    .validate_for_erasure_write()
+                    .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo geometry"))?;
+            }
+            if rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, QUOTA_MUTATION_FENCE_METADATA_SUFFIX)
+                || rustfs_utils::http::metadata_compat::contains_key_str(
+                    &file_info.metadata,
+                    POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+                )
+            {
+                return Err(Status::invalid_argument("protected rename cannot use ordinary batch transport"));
+            }
+            prepared.push((item.item_index, item.disk, file_info));
+        }
+        let src_volume = Arc::<str>::from(request.src_volume);
+        let src_path = Arc::<str>::from(request.src_path);
+        let dst_volume = Arc::<str>::from(request.dst_volume);
+        let dst_path = Arc::<str>::from(request.dst_path);
+        let (tx, rx) = tokio::sync::mpsc::channel(prepared.len());
+        let prepared_items = prepared.len();
+        let resource_context = crate::storage::storage_api::RemoteBackgroundIo::take_current();
+        tokio::spawn(crate::storage::storage_api::with_remote_background_io(resource_context, async move {
+            let dispatch_started_at = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
+            let mut first_item_at = None;
+            let mut completed_items = 0usize;
+            let mut pending = FuturesUnordered::new();
+            for (item_index, disk, file_info) in prepared {
+                let target = target.clone();
+                let src_volume = Arc::clone(&src_volume);
+                let src_path = Arc::clone(&src_path);
+                let dst_volume = Arc::clone(&dst_volume);
+                let dst_path = Arc::clone(&dst_path);
+                pending.push(async move {
+                    let result = std::panic::AssertUnwindSafe(async {
+                        let result = target
+                            .rename_local_data(&disk, (&src_volume, &src_path), &file_info, (&dst_volume, &dst_path), None, None)
+                            .await;
+                        match result.and_then(|value| encode_msgpack_named(&value, "RenameDataResp")) {
+                            Ok(payload) => RenameDataBatchResult {
+                                item_index,
+                                success: true,
+                                error: None,
+                                rename_data_resp_msgpack: payload.into(),
+                            },
+                            Err(error) => RenameDataBatchResult {
+                                item_index,
+                                success: false,
+                                error: Some(error.into()),
+                                rename_data_resp_msgpack: Vec::new().into(),
+                            },
+                        }
+                    })
+                    .catch_unwind()
+                    .await;
+                    (item_index, result)
+                });
+            }
+            while let Some(outcome) = pending.next().await {
+                let (item_index, result) = outcome;
+                let response = match result {
+                    Ok(response) => response,
+                    Err(_) => RenameDataBatchResult {
+                        item_index,
+                        success: false,
+                        error: Some(DiskError::Unexpected.into()),
+                        rename_data_resp_msgpack: Vec::new().into(),
+                    },
+                };
+                if let Some(dispatch_started_at) = dispatch_started_at {
+                    let completed_at = Instant::now();
+                    completed_items += 1;
+                    match first_item_at {
+                        Some(first_item_at) if completed_items == prepared_items => {
+                            rustfs_io_metrics::record_ecstore_rename_batch_server_first_to_last(
+                                completed_at.saturating_duration_since(first_item_at),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            rustfs_io_metrics::record_ecstore_rename_batch_server_dispatch_to_first(
+                                completed_at.saturating_duration_since(dispatch_started_at),
+                            );
+                            first_item_at = Some(completed_at);
+                            if completed_items == prepared_items {
+                                rustfs_io_metrics::record_ecstore_rename_batch_server_first_to_last(std::time::Duration::ZERO);
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(Ok(response)).await;
+            }
+        }));
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+    }
+
     pub(super) async fn handle_list_dir(&self, request: Request<ListDirRequest>) -> Result<Response<ListDirResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.list_dir("", &request.volume, &request.dir_path, request.count).await {
                 Ok(volumes) => Ok(Response::new(ListDirResponse {
                     success: true,
@@ -1751,7 +2415,7 @@ impl NodeService {
             "rename_file",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let result = if request.durable {
                 disk.rename_file_durable(&request.src_volume, &request.src_path, &request.dst_volume, &request.dst_path)
                     .await
@@ -1789,8 +2453,18 @@ impl NodeService {
             rustfs_protos::canonical_rename_part_request_body(request.get_ref()),
             "rename_part",
         )?;
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::RenamePart,
+                &request.dst_volume,
+                &request.dst_path,
+                request_id.as_deref(),
+            )
+            .await;
             match disk
                 .rename_part(
                     &request.src_volume,
@@ -1828,7 +2502,7 @@ impl NodeService {
             "prepare_part_transaction",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk
                 .prepare_part_transaction(
                     &request.src_volume,
@@ -1869,11 +2543,23 @@ impl NodeService {
         verify_tonic_canonical_body_digest(&request, &body)
             .map_err(|_| Status::permission_denied("delete recovery requires body-bound v2 authentication"))?;
         let request = request.into_inner();
-        if request.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION {
+        let protocol_version = request.protocol_version;
+        if !matches!(
+            protocol_version,
+            DELETE_RECOVERY_PROTOCOL_VERSION | BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION
+        ) {
             return Err(Status::unimplemented("incompatible delete recovery protocol"));
         }
         let operation: DeleteRecoveryRpcOperation = rustfs_protos::decode_delete_recovery_payload(&request.operation)
             .map_err(|_| Status::invalid_argument("invalid delete recovery operation"))?;
+        if protocol_version == BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION
+            && !matches!(
+                operation,
+                DeleteRecoveryRpcOperation::ApplyVersion { .. } | DeleteRecoveryRpcOperation::ApplyVersions { .. }
+            )
+        {
+            return Err(Status::invalid_argument("bounded prepare protocol requires a delete prepare operation"));
+        }
         if request.operation.len() > operation.max_wire_payload_bytes() {
             return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
         }
@@ -1887,13 +2573,61 @@ impl NodeService {
             {
                 return Err(Status::invalid_argument("recoverable batch delete exceeds 1000 object/version requests"));
             }
+            DeleteRecoveryRpcOperation::DiscoverBounded { max_entries, .. }
+                if *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES =>
+            {
+                return Err(Status::invalid_argument("invalid bounded delete discovery entry limit"));
+            }
+            DeleteRecoveryRpcOperation::InspectBounded {
+                transaction,
+                max_entries,
+                ..
+            } if transaction.is_nil() || *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES => {
+                return Err(Status::invalid_argument("invalid bounded delete inspection"));
+            }
+            DeleteRecoveryRpcOperation::SettleBounded(request)
+                if request.transaction.is_nil()
+                    || request.max_entries == 0
+                    || request.max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES =>
+            {
+                return Err(Status::invalid_argument("invalid bounded delete settlement"));
+            }
             DeleteRecoveryRpcOperation::Discover { limit, .. } if *limit == 0 || *limit > 256 => {
                 return Err(Status::invalid_argument("delete recovery page limit must be between 1 and 256"));
             }
-            DeleteRecoveryRpcOperation::Inspect { transaction, .. } | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+            DeleteRecoveryRpcOperation::Inspect { transaction, .. }
+            | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+            | DeleteRecoveryRpcOperation::TryPublishPrepared { transaction, .. }
+            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { transaction, .. }
                 if transaction.is_nil() =>
             {
                 return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
+            }
+            DeleteRecoveryRpcOperation::TryPublishPrepared { object, .. }
+            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { object, .. }
+                if object.starts_with('/') =>
+            {
+                return Err(Status::invalid_argument("prepared delete recovery requires a relative object key"));
+            }
+            DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries }
+                if items.is_empty()
+                    || items.len() > 1000
+                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
+                    || items
+                        .iter()
+                        .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
+            {
+                return Err(Status::invalid_argument("invalid batched prepared delete publication"));
+            }
+            DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries }
+                if items.is_empty()
+                    || items.len() > 1000
+                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
+                    || items
+                        .iter()
+                        .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
+            {
+                return Err(Status::invalid_argument("invalid batched prepared delete finalization"));
             }
             DeleteRecoveryRpcOperation::ApplyVersion { opts, .. } | DeleteRecoveryRpcOperation::ApplyVersions { opts, .. }
                 if opts.old_data_dir.is_none_or(|transaction| transaction.is_nil())
@@ -1921,7 +2655,7 @@ impl NodeService {
             }
             _ => {}
         }
-        let result = if let Some(disk) = self.find_disk(&request.disk).await {
+        let result = if let Some(disk) = self.find_disk(&request.disk).await? {
             match operation {
                 DeleteRecoveryRpcOperation::Exists { object } => disk
                     .has_delete_transaction_evidence(&request.volume, &object)
@@ -1946,14 +2680,30 @@ impl NodeService {
                         errors.into_iter().map(|error| error.map(|error| error.to_u32())).collect(),
                     ))
                 }
+                DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk
+                    .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
+                    .await
+                    .map(DeleteRecoveryRpcReply::DiscoveredBounded),
                 DeleteRecoveryRpcOperation::Discover { object, cursor, limit } => disk
                     .discover_delete_transactions(&request.volume, object.as_deref(), cursor, limit)
                     .await
                     .map(DeleteRecoveryRpcReply::Discovered),
+                DeleteRecoveryRpcOperation::InspectBounded {
+                    object,
+                    transaction,
+                    max_entries,
+                } => disk
+                    .inspect_delete_transaction_bounded(&request.volume, &object, transaction, max_entries)
+                    .await
+                    .map(DeleteRecoveryRpcReply::InspectedBounded),
                 DeleteRecoveryRpcOperation::Inspect { object, transaction } => disk
                     .inspect_delete_transaction(&request.volume, &object, transaction)
                     .await
                     .map(DeleteRecoveryRpcReply::Inspected),
+                DeleteRecoveryRpcOperation::SettleBounded(operation) => disk
+                    .settle_delete_transaction_bounded(&request.volume, operation)
+                    .await
+                    .map(DeleteRecoveryRpcReply::SettledBounded),
                 DeleteRecoveryRpcOperation::Settle {
                     object,
                     transaction,
@@ -1963,6 +2713,30 @@ impl NodeService {
                     .settle_delete_transaction(&request.volume, &object, transaction, expected_fingerprint, action)
                     .await
                     .map(DeleteRecoveryRpcReply::Settled),
+                DeleteRecoveryRpcOperation::TryPublishPrepared { object, transaction } => disk
+                    .try_publish_prepared_delete_for_rpc(&request.volume, &object, transaction)
+                    .await
+                    .map(|opt| {
+                        DeleteRecoveryRpcReply::TryPublishedPrepared(
+                            opt.map(|(journal, sole, satisfied)| (Box::new(journal), sole, satisfied)),
+                        )
+                    }),
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
+                    object,
+                    transaction,
+                    journal,
+                } => disk
+                    .try_finish_and_finalize_prepared_delete_for_rpc(&request.volume, &object, transaction, &journal)
+                    .await
+                    .map(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared),
+                DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries } => {
+                    disk.try_publish_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
+                        .await
+                }
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries } => {
+                    disk.try_finish_and_finalize_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
+                        .await
+                }
             }
         } else {
             Err(DiskError::DiskNotFound)
@@ -1976,14 +2750,14 @@ impl NodeService {
                 }
                 Ok(Response::new(RecoverDeleteTransactionResponse {
                     success: true,
-                    protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+                    protocol_version,
                     result: result.into(),
                     error: None,
                 }))
             }
             Err(error) => Ok(Response::new(RecoverDeleteTransactionResponse {
                 success: false,
-                protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+                protocol_version,
                 result: Bytes::new(),
                 error: Some(error.into()),
             })),
@@ -2000,7 +2774,7 @@ impl NodeService {
             "settle_part_transaction",
         )?;
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let action = if request.rollback {
                 PartTransactionAction::Rollback
             } else {
@@ -2029,7 +2803,7 @@ impl NodeService {
         request: Request<CheckPartsRequest>,
     ) -> Result<Response<CheckPartsResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
                 Ok(file_info) => file_info,
                 Err(err) => {
@@ -2078,7 +2852,7 @@ impl NodeService {
         request: Request<ReadPartsRequest>,
     ) -> Result<Response<ReadPartsResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.read_parts(&request.bucket, &request.paths).await {
                 Ok(data) => {
                     let data = match rmp_serde::to_vec(&data) {
@@ -2118,7 +2892,7 @@ impl NodeService {
         request: Request<VerifyFileRequest>,
     ) -> Result<Response<VerifyFileResponse>, Status> {
         let request = request.into_inner();
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
                 Ok(file_info) => file_info,
                 Err(err) => {
@@ -2174,6 +2948,8 @@ impl NodeService {
             }
         }
         verify_disk_mutation_digest(&request, rustfs_protos::canonical_delete_request_body(request.get_ref()), "delete")?;
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
         if !request.bucket_incarnation_id.is_empty() {
             if !request.scanner_publication_lease_token.is_empty() {
@@ -2188,6 +2964,14 @@ impl NodeService {
             };
             let value = serde_json::from_str::<DeleteOptions>(&request.options)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::Delete,
+                &request.volume,
+                &request.path,
+                request_id.as_deref(),
+            )
+            .await;
             let result = store
                 .delete_local_path_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
                 .await;
@@ -2196,7 +2980,7 @@ impl NodeService {
                 error: result.err().map(Into::into),
             }));
         }
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             let options = match serde_json::from_str::<DeleteOptions>(&request.options) {
                 Ok(options) => options,
                 Err(err) => {
@@ -2228,7 +3012,7 @@ impl NodeService {
                         }));
                     };
                     match store.acquire_scanner_publication_lease_guard(token).await {
-                        Ok(guard) => Some(Arc::new(guard)),
+                        Ok(guard) => Some(guard as Arc<dyn Send + Sync>),
                         Err(err) => {
                             return Ok(Response::new(DeleteResponse {
                                 success: false,
@@ -2239,6 +3023,14 @@ impl NodeService {
                 } else {
                     None
                 };
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::Delete,
+                &request.volume,
+                &request.path,
+                request_id.as_deref(),
+            )
+            .await;
             match disk
                 .delete_with_scanner_publication_lease_and_guard(
                     &request.volume,
@@ -2267,6 +3059,7 @@ impl NodeService {
     }
 
     pub(super) async fn handle_write_all(&self, request: Request<WriteAllRequest>) -> Result<Response<WriteAllResponse>, Status> {
+        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_WRITE_ALL);
         verify_disk_mutation_digest(&request, rustfs_protos::canonical_write_all_request_body(request.get_ref()), "write_all")?;
         let request = request.into_inner();
         let data_len = request.data.len();
@@ -2280,7 +3073,7 @@ impl NodeService {
             INTERNODE_TRANSPORT_BACKEND_GRPC,
             data_len,
         );
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.write_all(&request.volume, &request.path, request.data).await {
                 Ok(_) => Ok(Response::new(WriteAllResponse {
                     success: true,
@@ -2303,6 +3096,48 @@ impl NodeService {
                 success: false,
                 error: Some(DiskError::other("cannot find disk".to_string()).into()),
             }))
+        }
+    }
+
+    pub(super) async fn handle_write_format_control(
+        &self,
+        request: Request<WriteFormatControlRequest>,
+    ) -> Result<Response<WriteAllResponse>, Status> {
+        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_WRITE_ALL);
+        let canonical = rustfs_protos::canonical_write_format_control_request_body(request.get_ref())
+            .map_err(|_| Status::invalid_argument("format control request length cannot be represented"))?;
+        verify_tonic_canonical_body_digest(&request, &canonical)
+            .map_err(|_| Status::permission_denied("format control requires a signed canonical body"))?;
+        validate_format_control_path(&request.get_ref().path)
+            .map_err(|_| Status::invalid_argument("unsupported format control filename"))?;
+        let request = request.into_inner();
+        let metrics = runtime_sources::current_internode_metrics();
+        metrics.record_incoming_request_for_operation_and_backend(
+            INTERNODE_OPERATION_GRPC_WRITE_ALL,
+            INTERNODE_TRANSPORT_BACKEND_GRPC,
+        );
+        metrics.record_recv_bytes_for_operation_and_backend(
+            INTERNODE_OPERATION_GRPC_WRITE_ALL,
+            INTERNODE_TRANSPORT_BACKEND_GRPC,
+            request.data.len(),
+        );
+        let target = self.local_mutation_target();
+        let result = target
+            .write_local_format_control(&request.disk, &request.path, request.data)
+            .await;
+        match result {
+            Ok(()) => Ok(Response::new(WriteAllResponse {
+                success: true,
+                error: None,
+            })),
+            Err(error) => {
+                metrics
+                    .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
+                Ok(Response::new(WriteAllResponse {
+                    success: false,
+                    error: Some(error.into()),
+                }))
+            }
         }
     }
 
@@ -2331,7 +3166,7 @@ impl NodeService {
             INTERNODE_TRANSPORT_BACKEND_GRPC,
             data_len,
         );
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk
                 .compare_and_update_file(&request.volume, &request.path, request.expected, request.replacement)
                 .await
@@ -2371,6 +3206,7 @@ impl NodeService {
     }
 
     pub(super) async fn handle_read_all(&self, request: Request<ReadAllRequest>) -> Result<Response<ReadAllResponse>, Status> {
+        let _duration = InternodeRpcDurationGuard::handler(INTERNODE_OPERATION_GRPC_READ_ALL);
         debug!("read all");
 
         let request = request.into_inner();
@@ -2379,7 +3215,7 @@ impl NodeService {
             INTERNODE_OPERATION_GRPC_READ_ALL,
             INTERNODE_TRANSPORT_BACKEND_GRPC,
         );
-        if let Some(disk) = self.find_disk(&request.disk).await {
+        if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.read_all(&request.volume, &request.path).await {
                 Ok(data) => {
                     metrics.record_sent_bytes_for_operation_and_backend(
@@ -2419,7 +3255,9 @@ impl NodeService {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeleteOptions, compat_response_json, decode_msgpack_or_json, decode_rename_data_request_file_info,
+        DeleteOptions, INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION, INTERNODE_OPERATION_GRPC_READ_MULTIPLE,
+        InternodeRpcDurationGuard, compat_response_json, decode_delete_versions_request_versions, decode_msgpack_or_json,
+        decode_multipart_rename_request_file_info, decode_rename_data_request_file_info,
         encode_batch_read_version_response_payloads, encode_delete_versions_errors, encode_file_info_msgpack, encode_msgpack,
         encode_msgpack_named, encode_read_multiple_response_payloads, encode_rename_data_response_payloads,
         rejects_legacy_delete_transaction,
@@ -2429,9 +3267,9 @@ mod tests {
     use crate::storage::storage_api::ReadMultipleResp;
     use crate::storage::storage_api::RenameDataResp;
     use crate::storage::storage_api::rpc_consumer::node_service::BatchReadVersionResp;
-    use rustfs_filemeta::FileInfo;
+    use rustfs_filemeta::{FileInfo, FileInfoVersions};
     use rustfs_io_metrics::internode_metrics::global_internode_metrics;
-    use rustfs_protos::proto_gen::node_service::ReadVersionRequest;
+    use rustfs_protos::proto_gen::node_service::{DeleteVersionsRequest, ReadVersionRequest};
     use serde::{Deserialize, Serialize};
     use serial_test::serial;
     use tonic::Request;
@@ -2441,6 +3279,118 @@ mod tests {
     struct SamplePayload {
         name: String,
         count: u32,
+    }
+
+    fn delete_versions_group(name: &str) -> FileInfoVersions {
+        FileInfoVersions {
+            volume: "bucket".to_string(),
+            name: name.to_string(),
+            versions: vec![FileInfo {
+                name: name.to_string(),
+                version_id: Some(Uuid::from_u128(1)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delete_versions_msgpack_only_decodes_every_binary_item() {
+        let groups = [delete_versions_group("first"), delete_versions_group("second")];
+        let request = DeleteVersionsRequest {
+            versions_bin: groups
+                .iter()
+                .map(|group| {
+                    encode_msgpack_named(group, "FileInfoVersions")
+                        .expect("encode delete group")
+                        .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let decoded = decode_delete_versions_request_versions(&request).expect("decode msgpack-only batch");
+        assert_eq!(decoded.len(), groups.len());
+        for (actual, expected) in decoded.iter().zip(&groups) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.versions, expected.versions);
+        }
+    }
+
+    #[test]
+    fn delete_versions_msgpack_list_controls_length_and_values_with_legacy_json_present() {
+        for json_count in [0, 1, 2, 3] {
+            let request = DeleteVersionsRequest {
+                versions: vec!["invalid legacy JSON".to_string(); json_count],
+                versions_bin: ["first", "second"]
+                    .iter()
+                    .map(|name| {
+                        encode_msgpack_named(&delete_versions_group(name), "FileInfoVersions")
+                            .expect("encode binary delete group")
+                            .into()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+
+            let decoded = decode_delete_versions_request_versions(&request).expect("binary batch must take precedence");
+            assert_eq!(decoded.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        }
+    }
+
+    #[test]
+    fn delete_versions_json_only_preserves_legacy_batch() {
+        let groups = [delete_versions_group("first"), delete_versions_group("second")];
+        let request = DeleteVersionsRequest {
+            versions: groups
+                .iter()
+                .map(|group| serde_json::to_string(group).expect("encode legacy delete group"))
+                .collect(),
+            ..Default::default()
+        };
+
+        let decoded = decode_delete_versions_request_versions(&request).expect("decode legacy JSON batch");
+        assert_eq!(decoded.len(), groups.len());
+        for (actual, expected) in decoded.iter().zip(&groups) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.versions, expected.versions);
+        }
+    }
+
+    #[test]
+    fn delete_versions_invalid_binary_item_never_uses_valid_json() {
+        let json = serde_json::to_string(&delete_versions_group("legacy")).expect("encode legacy group");
+        for invalid in [bytes::Bytes::new(), bytes::Bytes::from_static(b"invalid-msgpack")] {
+            let request = DeleteVersionsRequest {
+                versions: vec![json.clone(), json.clone()],
+                versions_bin: vec![
+                    encode_msgpack_named(&delete_versions_group("first"), "FileInfoVersions")
+                        .expect("encode valid first group")
+                        .into(),
+                    invalid,
+                ],
+                ..Default::default()
+            };
+
+            assert!(
+                decode_delete_versions_request_versions(&request).is_err(),
+                "malformed binary batch must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_versions_invalid_json_only_batch_fails_and_empty_batch_stays_empty() {
+        let invalid = DeleteVersionsRequest {
+            versions: vec!["invalid JSON".to_string()],
+            ..Default::default()
+        };
+        assert!(decode_delete_versions_request_versions(&invalid).is_err());
+        assert!(
+            decode_delete_versions_request_versions(&DeleteVersionsRequest::default())
+                .expect("empty legacy batch")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2523,6 +3473,230 @@ mod tests {
         assert_eq!(snapshot.errors_total, 1);
         assert!(snapshot.recv_bytes_total > 0);
         metrics.reset_for_test();
+    }
+
+    #[test]
+    fn unary_duration_guard_records_read_multiple_and_batch_operations() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            for operation in [
+                INTERNODE_OPERATION_GRPC_READ_MULTIPLE,
+                INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+            ] {
+                rustfs_io_metrics::internode_metrics::global_internode_metrics().record_duration_for_operation_and_backend(
+                    operation,
+                    super::INTERNODE_TRANSPORT_BACKEND_GRPC,
+                    std::time::Duration::from_secs(1),
+                );
+                drop(InternodeRpcDurationGuard::handler(operation));
+            }
+        });
+
+        let entries = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(composite, _, _, _)| {
+                matches!(
+                    composite.key().name(),
+                    "rustfs_system_network_internode_operation_duration_ms"
+                        | "rustfs_system_network_internode_operation_server_duration_ms"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries.len(),
+            4,
+            "client RTT and server latency must have distinct series for each operation"
+        );
+        for (composite, _, _, value) in entries {
+            let operation = composite
+                .key()
+                .labels()
+                .find(|label| label.key() == "operation")
+                .map(|label| label.value().to_string())
+                .expect("duration metric should carry an operation label");
+            assert!(
+                operation == INTERNODE_OPERATION_GRPC_READ_MULTIPLE || operation == INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION
+            );
+            match value {
+                DebugValue::Histogram(samples) => {
+                    assert_eq!(samples.len(), 1, "client RTT and server latency must not share a histogram");
+                    if composite.key().name() == "rustfs_system_network_internode_operation_duration_ms" {
+                        assert_eq!(samples[0].0, 1000.0);
+                    }
+                }
+                other => panic!("duration metric must be a histogram, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn format_control_handler_metrics_count_admitted_payload_once() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use rustfs_protos::proto_gen::node_service::WriteFormatControlRequest;
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let enabled = rustfs_io_metrics::metrics_enabled();
+        rustfs_io_metrics::set_metrics_enabled(true);
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("handler metrics runtime");
+            runtime.block_on(async {
+                let server = make_server();
+                let message = WriteFormatControlRequest {
+                    disk: "missing-format-target".into(),
+                    path: "format.json.bootstrap".into(),
+                    data: bytes::Bytes::from_static(b"format-plan"),
+                };
+                let mut request = Request::new(message.clone());
+                let canonical =
+                    rustfs_protos::canonical_write_format_control_request_body(request.get_ref()).expect("canonical control");
+                crate::storage::storage_api::set_tonic_canonical_body_digest(&mut request, &canonical).expect("control digest");
+                request
+                    .metadata_mut()
+                    .insert("x-rustfs-rpc-auth-version", "2".parse().expect("v2 header"));
+                let response = server
+                    .handle_write_format_control(request)
+                    .await
+                    .expect("typed target failure")
+                    .into_inner();
+                assert!(!response.success);
+                let error = server
+                    .handle_write_format_control(Request::new(message))
+                    .await
+                    .expect_err("unsigned control rejection");
+                assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            });
+        });
+        rustfs_io_metrics::set_metrics_enabled(enabled);
+        let entries = snapshotter.snapshot().into_vec();
+        let value = |name: &str| {
+            &entries
+                .iter()
+                .find(|(key, _, _, _)| {
+                    key.key().name() == name
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "operation" && label.value() == "grpc_write_all")
+                })
+                .expect("format-control handler metric")
+                .3
+        };
+        for (name, expected) in [
+            ("rustfs_system_network_internode_operation_requests_incoming_total", 1),
+            ("rustfs_system_network_internode_operation_recv_bytes_total", 11),
+            ("rustfs_system_network_internode_operation_errors_total", 1),
+        ] {
+            assert!(matches!(value(name), DebugValue::Counter(count) if *count == expected), "{name}");
+        }
+        assert!(
+            matches!(value("rustfs_system_network_internode_operation_server_duration_ms"), DebugValue::Histogram(samples) if samples.len() == 2)
+        );
+        assert!(
+            matches!(value("rustfs_system_network_internode_rpc_active"), DebugValue::Gauge(active) if active.into_inner() == 0.0)
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|(key, _, _, _)| key.key().name() != "rustfs_system_network_internode_operation_duration_ms")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn handlers_record_duration_on_missing_disk_errors() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use rustfs_protos::proto_gen::node_service::{
+            BatchReadVersionRequest, ReadAllRequest, ReadMultipleRequest, WriteAllRequest,
+        };
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("handler-level metrics test runtime");
+            runtime.block_on(async {
+                let server = make_server();
+                let read_multiple = server
+                    .handle_read_multiple(Request::new(ReadMultipleRequest {
+                        disk: "missing-disk".to_owned(),
+                        read_multiple_req: String::new(),
+                        read_multiple_req_bin: Vec::new().into(),
+                    }))
+                    .await
+                    .expect("ReadMultiple handler should return a response")
+                    .into_inner();
+                assert!(!read_multiple.success);
+
+                let batch_read_version = server
+                    .handle_batch_read_version(Request::new(BatchReadVersionRequest {
+                        disk: "missing-disk".to_owned(),
+                        batch_read_version_req: String::new(),
+                        batch_read_version_req_bin: Vec::new().into(),
+                    }))
+                    .await
+                    .expect("BatchReadVersion handler should return a response")
+                    .into_inner();
+                assert!(!batch_read_version.success);
+                let read_all = server
+                    .handle_read_all(Request::new(ReadAllRequest {
+                        disk: "missing-disk".to_owned(),
+                        volume: "bucket".to_owned(),
+                        path: "key".to_owned(),
+                    }))
+                    .await
+                    .expect("ReadAll failure response")
+                    .into_inner();
+                assert!(!read_all.success);
+                let write_all = server
+                    .handle_write_all(Request::new(WriteAllRequest {
+                        disk: "missing-disk".to_owned(),
+                        volume: "bucket".to_owned(),
+                        path: "key".to_owned(),
+                        data: bytes::Bytes::new(),
+                    }))
+                    .await;
+                assert!(!write_all.is_ok_and(|response| response.into_inner().success));
+            });
+        });
+
+        let entries = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(composite, _, _, _)| {
+                composite.key().name() == "rustfs_system_network_internode_operation_server_duration_ms"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 4);
+        for (composite, _, _, value) in entries {
+            let operation = composite
+                .key()
+                .labels()
+                .find(|label| label.key() == "operation")
+                .map(|label| label.value().to_string())
+                .expect("handler duration metric should carry an operation label");
+            assert!(
+                [
+                    INTERNODE_OPERATION_GRPC_READ_MULTIPLE,
+                    INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION,
+                    rustfs_io_metrics::internode_metrics::INTERNODE_OPERATION_GRPC_READ_ALL,
+                    rustfs_io_metrics::internode_metrics::INTERNODE_OPERATION_GRPC_WRITE_ALL,
+                ]
+                .contains(&operation.as_str())
+            );
+            assert!(matches!(value, DebugValue::Histogram(samples) if !samples.is_empty()));
+        }
     }
 
     #[test]
@@ -2723,6 +3897,24 @@ mod tests {
                 assert!(error.to_string().contains("decode FileInfo msgpack failed"), "unexpected error: {error}");
             },
         );
+    }
+
+    #[test]
+    fn multipart_rename_file_info_requires_exactly_one_msgpack_value() {
+        let file_info = FileInfo::default();
+        let encoded = rmp_serde::to_vec_named(&file_info).expect("multipart FileInfo encoding");
+        let decoded = decode_multipart_rename_request_file_info(&encoded).expect("valid multipart FileInfo");
+        assert!(decoded.from_msgpack);
+        for invalid in [Vec::new(), b"not-msgpack".to_vec(), {
+            let mut trailing = encoded;
+            trailing.push(0xc0);
+            trailing
+        }] {
+            assert!(
+                decode_multipart_rename_request_file_info(&invalid).is_err(),
+                "new multipart rename must not accept absent, malformed or trailing FileInfo bytes"
+            );
+        }
     }
 
     #[test]
@@ -2986,5 +4178,306 @@ mod tests {
                 assert_eq!(decoded.path, responses[0].path);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod multipart_index_tests {
+    use super::{DiskInfoOptions, DiskInfoRequest, FileInfo, RUSTFS_META_MULTIPART_BUCKET};
+    use crate::storage::storage_api::ecstore_disk::{MultipartIndexRpcReply, MultipartIndexRpcRequest};
+    use crate::storage::storage_api::{StorageDiskRpcExt as _, set_tonic_canonical_body_digest, verify_tonic_rpc_response_proof};
+    use sha2::{Digest, Sha256};
+    use tonic::Request;
+    use uuid::Uuid;
+
+    fn request(target: &str, query: &MultipartIndexRpcRequest) -> Request<DiskInfoRequest> {
+        let mut request = Request::new(DiskInfoRequest {
+            disk: target.into(),
+            opts: serde_json::to_string(query).expect("index request JSON"),
+        });
+        set_tonic_canonical_body_digest(&mut request, &query.canonical_request(target).expect("canonical index request"))
+            .expect("body digest");
+        request
+            .metadata_mut()
+            .insert("x-rustfs-rpc-auth-version", "2".parse().expect("version metadata"));
+        request
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipart_index_disk_info_handler_roundtrip_is_signed_fresh_and_keeps_ordinary_disk_info() {
+        let _ = rustfs_credentials::set_global_rpc_secret("multipart-index-handler-test-secret".to_owned());
+        let root = tempfile::tempdir().expect("RPC storage root");
+        let env = Box::pin(
+            rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(root.path())
+                .init_bucket_metadata(false)
+                .build(),
+        )
+        .await;
+        let service = super::super::make_server();
+        let target = env.endpoint_pools.as_ref()[0].endpoints.as_ref()[0].to_string();
+        let disk = service.find_disk(&target).await.expect("disk lookup").expect("local disk");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::storage::storage_api::ecstore_disk::wait_for_multipart_index_bootstrap(&disk),
+        )
+        .await
+        .expect("bootstrap completes")
+        .expect("local bootstrap worker");
+        let bucket = "multipart-index-rpc-bucket";
+        disk.make_volume(bucket).await.expect("fixture bucket");
+        let query = MultipartIndexRpcRequest::new(bucket, None);
+        let first = service
+            .handle_disk_info(request(&target, &query))
+            .await
+            .expect("new operation handler")
+            .into_inner();
+        assert!(first.success);
+        let reply: MultipartIndexRpcReply = serde_json::from_str(&first.disk_info).expect("dedicated signed response");
+        let id = reply.page.disk_id;
+        reply.validate(&query, id).expect("validated page");
+        verify_tonic_rpc_response_proof(
+            &query.canonical_response(&target, &reply.page).expect("canonical response"),
+            &reply.proof,
+        )
+        .expect("actual handler response proof");
+        assert!(reply.page.roots.is_empty());
+
+        let key = "old-coordinator-write";
+        let sha = rustfs_utils::crypto::hex(Sha256::digest(format!("{bucket}/{key}")));
+        let path = format!("{sha}/{}x1", Uuid::new_v4());
+        let mut info = FileInfo::new(&path, 2, 2);
+        info.erasure.index = 1;
+        info.data_dir = Some(Uuid::new_v4());
+        info.mod_time = Some(time::OffsetDateTime::now_utc());
+        info.fresh = true;
+        info.metadata
+            .insert("x-rustfs-internal-multipart-bucket".into(), bucket.into());
+        info.metadata.insert("x-rustfs-internal-multipart-object".into(), key.into());
+        disk.write_metadata(bucket, RUSTFS_META_MULTIPART_BUCKET, &path, info)
+            .await
+            .expect("old disk write API");
+        let second_query = MultipartIndexRpcRequest::new(bucket, None);
+        let second = service
+            .handle_disk_info(request(&target, &second_query))
+            .await
+            .expect("fresh page")
+            .into_inner();
+        assert!(second.success);
+        let second: MultipartIndexRpcReply = serde_json::from_str(&second.disk_info).expect("fresh signed response");
+        second.validate(&second_query, id).expect("current challenge");
+        assert_eq!(second.page.roots, vec![sha]);
+        assert!(
+            reply.validate(&second_query, id).is_err(),
+            "prior empty page cannot replay as current readiness"
+        );
+        let ordinary = service
+            .handle_disk_info(Request::new(DiskInfoRequest {
+                disk: target,
+                opts: serde_json::to_string(&DiskInfoOptions::default()).expect("ordinary options"),
+            }))
+            .await
+            .expect("ordinary DiskInfo unchanged")
+            .into_inner();
+        assert!(ordinary.success);
+        serde_json::from_str::<crate::storage::storage_api::DiskInfo>(&ordinary.disk_info)
+            .expect("ordinary response schema unchanged");
+    }
+
+    #[tokio::test]
+    async fn multipart_index_disk_info_rejects_invalid_operation_or_unsigned_request() {
+        let service = super::super::make_server();
+        let query = MultipartIndexRpcRequest::new("bucket", None);
+        let unsigned = Request::new(DiskInfoRequest {
+            disk: "disk".into(),
+            opts: serde_json::to_string(&query).expect("query"),
+        });
+        assert_eq!(
+            service
+                .handle_disk_info(unsigned)
+                .await
+                .expect_err("mandatory body-bound authentication")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let mut invalid = query;
+        invalid.multipart_index.page_cap += 1;
+        let invalid = Request::new(DiskInfoRequest {
+            disk: "disk".into(),
+            opts: serde_json::to_string(&invalid).expect("query"),
+        });
+        assert_eq!(
+            service.handle_disk_info(invalid).await.expect_err("fixed page cap").code(),
+            tonic::Code::InvalidArgument
+        );
+        let duplicate = Request::new(DiskInfoRequest {
+            disk: "disk".into(),
+            opts: serde_json::to_string(&MultipartIndexRpcRequest::new("bucket", None))
+                .expect("valid query")
+                .replacen("\"version\":1", "\"version\":1,\"version\":1", 1),
+        });
+        assert_eq!(
+            service
+                .handle_disk_info(duplicate)
+                .await
+                .expect_err("duplicate query fields")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn recover_delete_transaction_batched_prepared_validation_and_budget_enforcement() {
+        use super::{DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, DeleteOptions, RecoverDeleteTransactionRequest};
+        use crate::storage::storage_api::{DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply};
+
+        let _ = rustfs_credentials::set_global_rpc_secret("batched-prepared-rpc-test-secret".to_owned());
+
+        let make_signed = |disk: &str, volume: &str, op: &DeleteRecoveryRpcOperation| {
+            let mut request = Request::new(RecoverDeleteTransactionRequest {
+                disk: disk.to_owned(),
+                volume: volume.to_owned(),
+                protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+                operation: rmp_serde::to_vec_named(op).expect("encode batch op").into(),
+            });
+            let body =
+                rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref()).expect("canonical body");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("body digest");
+            request
+                .metadata_mut()
+                .insert("x-rustfs-rpc-auth-version", "2".parse().expect("version metadata"));
+            request
+        };
+
+        // 1. Validation rejections (empty, nil tx, leading '/', max_entries > cap).
+        let service = super::super::make_server();
+        let valid_tx = Uuid::new_v4();
+        let invalid_ops = vec![
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(Vec::new(), Some(16)),
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(vec![("/abs".into(), valid_tx)], Some(16)),
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(vec![("rel".into(), Uuid::nil())], Some(16)),
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(
+                vec![("rel".into(), valid_tx)],
+                Some(DELETE_RECOVERY_MAX_INSPECTION_ENTRIES + 1),
+            ),
+            DeleteRecoveryRpcOperation::try_finish_and_finalize_prepared_batch(Vec::new(), Some(16)),
+        ];
+        for op in invalid_ops {
+            let err = service
+                .handle_recover_delete_transaction(make_signed("unknown", "bucket", &op))
+                .await
+                .expect_err("invalid batched prepared op must fail validation");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // 2. Real local disk end-to-end RPC execution: prepare 2 objects, publish via
+        //    TryPublishPreparedBatch with max_entries=Some(0) (cached fast path), then
+        //    finalize via TryFinishAndFinalizePreparedBatch with max_entries=Some(128).
+        let root = tempfile::tempdir().expect("RPC batch delete root");
+        let env = Box::pin(
+            rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(root.path())
+                .init_bucket_metadata(false)
+                .build(),
+        )
+        .await;
+        let service = super::super::make_server();
+        let target = env.endpoint_pools.as_ref()[0].endpoints.as_ref()[0].to_string();
+        let disk = service.find_disk(&target).await.expect("disk lookup").expect("local disk");
+        let bucket = "batched-prepared-rpc-bucket";
+        disk.make_volume(bucket).await.expect("create bucket");
+        let keys = ["obj-a", "obj-b"];
+        for key in keys {
+            let mut info = FileInfo::new(key, 1, 0);
+            info.volume = bucket.to_owned();
+            info.name = key.to_owned();
+            info.version_id = Some(Uuid::nil());
+            info.erasure.index = 1;
+            info.size = 4;
+            info.parts = vec![rustfs_filemeta::ObjectPartInfo {
+                number: 1,
+                size: 4,
+                actual_size: 4,
+                ..Default::default()
+            }];
+            info.data = Some(bytes::Bytes::from_static(b"data"));
+            info.set_inline_data();
+            info.mod_time = Some(time::OffsetDateTime::now_utc());
+            info.fresh = true;
+            disk.write_metadata(bucket, bucket, key, info).await.expect("write metadata");
+        }
+        let tx = Uuid::new_v4();
+        for key in keys {
+            disk.delete_version_recoverable(
+                bucket,
+                key,
+                FileInfo::default(),
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    recoverable_delete: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("prepare recoverable delete");
+        }
+
+        let pub_op = DeleteRecoveryRpcOperation::try_publish_prepared_batch(
+            keys.iter().map(|key| ((*key).to_owned(), tx)).collect(),
+            Some(0),
+        );
+        let pub_resp = service
+            .handle_recover_delete_transaction(make_signed(&target, bucket, &pub_op))
+            .await
+            .expect("batch publish RPC")
+            .into_inner();
+        assert!(pub_resp.success, "batch publish must succeed: {:?}", pub_resp.error);
+        let pub_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&pub_resp.result).expect("decode batch publish reply");
+        let finish_items = match pub_reply {
+            DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results.len(), keys.len());
+                assert_eq!(visited, 0, "cached prepared publish should scan zero entries");
+                assert!(!work_limit_exceeded);
+                keys.iter()
+                    .zip(results)
+                    .map(|(key, entry)| {
+                        let entry = entry.expect("published entry");
+                        assert!(entry.sole && entry.satisfied);
+                        ((*key).to_owned(), tx, entry.journal)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            other => panic!("unexpected publish batch reply: {other:?}"),
+        };
+
+        let fin_op = DeleteRecoveryRpcOperation::try_finish_and_finalize_prepared_batch(finish_items, Some(128));
+        let fin_resp = service
+            .handle_recover_delete_transaction(make_signed(&target, bucket, &fin_op))
+            .await
+            .expect("batch finalize RPC")
+            .into_inner();
+        assert!(fin_resp.success, "batch finalize must succeed: {:?}", fin_resp.error);
+        let fin_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&fin_resp.result).expect("decode batch finalize reply");
+        match fin_reply {
+            DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results, vec![true, true]);
+                assert!(visited <= 128);
+                assert!(!work_limit_exceeded);
+            }
+            other => panic!("unexpected finalize batch reply: {other:?}"),
+        }
     }
 }

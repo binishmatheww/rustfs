@@ -21,10 +21,10 @@ use super::super::HealDiskExt as _;
 
 use super::super::storage_api::owner::{EcstoreConditionalFileUpdate, EcstoreDiskBytes};
 use super::{
-    DiskError, DiskStore, RUSTFS_META_BUCKET, ResumeManager, ResumeState, delete_resume_file, ensure_replacement_recovery_dir,
-    injected_replacement_proof_write_error, is_replacement_intent, legacy_replacement_completion_proof_path, path_to_str,
-    replacement_completion_proof_path, replacement_intent_seal_path, replacement_recovery_conflict,
-    replacement_recovery_corruption, validate_resume_task_id,
+    DiskError, DiskStore, RUSTFS_META_BUCKET, ReplacementHandoffPhase, ResumeManager, ResumeState, delete_resume_file,
+    ensure_replacement_recovery_dir, injected_replacement_proof_write_error, is_replacement_intent,
+    legacy_replacement_completion_proof_path, path_to_str, replacement_completion_proof_path, replacement_intent_seal_path,
+    replacement_recovery_conflict, replacement_recovery_corruption, validate_resume_task_id,
 };
 
 /// Durable-proof schema version.
@@ -55,6 +55,8 @@ pub enum ReplacementRecoveryState {
     Running,
     Incomplete,
     Unrecoverable,
+    /// The generation handed its responsibility to a successor.
+    Transferred,
     CleanupPending,
     Completed,
     Unknown,
@@ -70,6 +72,9 @@ pub struct ReplacementRecoveryRecord {
     pub set_disk_id: Option<String>,
     pub target_slots: Vec<String>,
     pub reason: Option<String>,
+    /// Set when the state is [`ReplacementRecoveryState::Transferred`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_task_id: Option<String>,
     pub verified_at: Option<u64>,
 }
 
@@ -88,7 +93,28 @@ impl ReplacementRecoveryRecord {
             ));
         }
 
-        let (state_kind, reason) = if !state.completed && state.retry_count >= state.max_retries {
+        // A committed handoff or an approved legacy migration moves the
+        // responsibility to a successor. Report that separately from an
+        // abandoned generation that still owns its slots.
+        let transfer = if state.replacement_phase == ReplacementPhase::Abandoned {
+            match (&state.replacement_handoff, &state.replacement_legacy_successor) {
+                (Some(handoff), _) if handoff.phase == ReplacementHandoffPhase::Committed => Some((
+                    handoff.link.successor.clone(),
+                    format!("replacement responsibility transferred to {}", handoff.link.successor),
+                )),
+                (None, Some(successor)) => Some((
+                    successor.clone(),
+                    format!("replacement responsibility transferred by approved legacy migration to {successor}"),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (state_kind, reason) = if let Some((_, reason)) = &transfer {
+            (ReplacementRecoveryState::Transferred, Some(reason.clone()))
+        } else if !state.completed && state.retry_count >= state.max_retries {
             (
                 ReplacementRecoveryState::Unrecoverable,
                 Some(
@@ -109,17 +135,7 @@ impl ReplacementRecoveryRecord {
                 ReplacementPhase::Verified | ReplacementPhase::CleanupPending => (ReplacementRecoveryState::CleanupPending, None),
                 ReplacementPhase::Abandoned => (
                     ReplacementRecoveryState::Unrecoverable,
-                    Some(state.replacement_handoff.as_ref().map_or_else(
-                        || {
-                            state.replacement_legacy_successor.as_ref().map_or_else(
-                                || "replacement generation was abandoned".to_string(),
-                                |successor| {
-                                    format!("replacement responsibility transferred by approved legacy migration to {successor}")
-                                },
-                            )
-                        },
-                        |handoff| format!("replacement responsibility transferred to {}", handoff.link.successor),
-                    )),
+                    Some("replacement generation was abandoned".to_string()),
                 ),
                 ReplacementPhase::None => (ReplacementRecoveryState::Unknown, Some("replacement phase is missing".to_string())),
             }
@@ -132,6 +148,7 @@ impl ReplacementRecoveryRecord {
             set_disk_id: Some(state.set_disk_id),
             target_slots: state.replacement_targets,
             reason,
+            successor_task_id: transfer.map(|(successor, _)| successor),
             verified_at: None,
         })
     }
@@ -144,6 +161,7 @@ impl ReplacementRecoveryRecord {
             set_disk_id: Some(proof.set_disk_id.clone()),
             target_slots: proof.replacement_targets.clone(),
             reason: None,
+            successor_task_id: None,
             verified_at: Some(proof.verified_at),
         }
     }
@@ -156,6 +174,7 @@ impl ReplacementRecoveryRecord {
             set_disk_id: None,
             target_slots: Vec::new(),
             reason: Some(reason.to_string()),
+            successor_task_id: None,
             verified_at: None,
         }
     }
@@ -166,6 +185,91 @@ pub(super) fn replacement_targets_match_identities(targets: &[String], identitie
         && targets.len() == identities.len()
         && targets.iter().collect::<HashSet<_>>().len() == targets.len()
         && identities.iter().map(|identity| &identity.endpoint).eq(targets.iter())
+}
+
+/// Whether a durable generation still reserves its target slots. Active and
+/// verified generations do; so does an `Abandoned` record that never
+/// transferred its responsibility. A committed handoff or an approved legacy
+/// migration has moved the responsibility to the successor, so the retired
+/// record neither owns the set nor blocks fresh admission for other slots.
+pub(crate) fn replacement_generation_reserves_targets(state: &ResumeState) -> bool {
+    state.replacement_generation.as_deref() == Some(state.task_id.as_str())
+        && !state.replacement_targets.is_empty()
+        && (matches!(
+            state.replacement_phase,
+            ReplacementPhase::Intent
+                | ReplacementPhase::OwnershipPending
+                | ReplacementPhase::HandoffPending
+                | ReplacementPhase::Rebuilding
+                | ReplacementPhase::Verified
+                | ReplacementPhase::CleanupPending
+        ) || replacement_generation_is_orphaned_abandoned(state))
+}
+
+/// An `Abandoned` record whose responsibility was never transferred.
+pub(crate) fn replacement_generation_is_orphaned_abandoned(state: &ResumeState) -> bool {
+    state.replacement_phase == ReplacementPhase::Abandoned
+        && state.replacement_handoff.is_none()
+        && state.replacement_legacy_successor.is_none()
+}
+
+/// A retired predecessor: committed handoff or approved legacy migration.
+pub(crate) fn replacement_generation_is_retired(state: &ResumeState) -> bool {
+    state.replacement_phase == ReplacementPhase::Abandoned
+        && (state
+            .replacement_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.phase == super::ReplacementHandoffPhase::Committed)
+            || state.replacement_legacy_successor.is_some())
+}
+
+/// An orphaned `Abandoned` record releases its target slots only once every
+/// slot's healing marker names another generation of the same set. A missing
+/// marker, a marker this generation still owns, or an unreadable marker keeps
+/// the reservation.
+pub(crate) async fn abandoned_targets_are_owned_by_another_generation(state: &ResumeState, disks: &[DiskStore]) -> bool {
+    if !replacement_generation_is_orphaned_abandoned(state) {
+        return false;
+    }
+    let own_marker = format!("{}:{}", state.set_disk_id, state.task_id);
+    let set_prefix = format!("{}:", state.set_disk_id);
+    for target in &state.replacement_targets {
+        let Some(disk) = disks.iter().find(|disk| disk.endpoint().to_string() == *target) else {
+            return false;
+        };
+        let marker = match disk.read_all(RUSTFS_META_BUCKET, super::super::HEALING_MARKER_PATH).await {
+            Ok(bytes) if bytes.len() <= 256 => String::from_utf8(bytes.to_vec()).ok(),
+            _ => None,
+        };
+        let Some(marker) = marker else {
+            return false;
+        };
+        if marker == own_marker || !marker.starts_with(&set_prefix) {
+            return false;
+        }
+        if super::validate_resume_task_id(&marker[set_prefix.len()..]).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// One durable generation that discovery could not verify or resolve. Blocks
+/// are node-local, keyed by generation, and re-evaluated on every discovery
+/// pass; they never widen to the generation's set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementRecoveryBlock {
+    pub task_id: String,
+    pub set_disk_id: String,
+    pub reason: String,
+    /// Whether the blocked record still reserves its target slots, which
+    /// defers fresh admission for the same set until it is repaired.
+    pub reserves_targets: bool,
+    /// UNIX seconds of the first discovery pass that blocked this generation.
+    pub blocked_since: u64,
+    /// UNIX seconds of the latest discovery pass that kept it blocked.
+    pub last_observed: u64,
 }
 
 /// A durable intent can be visible through more than one survivor after a
@@ -197,6 +301,7 @@ pub(crate) fn replacement_retry_is_exhausted_active(state: &ResumeState) -> bool
 /// as an ordinary transient-skip retry.  Such a state is recoverable once
 /// after the same generation is rediscovered, but must not reopen an already
 /// bounded generation on every scanner tick.
+// RUSTFS_COMPAT_TODO(backlog-2900-replacement-retry-display): decode readiness-unaware persisted retry text. Remove after supported upgrades require the one-shot marker and retained legacy intents are resolved.
 pub(crate) fn replacement_retry_is_legacy_transient_skip(state: &ResumeState) -> bool {
     !state.replacement_legacy_retry_compatibility_done
         && state.error_message.as_deref().is_some_and(|message| {
@@ -259,6 +364,16 @@ pub(crate) fn merge_replacement_recovery_candidate(
 
     let candidate_revision = candidate.state.replacement_revision;
     let current_revision = current.state.replacement_revision;
+    let candidate_protocol = candidate.state.replacement_execution_protocol;
+    let current_protocol = current.state.replacement_execution_protocol;
+    if (candidate_protocol > current_protocol && candidate_revision <= current_revision)
+        || (candidate_protocol < current_protocol && candidate_revision >= current_revision)
+    {
+        return Err(Error::ReplacementGenerationConflict {
+            task_id: candidate.state.task_id,
+            reason: "replacement execution protocol regresses with durable revision".to_string(),
+        });
+    }
     if candidate_revision == current_revision && candidate.state != current.state {
         return Err(Error::ReplacementGenerationConflict {
             task_id: candidate.state.task_id,
@@ -288,7 +403,10 @@ fn same_replacement_generation_binding(left: &ResumeState, right: &ResumeState) 
         && left.replacement_target_identities == right.replacement_target_identities
         && left.replacement_buckets == right.replacement_buckets
         && left.replacement_generation == right.replacement_generation
-        && left.replacement_execution_protocol == right.replacement_execution_protocol
+        // A revision-ordered protocol-1 -> protocol-2 pass admission preserves
+        // the generation's target ownership and immutable lineage.
+        && matches!(left.replacement_execution_protocol, 1 | 2)
+        && matches!(right.replacement_execution_protocol, 1 | 2)
         && left.replacement_predecessor == right.replacement_predecessor
         && left.replacement_lineage == right.replacement_lineage
         && left.replacement_legacy_import == right.replacement_legacy_import
@@ -420,8 +538,14 @@ pub(crate) fn replacement_target_identities_match(
     expected: &[ReplacementTargetIdentity],
     actual: &[ReplacementTargetIdentity],
 ) -> bool {
-    let mut expected = expected.to_vec();
-    let mut actual = actual.to_vec();
+    if expected == actual {
+        return true;
+    }
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let mut expected: Vec<_> = expected.iter().collect();
+    let mut actual: Vec<_> = actual.iter().collect();
     expected.sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
     actual.sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
     expected == actual
@@ -506,6 +630,12 @@ impl ResumeManager {
         if state.replacement_generation.as_deref() != Some(state.task_id.as_str()) {
             return Err(replacement_recovery_conflict("replacement failure has no matching generation"));
         }
+        if matches!(error, Error::ReplacementNamespaceChanged | Error::BucketDiscoveryIncomplete) {
+            // Namespace churn is not evidence that the replacement is irreparable.
+            state.error_message = Some(error.to_string());
+            drop(state);
+            return self.save_state_strict().await;
+        }
         if let Error::DanglingDeleteDeferred { retry_not_before } = error {
             if !super::dangling_delete_deadline_is_representable(*retry_not_before) {
                 return Err(Error::TaskExecutionFailed {
@@ -522,10 +652,7 @@ impl ResumeManager {
             drop(state);
             return self.save_state_strict().await;
         }
-        let readiness_deferred = matches!(error, Error::ReplacementTargetNotReady(_))
-            || (state.replacement_retry_waiting_for_target
-                && matches!(error, Error::TransientSkip { message } if message.contains("target readiness deferred retry")));
-        if readiness_deferred {
+        if matches!(error, Error::ReplacementTargetNotReady(_)) {
             if state.retry_count >= state.max_retries && state.max_retries > 0 {
                 state.retry_count = state.max_retries.saturating_sub(1);
             }
@@ -536,14 +663,39 @@ impl ResumeManager {
             drop(state);
             return self.save_state_strict().await;
         }
+        // A new explicit deadline cannot recreate the legacy re-arm signal.
+        state.error_message = Some(match error {
+            Error::TaskTimeout => "Automatic replacement execution timed out".to_string(),
+            _ => error.to_string(),
+        });
+        // `max_retries` bounds rebuild attempts. Only a failure after the
+        // target was formatted and the generation entered `Rebuilding` is one;
+        // format fences, handoffs, and ownership or generation conflicts keep
+        // their durable reason without spending an attempt.
+        if matches!(error, Error::ReplacementRetryBudgetExhausted) {
+            state.retry_count = state.max_retries;
+        } else if state.replacement_phase == ReplacementPhase::Rebuilding
+            && !matches!(
+                error,
+                Error::ReplacementOwnershipConflict(_) | Error::ReplacementGenerationConflict { .. }
+            )
+        {
+            state.retry_count = state.retry_count.max(retry_attempts);
+        }
+        state.last_update = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        drop(state);
+        self.save_state_strict().await
+    }
+
+    /// Persist why resolving this generation's durable record failed. Resolution
+    /// runs before any rebuild, so it never spends a rebuild attempt.
+    pub(super) async fn record_replacement_resolution_failure(&self, error: &Error) -> Result<()> {
+        let mut state = self.state.write().await;
+        if state.replacement_generation.as_deref() != Some(state.task_id.as_str()) {
+            return Err(replacement_recovery_conflict("replacement failure has no matching generation"));
+        }
         state.error_message = Some(error.to_string());
-        state.retry_count = state.retry_count.max(retry_attempts);
-        if matches!(
-            error,
-            Error::ReplacementRetryBudgetExhausted
-                | Error::ReplacementOwnershipConflict(_)
-                | Error::ReplacementGenerationConflict { .. }
-        ) {
+        if matches!(error, Error::ReplacementRetryBudgetExhausted) {
             state.retry_count = state.max_retries;
         }
         state.last_update = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

@@ -30,6 +30,36 @@ use tokio::sync::Mutex;
 const TEST_PLAN_DIGEST: DataUsageScanPlanDigest = DataUsageScanPlanDigest([3; 32]);
 
 mod cache_cost;
+mod checkpoint_layouts;
+mod save_metrics;
+
+#[test]
+fn quota_exempt_pagination_keeps_physical_bytes_in_scanner_accounting() {
+    let key = format!(".rustfs-table/{}/query-results/{}.session", uuid::Uuid::new_v4(), "a".repeat(64));
+    let mut summary = SizeSummary::default();
+    let info = ObjectInfo {
+        bucket: "rustfs-v-0123456789abcdef0123456789abcdef".into(),
+        name: key.clone(),
+        size: 79,
+        ..Default::default()
+    };
+    summary.actions_accounting(&info, 64, 64);
+    assert_eq!(summary.total_size, 0);
+    assert_eq!(summary.tier_accounting_proof.logical_total, 0);
+    assert_eq!(summary.tier_accounting_proof.physical_total, 79);
+
+    let mut legacy_general = SizeSummary::default();
+    let legacy_info = ObjectInfo {
+        bucket: "rustfs-v-example".into(),
+        name: key,
+        size: 79,
+        ..Default::default()
+    };
+    legacy_general.actions_accounting(&legacy_info, 64, 64);
+    assert_eq!(legacy_general.total_size, 64);
+    assert_eq!(legacy_general.tier_accounting_proof.logical_total, 64);
+    assert_eq!(legacy_general.tier_accounting_proof.physical_total, 79);
+}
 
 #[test]
 fn scoped_scan_coverage_metadata_preserves_map_compatibility() {
@@ -56,6 +86,66 @@ fn scoped_scan_coverage_metadata_preserves_map_compatibility() {
     assert_eq!(decoded.scan_coverage_digest, Some(TEST_PLAN_DIGEST));
 }
 
+#[test]
+fn raw_enumeration_path_indexes_preserve_map_compatibility_and_validation() {
+    #[derive(serde::Deserialize)]
+    struct LegacyInfo {
+        name: String,
+        scan_raw_enumeration_page_index: Option<RawEnumerationPageIndex>,
+    }
+    let index_for = |parent: &str| RawEnumerationPageIndex::new(parent, 8).expect("fixture index");
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            scan_progress: Some(DataUsageScanProgress {
+                started_plan: TEST_PLAN_DIGEST,
+                requested_plan: TEST_PLAN_DIGEST,
+            }),
+            scan_identity: Some(DataUsageScanIdentity {
+                version: 1,
+                bucket_incarnation: uuid::Uuid::from_u128(1),
+                set_layout: DataUsageScanPlanDigest([2; 32]),
+                publication_epoch: 1,
+                tier_registry_generation: 0,
+                scan_mode: HealScanMode::Normal,
+            }),
+            source: Some(DataUsageCacheSource::new(0, 0)),
+            scan_raw_enumeration_page_index: Some(index_for("bucket/wide")),
+            scan_raw_enumeration_path_page_indexes: vec![index_for("bucket"), index_for("other-bucket/wide")],
+            ..Default::default()
+        },
+        cache: HashMap::new(),
+    };
+    assert!(cache.validated_raw_enumeration_page_index_for_parent("bucket").is_some());
+    assert!(
+        cache
+            .validated_raw_enumeration_page_index_for_parent("other-bucket/wide")
+            .is_none(),
+        "a saved path index must stay inside its bucket"
+    );
+
+    let encoded = rmp_serde::to_vec(&cache.info).expect("path indexes should remain map encoded");
+    let legacy: LegacyInfo = rmp_serde::from_slice(&encoded).expect("old map readers should ignore the path indexes");
+    assert_eq!(legacy.name, "bucket");
+    assert_eq!(
+        legacy
+            .scan_raw_enumeration_page_index
+            .and_then(|index| index.parent().map(str::to_owned)),
+        Some("bucket/wide".to_string())
+    );
+    let decoded: DataUsageCacheInfo = rmp_serde::from_slice(&encoded).expect("new reader should restore the path indexes");
+    assert_eq!(decoded.scan_raw_enumeration_path_page_indexes.len(), 2);
+
+    cache.info.scan_raw_enumeration_path_page_indexes.clear();
+    let encoded = rmp_serde::to_vec(&cache.info).expect("empty path indexes should encode");
+    assert!(
+        !encoded
+            .windows(b"scan_raw_enumeration_path_page_indexes".len())
+            .any(|window| window == b"scan_raw_enumeration_path_page_indexes"),
+        "the default must stay absent from the map"
+    );
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CachePutRecord {
     object: String,
@@ -71,6 +161,12 @@ struct BackupFallbackStore {
     recover_main_revision: AtomicBool,
     backup_reads: Mutex<usize>,
     puts: Mutex<Vec<CachePutRecord>>,
+    put_delays: [Duration; 2],
+    read_delays: [Duration; 2],
+    put_attempts: [AtomicUsize; 2],
+    main_put_failures: usize,
+    publication_admitted: bool,
+    payloads: Mutex<Vec<(usize, Vec<u8>)>>,
 }
 
 impl BackupFallbackStore {
@@ -82,6 +178,12 @@ impl BackupFallbackStore {
             recover_main_revision: AtomicBool::new(recover_main_revision),
             backup_reads: Mutex::new(0),
             puts: Mutex::new(Vec::new()),
+            put_delays: [Duration::ZERO; 2],
+            read_delays: [Duration::ZERO; 2],
+            put_attempts: std::array::from_fn(|_| AtomicUsize::new(0)),
+            main_put_failures: 0,
+            publication_admitted: true,
+            payloads: Mutex::new(Vec::new()),
         }
     }
 
@@ -93,6 +195,12 @@ impl BackupFallbackStore {
             recover_main_revision: AtomicBool::new(true),
             backup_reads: Mutex::new(0),
             puts: Mutex::new(Vec::new()),
+            put_delays: [Duration::ZERO; 2],
+            read_delays: [Duration::ZERO; 2],
+            put_attempts: std::array::from_fn(|_| AtomicUsize::new(0)),
+            main_put_failures: 0,
+            publication_admitted: true,
+            payloads: Mutex::new(Vec::new()),
         }
     }
 
@@ -144,6 +252,50 @@ impl AsyncRead for PrefixThenErrorReader {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn cache_body_comparison_requires_exact_bytes_and_verified_eof() {
+    use super::persistence::cache_body_matches;
+
+    let payload = vec![b'x'; 128 * 1024];
+    for (actual, expected, matches) in [
+        (payload.as_slice(), payload.as_slice(), true),
+        (&payload[..payload.len() - 1], payload.as_slice(), false),
+        (payload.as_slice(), &payload[..payload.len() - 1], false),
+        (b"".as_slice(), b"".as_slice(), true),
+        (b"x".as_slice(), b"".as_slice(), false),
+    ] {
+        assert_eq!(
+            cache_body_matches(&mut Cursor::new(actual), expected)
+                .await
+                .expect("compare cache body"),
+            matches,
+            "stored length {}, expected length {}",
+            actual.len(),
+            expected.len()
+        );
+    }
+
+    let mut reader = PrefixThenErrorReader {
+        prefix: Cursor::new(vec![b'y']),
+        failed: false,
+    };
+    assert!(
+        !cache_body_matches(&mut reader, &payload)
+            .await
+            .expect("an already divergent prefix needs no further reads")
+    );
+    assert!(!reader.failed, "the comparison must stop before polling the unread suffix");
+
+    let mut reader = PrefixThenErrorReader {
+        prefix: Cursor::new(payload.clone()),
+        failed: false,
+    };
+    assert!(
+        cache_body_matches(&mut reader, &payload).await.is_err(),
+        "matching bytes cannot establish equality until EOF succeeds"
+    );
 }
 
 #[derive(Debug)]
@@ -358,6 +510,10 @@ impl ObjectIO for BackupFallbackStore {
 
         let main_path = path_join_buf(&[BUCKET_META_PREFIX, DATA_USAGE_CACHE_NAME]);
         let backup_path = format!("{main_path}.bkp");
+        let delay = self.read_delays[usize::from(object.ends_with(".bkp"))];
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
         if object == main_path {
             let read = self.main_reads.fetch_add(1, Ordering::SeqCst);
             if read == 0 || !self.recover_main_revision.load(Ordering::SeqCst) {
@@ -377,7 +533,7 @@ impl ObjectIO for BackupFallbackStore {
         &self,
         bucket: &str,
         object: &str,
-        _data: &mut Self::PutObjectReader,
+        data: &mut Self::PutObjectReader,
         opts: &Self::ObjectOptions,
     ) -> StorageResult<Self::ObjectInfo> {
         if bucket != RUSTFS_META_BUCKET {
@@ -393,6 +549,18 @@ impl ObjectIO for BackupFallbackStore {
             .as_ref()
             .and_then(HTTPPreconditions::if_none_match_value)
             .map(str::to_owned);
+        let path_index = usize::from(object.ends_with(".bkp"));
+        let attempt = self.put_attempts[path_index].fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        data.stream.read_to_end(&mut payload).await?;
+        self.payloads.lock().await.push((path_index, payload));
+        let delay = self.put_delays[path_index];
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
+        if path_index == 0 && attempt < self.main_put_failures {
+            return Err(Error::other("ambiguous cache write failure"));
+        }
         self.puts.lock().await.push(CachePutRecord {
             object: object.to_string(),
             if_match,
@@ -417,7 +585,8 @@ impl crate::ScannerConfigObjectDelete for BackupFallbackStore {
     }
 
     async fn scanner_data_usage_publication_admission(&self) -> Option<crate::ScannerDataUsagePublicationAdmission> {
-        Some(crate::ScannerDataUsagePublicationAdmission::unfenced())
+        self.publication_admitted
+            .then(crate::ScannerDataUsagePublicationAdmission::unfenced)
     }
 }
 
@@ -557,6 +726,7 @@ async fn cache_save_reconciles_an_ambiguous_committed_write() {
     cache.replace("bucket", "", DataUsageEntry::default());
     let revisions = DataUsageCacheRevisions {
         main: DataUsageCacheRevision::Missing,
+        damaged_pages: DamagedPages::default(),
         backup: None,
     };
 
@@ -674,6 +844,103 @@ async fn corrupt_primary_cache_loads_valid_backup() {
 
     assert_eq!(loaded.info.name, "recovered");
     assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn baseline_revisions_allow_only_a_decoded_unchanged_primary_backup_catchup() {
+    let etag = |value: &str| DataUsageCacheRevision::Etag(value.to_owned());
+    let initial = DataUsageCacheBaselineRevisions {
+        revisions: DataUsageCacheRevisions {
+            main: etag("primary"),
+            backup: Some(etag("old-backup")),
+            damaged_pages: DamagedPages::default(),
+        },
+        loaded_from_main: true,
+    };
+    assert!(initial.permits_unchanged_baseline_since(&initial));
+    let mut caught_up = initial.clone();
+    caught_up.revisions.backup = Some(etag("primary"));
+    assert!(caught_up.permits_unchanged_baseline_since(&initial));
+    assert!(
+        !initial.permits_unchanged_baseline_since(&caught_up),
+        "backup rollback changes the baseline"
+    );
+    for backup in [None, Some(DataUsageCacheRevision::Missing)] {
+        let mut missing_backup = initial.clone();
+        missing_backup.revisions.backup = backup;
+        assert!(caught_up.permits_unchanged_baseline_since(&missing_backup));
+        assert!(!missing_backup.permits_unchanged_baseline_since(&initial));
+    }
+    for (initial_from_main, current_from_main) in [(false, true), (true, false), (false, false)] {
+        let mut baseline = initial.clone();
+        baseline.loaded_from_main = initial_from_main;
+        let mut current = caught_up.clone();
+        current.loaded_from_main = current_from_main;
+        assert!(
+            !current.permits_unchanged_baseline_since(&baseline),
+            "backup fallback grants no primary proof"
+        );
+        current.revisions = baseline.revisions.clone();
+        assert!(
+            current.permits_unchanged_baseline_since(&baseline),
+            "exact revisions retain existing admission"
+        );
+    }
+    let mut changed_main = caught_up.clone();
+    changed_main.revisions.main = etag("new-primary");
+    changed_main.revisions.backup = Some(etag("new-primary"));
+    assert!(!changed_main.permits_unchanged_baseline_since(&initial));
+    let mut changed_backup = caught_up;
+    changed_backup.revisions.backup = Some(etag("unrelated-backup"));
+    assert!(!changed_backup.permits_unchanged_baseline_since(&initial));
+    for main in [DataUsageCacheRevision::Missing, etag("")] {
+        let mut baseline = initial.clone();
+        baseline.revisions.main = main.clone();
+        let mut current = baseline.clone();
+        current.revisions.backup = Some(main);
+        assert!(
+            !current.permits_unchanged_baseline_since(&baseline),
+            "missing or empty primary ETag is not proof"
+        );
+    }
+}
+
+#[tokio::test]
+async fn baseline_revisions_record_the_actual_decoded_cache_source() {
+    let mut expected = DataUsageCache::default();
+    expected.info.name = "decoded".to_owned();
+    let valid = expected.marshal_msg().expect("encode valid cache");
+    for (main, backup, from_main, name) in [
+        (valid.clone(), Some(valid.clone()), true, "decoded"),
+        (b"corrupt".to_vec(), Some(valid.clone()), false, "decoded"),
+        (b"corrupt".to_vec(), None, false, ""),
+        (Vec::new(), None, false, ""),
+    ] {
+        let store = Arc::new(CacheReadStore::new(CacheReadBody::Bytes(main), backup));
+        let mut loaded = DataUsageCache::default();
+        let baseline = loaded
+            .load_with_baseline_revisions(store.clone(), DATA_USAGE_CACHE_NAME)
+            .await
+            .expect("load actual cache source");
+        assert_eq!(baseline.loaded_from_main, from_main);
+        assert_eq!(loaded.info.name, name);
+        let mut raw_loaded = DataUsageCache::default();
+        let raw = raw_loaded
+            .load_with_revisions(store, DATA_USAGE_CACHE_NAME)
+            .await
+            .expect("load compatible raw revisions");
+        assert_eq!(baseline.revisions(), &raw, "raw loader retains its revision contract");
+    }
+    let mut legacy_store = CacheReadStore::new(CacheReadBody::Bytes(Vec::new()), None);
+    legacy_store.legacy = Some(valid);
+    let mut legacy_cache = DataUsageCache::default();
+    let legacy = legacy_cache
+        .load_with_baseline_revisions(Arc::new(legacy_store), "legacy-cache")
+        .await
+        .expect("load cache from the legacy location");
+    assert_eq!(legacy_cache.info.name, "decoded");
+    assert!(!legacy.loaded_from_main);
+    assert_eq!(legacy.revisions.main, DataUsageCacheRevision::Missing);
 }
 
 #[tokio::test]
@@ -1245,32 +1512,9 @@ fn test_data_usage_cache_info_deserialize_defaults_scan_resume_after() {
 
 #[test]
 fn test_data_usage_cache_info_unmarshal_old_msgpack_defaults_scan_resume_after() {
-    #[derive(Serialize)]
-    struct OldDataUsageCacheInfo {
-        name: String,
-        next_cycle: u64,
-        last_update: Option<SystemTime>,
-        skip_healing: bool,
-        lifecycle: Option<Arc<BucketLifecycleConfiguration>>,
-        replication: Option<Arc<ReplicationConfig>>,
-        failed_objects: HashMap<String, u64>,
-    }
-
-    let old_info = OldDataUsageCacheInfo {
-        name: "bucket".to_string(),
-        next_cycle: 7,
-        last_update: None,
-        skip_healing: true,
-        lifecycle: None,
-        replication: None,
-        failed_objects: HashMap::from([("bad-object".to_string(), 11)]),
-    };
-    let mut buf = Vec::new();
-    old_info
-        .serialize(&mut rmp_serde::Serializer::new(&mut buf))
-        .expect("Failed to serialize old cache info");
-
-    let decoded: DataUsageCacheInfo = rmp_serde::from_slice(&buf).expect("Failed to deserialize old cache info");
+    // Seven-field tuple written with the pinned legacy scanner codec.
+    let old_info = b"\x97\xa6bucket\x07\xc0\xc3\xc0\xc0\x81\xaabad-object\x0b";
+    let decoded: DataUsageCacheInfo = rmp_serde::from_slice(old_info).expect("decode the historical cache info tuple");
 
     assert_eq!(decoded.name, "bucket");
     assert_eq!(decoded.next_cycle, 7);
@@ -1295,13 +1539,13 @@ fn test_new_data_usage_cache_msgpack_round_trips_and_supports_old_reader() {
         next_cycle: u64,
         last_update: Option<SystemTime>,
         skip_healing: bool,
-        lifecycle: Option<Arc<BucketLifecycleConfiguration>>,
+        lifecycle: Option<()>,
         replication: Option<Arc<ReplicationConfig>>,
         failed_objects: HashMap<String, u64>,
         scan_resume_after: Option<String>,
         scan_checkpoint: Option<DataUsageScanCheckpoint>,
         pending_heals: Vec<PendingScannerHeal>,
-        object_lock: Option<Arc<ObjectLockConfiguration>>,
+        object_lock: Option<()>,
     }
 
     #[derive(Deserialize)]
@@ -2186,7 +2430,7 @@ fn data_usage_cache_prepare_for_scan_fences_leader_epochs() {
 }
 
 #[test]
-fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
+fn prepare_bucket_checkpoint_preserves_current_and_migrates_legacy_frontiers() {
     let identity = valid_scan_identity();
     let source = DataUsageCacheSource::new(1, 2);
     let mut cache = DataUsageCache {
@@ -2220,22 +2464,43 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
             ..Default::default()
         },
     );
-    let legacy_digest = cache
-        .legacy_coverage_prefix_digest("bucket/a")
-        .expect("legacy receipt digest");
-    cache.info.scan_coverage_receipt = Some(DataUsageScanCoverageReceipt {
-        through: "bucket/a".to_string(),
-        digest: legacy_digest,
-    });
-    assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
-
-    assert_eq!(
-        cache.prepare_bucket_checkpoint("bucket", 9, 2, source, TEST_PLAN_DIGEST, identity),
-        DataUsageCachePrepareOutcome::Reused
-    );
-    assert_eq!(cache.info.leader_epoch, 2);
-    assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
-    assert_ne!(cache.info.scan_coverage_receipt.expect("migrated receipt").digest, legacy_digest);
+    let current_digest = cache.coverage_prefix_digest("bucket/a").expect("current receipt digest");
+    for saved_digest in [
+        current_digest,
+        cache
+            .legacy_coverage_prefix_digest("bucket/a")
+            .expect("epoch-bound receipt digest"),
+        cache.v2_coverage_prefix_digest("bucket/a").expect("v2 receipt digest"),
+    ] {
+        let mut cache = cache.clone();
+        cache.info.scan_coverage_receipt = Some(DataUsageScanCoverageReceipt {
+            through: "bucket/a".to_string(),
+            digest: saved_digest,
+        });
+        assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
+        assert_eq!(
+            cache.prepare_bucket_checkpoint("bucket", 9, 2, source, TEST_PLAN_DIGEST, identity),
+            DataUsageCachePrepareOutcome::Reused
+        );
+        assert_eq!(cache.info.leader_epoch, 2);
+        assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
+        let digest = cache.info.scan_coverage_receipt.as_ref().expect("retained receipt").digest;
+        assert_eq!(digest, current_digest);
+        assert_ne!(digest, cache.v2_coverage_prefix_digest("bucket/a").expect("old reader v2 digest"));
+        assert_ne!(
+            digest,
+            cache
+                .legacy_coverage_prefix_digest("bucket/a")
+                .expect("old reader epoch digest")
+        );
+        cache.cache.get_mut("bucket/a").expect("covered entry").failed_objects = 1;
+        assert!(cache.validated_scan_frontier().is_none(), "tampered health debt invalidates coverage");
+        assert_eq!(
+            cache.prepare_bucket_checkpoint("bucket", 10, 3, source, TEST_PLAN_DIGEST, identity),
+            DataUsageCachePrepareOutcome::Reset
+        );
+        assert!(cache.validated_scan_frontier().is_none());
+    }
 }
 
 #[test]
@@ -2376,6 +2641,69 @@ fn test_data_usage_cache_recursive_helpers_tolerate_cycles() {
     copied.delete_recursive(&root_hash);
     assert!(!copied.cache.contains_key(&root_hash.key()));
     assert!(!copied.cache.contains_key(&child_hash.key()));
+}
+
+#[test]
+fn delete_recursive_preserves_depth_boundary_and_unrelated_entries() {
+    let mut cache = DataUsageCache::default();
+    for depth in 0..=MAX_DATA_USAGE_CACHE_DEPTH + 1 {
+        let mut entry = DataUsageEntry::default();
+        if depth <= MAX_DATA_USAGE_CACHE_DEPTH {
+            entry.children.insert(format!("node-{}", depth + 1));
+        }
+        cache.cache.insert(format!("node-{depth}"), entry);
+    }
+    cache.cache.insert("unrelated".to_string(), DataUsageEntry::default());
+
+    cache.delete_recursive(&DataUsageHash("node-0".to_string()));
+
+    assert_eq!(cache.cache.len(), 2, "delete only reachable entries within the depth limit");
+    assert!(cache.cache.contains_key(&format!("node-{}", MAX_DATA_USAGE_CACHE_DEPTH + 1)));
+    assert!(cache.cache.contains_key("unrelated"));
+}
+
+#[test]
+fn scanner_summary_releases_wide_child_sets() {
+    let root = hash_path("bucket");
+    let mut cache = DataUsageCache::default();
+    cache.replace_hashed(
+        &root,
+        &None,
+        &DataUsageEntry {
+            size: 17,
+            objects: 1,
+            versions: 2,
+            delete_markers: 1,
+            failed_objects: 1,
+            all_tier_stats: Some(AllTierStats::new()),
+            ..Default::default()
+        },
+    );
+    for index in 0..10_000 {
+        let child = hash_path(&format!("bucket/{index:05}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                size: 3,
+                objects: 1,
+                versions: 2,
+                ..Default::default()
+            },
+        );
+    }
+
+    let summary = cache.size_recursive("bucket").expect("wide bucket summary");
+    assert_eq!((summary.size, summary.objects, summary.versions), (30_017, 10_001, 20_002));
+    assert_eq!((summary.delete_markers, summary.failed_objects), (1, 1));
+    assert_eq!(summary.children.capacity(), 0, "summaries must not retain the wide namespace allocation");
+    assert!(summary.all_tier_stats.is_some(), "preserve the root's optional statistics representation");
+    assert_eq!(cache.find("bucket").expect("unchanged root").children.len(), 10_000);
+
+    cache.cache.insert("unrelated".to_string(), DataUsageEntry::default());
+    cache.delete_recursive(&root);
+    assert_eq!(cache.cache.len(), 1, "wide subtree deletion must consume every child exactly once");
+    assert!(cache.cache.contains_key("unrelated"));
 }
 
 #[test]
@@ -2697,6 +3025,98 @@ fn test_cache_path_type_distinguishes_main_and_backup() {
     assert_eq!(DataUsageCache::cache_path_type("buckets/.usage-cache.bin.bkp"), "backup");
 }
 
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn test_save_backup_budget_tracks_primary_cost() {
+    temp_env::async_with_vars([(ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, Some("14"))], async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        let mut store = BackupFallbackStore::new(b"old backup".to_vec(), true);
+        store.put_delays = [Duration::from_secs(6); 2];
+        let store = Arc::new(store);
+        let revisions = DataUsageCacheRevisions {
+            main: DataUsageCacheRevision::Missing,
+            damaged_pages: DamagedPages::default(),
+            backup: Some(DataUsageCacheRevision::Etag("backup-etag".to_string())),
+        };
+        DataUsageCache::default()
+            .save_with_revisions(store.clone(), DATA_USAGE_CACHE_NAME, &revisions)
+            .await
+            .expect("a backup with the observed primary cost should complete");
+        let puts = store.puts.lock().await;
+        assert_eq!(puts.len(), 2, "best-effort save success must not hide a stale backup");
+        assert!(puts[1].object.ends_with(".bkp"));
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+        assert_eq!(puts[1].if_match.as_deref(), Some("backup-etag"));
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn test_save_backup_budget_still_bounds_a_stalled_backup() {
+    temp_env::async_with_vars([(ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, Some("14"))], async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        let mut store = BackupFallbackStore::new(b"old backup".to_vec(), true);
+        store.put_delays = [Duration::from_secs(6), Duration::from_secs(60)];
+        let store = Arc::new(store);
+        let started = Instant::now();
+        DataUsageCache::default()
+            .save(store.clone(), DATA_USAGE_CACHE_NAME)
+            .await
+            .expect("backup failure remains best effort after a successful main save");
+        assert_eq!(store.puts.lock().await.len(), 1, "stalled backup must not commit");
+        assert_eq!(*store.backup_reads.lock().await, 1, "one bounded reconciliation, no backup retry");
+        assert!(started.elapsed() <= Duration::from_secs(6) + DataUsageCache::cache_save_timeout() + Duration::from_millis(10));
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn test_checkpoint_budget_covers_retries_and_reconciliation() {
+    temp_env::async_with_vars([(ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, Some("14"))], async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        let cache = DataUsageCache::default();
+        let encoded = rmp_serde::to_vec(&cache).expect("checkpoint should encode");
+        for main_put_failures in [2, 3] {
+            let mut store = BackupFallbackStore::with_recovered_main(b"old backup".to_vec(), encoded.clone());
+            store.put_delays = [Duration::from_secs(13), Duration::from_secs(60)];
+            store.read_delays = [Duration::from_secs(13); 2];
+            store.main_put_failures = main_put_failures;
+            let store = Arc::new(store);
+            let revisions = DataUsageCacheRevisions {
+                main: DataUsageCacheRevision::Missing,
+                damaged_pages: DamagedPages::default(),
+                backup: Some(DataUsageCacheRevision::Etag("backup-etag".to_string())),
+            };
+            let started = Instant::now();
+            timeout(
+                DataUsageCache::persistence_timeout(),
+                cache.save_with_revisions(store.clone(), DATA_USAGE_CACHE_NAME, &revisions),
+            )
+            .await
+            .expect("the outer checkpoint budget must cover save and reconciliation")
+            .expect("a successful or reconciled primary must survive a best-effort backup failure");
+            assert_eq!(store.put_attempts[0].load(Ordering::SeqCst), 3);
+            assert_eq!(store.put_attempts[1].load(Ordering::SeqCst), 1, "backup writes must not retry");
+            assert_eq!(
+                *store.backup_reads.lock().await,
+                0,
+                "backup reconciliation must not outlive the total backup budget"
+            );
+            assert!(
+                store.puts.lock().await.iter().all(|put| !put.object.ends_with(".bkp")),
+                "a timed-out backup must not replace the previous fallback"
+            );
+            assert!(started.elapsed() < DataUsageCache::persistence_timeout());
+        }
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
 #[test]
 fn test_cache_save_timeout_uses_default_when_env_missing() {
     with_var_unset(ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, || {
@@ -2705,7 +3125,7 @@ fn test_cache_save_timeout_uses_default_when_env_missing() {
             DataUsageCache::cache_save_timeout(),
             Duration::from_secs(rustfs_config::DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS)
         );
-        assert_eq!(DataUsageCache::persistence_timeout(), Duration::from_millis(52_350));
+        assert_eq!(DataUsageCache::persistence_timeout(), Duration::from_millis(117_500));
     });
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
@@ -2725,10 +3145,10 @@ fn test_cache_save_timeout_respects_env_and_minimum_bound() {
 }
 
 #[test]
-fn test_cache_persistence_timeout_covers_all_save_attempts() {
+fn test_cache_persistence_timeout_covers_all_save_and_reconciliation_attempts() {
     with_var(ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, Some("7"), || {
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();
-        assert_eq!(DataUsageCache::persistence_timeout(), Duration::from_millis(31_350));
+        assert_eq!(DataUsageCache::persistence_timeout(), Duration::from_millis(61_500));
     });
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
@@ -2763,7 +3183,7 @@ async fn test_retry_save_op_does_not_retry_namespace_lock_errors() {
         let attempts = attempts_clone.clone();
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(StorageError::NamespaceLockQuorumUnavailable {
+            Err::<(), _>(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "write",
                 bucket: RUSTFS_META_BUCKET.to_string(),
                 object: "buckets/.usage-cache.bin".to_string(),
@@ -2968,6 +3388,200 @@ fn test_reduce_children_of_usize_underflow_saturates() {
     assert!(cache.find("bucket/large/b").is_some());
 }
 
+#[test]
+fn test_force_compact_flattens_wide_root_above_limit() {
+    // Regression for #8961: a bucket root with fanout between the ordinary
+    // compact limit and the old hardcoded 250_000 ceiling must shrink.
+    // Before the fix, force_compact kept one entry per prefix forever.
+    const PREFIXES: usize = 64;
+    const LIMIT: usize = 16;
+    const {
+        assert!(PREFIXES > LIMIT);
+    }
+
+    let root = hash_path("bucket");
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cache.replace_hashed(&root, &None, &DataUsageEntry::default());
+    for index in 0..PREFIXES {
+        let child = hash_path(&format!("bucket/prefix-{index:04}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                objects: 1,
+                size: 1,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(cache.find("bucket").map(|entry| entry.children.len()), Some(PREFIXES));
+    assert_eq!(cache.cache.len(), PREFIXES + 1);
+
+    cache.force_compact(LIMIT);
+
+    let root_entry = cache.find("bucket").expect("root retained");
+    assert!(root_entry.compacted, "wide root must flatten under force_compact");
+    assert!(root_entry.children.is_empty(), "flattened root must drop per-prefix children");
+    assert_eq!((root_entry.objects, root_entry.size), (PREFIXES, PREFIXES));
+    assert_eq!(cache.cache.len(), 1, "prefix leaves must be released after root flatten");
+}
+
+#[test]
+fn test_force_compact_keeps_narrow_root_children() {
+    const PREFIXES: usize = 4;
+    const LIMIT: usize = 16;
+    const {
+        assert!(PREFIXES < LIMIT);
+    }
+
+    let root = hash_path("bucket");
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cache.replace_hashed(
+        &root,
+        &None,
+        &DataUsageEntry {
+            objects: PREFIXES,
+            ..Default::default()
+        },
+    );
+    for index in 0..PREFIXES {
+        let child = hash_path(&format!("bucket/prefix-{index:04}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                objects: 1,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    cache.force_compact(LIMIT);
+
+    let root_entry = cache.find("bucket").expect("root retained");
+    assert!(!root_entry.compacted);
+    assert_eq!(root_entry.children.len(), PREFIXES);
+    assert_eq!(cache.cache.len(), PREFIXES + 1);
+}
+
+#[test]
+fn test_force_compact_interrupted_ceiling_retains_wide_root_children() {
+    // Interrupted sweeps pass the emergency FORCE ceiling into force_compact so
+    // a resume frontier under a 10k–250k-wide root stays addressable.
+    const PREFIXES: usize = 64;
+    const ORDINARY_LIMIT: usize = 16;
+    const INTERRUPTED_CEILING: usize = 250_000;
+    const {
+        assert!(PREFIXES > ORDINARY_LIMIT);
+        assert!(PREFIXES < INTERRUPTED_CEILING);
+    }
+
+    let root = hash_path("bucket");
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cache.replace_hashed(&root, &None, &DataUsageEntry::default());
+    for index in 0..PREFIXES {
+        let child = hash_path(&format!("bucket/prefix-{index:04}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                objects: 1,
+                size: 1,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    cache.force_compact(INTERRUPTED_CEILING);
+
+    let root_entry = cache.find("bucket").expect("root retained");
+    assert!(!root_entry.compacted, "interrupted ceiling must not flatten a 64-wide root");
+    assert_eq!(root_entry.children.len(), PREFIXES);
+    assert_eq!(cache.cache.len(), PREFIXES + 1);
+    // Sanity: the ordinary completion limit would have flattened this layout.
+    let mut completed = cache.clone();
+    completed.force_compact(ORDINARY_LIMIT);
+    assert!(
+        completed.find("bucket").is_some_and(|entry| entry.compacted),
+        "ordinary limit still flattens the same wide root after completion"
+    );
+}
+
+#[test]
+fn test_force_compact_interrupted_ceiling_seals_reloaded_frontier() {
+    // The interrupted call runs before seal_scan_frontier. Flattening at the
+    // ordinary limit deletes the child that frontier names, so a saved cache
+    // reloads with no resume position and the next cycle replays finished prefixes.
+    const PREFIXES: usize = 64;
+    const ORDINARY_LIMIT: usize = 16;
+    const INTERRUPTED_CEILING: usize = 250_000;
+    const {
+        assert!(PREFIXES > ORDINARY_LIMIT);
+        assert!(PREFIXES < INTERRUPTED_CEILING);
+    }
+    let frontier = format!("bucket/prefix-{:04}", PREFIXES / 2);
+
+    let mut cache = DataUsageCache::default();
+    cache.prepare_bucket_checkpoint("bucket", 8, 1, DataUsageCacheSource::new(0, 0), TEST_PLAN_DIGEST, valid_scan_identity());
+    let root = hash_path("bucket");
+    cache.replace_hashed(&root, &None, &DataUsageEntry::default());
+    for index in 0..PREFIXES {
+        let child = hash_path(&format!("bucket/prefix-{index:04}"));
+        cache.replace_hashed(
+            &child,
+            &Some(root.clone()),
+            &DataUsageEntry {
+                objects: 1,
+                size: 1,
+                compacted: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut interrupted = cache.clone();
+    interrupted.force_compact(INTERRUPTED_CEILING);
+    assert!(interrupted.find(&frontier).is_some(), "interrupted ceiling must keep the frontier child");
+    interrupted
+        .seal_scan_frontier(Some(&frontier))
+        .expect("seal frontier after interrupted compaction");
+    let encoded = rmp_serde::to_vec(&interrupted).expect("partial cache should encode");
+    let reloaded: DataUsageCache = rmp_serde::from_slice(&encoded).expect("partial cache should reload");
+    assert_eq!(reloaded.validated_scan_frontier(), Some(frontier.as_str()));
+    assert!(reloaded.find(&frontier).is_some(), "reloaded frontier child must stay addressable");
+
+    cache.force_compact(ORDINARY_LIMIT);
+    assert!(cache.find(&frontier).is_none(), "ordinary limit removes the frontier child");
+    cache
+        .seal_scan_frontier(Some(&frontier))
+        .expect("seal after a completed flatten");
+    assert!(
+        cache.validated_scan_frontier().is_none(),
+        "a flattened root cannot seal the removed frontier child"
+    );
+}
+
 #[tokio::test]
 async fn test_retry_save_op_times_out_and_returns_error_after_retries() {
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -2984,4 +3598,644 @@ async fn test_retry_save_op_times_out_and_returns_error_after_retries() {
 
     assert!(result.is_err());
     assert_eq!(attempts.load(Ordering::SeqCst), (DATA_USAGE_CACHE_SAVE_RETRIES + 1) as usize);
+}
+
+// Captured from legacy scanner baseline raw SHA256
+// e697a4127257e09fa30e06a8c8f0a576b93d2dd45500d5c43df376ddccf66ea7.
+// These bytes precede the lifecycle family migration; do not regenerate them.
+
+const LEGACY_LIFECYCLE_NONE_TUPLE: &[u8] = &[
+    0x97, 0xb7, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x6c, 0x69, 0x66, 0x65, 0x63, 0x79, 0x63, 0x6c, 0x65, 0x2d, 0x62, 0x75,
+    0x63, 0x6b, 0x65, 0x74, 0x07, 0xc0, 0xc3, 0xc0, 0xc0, 0x80,
+];
+
+const LEGACY_LIFECYCLE_NONE_MAP: &[u8] = &[
+    0xde, 0x00, 0x10, 0xa4, 0x6e, 0x61, 0x6d, 0x65, 0xb7, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x6c, 0x69, 0x66, 0x65, 0x63,
+    0x79, 0x63, 0x6c, 0x65, 0x2d, 0x62, 0x75, 0x63, 0x6b, 0x65, 0x74, 0xaa, 0x6e, 0x65, 0x78, 0x74, 0x5f, 0x63, 0x79, 0x63, 0x6c,
+    0x65, 0x07, 0xac, 0x6c, 0x65, 0x61, 0x64, 0x65, 0x72, 0x5f, 0x65, 0x70, 0x6f, 0x63, 0x68, 0x00, 0xab, 0x6c, 0x61, 0x73, 0x74,
+    0x5f, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0xc0, 0xac, 0x73, 0x6b, 0x69, 0x70, 0x5f, 0x68, 0x65, 0x61, 0x6c, 0x69, 0x6e, 0x67,
+    0xc3, 0xa9, 0x6c, 0x69, 0x66, 0x65, 0x63, 0x79, 0x63, 0x6c, 0x65, 0xc0, 0xab, 0x72, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x74,
+    0x69, 0x6f, 0x6e, 0xc0, 0xae, 0x66, 0x61, 0x69, 0x6c, 0x65, 0x64, 0x5f, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x73, 0x80, 0xb1,
+    0x73, 0x63, 0x61, 0x6e, 0x5f, 0x72, 0x65, 0x73, 0x75, 0x6d, 0x65, 0x5f, 0x61, 0x66, 0x74, 0x65, 0x72, 0xc0, 0xaf, 0x73, 0x63,
+    0x61, 0x6e, 0x5f, 0x63, 0x68, 0x65, 0x63, 0x6b, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0xc0, 0xad, 0x70, 0x65, 0x6e, 0x64, 0x69, 0x6e,
+    0x67, 0x5f, 0x68, 0x65, 0x61, 0x6c, 0x73, 0x90, 0xab, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x5f, 0x6c, 0x6f, 0x63, 0x6b, 0xc0,
+    0xa6, 0x73, 0x6f, 0x75, 0x72, 0x63, 0x65, 0xc0, 0xb1, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x63, 0x6f, 0x6d,
+    0x70, 0x6c, 0x65, 0x74, 0x65, 0xc2, 0xb0, 0x73, 0x63, 0x61, 0x6e, 0x5f, 0x70, 0x6c, 0x61, 0x6e, 0x5f, 0x64, 0x69, 0x67, 0x65,
+    0x73, 0x74, 0xc0, 0xb0, 0x63, 0x61, 0x63, 0x68, 0x65, 0x5f, 0x6b, 0x65, 0x79, 0x5f, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x00,
+];
+
+const LEGACY_LIFECYCLE_NONE_PAYLOAD: &[u8] = &[0xc0];
+
+const LEGACY_LIFECYCLE_EMPTY_TUPLE: &[u8] = &[
+    0x97, 0xb7, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x6c, 0x69, 0x66, 0x65, 0x63, 0x79, 0x63, 0x6c, 0x65, 0x2d, 0x62, 0x75,
+    0x63, 0x6b, 0x65, 0x74, 0x07, 0xc0, 0xc3, 0x92, 0xc0, 0x90, 0xc0, 0x80,
+];
+
+const LEGACY_LIFECYCLE_EMPTY_MAP: &[u8] = &[
+    0xde, 0x00, 0x10, 0xa4, 0x6e, 0x61, 0x6d, 0x65, 0xb7, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x6c, 0x69, 0x66, 0x65, 0x63,
+    0x79, 0x63, 0x6c, 0x65, 0x2d, 0x62, 0x75, 0x63, 0x6b, 0x65, 0x74, 0xaa, 0x6e, 0x65, 0x78, 0x74, 0x5f, 0x63, 0x79, 0x63, 0x6c,
+    0x65, 0x07, 0xac, 0x6c, 0x65, 0x61, 0x64, 0x65, 0x72, 0x5f, 0x65, 0x70, 0x6f, 0x63, 0x68, 0x00, 0xab, 0x6c, 0x61, 0x73, 0x74,
+    0x5f, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0xc0, 0xac, 0x73, 0x6b, 0x69, 0x70, 0x5f, 0x68, 0x65, 0x61, 0x6c, 0x69, 0x6e, 0x67,
+    0xc3, 0xa9, 0x6c, 0x69, 0x66, 0x65, 0x63, 0x79, 0x63, 0x6c, 0x65, 0x92, 0xc0, 0x90, 0xab, 0x72, 0x65, 0x70, 0x6c, 0x69, 0x63,
+    0x61, 0x74, 0x69, 0x6f, 0x6e, 0xc0, 0xae, 0x66, 0x61, 0x69, 0x6c, 0x65, 0x64, 0x5f, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x73,
+    0x80, 0xb1, 0x73, 0x63, 0x61, 0x6e, 0x5f, 0x72, 0x65, 0x73, 0x75, 0x6d, 0x65, 0x5f, 0x61, 0x66, 0x74, 0x65, 0x72, 0xc0, 0xaf,
+    0x73, 0x63, 0x61, 0x6e, 0x5f, 0x63, 0x68, 0x65, 0x63, 0x6b, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0xc0, 0xad, 0x70, 0x65, 0x6e, 0x64,
+    0x69, 0x6e, 0x67, 0x5f, 0x68, 0x65, 0x61, 0x6c, 0x73, 0x90, 0xab, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x5f, 0x6c, 0x6f, 0x63,
+    0x6b, 0xc0, 0xa6, 0x73, 0x6f, 0x75, 0x72, 0x63, 0x65, 0xc0, 0xb1, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x63,
+    0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74, 0x65, 0xc2, 0xb0, 0x73, 0x63, 0x61, 0x6e, 0x5f, 0x70, 0x6c, 0x61, 0x6e, 0x5f, 0x64, 0x69,
+    0x67, 0x65, 0x73, 0x74, 0xc0, 0xb0, 0x63, 0x61, 0x63, 0x68, 0x65, 0x5f, 0x6b, 0x65, 0x79, 0x5f, 0x66, 0x6f, 0x72, 0x6d, 0x61,
+    0x74, 0x00,
+];
+
+const LEGACY_LIFECYCLE_EMPTY_PAYLOAD: &[u8] = &[0x92, 0xc0, 0x90];
+
+const LEGACY_LIFECYCLE_NONEMPTY_TUPLE: &[u8] = &[
+    0x97, 0xb7, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x6c, 0x69, 0x66, 0x65, 0x63, 0x79, 0x63, 0x6c, 0x65, 0x2d, 0x62, 0x75,
+    0x63, 0x6b, 0x65, 0x74, 0x07, 0xc0, 0xc3, 0x92, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d, 0x31, 0x34, 0x54, 0x32,
+    0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x32, 0x2e, 0x34, 0x35, 0x36, 0x5a, 0x94, 0x9a, 0x91, 0x00, 0x91, 0xff, 0x94, 0xb8, 0x32,
+    0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d, 0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x30, 0x2e, 0x31, 0x32,
+    0x33, 0x5a, 0xfd, 0xc2, 0xc2, 0x96, 0x94, 0xff, 0xcd, 0x10, 0x00, 0xa0, 0x93, 0x92, 0xa0, 0xa0, 0x92, 0xc0, 0xb1, 0x76, 0x61,
+    0x6c, 0x75, 0x65, 0x2d, 0x77, 0x69, 0x74, 0x68, 0x6f, 0x75, 0x74, 0x2d, 0x6b, 0x65, 0x79, 0x92, 0xb1, 0x6b, 0x65, 0x79, 0x2d,
+    0x77, 0x69, 0x74, 0x68, 0x6f, 0x75, 0x74, 0x2d, 0x76, 0x61, 0x6c, 0x75, 0x65, 0xc0, 0x80, 0x00, 0xcd, 0x20, 0x00, 0xa0, 0x92,
+    0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa7, 0x61, 0x72, 0x63, 0x68, 0x69, 0x76, 0x65, 0xb4, 0x63, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74,
+    0x65, 0x2d, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x72, 0x75, 0x6c, 0x65, 0x92, 0x00, 0xf9, 0x92, 0x93, 0xff, 0x00, 0xb4,
+    0x4c, 0x45, 0x47, 0x41, 0x43, 0x59, 0x5f, 0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57, 0x4e, 0x5f, 0x43, 0x4c, 0x41, 0x53, 0x53, 0x93,
+    0xc0, 0xc0, 0xc0, 0xae, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x70, 0x72, 0x65, 0x66, 0x69, 0x78, 0x2f, 0xb3, 0x4c, 0x65,
+    0x67, 0x61, 0x63, 0x79, 0x55, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x93, 0x93, 0xb8, 0x32,
+    0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d, 0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x31, 0x2e, 0x39, 0x38,
+    0x37, 0x5a, 0x00, 0xb4, 0x4c, 0x45, 0x47, 0x41, 0x43, 0x59, 0x5f, 0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57, 0x4e, 0x5f, 0x43, 0x4c,
+    0x41, 0x53, 0x53, 0x93, 0xc0, 0xc0, 0xa0, 0x93, 0xc0, 0xc0, 0xc0, 0x9a, 0x91, 0xc0, 0x91, 0xc0, 0x94, 0xc0, 0x00, 0xc0, 0xc0,
+    0x96, 0x94, 0xc0, 0xc0, 0xc0, 0x90, 0x80, 0xc0, 0xc0, 0xc0, 0x92, 0xc0, 0xc0, 0xa0, 0x92, 0xfe, 0xc0, 0x90, 0xa0, 0xa8, 0x44,
+    0x69, 0x73, 0x61, 0x62, 0x6c, 0x65, 0x64, 0x90, 0x9a, 0xc0, 0xc0, 0xc0, 0x96, 0x94, 0xc0, 0xc0, 0xc0, 0xc0, 0x80, 0xc0, 0xc0,
+    0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xa7, 0x45, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0xc0, 0x9a, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0,
+    0xc0, 0xc0, 0xc0, 0xa7, 0x45, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0xc0, 0xc0, 0x80,
+];
+
+const LEGACY_LIFECYCLE_NONEMPTY_MAP: &[u8] = &[
+    0xde, 0x00, 0x10, 0xa4, 0x6e, 0x61, 0x6d, 0x65, 0xb7, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x6c, 0x69, 0x66, 0x65, 0x63,
+    0x79, 0x63, 0x6c, 0x65, 0x2d, 0x62, 0x75, 0x63, 0x6b, 0x65, 0x74, 0xaa, 0x6e, 0x65, 0x78, 0x74, 0x5f, 0x63, 0x79, 0x63, 0x6c,
+    0x65, 0x07, 0xac, 0x6c, 0x65, 0x61, 0x64, 0x65, 0x72, 0x5f, 0x65, 0x70, 0x6f, 0x63, 0x68, 0x00, 0xab, 0x6c, 0x61, 0x73, 0x74,
+    0x5f, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0xc0, 0xac, 0x73, 0x6b, 0x69, 0x70, 0x5f, 0x68, 0x65, 0x61, 0x6c, 0x69, 0x6e, 0x67,
+    0xc3, 0xa9, 0x6c, 0x69, 0x66, 0x65, 0x63, 0x79, 0x63, 0x6c, 0x65, 0x92, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d,
+    0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x32, 0x2e, 0x34, 0x35, 0x36, 0x5a, 0x94, 0x9a, 0x91, 0x00, 0x91,
+    0xff, 0x94, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d, 0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32,
+    0x30, 0x2e, 0x31, 0x32, 0x33, 0x5a, 0xfd, 0xc2, 0xc2, 0x96, 0x94, 0xff, 0xcd, 0x10, 0x00, 0xa0, 0x93, 0x92, 0xa0, 0xa0, 0x92,
+    0xc0, 0xb1, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x2d, 0x77, 0x69, 0x74, 0x68, 0x6f, 0x75, 0x74, 0x2d, 0x6b, 0x65, 0x79, 0x92, 0xb1,
+    0x6b, 0x65, 0x79, 0x2d, 0x77, 0x69, 0x74, 0x68, 0x6f, 0x75, 0x74, 0x2d, 0x76, 0x61, 0x6c, 0x75, 0x65, 0xc0, 0x80, 0x00, 0xcd,
+    0x20, 0x00, 0xa0, 0x92, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa7, 0x61, 0x72, 0x63, 0x68, 0x69, 0x76, 0x65, 0xb4, 0x63, 0x6f, 0x6d,
+    0x70, 0x6c, 0x65, 0x74, 0x65, 0x2d, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x72, 0x75, 0x6c, 0x65, 0x92, 0x00, 0xf9, 0x92,
+    0x93, 0xff, 0x00, 0xb4, 0x4c, 0x45, 0x47, 0x41, 0x43, 0x59, 0x5f, 0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57, 0x4e, 0x5f, 0x43, 0x4c,
+    0x41, 0x53, 0x53, 0x93, 0xc0, 0xc0, 0xc0, 0xae, 0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x2d, 0x70, 0x72, 0x65, 0x66, 0x69, 0x78,
+    0x2f, 0xb3, 0x4c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x55, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73,
+    0x93, 0x93, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d, 0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32,
+    0x31, 0x2e, 0x39, 0x38, 0x37, 0x5a, 0x00, 0xb4, 0x4c, 0x45, 0x47, 0x41, 0x43, 0x59, 0x5f, 0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57,
+    0x4e, 0x5f, 0x43, 0x4c, 0x41, 0x53, 0x53, 0x93, 0xc0, 0xc0, 0xa0, 0x93, 0xc0, 0xc0, 0xc0, 0x9a, 0x91, 0xc0, 0x91, 0xc0, 0x94,
+    0xc0, 0x00, 0xc0, 0xc0, 0x96, 0x94, 0xc0, 0xc0, 0xc0, 0x90, 0x80, 0xc0, 0xc0, 0xc0, 0x92, 0xc0, 0xc0, 0xa0, 0x92, 0xfe, 0xc0,
+    0x90, 0xa0, 0xa8, 0x44, 0x69, 0x73, 0x61, 0x62, 0x6c, 0x65, 0x64, 0x90, 0x9a, 0xc0, 0xc0, 0xc0, 0x96, 0x94, 0xc0, 0xc0, 0xc0,
+    0xc0, 0x80, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xa7, 0x45, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0xc0, 0x9a, 0xc0,
+    0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xa7, 0x45, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0xc0, 0xab, 0x72, 0x65, 0x70, 0x6c,
+    0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0xc0, 0xae, 0x66, 0x61, 0x69, 0x6c, 0x65, 0x64, 0x5f, 0x6f, 0x62, 0x6a, 0x65, 0x63,
+    0x74, 0x73, 0x80, 0xb1, 0x73, 0x63, 0x61, 0x6e, 0x5f, 0x72, 0x65, 0x73, 0x75, 0x6d, 0x65, 0x5f, 0x61, 0x66, 0x74, 0x65, 0x72,
+    0xc0, 0xaf, 0x73, 0x63, 0x61, 0x6e, 0x5f, 0x63, 0x68, 0x65, 0x63, 0x6b, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0xc0, 0xad, 0x70, 0x65,
+    0x6e, 0x64, 0x69, 0x6e, 0x67, 0x5f, 0x68, 0x65, 0x61, 0x6c, 0x73, 0x90, 0xab, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x5f, 0x6c,
+    0x6f, 0x63, 0x6b, 0xc0, 0xa6, 0x73, 0x6f, 0x75, 0x72, 0x63, 0x65, 0xc0, 0xb1, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74,
+    0x5f, 0x63, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74, 0x65, 0xc2, 0xb0, 0x73, 0x63, 0x61, 0x6e, 0x5f, 0x70, 0x6c, 0x61, 0x6e, 0x5f,
+    0x64, 0x69, 0x67, 0x65, 0x73, 0x74, 0xc0, 0xb0, 0x63, 0x61, 0x63, 0x68, 0x65, 0x5f, 0x6b, 0x65, 0x79, 0x5f, 0x66, 0x6f, 0x72,
+    0x6d, 0x61, 0x74, 0x00,
+];
+
+const LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD: &[u8] = &[
+    0x92, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d, 0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x32,
+    0x2e, 0x34, 0x35, 0x36, 0x5a, 0x94, 0x9a, 0x91, 0x00, 0x91, 0xff, 0x94, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d,
+    0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x30, 0x2e, 0x31, 0x32, 0x33, 0x5a, 0xfd, 0xc2, 0xc2, 0x96, 0x94,
+    0xff, 0xcd, 0x10, 0x00, 0xa0, 0x93, 0x92, 0xa0, 0xa0, 0x92, 0xc0, 0xb1, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x2d, 0x77, 0x69, 0x74,
+    0x68, 0x6f, 0x75, 0x74, 0x2d, 0x6b, 0x65, 0x79, 0x92, 0xb1, 0x6b, 0x65, 0x79, 0x2d, 0x77, 0x69, 0x74, 0x68, 0x6f, 0x75, 0x74,
+    0x2d, 0x76, 0x61, 0x6c, 0x75, 0x65, 0xc0, 0x80, 0x00, 0xcd, 0x20, 0x00, 0xa0, 0x92, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa7, 0x61,
+    0x72, 0x63, 0x68, 0x69, 0x76, 0x65, 0xb4, 0x63, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74, 0x65, 0x2d, 0x6c, 0x65, 0x67, 0x61, 0x63,
+    0x79, 0x2d, 0x72, 0x75, 0x6c, 0x65, 0x92, 0x00, 0xf9, 0x92, 0x93, 0xff, 0x00, 0xb4, 0x4c, 0x45, 0x47, 0x41, 0x43, 0x59, 0x5f,
+    0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57, 0x4e, 0x5f, 0x43, 0x4c, 0x41, 0x53, 0x53, 0x93, 0xc0, 0xc0, 0xc0, 0xae, 0x6c, 0x65, 0x67,
+    0x61, 0x63, 0x79, 0x2d, 0x70, 0x72, 0x65, 0x66, 0x69, 0x78, 0x2f, 0xb3, 0x4c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x55, 0x6e, 0x6b,
+    0x6e, 0x6f, 0x77, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x93, 0x93, 0xb8, 0x32, 0x30, 0x32, 0x33, 0x2d, 0x31, 0x31, 0x2d,
+    0x31, 0x34, 0x54, 0x32, 0x32, 0x3a, 0x31, 0x33, 0x3a, 0x32, 0x31, 0x2e, 0x39, 0x38, 0x37, 0x5a, 0x00, 0xb4, 0x4c, 0x45, 0x47,
+    0x41, 0x43, 0x59, 0x5f, 0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57, 0x4e, 0x5f, 0x43, 0x4c, 0x41, 0x53, 0x53, 0x93, 0xc0, 0xc0, 0xa0,
+    0x93, 0xc0, 0xc0, 0xc0, 0x9a, 0x91, 0xc0, 0x91, 0xc0, 0x94, 0xc0, 0x00, 0xc0, 0xc0, 0x96, 0x94, 0xc0, 0xc0, 0xc0, 0x90, 0x80,
+    0xc0, 0xc0, 0xc0, 0x92, 0xc0, 0xc0, 0xa0, 0x92, 0xfe, 0xc0, 0x90, 0xa0, 0xa8, 0x44, 0x69, 0x73, 0x61, 0x62, 0x6c, 0x65, 0x64,
+    0x90, 0x9a, 0xc0, 0xc0, 0xc0, 0x96, 0x94, 0xc0, 0xc0, 0xc0, 0xc0, 0x80, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xa7,
+    0x45, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64, 0xc0, 0x9a, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xa7, 0x45, 0x6e, 0x61,
+    0x62, 0x6c, 0x65, 0x64, 0xc0,
+];
+
+// Project the seven original fields out of the production map. Keep the nested
+// MessagePack arrays and maps opaque so their bytes can be checked against the old writer.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyLifecycleCacheInfo {
+    name: String,
+    next_cycle: u64,
+    last_update: Option<SystemTime>,
+    skip_healing: bool,
+    lifecycle: Value,
+    replication: Option<Arc<ReplicationConfig>>,
+    failed_objects: HashMap<String, u64>,
+}
+
+struct LifecycleCacheOracleCase {
+    label: &'static str,
+    current: DataUsageCacheInfo,
+    current_map: Vec<u8>,
+    frozen_tuple: &'static [u8],
+    frozen_map: &'static [u8],
+    frozen_payload: &'static [u8],
+}
+
+fn lifecycle_cache_oracle_cases() -> Vec<LifecycleCacheOracleCase> {
+    use time::OffsetDateTime;
+    let expiration_date = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789)
+        .expect("the legacy expiration fixture has an exact timestamp");
+    let transition_date = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_001_987_654_321)
+        .expect("the legacy transition fixture has an exact timestamp");
+    let expiry_updated_at = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_002_456_789_123)
+        .expect("the legacy expiry update fixture has an exact timestamp");
+
+    use rustfs_gateway_types::persistence as persisted;
+    let domain_absent = persisted::PersistedLifecycleRule {
+        abort_incomplete_multipart_upload: None,
+        del_marker_expiration: None,
+        expiration: None,
+        filter: None,
+        id: None,
+        noncurrent_version_expiration: None,
+        noncurrent_version_transitions: None,
+        prefix: None,
+        status: "Enabled".to_owned(),
+        transitions: None,
+    };
+    let mut domain_empty = domain_absent.clone();
+    domain_empty.id = Some(String::new());
+    domain_empty.prefix = Some(String::new());
+    domain_empty.status = "Disabled".to_owned();
+    domain_empty.abort_incomplete_multipart_upload = Some(persisted::PersistedAbortIncompleteMultipartUpload {
+        days_after_initiation: None,
+    });
+    domain_empty.del_marker_expiration = Some(persisted::PersistedDelMarkerExpiration { days: None });
+    domain_empty.expiration = Some(persisted::PersistedLifecycleExpiration {
+        days: Some(0),
+        ..Default::default()
+    });
+    domain_empty.filter = Some(persisted::PersistedLifecycleFilter {
+        and: Some(persisted::PersistedLifecycleAnd {
+            tags: Some(Vec::new()),
+            ..Default::default()
+        }),
+        tag: Some(persisted::PersistedLifecycleTag { key: None, value: None }),
+        ..Default::default()
+    });
+    domain_empty.noncurrent_version_expiration = Some(persisted::PersistedNoncurrentVersionExpiration {
+        noncurrent_days: None,
+        newer_noncurrent_versions: Some(-2),
+    });
+    domain_empty.noncurrent_version_transitions = Some(Vec::new());
+    domain_empty.transitions = Some(Vec::new());
+    let mut domain_absent_tags = domain_absent.clone();
+    domain_absent_tags.filter = Some(persisted::PersistedLifecycleFilter {
+        and: Some(persisted::PersistedLifecycleAnd::default()),
+        ..Default::default()
+    });
+    // Cached values must survive independently of lifecycle policy validation.
+    let domain_complete = persisted::PersistedLifecycleConfiguration {
+        expiry_updated_at: Some(
+            expiry_updated_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("fixture date has an exact RFC3339 representation"),
+        ),
+        rules: vec![
+            persisted::PersistedLifecycleRule {
+                abort_incomplete_multipart_upload: Some(persisted::PersistedAbortIncompleteMultipartUpload {
+                    days_after_initiation: Some(0),
+                }),
+                del_marker_expiration: Some(persisted::PersistedDelMarkerExpiration { days: Some(-1) }),
+                expiration: Some(persisted::PersistedLifecycleExpiration {
+                    date: Some(
+                        expiration_date
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .expect("fixture date has an exact RFC3339 representation"),
+                    ),
+                    days: Some(-3),
+                    expired_object_delete_marker: Some(false),
+                    expired_object_all_versions: Some(false),
+                }),
+                filter: Some(persisted::PersistedLifecycleFilter {
+                    and: Some(persisted::PersistedLifecycleAnd {
+                        prefix: Some(String::new()),
+                        tags: Some(vec![
+                            persisted::PersistedLifecycleTag {
+                                key: Some(String::new()),
+                                value: Some(String::new()),
+                            },
+                            persisted::PersistedLifecycleTag {
+                                key: None,
+                                value: Some("value-without-key".to_string()),
+                            },
+                            persisted::PersistedLifecycleTag {
+                                key: Some("key-without-value".to_string()),
+                                value: None,
+                            },
+                        ]),
+                        object_size_greater_than: Some(-1),
+                        object_size_less_than: Some(4096),
+                    }),
+                    prefix: Some(String::new()),
+                    tag: Some(persisted::PersistedLifecycleTag {
+                        key: Some("kind".to_string()),
+                        value: Some("archive".to_string()),
+                    }),
+                    object_size_greater_than: Some(0),
+                    object_size_less_than: Some(8192),
+                }),
+                id: Some("complete-legacy-rule".to_string()),
+                noncurrent_version_expiration: Some(persisted::PersistedNoncurrentVersionExpiration {
+                    noncurrent_days: Some(-7),
+                    newer_noncurrent_versions: Some(0),
+                }),
+                noncurrent_version_transitions: Some(vec![
+                    persisted::PersistedNoncurrentVersionTransition {
+                        noncurrent_days: Some(0),
+                        newer_noncurrent_versions: Some(-1),
+                        storage_class: Some("LEGACY_UNKNOWN_CLASS".to_owned()),
+                    },
+                    persisted::PersistedNoncurrentVersionTransition {
+                        noncurrent_days: None,
+                        newer_noncurrent_versions: None,
+                        storage_class: None,
+                    },
+                ]),
+                prefix: Some("legacy-prefix/".to_string()),
+                status: "LegacyUnknownStatus".to_owned(),
+                transitions: Some(vec![
+                    persisted::PersistedTransition {
+                        date: Some(
+                            transition_date
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .expect("fixture date has an exact RFC3339 representation"),
+                        ),
+                        days: Some(0),
+                        storage_class: Some("LEGACY_UNKNOWN_CLASS".to_owned()),
+                    },
+                    persisted::PersistedTransition {
+                        date: None,
+                        days: None,
+                        storage_class: Some("".to_owned()),
+                    },
+                    persisted::PersistedTransition {
+                        date: None,
+                        days: None,
+                        storage_class: None,
+                    },
+                ]),
+            },
+            domain_empty,
+            domain_absent_tags,
+            domain_absent,
+        ],
+    };
+
+    let cases = [
+        (
+            "none",
+            None,
+            LEGACY_LIFECYCLE_NONE_TUPLE,
+            LEGACY_LIFECYCLE_NONE_MAP,
+            LEGACY_LIFECYCLE_NONE_PAYLOAD,
+        ),
+        (
+            "empty",
+            Some(Arc::new(persisted::PersistedLifecycleConfiguration {
+                rules: Vec::new(),
+                expiry_updated_at: None,
+            })),
+            LEGACY_LIFECYCLE_EMPTY_TUPLE,
+            LEGACY_LIFECYCLE_EMPTY_MAP,
+            LEGACY_LIFECYCLE_EMPTY_PAYLOAD,
+        ),
+        (
+            "nonempty",
+            Some(Arc::new(domain_complete)),
+            LEGACY_LIFECYCLE_NONEMPTY_TUPLE,
+            LEGACY_LIFECYCLE_NONEMPTY_MAP,
+            LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD,
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(label, lifecycle, frozen_tuple, frozen_map, frozen_payload)| {
+            let current = DataUsageCacheInfo {
+                name: "legacy-lifecycle-bucket".to_string(),
+                next_cycle: 7,
+                skip_healing: true,
+                lifecycle,
+                ..Default::default()
+            };
+            let current_map = rmp_serde::to_vec(&current).expect("the actual production map writer must encode the fixture");
+            LifecycleCacheOracleCase {
+                label,
+                current,
+                current_map,
+                frozen_tuple,
+                frozen_map,
+                frozen_payload,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn test_lifecycle_cache_legacy_msgpack_oracle() {
+    for case in lifecycle_cache_oracle_cases() {
+        let LifecycleCacheOracleCase {
+            label,
+            current,
+            current_map,
+            frozen_tuple,
+            frozen_map,
+            frozen_payload,
+        } = case;
+        let frozen_tuple_read: DataUsageCacheInfo =
+            rmp_serde::from_slice(frozen_tuple).expect("the production reader must accept the fixed legacy tuple bytes");
+        let frozen_map_read: DataUsageCacheInfo =
+            rmp_serde::from_slice(frozen_map).expect("the production reader must accept the fixed legacy map bytes");
+        if label == "nonempty" {
+            let lifecycle = frozen_map_read.lifecycle.as_ref().expect("nonempty lifecycle");
+            let rule = &lifecycle.rules[0];
+            assert_eq!(
+                [
+                    rule.expiration.as_ref().expect("expiration").date.as_deref(),
+                    rule.transitions.as_ref().expect("transitions")[0].date.as_deref(),
+                    lifecycle.expiry_updated_at.as_deref(),
+                ],
+                [
+                    Some("2023-11-14T22:13:20.123Z"),
+                    Some("2023-11-14T22:13:21.987Z"),
+                    Some("2023-11-14T22:13:22.456Z"),
+                ],
+                "legacy timestamps retain millisecond precision",
+            );
+        }
+        assert_eq!(
+            [
+                rmp_serde::to_vec(&frozen_tuple_read).expect("encode the fixed legacy tuple after production read"),
+                rmp_serde::to_vec(&frozen_map_read).expect("encode the fixed legacy map after production read"),
+                current_map,
+                rmp_serde::to_vec(&crate::lifecycle_cache::LifecycleCache(&current.lifecycle))
+                    .expect("encode the independent domain lifecycle payload"),
+            ],
+            [
+                frozen_map.to_vec(),
+                frozen_map.to_vec(),
+                frozen_map.to_vec(),
+                frozen_payload.to_vec()
+            ],
+            "fixed old bytes must be retained by both production reads and the independent production writer for {label}"
+        );
+    }
+}
+
+#[test]
+fn test_lifecycle_cache_legacy_carrier_round_trips() {
+    for case in lifecycle_cache_oracle_cases() {
+        let label = case.label;
+        let old_tuple = case.frozen_tuple;
+        let current_map = case.current_map;
+        let from_old: DataUsageCacheInfo =
+            rmp_serde::from_slice(old_tuple).expect("the production reader must read the old tuple");
+        let from_old_map = rmp_serde::to_vec(&from_old).expect("the production writer must retain the old tuple payload");
+        let old_via_current: LegacyLifecycleCacheInfo =
+            rmp_serde::from_slice(&from_old_map).expect("project the old fields after an old-tuple load");
+        let old_from_current: LegacyLifecycleCacheInfo =
+            rmp_serde::from_slice(&current_map).expect("project the old fields after a production write");
+        assert_eq!(
+            [
+                rmp_serde::to_vec(&old_via_current).expect("encode the old reader's complete tuple after production reload"),
+                rmp_serde::to_vec(&old_from_current).expect("encode the old reader's complete tuple after production write"),
+            ],
+            [old_tuple, old_tuple],
+            "both cache directions must preserve the full old carrier for {label}"
+        );
+    }
+}
+
+#[test]
+fn test_lifecycle_cache_current_map_round_trip() {
+    for case in lifecycle_cache_oracle_cases() {
+        let label = case.label;
+        let current_map = case.current_map;
+        let round_trip: DataUsageCacheInfo =
+            rmp_serde::from_slice(&current_map).expect("the production reader must read its nonempty lifecycle map");
+        assert_eq!(
+            rmp_serde::to_vec(&round_trip).expect("the production writer must preserve the reloaded map"),
+            current_map,
+            "the complete production map must survive reload for {label}"
+        );
+    }
+}
+
+#[test]
+fn test_lifecycle_cache_strict_cached_tags_contract() {
+    // The pinned legacy writer produced the same empty map before and after test_tags initialized its cache.
+    let new = crate::lifecycle_cache::deserialize(&mut rmp_serde::Deserializer::new(LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD))
+        .expect("the production reader must accept the fixed payload");
+    assert_eq!(
+        rmp_serde::to_vec(&crate::lifecycle_cache::LifecycleCache(&new)).expect("encode the cached tags"),
+        LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD,
+    );
+
+    let slot = LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD
+        .iter()
+        .position(|byte| *byte == 0x80)
+        .expect("the first map in the fixed payload is the first filter's CachedTags slot");
+    let input_with_cache = |replacement: &[u8]| {
+        let mut bytes = LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD[..slot].to_vec();
+        bytes.extend_from_slice(replacement);
+        bytes.extend_from_slice(&LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD[slot + 1..]);
+        bytes
+    };
+    // The pinned reader discarded populated String/String maps and rejected the other shapes below.
+    let populated = input_with_cache(&[0x81, 0xa3, b'e', b'n', b'v', 0xa4, b'p', b'r', b'o', b'd']);
+    let new = crate::lifecycle_cache::deserialize(&mut rmp_serde::Deserializer::new(populated.as_slice()))
+        .expect("new reader accepts String/String cached tags");
+    assert_eq!(
+        rmp_serde::to_vec(&crate::lifecycle_cache::LifecycleCache(&new)).expect("rewrite the populated cache"),
+        LEGACY_LIFECYCLE_NONEMPTY_PAYLOAD,
+        "populated cached tags are discarded on rewrite",
+    );
+
+    for (label, replacement) in [
+        ("nil", &[0xc0][..]),
+        ("array", &[0x90][..]),
+        ("scalar", &[0x01][..]),
+        ("nonstring-key", &[0x81, 0x01, 0xa1, b'v'][..]),
+        ("nonstring-value", &[0x81, 0xa1, b'k', 0x01][..]),
+    ] {
+        let input = input_with_cache(replacement);
+        let new = crate::lifecycle_cache::deserialize(&mut rmp_serde::Deserializer::new(input.as_slice()));
+        assert!(new.is_err(), "must reject {label} cached tags");
+    }
+}
+
+/// The Object Lock configuration inside the usage cache keeps the s3s DTO's
+/// derived MessagePack layout (rustfs/backlog#2745): every shape the old
+/// binary could write decodes, and the new writer produces the same bytes.
+#[test]
+fn object_lock_cache_matches_the_legacy_dto_bytes() {
+    use rustfs_gateway_types::persistence::{
+        PersistedDefaultRetention, PersistedObjectLockConfiguration, PersistedObjectLockRule,
+    };
+    // Captured from the minio-enabled s3s DTO at 5761ddfe4c509fcac87e3b99fd5bd9e176b442c0.
+    let cases = [
+        (b"\x92\xc0\xc0".as_slice(), None, None),
+        (b"\x92\xa7Enabled\xc0".as_slice(), Some("Enabled"), None),
+        (
+            b"\x92\xa8Disabled\x91\xc0".as_slice(),
+            Some("Disabled"),
+            Some(PersistedObjectLockRule { default_retention: None }),
+        ),
+        (
+            b"\x92\xa7Enabled\x91\x93\x1e\xaaGOVERNANCE\xc0".as_slice(),
+            Some("Enabled"),
+            Some(PersistedObjectLockRule {
+                default_retention: Some(PersistedDefaultRetention {
+                    days: Some(30),
+                    mode: Some("GOVERNANCE".to_owned()),
+                    years: None,
+                }),
+            }),
+        ),
+        (
+            b"\x92\xa7Enabled\x91\x93\xc0\xaecompliance-ish\x02".as_slice(),
+            Some("Enabled"),
+            Some(PersistedObjectLockRule {
+                default_retention: Some(PersistedDefaultRetention {
+                    days: None,
+                    mode: Some("compliance-ish".to_owned()),
+                    years: Some(2),
+                }),
+            }),
+        ),
+    ];
+    for (old_bytes, enabled, rule) in cases {
+        let current = Some(Arc::new(PersistedObjectLockConfiguration {
+            object_lock_enabled: enabled.map(str::to_owned),
+            rule,
+        }));
+        let new_bytes = rmp_serde::to_vec(&crate::object_lock_cache::ObjectLockCache(&current)).expect("encode the new cache");
+        assert_eq!(new_bytes, old_bytes, "must reproduce the original bytes for {current:?}");
+        let decoded =
+            crate::object_lock_cache::deserialize(&mut rmp_serde::Deserializer::new(old_bytes)).expect("decode the legacy bytes");
+        assert_eq!(decoded, current);
+    }
+    let absent = b"\xc0";
+    assert_eq!(
+        rmp_serde::to_vec(&crate::object_lock_cache::ObjectLockCache(&None)).expect("encode absent"),
+        absent
+    );
+    assert!(
+        crate::object_lock_cache::deserialize(&mut rmp_serde::Deserializer::new(&absent[..]))
+            .expect("decode absent")
+            .is_none()
+    );
+}
+
+#[test]
+fn scan_frontier_receipt_binds_nested_debt_outside_raw_lexical_prefix() {
+    let mut cache = DataUsageCache::default();
+    cache.prepare_bucket_checkpoint("bucket", 8, 1, DataUsageCacheSource::new(0, 0), TEST_PLAN_DIGEST, valid_scan_identity());
+    cache.replace("bucket", "", DataUsageEntry::default());
+    cache.replace("bucket/a", "bucket", DataUsageEntry::default());
+    cache.replace(
+        "bucket/a/z",
+        "bucket/a",
+        DataUsageEntry {
+            failed_objects: 1,
+            ..Default::default()
+        },
+    );
+    cache.replace(
+        "bucket/a-",
+        "bucket",
+        DataUsageEntry {
+            objects: 1,
+            size: 1,
+            ..Default::default()
+        },
+    );
+    cache
+        .seal_scan_frontier(Some("bucket/a-"))
+        .expect("seal traversal after failed subtree");
+    assert_eq!(cache.validated_scan_frontier(), Some("bucket/a-"));
+    let digest = cache.info.scan_coverage_receipt.as_ref().expect("new receipt").digest;
+    assert_ne!(digest, cache.v2_coverage_prefix_digest("bucket/a-").expect("old reader digest"));
+    cache.cache.get_mut("bucket/a/z").expect("nested failure").failed_objects = 0;
+    assert!(
+        cache.validated_scan_frontier().is_none(),
+        "nested debt must be signed even when '/' sorts after '-'"
+    );
+}
+
+#[test]
+fn durable_progress_rejects_reset_regression_and_uncommitted_discovery() {
+    let identity = DataUsageScanIdentity {
+        version: 1,
+        bucket_incarnation: uuid::Uuid::from_u128(7),
+        set_layout: TEST_PLAN_DIGEST,
+        publication_epoch: 2,
+        tier_registry_generation: 0,
+        scan_mode: HealScanMode::Normal,
+    };
+    let mut cache = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "bucket".to_string(),
+            source: Some(DataUsageCacheSource::new(0, 0)),
+            scan_identity: Some(identity),
+            scan_progress: Some(DataUsageScanProgress {
+                started_plan: TEST_PLAN_DIGEST,
+                requested_plan: TEST_PLAN_DIGEST,
+            }),
+            scan_raw_enumeration_page_index: Some(RawEnumerationPageIndex::new("bucket/prefix", 2).expect("owner")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let before = cache.durable_scan_progress();
+    let index = cache.info.scan_raw_enumeration_page_index.as_mut().expect("owner");
+    index
+        .ingest_partial_owner_entries(vec!["a".to_string(), "b".to_string()], 2, index.generation().expect("generation"))
+        .expect("discover entries");
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "uncommitted discovery is not durable forward motion"
+    );
+    let index = cache.info.scan_raw_enumeration_page_index.as_mut().expect("owner");
+    index
+        .commit_building_page(index.generation().expect("generation"))
+        .expect("commit raw page");
+    let committed = cache.durable_scan_progress();
+    assert!(committed.advanced_from(&before));
+    assert!(!before.advanced_from(&committed), "a reset is not progress");
+    let mut replaced = committed.clone();
+    replaced.identity.as_mut().expect("identity").publication_epoch += 1;
+    assert!(
+        replaced.advanced_from(&before),
+        "a process-local publication epoch change is not cursor regression"
+    );
+    let mut replaced = committed.clone();
+    replaced.identity.as_mut().expect("identity").bucket_incarnation = uuid::Uuid::from_u128(8);
+    assert!(!replaced.advanced_from(&before), "a changed bucket scope is not progress");
+    replaced = committed;
+    replaced.started_plan = Some(DataUsageScanPlanDigest([99; 32]));
+    assert!(!replaced.advanced_from(&before), "plan changes alone cannot earn another turn");
+    let mut previous = before;
+    previous.raw.clear();
+    previous.frontier = Some("bucket/a/z".to_string());
+    let mut next = previous.clone();
+    next.frontier = Some("bucket/a".to_string());
+    assert!(next.advanced_from(&previous), "DFS ancestor completion covers its descendants");
+    assert!(!previous.advanced_from(&next), "reentering a completed ancestor is a regression");
 }

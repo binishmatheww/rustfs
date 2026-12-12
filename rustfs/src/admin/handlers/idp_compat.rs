@@ -39,16 +39,18 @@
 //!   - `POST /v3/idp/ldap/policy/{operation}`
 //!   - `GET /v3/idp/openid/list-access-keys-bulk`
 
-use crate::admin::access_key_identity::guess_user_provider;
+use crate::admin::access_key_identity::{guess_sts_user_provider, guess_user_provider};
 use crate::admin::auth::validate_admin_request;
 use crate::admin::handlers::policies::{ListPolicyEntitiesBuiltin, handle_builtin_policy_association};
 use crate::admin::handlers::service_account::AddServiceAccount;
 use crate::admin::handlers::user::ImportIam;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{current_app_context, current_ready_iam_handle, current_server_config_for_context};
 use crate::admin::utils::is_compat_admin_request;
 use crate::auth::{check_key_valid, get_session_token};
-use crate::server::{ADMIN_PREFIX, RemoteAddr};
+use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -59,8 +61,8 @@ use rustfs_madmin::{
     ServiceAccountInfo,
 };
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::MaskedAccessKey;
-use s3s::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use serde::Serialize;
 use std::{collections::HashMap, sync::LazyLock};
 use time::OffsetDateTime;
@@ -171,7 +173,7 @@ pub struct ImportIamV2 {}
 
 #[async_trait::async_trait]
 impl Operation for ImportIamV2 {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         // Identical semantics to v1 import-iam: same auth action, same body
         // format, same structured result. Delegate to the shared handler.
         ImportIam {}.call(req, params).await
@@ -215,57 +217,59 @@ const MAX_GLOBAL_STS_REVOCATIONS: usize = 64;
 static STS_REVOCATION_PERMITS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(MAX_GLOBAL_STS_REVOCATIONS));
 
-async fn revoke_matching_sts_accounts<E, F, Fut>(
+fn revoke_matching_sts_accounts<E, F, Fut>(
     accounts: Vec<StoredCredentials>,
     user_provider: String,
     revoke: F,
-) -> Result<Result<usize, E>, tokio::task::JoinError>
+) -> BoxFuture<'static, Result<Result<usize, E>, tokio::task::JoinError>>
 where
     E: Send + 'static,
     F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<(), E>> + Send + 'static,
 {
-    tokio::spawn(async move {
-        use futures::StreamExt;
+    Box::pin(async move {
+        tokio::spawn(async move {
+            use futures::StreamExt;
 
-        let access_keys = accounts
-            .into_iter()
-            .filter(|credential| guess_user_provider(credential) == user_provider)
-            .map(|credential| credential.access_key)
-            .collect::<Vec<_>>();
-        let results = futures::stream::iter(access_keys)
-            .map(|access_key| {
-                let revoke = revoke.clone();
-                async move { revoke(access_key).await }
-            })
-            .buffer_unordered(MAX_CONCURRENT_STS_REVOCATIONS)
-            .collect::<Vec<_>>()
-            .await;
+            let access_keys = accounts
+                .into_iter()
+                .filter(|credential| guess_sts_user_provider(credential) == user_provider)
+                .map(|credential| credential.access_key)
+                .collect::<Vec<_>>();
+            let results = futures::stream::iter(access_keys)
+                .map(|access_key| {
+                    let revoke = revoke.clone();
+                    async move { revoke(access_key).await }
+                })
+                .buffer_unordered(MAX_CONCURRENT_STS_REVOCATIONS)
+                .collect::<Vec<_>>()
+                .await;
 
-        let mut revoked = 0usize;
-        let mut first_error = None;
-        for result in results {
-            match result {
-                Ok(()) => revoked += 1,
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
+            let mut revoked = 0usize;
+            let mut first_error = None;
+            for result in results {
+                match result {
+                    Ok(()) => revoked += 1,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
                     }
                 }
             }
-        }
 
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(revoked),
-        }
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(revoked),
+            }
+        })
+        .await
     })
-    .await
 }
 
 #[async_trait::async_trait]
 impl Operation for RevokeTokens {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let user_provider = params
             .get("user_provider")
             .ok_or_else(|| s3_error!(InvalidRequest, "missing userProvider"))?
@@ -274,7 +278,7 @@ impl Operation for RevokeTokens {
             return Err(s3_error!(InvalidRequest, "unsupported user provider: {}", user_provider));
         }
 
-        let query = RevokeTokensQuery::parse(req.uri.query());
+        let query = RevokeTokensQuery::parse(req.uri().query());
 
         let (cred, owner) = authorize(&req, AdminAction::RemoveServiceAccountAdminAction).await?;
 
@@ -359,7 +363,7 @@ impl Operation for RevokeTokens {
 
         let _ = owner;
         json_response(
-            req.uri.path(),
+            req.uri().path(),
             &cred.secret_key,
             StatusCode::OK,
             &RevokeTokensResp {
@@ -446,7 +450,7 @@ pub struct ListIdpConfig {}
 
 #[async_trait::async_trait]
 impl Operation for ListIdpConfig {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let idp_type = normalized_idp_type(&params)?;
         let (cred, _) = authorize(&req, AdminAction::ServerInfoAdminAction).await?;
 
@@ -456,7 +460,7 @@ impl Operation for ListIdpConfig {
             .map(|(name, enabled)| IdpListEntry { name, enabled })
             .collect();
 
-        json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &IdpListResp { idp_type, idp })
+        json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &IdpListResp { idp_type, idp })
     }
 }
 
@@ -467,7 +471,7 @@ pub struct GetIdpConfig {}
 
 #[async_trait::async_trait]
 impl Operation for GetIdpConfig {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let idp_type = normalized_idp_type(&params)?;
         let name = params.get("name").unwrap_or(DEFAULT_DELIMITER).to_string();
         let (cred, _) = authorize(&req, AdminAction::ServerInfoAdminAction).await?;
@@ -475,7 +479,7 @@ impl Operation for GetIdpConfig {
         let (enabled, info) = idp_config_info(&idp_type, &name)?;
 
         json_response(
-            req.uri.path(),
+            req.uri().path(),
             &cred.secret_key,
             StatusCode::OK,
             &IdpConfigResp {
@@ -501,7 +505,7 @@ pub struct SetIdpConfig {}
 
 #[async_trait::async_trait]
 impl Operation for SetIdpConfig {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let idp_type = normalized_idp_type(&params)?;
         authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;
 
@@ -528,7 +532,7 @@ pub struct DeleteIdpConfig {}
 
 #[async_trait::async_trait]
 impl Operation for DeleteIdpConfig {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let idp_type = normalized_idp_type(&params)?;
         authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;
 
@@ -682,7 +686,7 @@ pub struct AddServiceAccountLdap {}
 
 #[async_trait::async_trait]
 impl Operation for AddServiceAccountLdap {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         AddServiceAccount {}.call(req, params).await
     }
 }
@@ -695,8 +699,8 @@ pub struct ListAccessKeysLdap {}
 
 #[async_trait::async_trait]
 impl Operation for ListAccessKeysLdap {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let query = SingleUserAccessKeysQuery::parse(req.uri.query());
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let query = SingleUserAccessKeysQuery::parse(req.uri().query());
         let list_flags = ListTypeFlags::parse(&query.list_type)?;
 
         let (cred, owner) = authorize(&req, AdminAction::ListServiceAccountsAdminAction).await?;
@@ -715,9 +719,9 @@ impl Operation for ListAccessKeysLdap {
 
         let iam_store = current_ready_iam_handle().map_err(|_| s3_error!(InvalidRequest, "iam not init"))?;
         let resp =
-            collect_access_keys_for_user(&iam_store, &target_user, req.uri.path(), list_flags, Some(IDP_TYPE_LDAP)).await?;
+            collect_access_keys_for_user(&iam_store, &target_user, req.uri().path(), list_flags, Some(IDP_TYPE_LDAP)).await?;
 
-        json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &resp)
+        json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &resp)
     }
 }
 
@@ -744,8 +748,8 @@ impl ListAccessKeysProviderBulk {
 
 #[async_trait::async_trait]
 impl Operation for ListAccessKeysProviderBulk {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let query = BulkAccessKeysQuery::parse(req.uri.query());
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let query = BulkAccessKeysQuery::parse(req.uri().query());
         if query.all && !query.users.is_empty() {
             return Err(s3_error!(InvalidRequest, "either specify users or all, not both"));
         }
@@ -777,14 +781,14 @@ impl Operation for ListAccessKeysProviderBulk {
 
         let mut result: HashMap<String, ListAccessKeysResp> = HashMap::new();
         for user in users {
-            let resp = collect_access_keys_for_user(&iam_store, &user, req.uri.path(), list_flags, Some(self.provider)).await?;
+            let resp = collect_access_keys_for_user(&iam_store, &user, req.uri().path(), list_flags, Some(self.provider)).await?;
             if resp.service_accounts.is_empty() && resp.sts_keys.is_empty() {
                 continue;
             }
             result.insert(user, resp);
         }
 
-        json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &result)
+        json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &result)
     }
 }
 
@@ -800,7 +804,7 @@ pub struct PolicyOperationLdap {}
 
 #[async_trait::async_trait]
 impl Operation for PolicyOperationLdap {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let operation = params
             .get("operation")
             .ok_or_else(|| s3_error!(InvalidRequest, "missing policy operation"))?;
@@ -901,46 +905,48 @@ impl BulkAccessKeysQuery {
 
 /// Build a `ListAccessKeysResp` for a single parent user, optionally filtered to
 /// a single identity provider (`ldap` / `openid`).
-async fn collect_access_keys_for_user(
-    iam_store: &std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
-    user: &str,
-    path: &str,
+fn collect_access_keys_for_user<'a>(
+    iam_store: &'a std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
+    user: &'a str,
+    path: &'a str,
     flags: ListTypeFlags,
-    provider_filter: Option<&str>,
-) -> S3Result<ListAccessKeysResp> {
-    let mut resp = ListAccessKeysResp::default();
+    provider_filter: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<ListAccessKeysResp>> {
+    Box::pin(async move {
+        let mut resp = ListAccessKeysResp::default();
 
-    if flags.sts {
-        let sts_keys = iam_store
-            .list_sts_accounts(user)
-            .await
-            .map_err(|e| s3_error!(InternalError, "list sts account failed: {}", e))?;
-        resp.sts_keys = sts_keys
-            .into_iter()
-            .filter(|cred| provider_matches(cred, provider_filter))
-            .map(|cred| access_key_entry(&cred, path))
-            .collect();
-    }
+        if flags.sts {
+            let sts_keys = iam_store
+                .list_sts_accounts(user)
+                .await
+                .map_err(|e| s3_error!(InternalError, "list sts account failed: {}", e))?;
+            resp.sts_keys = sts_keys
+                .into_iter()
+                .filter(|cred| provider_matches(guess_sts_user_provider(cred), provider_filter))
+                .map(|cred| access_key_entry(&cred, path))
+                .collect();
+        }
 
-    if flags.svc {
-        let svc = iam_store
-            .list_service_accounts(user)
-            .await
-            .map_err(|e| s3_error!(InternalError, "list service account failed: {}", e))?;
-        resp.service_accounts = svc
-            .into_iter()
-            .filter(|cred| provider_matches(cred, provider_filter))
-            .map(|cred| access_key_entry(&cred, path))
-            .collect();
-    }
+        if flags.svc {
+            let svc = iam_store
+                .list_service_accounts(user)
+                .await
+                .map_err(|e| s3_error!(InternalError, "list service account failed: {}", e))?;
+            resp.service_accounts = svc
+                .into_iter()
+                .filter(|cred| provider_matches(guess_user_provider(cred), provider_filter))
+                .map(|cred| access_key_entry(&cred, path))
+                .collect();
+        }
 
-    Ok(resp)
+        Ok(resp)
+    })
 }
 
-fn provider_matches(cred: &StoredCredentials, provider_filter: Option<&str>) -> bool {
+fn provider_matches(provider: &str, provider_filter: Option<&str>) -> bool {
     match provider_filter {
         None => true,
-        Some(provider) => guess_user_provider(cred) == provider,
+        Some(filter) => provider == filter,
     }
 }
 
@@ -964,35 +970,31 @@ fn expiration_for_admin_path(path: &str, expiration: Option<OffsetDateTime>) -> 
     }
 }
 
-async fn authorize(req: &S3Request<Body>, action: AdminAction) -> S3Result<(StoredCredentials, bool)> {
-    let Some(input_cred) = &req.credentials else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-    let (cred, owner) =
-        check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &input_cred.access_key).await?;
-    authorize_action(req, &cred, owner, action).await?;
-    Ok((cred, owner))
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<(StoredCredentials, bool)>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
+        authorize_action(req, &cred, owner, action).await?;
+        Ok((cred, owner))
+    })
 }
 
-async fn authorize_action(req: &S3Request<Body>, cred: &StoredCredentials, owner: bool, action: AdminAction) -> S3Result<()> {
-    validate_admin_request(
-        &req.headers,
-        cred,
-        owner,
-        false,
-        vec![Action::AdminAction(action)],
-        req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-    )
-    .await
+fn authorize_action<'a>(
+    req: &'a AdminRequest,
+    cred: &'a StoredCredentials,
+    owner: bool,
+    action: AdminAction,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        validate_admin_request(req.headers(), cred, owner, false, vec![Action::AdminAction(action)], req.envelope()).await
+    })
 }
 
-fn json_response<T: Serialize>(
-    path: &str,
-    secret_key: &str,
-    status: StatusCode,
-    payload: &T,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
-    super::admin_json_response(path, secret_key, status, payload)
+fn json_response<T: Serialize>(path: &str, secret_key: &str, status: StatusCode, payload: &T) -> S3Result<AdminResponse> {
+    super::owned_admin_json_response(path, secret_key, status, payload)
 }
 
 #[cfg(test)]
@@ -1053,6 +1055,49 @@ mod tests {
             *attempted.lock().expect("attempted revocations mutex poisoned"),
             vec!["first-sts".to_string(), "second-sts".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn revoke_tokens_selects_listed_sessions_by_provider_claims() {
+        // Shaped like `list_sts_accounts` output: secrets blanked, decoded claims retained.
+        let listed = |access_key: &str, claims| StoredCredentials {
+            access_key: access_key.to_string(),
+            expiration: Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            parent_user: "parent-user".to_string(),
+            claims: Some(claims),
+            ..Default::default()
+        };
+        let credentials = vec![
+            listed("builtin-sts", HashMap::from([("parent".to_string(), serde_json::json!("parent-user"))])),
+            listed("openid-sts", HashMap::from([("sub".to_string(), serde_json::json!("subject-123"))])),
+            listed("ldap-sts", HashMap::from([("ldap:username".to_string(), serde_json::json!("alice"))])),
+        ];
+
+        for provider in ["builtin", "openid", "ldap"] {
+            let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let result = revoke_matching_sts_accounts(credentials.clone(), provider.to_string(), {
+                let revoked = std::sync::Arc::clone(&revoked);
+                move |access_key| {
+                    let revoked = std::sync::Arc::clone(&revoked);
+                    async move {
+                        revoked.lock().expect("revoked mutex poisoned").push(access_key);
+                        Ok::<(), ()>(())
+                    }
+                }
+            })
+            .await
+            .expect("revocation batch task");
+
+            assert_eq!(result, Ok(1));
+            assert_eq!(*revoked.lock().expect("revoked mutex poisoned"), vec![format!("{provider}-sts")]);
+        }
+
+        // Bulk listing provider filter selects only matching listed STS sessions.
+        let listed_openid = &credentials[1];
+        assert!(provider_matches(guess_sts_user_provider(listed_openid), None));
+        assert!(provider_matches(guess_sts_user_provider(listed_openid), Some("openid")));
+        assert!(!provider_matches(guess_sts_user_provider(listed_openid), Some("builtin")));
+        assert!(!provider_matches(guess_sts_user_provider(listed_openid), Some("ldap")));
     }
 
     #[tokio::test]
@@ -1158,5 +1203,130 @@ mod tests {
             Some(OffsetDateTime::UNIX_EPOCH)
         );
         assert_eq!(expiration_for_admin_path("/rustfs/admin/v3/idp/ldap/list-access-keys", None), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn provider_bulk_access_keys_requires_list_users_for_cross_user_queries() {
+        crate::app::gating_test_env::run_large_stack_test("idp-bulk-list-users", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let secret = "idp-bulk-secret-1234";
+            for (user, doc) in [
+                (
+                    "idp-sa-only",
+                    Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ListServiceAccounts"]}]}"#),
+                ),
+                (
+                    "idp-sa-and-users",
+                    Some(
+                        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ListServiceAccounts","admin:ListUsers"]}]}"#,
+                    ),
+                ),
+                ("other-user", None),
+            ] {
+                iam.create_user(
+                    user,
+                    &AddOrUpdateUserReq {
+                        secret_key: secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create user");
+                if let Some(doc) = doc {
+                    iam.set_policy(user, Policy::parse_config(doc.as_bytes()).expect("parse policy"))
+                        .await
+                        .expect("save policy");
+                    iam.policy_db_set(user, UserType::Reg, false, user)
+                        .await
+                        .expect("attach policy");
+                }
+            }
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(StoredCredentials {
+                access_key: "idp-bulk-root".to_owned(),
+                secret_key: "idp-bulk-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            for (handler, prefix) in [
+                (ListAccessKeysProviderBulk::ldap(), "/rustfs/admin/v3/idp/ldap/list-access-keys-bulk"),
+                (ListAccessKeysProviderBulk::openid(), "/rustfs/admin/v3/idp/openid/list-access-keys-bulk"),
+            ] {
+                let self_ok = handler
+                    .call(
+                        TestRequest::new(Method::GET, format!("{prefix}?users=idp-sa-only").as_str())
+                            .credentials("idp-sa-only", secret, None)
+                            .build(),
+                        Params::new(),
+                    )
+                    .await
+                    .expect("self provider bulk list with ListServiceAccounts should succeed");
+                assert_eq!(self_ok.into_parts().0, StatusCode::OK);
+
+                for suffix in ["?users=other-user", "?all=true"] {
+                    let denied = handler
+                        .call(
+                            TestRequest::new(Method::GET, format!("{prefix}{suffix}").as_str())
+                                .credentials("idp-sa-only", secret, None)
+                                .build(),
+                            Params::new(),
+                        )
+                        .await
+                        .expect_err("cross-user or all=true provider bulk list must require ListUsers");
+                    assert_eq!(denied.code(), &S3ErrorCode::AccessDenied, "{prefix}{suffix}");
+
+                    let allowed = handler
+                        .call(
+                            TestRequest::new(Method::GET, format!("{prefix}{suffix}").as_str())
+                                .credentials("idp-sa-and-users", secret, None)
+                                .build(),
+                            Params::new(),
+                        )
+                        .await
+                        .expect("caller with ListServiceAccounts + ListUsers should succeed");
+                    assert_eq!(allowed.into_parts().0, StatusCode::OK, "{prefix}{suffix}");
+                }
+            }
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 }

@@ -51,6 +51,25 @@ async fn replacement_env() -> Env {
     )
     .await
     .expect("replacement intent should persist before scanning");
+    env.resume
+        .prepare_replacement_bucket_pass(env.storage.as_ref(), None)
+        .await
+        .expect("the new replacement generation must admit its bucket identities before direct execution");
+    // Admission durably resets the companion checkpoint. Reload its current
+    // revision instead of retaining the previous generation's CAS instance.
+    env.checkpoint = CheckpointManager::load_from_disk(env.healer.disk.clone(), &env.task_id)
+        .await
+        .expect("reload the admitted replacement pass checkpoint");
+    assert_eq!(
+        env.resume
+            .replacement_bucket_incarnation("b")
+            .await
+            .expect("the fixture bucket must belong to the replacement pass"),
+        env.storage
+            .admit_bucket_incarnation("b")
+            .await
+            .expect("fixture bucket identity")
+    );
     env.healer = ErasureSetHealer::new(
         env.storage.clone(),
         Arc::new(RwLock::new(HealProgress::new())),
@@ -244,9 +263,9 @@ async fn dangling_grace_resume_reset_recovers_the_stale_checkpoint_before_rescan
         .await
         .expect("publish the resume reset before simulating a checkpoint reset crash");
 
-    let (resumed, checkpoint) = env
+    let (resumed, checkpoint, buckets) = env
         .healer
-        .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
+        .initialize_replacement_resume_state(&env.task_id, "pool_0_set_0")
         .await
         .expect("initialization should reconcile both persistence layers after the crash");
     let snapshot = checkpoint.get_checkpoint().await;
@@ -262,7 +281,7 @@ async fn dangling_grace_resume_reset_recovers_the_stale_checkpoint_before_rescan
 
     env.storage.set_outcome("dangling", Some("v1"), HealOutcome::Ok);
     env.healer
-        .execute_heal_with_resume(&["b".to_owned()], "pool_0_set_0", &resumed, &checkpoint)
+        .execute_heal_with_resume(&buckets, "pool_0_set_0", &resumed, &checkpoint)
         .await
         .expect("repaired checkpoint must let the expired version heal again");
     assert!(env.storage.calls().contains(&("dangling".to_owned(), Some("v1".to_owned()))));
@@ -420,6 +439,7 @@ async fn real_storage_grace_round_trip() {
             &HealOpts {
                 scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
                 recreate: true,
+                remove: true,
                 pool: Some(0),
                 set: Some(0),
                 ..Default::default()

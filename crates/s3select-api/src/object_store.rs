@@ -12,17 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::request::{CompressionType, InputSerialization, ScanRange, SelectObjectContentInput};
+use crate::request::{
+    X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM, X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
+    X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
+};
 use crate::{
     PrepareSelectObjectSnapshotError, QueryError, SELECT_DEFAULT_READ_BUFFER_SIZE, SelectError, SelectGetObjectReader,
     SelectInputMetrics, SelectObjectOptions, SelectObjectSnapshot, SelectObjectSnapshotReadError, SelectStorageError,
     SelectStore, SnapshotConsistencyError,
     input_stream::{
-        CompressionFormat, SELECT_DECODE_CHUNK_BYTES, compressed_input_reader, compressed_input_stream, input_io_error,
-        processed_bytes_limit,
+        CompressionFormat, MAX_SELECT_RECORD_BYTES, RecordSizeTracker, SELECT_DECODE_CHUNK_BYTES, compressed_input_reader,
+        compressed_input_stream_with_tracker, input_io_error, processed_bytes_limit, record_size_limited_stream,
+        select_object_store_error,
     },
     query::{
         ast::{JsonPathSegment, JsonSource},
-        parser::RustFsDialect,
+        parser::{
+            BoundedRustFsDialect, SELECT_SQL_RECURSION_LIMIT, validate_compound_identifier_depth, validate_set_operator_budget,
+        },
         session::QueryExecutionTracker,
     },
     resolve_select_object_store_handle, select_is_err_bucket_not_found, select_is_err_object_not_found,
@@ -42,6 +50,7 @@ use datafusion::{
         sqlparser::{
             ast::{Expr, Ident, JsonPathElem, ObjectNamePart, SetExpr, Statement, TableFactor},
             parser::Parser as SqlParser,
+            tokenizer::Tokenizer,
         },
     },
 };
@@ -49,16 +58,10 @@ use futures::pin_mut;
 use futures::{Stream, StreamExt, TryStreamExt, future::ready, stream};
 use futures_core::stream::BoxStream;
 use http::{HeaderMap, HeaderValue, header::HeaderName};
+use jiff::Timestamp;
 use memchr::{memchr, memmem};
 use rustfs_common::DEFAULT_DELIMITER;
-use s3s::header::{
-    X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM, X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
-    X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
-};
-use s3s::{
-    S3Error, S3ErrorCode, S3Result,
-    dto::{CompressionType, InputSerialization, ScanRange, SelectObjectContentInput},
-};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -81,9 +84,10 @@ fn select_default_read_buffer_size_u64() -> u64 {
 
 fn compression_format(input: &InputSerialization) -> Result<Option<CompressionFormat>, SelectError> {
     match input.compression_type.as_ref().map(|value| value.as_str()) {
-        None | Some(CompressionType::NONE) => Ok(None),
-        Some(CompressionType::GZIP) => Ok(Some(CompressionFormat::Gzip)),
-        Some(CompressionType::BZIP2) => Ok(Some(CompressionFormat::Bzip2)),
+        None => Ok(None),
+        Some(value) if value == CompressionType::NONE.as_str() => Ok(None),
+        Some(value) if value == CompressionType::GZIP.as_str() => Ok(Some(CompressionFormat::Gzip)),
+        Some(value) if value == CompressionType::BZIP2.as_str() => Ok(Some(CompressionFormat::Bzip2)),
         Some(_) => Err(SelectError::InvalidCompressionFormat),
     }
 }
@@ -345,6 +349,37 @@ impl EcObjectStore {
             .unwrap_or_else(|| b"\n".to_vec())
     }
 
+    fn record_size_tracker(&self) -> Result<RecordSizeTracker> {
+        if let Some(csv) = self.input.request.input_serialization.csv.as_ref() {
+            if csv.record_delimiter.is_none() {
+                return Ok(RecordSizeTracker::default_csv());
+            }
+            return RecordSizeTracker::new(self.record_delimiter()).map_err(select_object_store_error);
+        }
+        RecordSizeTracker::new(b"\n".to_vec()).map_err(select_object_store_error)
+    }
+
+    /// Applies the 1 MiB record size limit to uncompressed CSV and JSON Lines input,
+    /// matching compressed input enforcement.
+    fn limit_record_size<S>(&self, stream: S) -> Result<BoxStream<'static, Result<Bytes>>>
+    where
+        S: Stream<Item = Result<Bytes>> + Send + 'static,
+    {
+        if self
+            .input
+            .request
+            .input_serialization
+            .csv
+            .as_ref()
+            .is_some_and(|csv| csv.allow_quoted_record_delimiter.unwrap_or(false))
+        {
+            // The CSV normalizer owns logical-record limits.
+            return Ok(stream.boxed());
+        }
+        let record_size = self.record_size_tracker()?;
+        Ok(record_size_limited_stream(stream, record_size, select_object_store_error))
+    }
+
     fn record_delimiter_for_conversion(&self) -> Option<Vec<u8>> {
         let delimiter = self.record_delimiter();
         (self.need_convert || (delimiter.len() == 2 && delimiter != NORMALIZED_RECORD_DELIMITER)).then_some(delimiter)
@@ -424,7 +459,7 @@ impl EcObjectStore {
 
     async fn object_reader(&self, range: Option<HTTPRangeSpec>) -> Result<SelectGetObjectReader> {
         #[cfg(test)]
-        self.reader_open_count.fetch_add(1, Ordering::Relaxed);
+        test::pause_before_reader_open(&self.input.bucket, self.reader_open_count.fetch_add(1, Ordering::Relaxed) + 1).await;
         self.snapshot(None)
             .await?
             .open_reader(range)
@@ -467,16 +502,22 @@ impl EcObjectStore {
             return Ok(Bytes::new());
         }
 
-        let mut end = select_default_read_buffer_size_u64().min(object_size);
+        let max_probe = u64::try_from(MAX_SELECT_RECORD_BYTES.saturating_add(delimiter.len())).unwrap_or(u64::MAX);
+        let mut end = select_default_read_buffer_size_u64().min(object_size).min(max_probe);
         loop {
             let bytes = self.read_raw_range(0..end).await?;
-            if let Some(pos) = find_delimiter(&bytes, delimiter) {
+            let header_end = find_delimiter(&bytes, delimiter);
+            // Stop widening the read once the header cannot fit the 1 MiB record limit.
+            if header_end.unwrap_or(bytes.len()) > MAX_SELECT_RECORD_BYTES {
+                return Err(select_object_store_error(SelectError::OverMaxRecordSize));
+            }
+            if let Some(pos) = header_end {
                 return Ok(bytes.slice(0..pos + delimiter.len()));
             }
             if end == object_size {
                 return Ok(bytes);
             }
-            end = end.saturating_mul(2).min(object_size);
+            end = end.saturating_mul(2).min(object_size).min(max_probe);
         }
     }
 
@@ -509,22 +550,38 @@ pub(crate) fn is_json_document_input(input: &SelectObjectContentInput) -> bool {
         .input_serialization
         .json
         .as_ref()
-        .and_then(|json| json.type_.as_ref())
+        .and_then(|json| json.r#type.as_ref())
         .is_some_and(|json_type| json_type.as_str() == "DOCUMENT")
 }
 
 /// Preserves the pre-typed-path single-key behavior of public legacy constructors.
 pub(crate) fn legacy_json_source_from_input(input: &SelectObjectContentInput) -> JsonSource {
-    if !is_json_document_input(input) {
+    const MAX_LEGACY_EXPRESSION_BYTES: usize = 256 * 1024;
+
+    if !is_json_document_input(input) || input.request.expression.len() > MAX_LEGACY_EXPRESSION_BYTES {
         return JsonSource::default();
     }
-    let Ok(mut statements) = SqlParser::parse_sql(&RustFsDialect, &input.request.expression) else {
+    let dialect = BoundedRustFsDialect::default();
+    let Ok(tokens) = Tokenizer::new(&dialect, &input.request.expression).tokenize() else {
         return JsonSource::default();
     };
-    if statements.len() != 1 {
+    if validate_set_operator_budget(&tokens).is_err() {
         return JsonSource::default();
     }
-    let Some(Statement::Query(query)) = statements.pop() else {
+    let Ok(statements) = SqlParser::new(&dialect)
+        .with_tokens(tokens)
+        .with_recursion_limit(SELECT_SQL_RECURSION_LIMIT)
+        .parse_statements()
+    else {
+        return JsonSource::default();
+    };
+    let [statement] = statements.as_slice() else {
+        return JsonSource::default();
+    };
+    if validate_compound_identifier_depth(statement).is_err() {
+        return JsonSource::default();
+    }
+    let Statement::Query(query) = statement else {
         return JsonSource::default();
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -640,12 +697,12 @@ fn http_range_spec_from_get_range(range: &GetRange) -> HTTPRangeSpec {
         GetRange::Bounded(range) => http_range_spec_from_range(range.clone()),
         GetRange::Offset(start) => HTTPRangeSpec {
             is_suffix_length: false,
-            start: *start as i64,
+            start: i64::try_from(*start).unwrap_or(i64::MAX),
             end: -1,
         },
         GetRange::Suffix(length) => HTTPRangeSpec {
             is_suffix_length: true,
-            start: *length as i64,
+            start: i64::try_from(*length).unwrap_or(i64::MAX),
             end: -1,
         },
     }
@@ -654,15 +711,15 @@ fn http_range_spec_from_get_range(range: &GetRange) -> HTTPRangeSpec {
 fn http_range_spec_from_range(range: Range<u64>) -> HTTPRangeSpec {
     HTTPRangeSpec {
         is_suffix_length: false,
-        start: range.start as i64,
-        end: range.end.saturating_sub(1) as i64,
+        start: i64::try_from(range.start).unwrap_or(i64::MAX),
+        end: i64::try_from(range.end.saturating_sub(1)).unwrap_or(i64::MAX),
     }
 }
 
 fn http_range_spec_from_start(start: u64) -> HTTPRangeSpec {
     HTTPRangeSpec {
         is_suffix_length: false,
-        start: start as i64,
+        start: i64::try_from(start).unwrap_or(i64::MAX),
         end: -1,
     }
 }
@@ -757,10 +814,22 @@ fn snapshot_last_modified(snapshot: &SelectObjectSnapshot) -> Result<DateTime<Ut
         store: "EcObjectStore",
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot metadata has no modification time").into(),
     })?;
-    DateTime::<Utc>::from_timestamp(mod_time.unix_timestamp(), mod_time.nanosecond()).ok_or_else(|| o_Error::Generic {
+    let timestamp = Timestamp::new(
+        mod_time.unix_timestamp(),
+        i32::try_from(mod_time.nanosecond()).map_err(|_| o_Error::Generic {
+            store: "EcObjectStore",
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot modification time is out of range").into(),
+        })?,
+    )
+    .map_err(|_| o_Error::Generic {
         store: "EcObjectStore",
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot modification time is out of range").into(),
-    })
+    })?;
+    let system_time = std::time::SystemTime::try_from(timestamp).map_err(|_| o_Error::Generic {
+        store: "EcObjectStore",
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot modification time is out of range").into(),
+    })?;
+    Ok(DateTime::<Utc>::from(system_time))
 }
 
 pub fn scan_range_from_bounds(start: Option<i64>, end: Option<i64>, object_size: u64) -> Result<Option<SelectScanRange>> {
@@ -951,17 +1020,13 @@ impl ObjectStore for EcObjectStore {
                 let stream = ReaderStream::with_capacity(reader, SELECT_DECODE_CHUNK_BYTES).map_err(input_io_error);
                 GetResultPayload::Stream(self.convert_csv_stream(stream))
             } else {
-                let input_record_delimiter = if self.input.request.input_serialization.csv.is_some() {
-                    self.record_delimiter()
-                } else {
-                    b"\n".to_vec()
-                };
-                let stream = compressed_input_stream(
+                let record_size = self.record_size_tracker()?;
+                let stream = compressed_input_stream_with_tracker(
                     reader.stream,
                     original_size,
                     compression,
                     Arc::clone(&self.input_metrics),
-                    input_record_delimiter,
+                    record_size,
                     max_processed_bytes,
                     query_guard,
                 )?;
@@ -1001,10 +1066,17 @@ impl ObjectStore for EcObjectStore {
             } else {
                 None
             };
+            // The ScanRange splitter buffers each record up to its delimiter, so the
+            // record size limit has to come first.
+            let record_size = RecordSizeTracker::new(delimiter.clone()).map_err(select_object_store_error)?;
             let stream = scan_range_stream(
-                meter_uncompressed_input_stream(
-                    ReaderStream::with_capacity(reader.stream, SELECT_DEFAULT_READ_BUFFER_SIZE),
-                    Arc::clone(&self.input_metrics),
+                record_size_limited_stream(
+                    meter_uncompressed_input_stream(
+                        ReaderStream::with_capacity(reader.stream, SELECT_DEFAULT_READ_BUFFER_SIZE),
+                        Arc::clone(&self.input_metrics),
+                    ),
+                    record_size,
+                    |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error),
                 ),
                 delimiter,
                 scan_range,
@@ -1028,6 +1100,7 @@ impl ObjectStore for EcObjectStore {
             let stream = bytes_stream(ReaderStream::with_capacity(reader.stream, SELECT_DEFAULT_READ_BUFFER_SIZE), stream_size);
             if meter_input {
                 let stream = meter_uncompressed_input_stream(stream, Arc::clone(&self.input_metrics));
+                let stream = self.limit_record_size(stream)?;
                 let stream = self.convert_csv_stream(stream);
                 GetResultPayload::Stream(stream)
             } else {
@@ -1251,13 +1324,7 @@ where
                 Some(Ok(bytes)) => state.push_chunk(&bytes),
                 Some(Err(err)) => {
                     state.done = true;
-                    return Some((
-                        Err(o_Error::Generic {
-                            store: "EcObjectStore",
-                            source: Box::new(err),
-                        }),
-                        state,
-                    ));
+                    return Some((Err(input_io_error(err)), state));
                 }
                 None => {
                     if state.offset < state.expected_end {
@@ -1401,6 +1468,14 @@ mod test {
     use crate::input_stream::{CompressionFormat, MAX_SELECT_RECORD_BYTES, compressed_input_reader, encode_compressed_fixture};
     use crate::query::ast::{JsonPathSegment, JsonSource};
     use crate::query::session::{QueryExecutionGuard, QueryExecutionOwner, QueryExecutionTracker};
+    use crate::request::{
+        CompressionType, CsvInput, CsvOutput, ExpressionType, FileHeaderInfo, InputSerialization, JsonInput, JsonOutput,
+        JsonType, OutputSerialization, ScanRange, SelectObjectContentInput, SelectObjectContentRequest,
+    };
+    use crate::request::{
+        X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM, X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
+        X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
+    };
     use crate::storage_api::SelectPutObjReader;
     use crate::storage_api::object_store::ObjectIO as _;
     use crate::{QueryError, SelectError, SelectInputMetrics, SelectStorageError};
@@ -1416,22 +1491,61 @@ mod test {
     use futures::{StreamExt, TryStreamExt, stream};
     use http::HeaderMap;
     use parking_lot::Mutex;
-    use rustfs_test_utils::PutObjectCommitBarrier;
-    use s3s::S3ErrorCode;
-    use s3s::dto::{
-        CSVInput, CSVOutput, CompressionType, ExpressionType, FileHeaderInfo, InputSerialization, JSONInput, JSONOutput,
-        JSONType, OutputSerialization, ScanRange, SelectObjectContentInput, SelectObjectContentRequest,
-    };
-    use s3s::header::{
-        X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM, X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
-        X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
-    };
+    use rustfs_s3_types::S3ErrorCode;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
     use tokio::{io::AsyncReadExt, sync::Semaphore};
+
+    struct ReaderOpenPause {
+        bucket: String,
+        ordinal: usize,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    static READER_OPEN_PAUSE: Mutex<Option<Arc<ReaderOpenPause>>> = Mutex::new(None);
+
+    struct ReaderOpenPauseGuard(Arc<ReaderOpenPause>);
+
+    impl ReaderOpenPauseGuard {
+        fn install(bucket: &str, ordinal: usize) -> Self {
+            let hook = Arc::new(ReaderOpenPause {
+                bucket: bucket.to_owned(),
+                ordinal,
+                reached: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *READER_OPEN_PAUSE.lock() = Some(Arc::clone(&hook));
+            Self(hook)
+        }
+        async fn wait(&self) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.0.reached.notified())
+                .await
+                .expect("query reached next range");
+        }
+    }
+
+    impl Drop for ReaderOpenPauseGuard {
+        fn drop(&mut self) {
+            *READER_OPEN_PAUSE.lock() = None;
+            self.0.release.notify_one();
+        }
+    }
+
+    pub(super) async fn pause_before_reader_open(bucket: &str, ordinal: usize) {
+        let hook = READER_OPEN_PAUSE
+            .lock()
+            .as_ref()
+            .filter(|hook| hook.bucket == bucket && hook.ordinal == ordinal)
+            .cloned();
+        if let Some(hook) = hook {
+            hook.reached.notify_one();
+            hook.release.notified().await;
+        }
+    }
 
     const JSON_DOCUMENT_TEST_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1517,13 +1631,13 @@ mod test {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: "SELECT * FROM s3object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    csv: Some(CSVInput::default()),
+                    csv: Some(CsvInput::default()),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    csv: Some(CSVOutput::default()),
+                    csv: Some(CsvOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -1542,15 +1656,15 @@ mod test {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: expression.to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    json: Some(JSONInput {
-                        type_: Some(JSONType::from_static(JSONType::DOCUMENT)),
+                    json: Some(JsonInput {
+                        r#type: Some(JsonType::DOCUMENT),
                     }),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    csv: Some(CSVOutput::default()),
+                    csv: Some(CsvOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -1580,6 +1694,43 @@ mod test {
         assert_eq!(legacy_json_source_from_input(&quoted_key).scalar_column(), Some("LongKey"));
     }
 
+    #[test]
+    fn legacy_source_adapter_retains_source_with_maximum_dotted_projection() {
+        use crate::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
+
+        let projection = vec!["a"; MAX_SELECT_FIELD_ACCESS_DEPTH].join(".");
+        let expression = format!("SELECT {projection} FROM S3Object.employees");
+        let input = json_document_input("bucket", "input.json", &expression);
+        assert_eq!(
+            legacy_json_source_from_input(&input),
+            JsonSource::new(vec![source_key("employees")], Some("employees".to_owned()))
+        );
+    }
+
+    #[test]
+    fn legacy_source_adapter_bounds_sql_chains_on_small_stack() {
+        use crate::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
+
+        let plus_chain = format!("SELECT {} FROM S3Object.employees", vec!["1"; 64 * 1024].join("+"));
+        let trailing_err = format!("SELECT {}+) FROM S3Object.employees", vec!["1"; 64 * 1024].join("+"));
+        let union_chain = vec!["SELECT 1"; 16 * 1024].join(" UNION ");
+        let dotted_chain = format!(
+            "SELECT {} FROM S3Object.employees",
+            vec!["a"; MAX_SELECT_FIELD_ACCESS_DEPTH + 1].join(".")
+        );
+        let nested = format!("SELECT {}1{} FROM S3Object.employees", "(".repeat(96), ")".repeat(96));
+        for expression in [plus_chain, trailing_err, union_chain, dotted_chain, nested] {
+            let input = json_document_input("bucket", "input.json", &expression);
+            let source = std::thread::Builder::new()
+                .stack_size(1024 * 1024)
+                .spawn(move || legacy_json_source_from_input(&input))
+                .expect("spawn bounded-stack worker")
+                .join()
+                .expect("bounded parser must not overflow worker stack");
+            assert_eq!(source, JsonSource::default());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
     async fn legacy_public_constructors_preserve_single_key_json_source() {
@@ -1602,16 +1753,14 @@ mod test {
         assert_eq!(pinned.json_source, expected);
     }
 
-    fn json_input(bucket: &str, object: &str, json_type: &'static str) -> Arc<SelectObjectContentInput> {
+    fn json_input(bucket: &str, object: &str, json_type: JsonType) -> Arc<SelectObjectContentInput> {
         let mut input = (*csv_input(bucket, object)).clone();
         input.request.input_serialization = InputSerialization {
-            json: Some(JSONInput {
-                type_: Some(JSONType::from_static(json_type)),
-            }),
+            json: Some(JsonInput { r#type: Some(json_type) }),
             ..Default::default()
         };
         input.request.output_serialization = OutputSerialization {
-            json: Some(JSONOutput::default()),
+            json: Some(JsonOutput::default()),
             ..Default::default()
         };
         Arc::new(input)
@@ -1705,7 +1854,7 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
-    async fn legacy_constructor_reuses_head_snapshot_for_body() {
+    async fn legacy_constructor_revalidates_head_snapshot_before_body() {
         const BUCKET: &str = "s3select-lazy-snapshot-head-body";
         const OBJECT: &str = "input.csv";
         const OLD_DATA: &[u8] = b"id,name\n1,old\n";
@@ -1727,34 +1876,15 @@ mod test {
             .expect("HEAD should lazily prepare the snapshot");
         assert_eq!(head.meta.size, u64::try_from(OLD_DATA.len()).expect("fixture length should fit in u64"));
 
-        let commit_barrier = PutObjectCommitBarrier::before_namespace(BUCKET, OBJECT);
-        let writer = tokio::spawn(async move {
-            env.put_object_bytes(BUCKET, OBJECT, NEW_DATA.to_vec()).await;
-        });
-        commit_barrier.wait_until_paused().await;
-        commit_barrier.release_and_wait_until_namespace_pending().await;
-        assert!(!writer.is_finished(), "overwrite must wait for the lazy snapshot");
-
-        let result = store
+        tokio::time::timeout(std::time::Duration::from_secs(5), env.put_object_bytes(BUCKET, OBJECT, NEW_DATA.to_vec()))
+            .await
+            .expect("HEAD snapshot must not block overwrite");
+        let error = store
             .get_opts(&Path::from(OBJECT), GetOptions::default())
             .await
-            .expect("body should reuse the HEAD snapshot");
-        let GetResultPayload::Stream(stream) = result.payload else {
-            panic!("expected streaming snapshot body");
-        };
-        let bytes = stream
-            .try_collect::<Vec<_>>()
-            .await
-            .expect("collect lazy snapshot body")
-            .concat();
-        assert_eq!(bytes, OLD_DATA);
+            .expect_err("first body open must revalidate HEAD generation");
+        assert!(error.to_string().contains("object read semantics changed"));
         assert_eq!(store.reader_open_count.load(Ordering::Relaxed), 1);
-
-        drop(store);
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
-            .await
-            .expect("overwrite should finish after the lazy snapshot is released")
-            .expect("overwrite task should join");
         assert_eq!(read_current_object(BUCKET, OBJECT).await, NEW_DATA);
     }
 
@@ -1963,9 +2093,9 @@ mod test {
                 sse_customer_key_md5: None,
                 request: SelectObjectContentRequest {
                     expression: "SELECT * FROM s3object".to_string(),
-                    expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                    expression_type: ExpressionType::SQL,
                     input_serialization: InputSerialization {
-                        csv: Some(CSVInput {
+                        csv: Some(CsvInput {
                             record_delimiter: Some(record_delimiter.to_string()),
                             file_header_info,
                             ..Default::default()
@@ -1973,7 +2103,7 @@ mod test {
                         ..Default::default()
                     },
                     output_serialization: OutputSerialization {
-                        csv: Some(CSVOutput::default()),
+                        csv: Some(CsvOutput::default()),
                         ..Default::default()
                     },
                     request_progress: None,
@@ -2027,13 +2157,13 @@ mod test {
             sse_customer_key_md5: Some("secret-customer-key-md5".to_string()),
             request: SelectObjectContentRequest {
                 expression: "SELECT * FROM s3object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    csv: Some(CSVInput::default()),
+                    csv: Some(CsvInput::default()),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    csv: Some(CSVOutput::default()),
+                    csv: Some(CsvOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -2080,48 +2210,25 @@ mod test {
 
         let selected_start = i64::try_from(b"old_header,value\nskip_old,0\n".len()).expect("fixture offset should fit in i64");
         let snapshot = prepare_test_snapshot(BUCKET, OBJECT).await;
-        let store = scan_range_csv_store(
-            BUCKET,
-            OBJECT,
-            snapshot,
-            "\n",
-            Some(FileHeaderInfo::from_static(FileHeaderInfo::USE)),
-            selected_start,
-            selected_start,
-        );
-        let commit_barrier = PutObjectCommitBarrier::before_namespace(BUCKET, OBJECT);
-        let writer = tokio::spawn(async move {
-            env.put_object_bytes(BUCKET, OBJECT, NEW_DATA.to_vec()).await;
+        let store =
+            scan_range_csv_store(BUCKET, OBJECT, snapshot, "\n", Some(FileHeaderInfo::USE), selected_start, selected_start);
+        let store = Arc::new(store);
+        let pause = ReaderOpenPauseGuard::install(BUCKET, 2);
+        let reading = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.get_opts(&Path::from(OBJECT), GetOptions::default()).await }
         });
-        commit_barrier.wait_until_paused().await;
-        commit_barrier.release_and_wait_until_namespace_pending().await;
-        assert!(
-            !writer.is_finished(),
-            "overwrite must remain blocked while the SelectObjectContent snapshot is alive"
-        );
-
-        let result = store
-            .get_opts(&Path::from(OBJECT), GetOptions::default())
+        pause.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), env.put_object_bytes(BUCKET, OBJECT, NEW_DATA.to_vec()))
             .await
-            .expect("read CSV header and body from one snapshot");
-        let GetResultPayload::Stream(stream) = result.payload else {
-            panic!("expected streaming CSV header/body payload");
+            .expect("writer must complete between Select range opens");
+        drop(pause);
+        let error = match reading.await.expect("query task") {
+            Ok(_) => panic!("query must not combine old context with replacement body"),
+            Err(error) => error,
         };
-        let bytes = stream
-            .try_collect::<Vec<_>>()
-            .await
-            .expect("collect CSV header/body snapshot")
-            .concat();
-
-        assert_eq!(bytes, b"old_header,value\nold_body,1\n");
+        assert!(error.to_string().contains("object read semantics changed"));
         assert_eq!(store.reader_open_count.load(Ordering::Relaxed), 2);
-        assert!(!writer.is_finished(), "overwrite must remain blocked after both snapshot readers finish");
-
-        drop(store);
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
-            .await
-            .expect("overwrite should finish after the snapshot is released")
-            .expect("overwrite task should join");
         assert_eq!(read_current_object(BUCKET, OBJECT).await, NEW_DATA);
     }
 
@@ -2143,42 +2250,23 @@ mod test {
 
         let snapshot = prepare_test_snapshot(BUCKET, OBJECT).await;
         let store = scan_range_csv_store(BUCKET, OBJECT, snapshot, "aa", None, 4, 5);
-        let commit_barrier = PutObjectCommitBarrier::before_namespace(BUCKET, OBJECT);
-        let writer = tokio::spawn(async move {
-            env.put_object_bytes(BUCKET, OBJECT, NEW_DATA.to_vec()).await;
+        let store = Arc::new(store);
+        let pause = ReaderOpenPauseGuard::install(BUCKET, 2);
+        let reading = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.get_opts(&Path::from(OBJECT), GetOptions::default()).await }
         });
-        commit_barrier.wait_until_paused().await;
-        commit_barrier.release_and_wait_until_namespace_pending().await;
-        assert!(
-            !writer.is_finished(),
-            "overwrite must remain blocked while the SelectObjectContent snapshot is alive"
-        );
-
-        let result = store
-            .get_opts(&Path::from(OBJECT), GetOptions::default())
+        pause.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), env.put_object_bytes(BUCKET, OBJECT, NEW_DATA.to_vec()))
             .await
-            .expect("read ScanRange context and main body from one snapshot");
-        let GetResultPayload::Stream(stream) = result.payload else {
-            panic!("expected streaming ScanRange context payload");
+            .expect("writer must complete between Select range opens");
+        drop(pause);
+        let error = match reading.await.expect("query task") {
+            Ok(_) => panic!("query must not combine old context with replacement body"),
+            Err(error) => error,
         };
-        let bytes = stream
-            .try_collect::<Vec<_>>()
-            .await
-            .expect("collect ScanRange context snapshot")
-            .concat();
-
-        assert_eq!(bytes, b"a222\r\n");
+        assert!(error.to_string().contains("object read semantics changed"));
         assert_eq!(store.reader_open_count.load(Ordering::Relaxed), 2);
-        assert!(
-            !writer.is_finished(),
-            "overwrite must remain blocked after context and main readers finish"
-        );
-
-        drop(store);
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
-            .await
-            .expect("overwrite should finish after the snapshot is released")
-            .expect("overwrite task should join");
         assert_eq!(read_current_object(BUCKET, OBJECT).await, NEW_DATA);
     }
 
@@ -2468,12 +2556,162 @@ mod test {
         assert!(err.to_string().contains("ScanRange"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn parquet_snapshot_rejects_overwrite_between_footer_and_data_ranges() {
+        use datafusion::arrow::{
+            array::StringArray,
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use datafusion::object_store::ObjectStoreExt as _;
+        use datafusion::parquet::{
+            arrow::{
+                ArrowWriter,
+                arrow_reader::ArrowReaderOptions,
+                async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder},
+            },
+            basic::Compression,
+            errors::{ParquetError, Result as ParquetResult},
+            file::{
+                metadata::{ParquetMetaData, ParquetMetaDataReader},
+                properties::WriterProperties,
+            },
+        };
+        use futures::future::BoxFuture;
+
+        struct SnapshotParquetReader {
+            store: Arc<EcObjectStore>,
+            path: Path,
+            file_size: u64,
+        }
+
+        impl AsyncFileReader for SnapshotParquetReader {
+            fn get_bytes(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+                Box::pin(async move {
+                    self.store
+                        .get_range(&self.path, range)
+                        .await
+                        .map_err(|error| ParquetError::External(Box::new(error)))
+                })
+            }
+
+            fn get_metadata<'a>(
+                &'a mut self,
+                _options: Option<&'a ArrowReaderOptions>,
+            ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+                Box::pin(async move {
+                    let file_size = self.file_size;
+                    let metadata = ParquetMetaDataReader::new().load_and_finish(self, file_size).await?;
+                    Ok(Arc::new(metadata))
+                })
+            }
+        }
+        const BUCKET: &str = "select-parquet-range-generation";
+        const OBJECT: &str = "input.parquet";
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let values = (0..6000)
+            .map(|index| format!("{index:08}{}", "x".repeat(248)))
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(values))]).expect("Parquet batch");
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(props)).expect("Parquet writer");
+        writer.write(&batch).expect("Parquet rows");
+        writer.close().expect("Parquet footer");
+        assert!(bytes.len() > 1024 * 1024, "fixture requires data outside the footer prefetch");
+        let env = crate::storage_api::select_test_ecstore_env().await;
+        env.make_bucket(BUCKET, false).await;
+        env.put_object_bytes(BUCKET, OBJECT, bytes.clone()).await;
+        let snapshot = prepare_test_snapshot(BUCKET, OBJECT).await;
+        let mut input = (*csv_input(BUCKET, OBJECT)).clone();
+        input.request.input_serialization.csv = None;
+        input.request.input_serialization.parquet = Some(crate::request::ParquetInput {});
+        let store = Arc::new(EcObjectStore::new_with_snapshot(Arc::new(input), Arc::clone(&snapshot)).expect("Parquet store"));
+        let (footer_ready, footer_loaded) = tokio::sync::oneshot::channel();
+        let (resume_data, data_ready) = tokio::sync::oneshot::channel();
+        let file_size = snapshot.logical_size();
+        let query_store = store.clone();
+        let query = tokio::spawn(async move {
+            let reader = SnapshotParquetReader {
+                store: query_store,
+                path: Path::from(OBJECT),
+                file_size,
+            };
+            let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+            footer_ready.send(()).expect("signal fully decoded footer");
+            data_ready.await.expect("resume data ranges after overwrite");
+            let stream = builder.build()?;
+            stream.try_collect::<Vec<_>>().await
+        });
+        footer_loaded
+            .await
+            .expect("read and decode the original footer before overwriting");
+        // Same bytes, size and ETag still constitute a new generation (new data_dir).
+        tokio::time::timeout(std::time::Duration::from_secs(5), env.put_object_bytes(BUCKET, OBJECT, bytes))
+            .await
+            .expect("overwrite cannot wait for Parquet's next range");
+        resume_data.send(()).expect("resume the original query");
+        let error = query
+            .await
+            .expect("Parquet task")
+            .expect_err("footer and row data must not span generations");
+        assert!(error.to_string().contains("object read semantics changed"));
+        assert!(snapshot.ensure_valid().is_err());
+        assert!(store.reader_open_count.load(Ordering::Relaxed) >= 2);
+    }
+
     #[test]
     fn test_get_range_conversion_for_parquet_bounded_ranges() {
         let range = http_range_spec_from_get_range(&GetRange::Bounded(10..20));
         assert!(!range.is_suffix_length);
         assert_eq!(range.start, 10);
         assert_eq!(range.end, 19);
+    }
+
+    #[test]
+    fn test_get_range_conversion_for_suffix_ranges() {
+        // Normal suffix: last 100 bytes.
+        let range = http_range_spec_from_get_range(&GetRange::Suffix(100));
+        assert!(range.is_suffix_length);
+        assert_eq!(range.start, 100);
+        assert_eq!(range.end, -1);
+
+        // Overflowing suffix: `u64::MAX` previously wrapped to `-1` via `as i64`
+        // and was misread as "last 1 byte". It now clamps to `i64::MAX`, which
+        // `get_length` treats as "the whole object".
+        let range = http_range_spec_from_get_range(&GetRange::Suffix(u64::MAX));
+        assert!(range.is_suffix_length);
+        assert_eq!(range.start, i64::MAX);
+        assert_eq!(range.end, -1);
+    }
+
+    #[test]
+    fn test_get_range_conversion_for_offset_overflow() {
+        // Normal offset.
+        let range = http_range_spec_from_get_range(&GetRange::Offset(42));
+        assert!(!range.is_suffix_length);
+        assert_eq!(range.start, 42);
+        assert_eq!(range.end, -1);
+
+        // Overflowing offset clamps to `i64::MAX`, which is then rejected as
+        // out-of-range (416) by `get_offset_length`.
+        let range = http_range_spec_from_get_range(&GetRange::Offset(u64::MAX));
+        assert!(!range.is_suffix_length);
+        assert_eq!(range.start, i64::MAX);
+        assert_eq!(range.end, -1);
+    }
+
+    #[test]
+    fn test_get_range_conversion_for_bounded_overflow() {
+        // Overflowing bounded range clamps start/end to `i64::MAX`.
+        let range = http_range_spec_from_get_range(&GetRange::Bounded(u64::MAX - 10..u64::MAX));
+        assert!(!range.is_suffix_length);
+        assert_eq!(range.start, i64::MAX);
+        assert_eq!(range.end, i64::MAX);
     }
 
     #[tokio::test]
@@ -2557,9 +2795,9 @@ mod test {
                 sse_customer_key_md5: None,
                 request: SelectObjectContentRequest {
                     expression: "SELECT * FROM s3object".to_string(),
-                    expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                    expression_type: ExpressionType::SQL,
                     input_serialization: InputSerialization {
-                        csv: Some(CSVInput {
+                        csv: Some(CsvInput {
                             record_delimiter: Some("aa".to_string()),
                             file_header_info,
                             ..Default::default()
@@ -2567,7 +2805,7 @@ mod test {
                         ..Default::default()
                     },
                     output_serialization: OutputSerialization {
-                        csv: Some(CSVOutput::default()),
+                        csv: Some(CsvOutput::default()),
                         ..Default::default()
                     },
                     request_progress: None,
@@ -2646,15 +2884,10 @@ mod test {
             .put_object(bucket, object, &mut reader, &Default::default())
             .await
             .expect("put ScanRange header snapshot fixture");
-        let result = make_store(
-            8,
-            8,
-            Some(FileHeaderInfo::from_static(FileHeaderInfo::USE)),
-            prepare_test_snapshot(bucket, object).await,
-        )
-        .get_opts(&Path::from(object), GetOptions::default())
-        .await
-        .expect("read ScanRange with a separate header read");
+        let result = make_store(8, 8, Some(FileHeaderInfo::USE), prepare_test_snapshot(bucket, object).await)
+            .get_opts(&Path::from(object), GetOptions::default())
+            .await
+            .expect("read ScanRange with a separate header read");
         let GetResultPayload::Stream(stream) = result.payload else {
             panic!("expected streaming ScanRange header payload");
         };
@@ -2745,16 +2978,16 @@ mod test {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: "SELECT * FROM s3object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    csv: Some(CSVInput {
+                    csv: Some(CsvInput {
                         record_delimiter: Some("aa".to_string()),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    csv: Some(CSVOutput::default()),
+                    csv: Some(CsvOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -2841,9 +3074,9 @@ mod test {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: "SELECT * FROM s3object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    csv: Some(CSVInput {
+                    csv: Some(CsvInput {
                         field_delimiter: Some("\r\n".to_string()),
                         record_delimiter: Some("^Y".to_string()),
                         ..Default::default()
@@ -2851,7 +3084,7 @@ mod test {
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    csv: Some(CSVOutput::default()),
+                    csv: Some(CsvOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -3058,13 +3291,11 @@ mod test {
                 .expect("write multiline CSV");
             let mut input = (*csv_input(BUCKET, object)).clone();
             let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
-            csv.file_header_info = Some(FileHeaderInfo::from_static(FileHeaderInfo::USE));
+            csv.file_header_info = Some(FileHeaderInfo::USE);
             csv.allow_quoted_record_delimiter = Some(true);
-            input.request.input_serialization.compression_type = compression.map(|format| {
-                CompressionType::from_static(match format {
-                    CompressionFormat::Gzip => CompressionType::GZIP,
-                    CompressionFormat::Bzip2 => CompressionType::BZIP2,
-                })
+            input.request.input_serialization.compression_type = compression.map(|format| match format {
+                CompressionFormat::Gzip => CompressionType::GZIP,
+                CompressionFormat::Bzip2 => CompressionType::BZIP2,
             });
             let metrics = Arc::new(SelectInputMetrics::default());
             let store = EcObjectStore::build_with_snapshot(
@@ -3090,6 +3321,145 @@ mod test {
             let measured = metrics.snapshot();
             assert_eq!(measured.bytes_scanned, u64::try_from(raw_size).expect("raw length"));
             assert_eq!(measured.bytes_processed, u64::try_from(data.len()).expect("decoded length"));
+        }
+    }
+
+    #[tokio::test]
+    async fn uncompressed_input_enforces_the_record_size_limit() {
+        const BUCKET: &str = "select-uncompressed-record-limit";
+        let env = crate::storage_api::select_test_ecstore_env().await;
+        env.make_bucket(BUCKET, false).await;
+        // (JSON Lines, ScanRange, ScanRange starting after CSV header)
+        let cases = [
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, true, false),
+        ];
+        for (json, scan_range, after_header) in cases {
+            for size in [MAX_SELECT_RECORD_BYTES, MAX_SELECT_RECORD_BYTES + 1] {
+                let mut data = if json {
+                    let mut record = br#"{"v":""#.to_vec();
+                    record.resize(size - 2, b'a');
+                    record.extend_from_slice(b"\"}");
+                    record
+                } else {
+                    vec![b'a'; size]
+                };
+                data.push(b'\n');
+                if after_header {
+                    data.extend_from_slice(b"1\n");
+                }
+                let object = format!("{json}-{scan_range}-{after_header}-{size}");
+                let mut reader = SelectPutObjReader::from_vec(data.clone());
+                env.ecstore
+                    .put_object(BUCKET, &object, &mut reader, &Default::default())
+                    .await
+                    .expect("write record limit fixture");
+                let mut input = if json {
+                    (*json_input(BUCKET, &object, JsonType::LINES)).clone()
+                } else {
+                    (*csv_input(BUCKET, &object)).clone()
+                };
+                if after_header {
+                    let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+                    csv.file_header_info = Some(FileHeaderInfo::USE);
+                }
+                if scan_range {
+                    let start = if after_header { size + 1 } else { 0 };
+                    input.request.scan_range = Some(ScanRange {
+                        start: Some(i64::try_from(start).expect("fixture offset")),
+                        end: Some(i64::try_from(start + 1).expect("fixture offset")),
+                    });
+                }
+                let store = EcObjectStore::build_with_snapshot(
+                    Arc::new(input),
+                    Arc::new(GreedyMemoryPool::new(4 * MAX_SELECT_RECORD_BYTES)),
+                    None,
+                    Arc::new(SelectInputMetrics::default()),
+                    prepare_test_snapshot(BUCKET, &object).await,
+                    JsonSource::default(),
+                )
+                .expect("record limit store");
+                let output = match store.get_opts(&Path::from(object.as_str()), GetOptions::default()).await {
+                    Ok(result) => {
+                        let GetResultPayload::Stream(stream) = result.payload else { panic!("uncompressed stream") };
+                        stream.try_collect::<Vec<_>>().await
+                    }
+                    Err(error) => Err(error),
+                };
+                if size > MAX_SELECT_RECORD_BYTES {
+                    let error = output.expect_err("uncompressed records over 1 MiB must fail like compressed ones");
+                    assert_eq!(
+                        QueryError::from(DataFusionError::from(error)).select_error(),
+                        SelectError::OverMaxRecordSize,
+                        "object={object}"
+                    );
+                } else {
+                    assert_eq!(output.expect("records within the limit must pass").concat(), data, "object={object}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn default_csv_record_limit_handles_cr_only_line_endings() {
+        const BUCKET: &str = "select-cr-only-csv-limit";
+        let env = crate::storage_api::select_test_ecstore_env().await;
+        env.make_bucket(BUCKET, false).await;
+
+        let valid_cr_csv = format!("a,b\r{}", format!("{},val\r", "x".repeat(95)).repeat(15_000)).into_bytes();
+        assert!(
+            valid_cr_csv.len() > MAX_SELECT_RECORD_BYTES,
+            "fixture must span more than 1 MiB across CR-only records"
+        );
+        let mut oversized_cr_csv = vec![b'a'; MAX_SELECT_RECORD_BYTES + 1];
+        oversized_cr_csv.push(b'\r');
+
+        for compression in [None, Some(CompressionFormat::Gzip)] {
+            for (name, raw, should_fail) in [("valid-cr", &valid_cr_csv, false), ("oversized-cr", &oversized_cr_csv, true)] {
+                let bytes = match compression {
+                    Some(format) => encode_compressed_fixture(format, raw).await,
+                    None => raw.clone(),
+                };
+                let object = format!("{name}-{compression:?}");
+                let mut reader = SelectPutObjReader::from_vec(bytes);
+                env.ecstore
+                    .put_object(BUCKET, &object, &mut reader, &Default::default())
+                    .await
+                    .expect("write CR CSV fixture");
+                let mut input = (*csv_input(BUCKET, &object)).clone();
+                input.request.input_serialization.compression_type = compression.map(|format| match format {
+                    CompressionFormat::Gzip => CompressionType::GZIP,
+                    CompressionFormat::Bzip2 => CompressionType::BZIP2,
+                });
+                let store = EcObjectStore::build_with_snapshot(
+                    Arc::new(input),
+                    Arc::new(GreedyMemoryPool::new(4 * MAX_SELECT_RECORD_BYTES)),
+                    None,
+                    Arc::new(SelectInputMetrics::default()),
+                    prepare_test_snapshot(BUCKET, &object).await,
+                    JsonSource::default(),
+                )
+                .expect("CR CSV store");
+                let result = store
+                    .get_opts(&Path::from(object.as_str()), GetOptions::default())
+                    .await
+                    .expect("open CR CSV stream");
+                let GetResultPayload::Stream(stream) = result.payload else { panic!("CSV stream") };
+                let output = stream.try_collect::<Vec<_>>().await;
+                if should_fail {
+                    let error = output.expect_err("oversized CR-only record must fail");
+                    assert_eq!(
+                        QueryError::from(DataFusionError::from(error)).select_error(),
+                        SelectError::OverMaxRecordSize,
+                        "object={object}"
+                    );
+                } else {
+                    assert_eq!(output.expect("valid CR-only CSV over 1 MiB must pass").concat(), *raw, "object={object}");
+                }
+            }
         }
     }
 
@@ -3127,13 +3497,11 @@ mod test {
                         .expect("write boundary fixture");
                     let mut input = (*csv_input(BUCKET, &object)).clone();
                     let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
-                    csv.file_header_info = Some(FileHeaderInfo::from_static(FileHeaderInfo::NONE));
+                    csv.file_header_info = Some(FileHeaderInfo::NONE);
                     csv.allow_quoted_record_delimiter = Some(true);
-                    input.request.input_serialization.compression_type = compression.map(|format| {
-                        CompressionType::from_static(match format {
-                            CompressionFormat::Gzip => CompressionType::GZIP,
-                            CompressionFormat::Bzip2 => CompressionType::BZIP2,
-                        })
+                    input.request.input_serialization.compression_type = compression.map(|format| match format {
+                        CompressionFormat::Gzip => CompressionType::GZIP,
+                        CompressionFormat::Bzip2 => CompressionType::BZIP2,
                     });
                     let metrics = Arc::new(SelectInputMetrics::default());
                     let store = EcObjectStore::build_with_snapshot(
@@ -3198,15 +3566,13 @@ mod test {
                 .expect("write Unicode CSV fixture");
             let mut input = (*csv_input(BUCKET, object)).clone();
             let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
-            csv.file_header_info = Some(FileHeaderInfo::from_static(FileHeaderInfo::USE));
+            csv.file_header_info = Some(FileHeaderInfo::USE);
             csv.quote_character = Some("ع".to_owned());
             csv.quote_escape_character = Some("\\".to_owned());
             csv.record_delimiter = Some("\n".to_owned());
-            input.request.input_serialization.compression_type = compression.map(|format| {
-                CompressionType::from_static(match format {
-                    CompressionFormat::Gzip => CompressionType::GZIP,
-                    CompressionFormat::Bzip2 => CompressionType::BZIP2,
-                })
+            input.request.input_serialization.compression_type = compression.map(|format| match format {
+                CompressionFormat::Gzip => CompressionType::GZIP,
+                CompressionFormat::Bzip2 => CompressionType::BZIP2,
             });
             let start = HEADER.len() + SKIP.len();
             if let Some(range_offset) = range_offset {
@@ -3268,7 +3634,7 @@ mod test {
             .expect("put compressed CSV fixture");
         let snapshot = prepare_test_snapshot(BUCKET, OBJECT).await;
         let mut input = (*csv_input(BUCKET, OBJECT)).clone();
-        input.request.input_serialization.compression_type = Some(CompressionType::from_static(CompressionType::GZIP));
+        input.request.input_serialization.compression_type = Some(CompressionType::GZIP);
         input.request.scan_range = Some(ScanRange {
             start: Some(0),
             end: None,
@@ -3301,7 +3667,7 @@ mod test {
         assert_eq!(store.reader_open_count.load(Ordering::SeqCst), 0);
 
         let mut scan_input = (*csv_input(BUCKET, OBJECT)).clone();
-        scan_input.request.input_serialization.compression_type = Some(CompressionType::from_static(CompressionType::GZIP));
+        scan_input.request.input_serialization.compression_type = Some(CompressionType::GZIP);
         scan_input.request.scan_range = Some(ScanRange {
             start: Some(1),
             end: None,
@@ -3366,7 +3732,7 @@ mod test {
             .expect("put compressed throughput fixture");
         let snapshot = prepare_test_snapshot(BUCKET, OBJECT).await;
         let mut input = (*csv_input(BUCKET, OBJECT)).clone();
-        input.request.input_serialization.compression_type = Some(CompressionType::from_static(CompressionType::GZIP));
+        input.request.input_serialization.compression_type = Some(CompressionType::GZIP);
         let metrics = Arc::new(SelectInputMetrics::default());
         let store = EcObjectStore::build_with_snapshot(
             Arc::new(input),
@@ -3454,8 +3820,8 @@ mod test {
         let env = crate::storage_api::select_test_ecstore_env().await;
         env.make_bucket(BUCKET, false).await;
         for (object, data, json_type) in [
-            (LINES_OBJECT, LINES_DATA, JSONType::LINES),
-            (DOCUMENT_OBJECT, DOCUMENT_DATA, JSONType::DOCUMENT),
+            (LINES_OBJECT, LINES_DATA, JsonType::LINES),
+            (DOCUMENT_OBJECT, DOCUMENT_DATA, JsonType::DOCUMENT),
         ] {
             let mut reader = SelectPutObjReader::from_vec(data.to_vec());
             env.ecstore
@@ -3464,13 +3830,13 @@ mod test {
                 .expect("put JSON input metrics fixture");
             let snapshot = prepare_test_snapshot(BUCKET, object).await;
             let input_metrics = Arc::new(SelectInputMetrics::default());
-            let memory_limit = if json_type == JSONType::DOCUMENT {
+            let memory_limit = if json_type == JsonType::DOCUMENT {
                 JSON_DOCUMENT_TEST_MEMORY_BYTES
             } else {
                 1024 * 1024
             };
             let store = EcObjectStore::build_with_snapshot(
-                json_input(BUCKET, object, json_type),
+                json_input(BUCKET, object, json_type.clone()),
                 Arc::new(GreedyMemoryPool::new(memory_limit)),
                 None,
                 Arc::clone(&input_metrics),
@@ -3518,7 +3884,7 @@ mod test {
             .csv
             .as_mut()
             .expect("CSV input")
-            .file_header_info = Some(FileHeaderInfo::from_static(FileHeaderInfo::USE));
+            .file_header_info = Some(FileHeaderInfo::USE);
         input.request.scan_range = Some(ScanRange {
             start: Some(i64::try_from(RECORD_START).expect("fixture offset should fit in i64")),
             end: Some(i64::try_from(RECORD_START).expect("fixture offset should fit in i64")),

@@ -32,8 +32,9 @@ pub const ENV_OBJECT_MEDIUM_CONCURRENCY_THRESHOLD: &str = "RUSTFS_OBJECT_MEDIUM_
 
 /// Environment variable name for maximum concurrent disk reads for object operations.
 /// - Purpose: Limit the number of concurrent disk read operations for object reads to prevent I/O saturation.
-/// - Unit: request count (usize).
-/// - Semantics: Throttling disk reads helps maintain overall system responsiveness under load.
+/// - Unit: request count (usize) for GET; estimated drive fanout for native LIST.
+/// - Semantics: GET bodies and native LIST walks use separate per-instance budgets of this size.
+///   A LIST consumes up to one budget, including its disk-producer cleanup. `0` disables both caps.
 /// - Example: `export RUSTFS_OBJECT_MAX_CONCURRENT_DISK_READS=16`
 /// - Note: This setting may interact with OS-level I/O scheduling and should be tuned based on hardware capabilities.
 pub const ENV_OBJECT_MAX_CONCURRENT_DISK_READS: &str = "RUSTFS_OBJECT_MAX_CONCURRENT_DISK_READS";
@@ -116,6 +117,30 @@ pub const ENV_OBJECT_GET_SKIP_BITROT_VERIFY: &str = "RUSTFS_OBJECT_GET_SKIP_BITR
 /// Default: bitrot verification is enabled on GetObject reads (do not skip).
 pub const DEFAULT_OBJECT_GET_SKIP_BITROT_VERIFY: bool = false;
 
+/// Comma-separated buckets that hold a content-addressed cache (an LLM KV
+/// cache) and serve PutObject, GetObject and HeadObject without distributed
+/// locks or authoritative bucket-metadata reads. See the ecstore
+/// `bucket::lockless_cache` module for what such a bucket gives up.
+///
+/// Default is empty: every bucket keeps the locked paths.
+pub const ENV_LOCKLESS_CACHE_BUCKETS: &str = "RUSTFS_LOCKLESS_CACHE_BUCKETS";
+
+/// Smallest declared body, in bytes, whose ETag MD5 is computed on a
+/// blocking-pool thread while the body streams into the erasure encoder,
+/// instead of inline on the request's task. The ETag and Content-MD5
+/// checks are unchanged; `0` keeps every MD5 inline.
+///
+/// Each offloaded upload holds one blocking-pool thread until its body ends,
+/// and that pool also serves disk I/O, so size the threshold against the
+/// expected number of concurrent large uploads before enabling it.
+pub const ENV_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES: &str = "RUSTFS_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES";
+
+/// Default: disabled; every ETag MD5 is computed inline. Set
+/// `RUSTFS_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES` (for example `8388608`) to opt in.
+pub const DEFAULT_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES: u64 = 0;
+
+const _: () = assert!(DEFAULT_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES == 0);
+
 /// Create independent shard commitments for new writes after the fleet is upgraded.
 /// Existing protected objects and multipart uploads retain their protection.
 pub const ENV_SHARD_INTEGRITY_WRITE: &str = "RUSTFS_SHARD_INTEGRITY_WRITE";
@@ -126,6 +151,43 @@ pub const DEFAULT_SHARD_INTEGRITY_WRITE: bool = false;
 /// or a fence against an old binary rejoining the fleet.
 pub const ENV_SHARD_INTEGRITY_FLEET_CONFIRMED: &str = "RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED";
 pub const DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED: bool = false;
+
+/// Sustainable logical MiB/s per encode stream at the expected write load.
+pub const ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC: &str = "RUSTFS_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC";
+/// Short producer stalls the automatic encode queue should absorb, in milliseconds.
+pub const ENV_ERASURE_ENCODE_AUTO_BUFFER_MS: &str = "RUSTFS_ERASURE_ENCODE_AUTO_BUFFER_MS";
+/// Peak simultaneous encode streams across the local process.
+pub const ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS: &str = "RUSTFS_ERASURE_ENCODE_AUTO_PEAK_STREAMS";
+/// Refresh an automatic encode queue budget while writes are active.
+pub const ENV_ERASURE_ENCODE_AUTO_ADAPTIVE: &str = "RUSTFS_ERASURE_ENCODE_AUTO_ADAPTIVE";
+pub const DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE: bool = false;
+
+/// Request parsing switch for the per-object erasure-code block-size hint.
+/// The default keeps the feature inert during rolling upgrades.
+pub const ENV_EC_BLOCK_SIZE_HINT_ENABLE: &str = "RUSTFS_EC_BLOCK_SIZE_HINT_ENABLE";
+pub const DEFAULT_EC_BLOCK_SIZE_HINT_ENABLE: bool = false;
+
+/// Operator confirmation that every writer and reader in the fleet understands
+/// the persisted erasure block-size geometry.
+pub const ENV_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED: &str = "RUSTFS_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED";
+pub const DEFAULT_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED: bool = false;
+
+/// Write new EC shards with a bounded bitrot frame size so Range GETs do not
+/// inherit the full persisted layout block as their physical read quantum.
+/// The marker is only emitted after the fleet confirmation gate is enabled;
+/// readers without this feature continue to consume legacy objects unchanged.
+pub const ENV_EC_READ_QUANTUM_ENABLE: &str = "RUSTFS_EC_READ_QUANTUM_ENABLE";
+pub const DEFAULT_EC_READ_QUANTUM_ENABLE: bool = false;
+
+/// Operator confirmation that every reader and writer understands the
+/// persisted EC read-quantum marker and its per-frame bitrot layout.
+pub const ENV_EC_READ_QUANTUM_FLEET_CONFIRMED: &str = "RUSTFS_EC_READ_QUANTUM_FLEET_CONFIRMED";
+pub const DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED: bool = false;
+
+const _: () = assert!(!DEFAULT_EC_BLOCK_SIZE_HINT_ENABLE);
+const _: () = assert!(!DEFAULT_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED);
+const _: () = assert!(!DEFAULT_EC_READ_QUANTUM_ENABLE);
+const _: () = assert!(!DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED);
 
 const _: () = assert!(!DEFAULT_SHARD_INTEGRITY_WRITE);
 const _: () = assert!(!DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED);
@@ -139,6 +201,10 @@ pub const ENV_BUCKET_CONFIG_PARSE_MODE: &str = "RUSTFS_BUCKET_CONFIG_PARSE_MODE"
 
 /// Default bucket config parse mode.
 pub const DEFAULT_BUCKET_CONFIG_PARSE_MODE: &str = "permissive";
+
+/// Maximum concurrent S3 retention updates per server. Zero disables the limit.
+pub const ENV_OBJECT_RETENTION_MAX_IN_FLIGHT: &str = "RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT";
+pub const DEFAULT_OBJECT_RETENTION_MAX_IN_FLIGHT: u16 = 0;
 
 /// Request writing the complete remote-tier version state into object metadata.
 ///
@@ -297,6 +363,37 @@ pub const ENV_OBJECT_DISK_READ_TIMEOUT: &str = "RUSTFS_OBJECT_DISK_READ_TIMEOUT"
 /// Default disk read timeout in seconds.
 pub const DEFAULT_OBJECT_DISK_READ_TIMEOUT: u64 = 10;
 
+/// Environment variable for the smallest bitrot frame (hash + shard bytes)
+/// that is verified on a blocking thread instead of inline on the decode task
+/// (`0` disables off-thread verification).
+///
+/// The shard reads of one stripe complete on one task, so with large shards
+/// their hashes were computed one after another on one core: at 4 MiB shards
+/// a 12+4 stripe spent about 10 ms hashing serially. Frames at or above this
+/// size are hashed on the blocking pool so the shards of a stripe verify in
+/// parallel; small frames stay inline because a thread hop would cost more
+/// than the hash.
+pub const ENV_BITROT_VERIFY_OFFLOAD_MIN_BYTES: &str = "RUSTFS_BITROT_VERIFY_OFFLOAD_MIN_BYTES";
+/// Default smallest off-thread bitrot frame: 2 MiB (frames of the legacy 1 MiB
+/// block, and 1 MiB shards, stay inline).
+pub const DEFAULT_BITROT_VERIFY_OFFLOAD_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Environment variable for the erasure shard size, in bytes, of newly written
+/// objects (`0`, the default, keeps the historical 1 MiB erasure block).
+///
+/// When set, the erasure block of a new object is `data shards x shard bytes`,
+/// so every shard read and write is exactly this large and aligned: 4 MiB on a
+/// 12+4 layout gives a 48 MiB block, 48x fewer stripes per object than today.
+/// Existing objects keep the block recorded in their `xl.meta`. System
+/// metadata under `.rustfs.sys` always uses the 1 MiB block. The value must be
+/// a multiple of 4 KiB and at most `MAX_ERASURE_SHARD_BYTES`; invalid values
+/// are ignored with a warning.
+pub const ENV_ERASURE_SHARD_BYTES: &str = "RUSTFS_ERASURE_SHARD_BYTES";
+/// Default erasure shard size override (`0` = derive from the 1 MiB block).
+pub const DEFAULT_ERASURE_SHARD_BYTES: usize = 0;
+/// Largest accepted erasure shard size override (64 MiB).
+pub const MAX_ERASURE_SHARD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Environment variable for the per-shard erasure write stall timeout (seconds).
 ///
 /// A single shard write (or shard-writer shutdown) that makes no forward
@@ -396,10 +493,24 @@ pub const DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_MIN_SIZE_BYTES: usize = 0;
 
 /// Time in milliseconds an automatic foreground direct PutObject waits for a permit.
 ///
-/// A short wait smooths transient bursts while still returning S3
-/// `SlowDown`/503 before body ingest when the node is already saturated.
+/// A single 32-slot wave of 32 MiB writes (~1 GiB logical, ~1.33 GiB EC shards)
+/// takes ~2.5-3.7 s to drain on 3-10 Gbps links or shared multi-drive nodes.
+/// Waiting 5,000 ms bridges a full transfer wave without premature `SlowDown`/503
+/// rejections at `c <= 128`, while remaining 6x below the shortest mainstream S3
+/// SDK socket write timeout (30 s in AWS SDK for Java v2) and before body ingest.
 pub const ENV_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: &str = "RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS";
-pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 250;
+pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 5_000;
+
+const _: () = assert!(DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS * 3 <= 30_000);
+
+/// Maximum large/unknown-size direct PutObject requests waiting for a foreground write permit per process.
+///
+/// Requests beyond this bounded queue depth fail fast (`< 1 ms`) with S3 `SlowDown`/503
+/// (`foreground_write_large_put_queue_full`) instead of holding an unbounded number of
+/// sockets and HTTP/2 stream windows open across the wait timeout.
+/// `0` derives the depth from the large-write slot limit (`4 * large_limit`, 128 at stock settings).
+pub const ENV_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING: &str = "RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING";
+pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING: usize = 0;
 
 /// Time in milliseconds a multipart UploadPart waits for a foreground write permit.
 ///
@@ -417,9 +528,7 @@ pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 250;
 /// wait with a 10 s request deadline. The wait must leave margin under the
 /// shortest of those, not merely fall below an SDK default, so the part
 /// receives S3 `SlowDown`/503 for the client to retry instead of losing its
-/// connection (issue #7385). Server-side UploadPartCopy waits in the same queue
-/// before taking bucket lifecycle locks or opening source readers. `0` rejects
-/// immediately when the pool is full.
+/// connection (issue #7385). `0` rejects immediately when the pool is full.
 pub const ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: &str =
     "RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS";
 pub const DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 10_000;
@@ -430,6 +539,21 @@ pub const DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 10_0
 // of it. This locks only the default; the environment variable may still raise
 // the wait past any client timeout.
 const _: () = assert!(DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS * 3 <= 30_000);
+
+/// Time in milliseconds a server-side `UploadPartCopy` waits in the bounded multipart
+/// queue when reserving its permit budget *before* acquiring bucket lifecycle fences
+/// or source namespace read locks.
+///
+/// Queued `UploadPartCopy` requests carry no request body (`Content-Length: 0`) and
+/// hold no storage locks while waiting, so each queued waiter retains only its HTTP
+/// header map and async task frame (~2-4 KiB). `0` restores immediate fail-fast
+/// Copy admission. When unset, an explicit `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS`
+/// override is inherited; otherwise this compiled 5,000 ms default applies.
+pub const ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: &str =
+    "RUSTFS_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS";
+pub const DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 5_000;
+
+const _: () = assert!(DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS * 3 <= 30_000);
 
 /// Maximum multipart UploadPart or UploadPartCopy requests waiting for a foreground write permit per process.
 ///
@@ -677,7 +801,7 @@ pub const DEFAULT_OBJECT_LOCK_RPC_DETACHED_LIMIT: usize = 256;
 pub const ENV_OBJECT_LOCK_RPC_REQUEST_LIMIT: &str = "RUSTFS_OBJECT_LOCK_RPC_REQUEST_LIMIT";
 
 /// Default per-peer in-flight lock acquisition RPC admission limit.
-pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 128;
+pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 256;
 
 /// Environment variable to enable object namespace lock diagnostics.
 ///
@@ -989,5 +1113,19 @@ mod remote_version_state_tests {
     fn snowball_limit_environment_names_are_stable() {
         assert_eq!(super::ENV_SNOWBALL_MAX_ENTRY_BYTES, "RUSTFS_SNOWBALL_MAX_ENTRY_BYTES");
         assert_eq!(super::ENV_SNOWBALL_MAX_UNPACKED_BYTES, "RUSTFS_SNOWBALL_MAX_UNPACKED_BYTES");
+    }
+
+    #[test]
+    fn foreground_write_admission_environment_names_and_defaults_are_stable() {
+        assert_eq!(
+            super::ENV_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING,
+            "RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING"
+        );
+        assert_eq!(
+            super::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS,
+            "RUSTFS_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS"
+        );
+        assert_eq!(super::DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, 5_000);
+        assert_eq!(super::DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, 5_000);
     }
 }

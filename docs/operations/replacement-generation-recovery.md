@@ -1,7 +1,7 @@
 # Replacement generation recovery
 
 Automatic replacement intents use schema 7 and completion proofs use schema 2.
-The external recovery status and peer RPC fields are unchanged. A persisted
+The peer replacement recovery status RPC is at protocol version 2. A persisted
 `rebuilding` phase is reported as running only while the same generation has a
 live local executor.
 
@@ -27,6 +27,154 @@ Completion proof must bind the new target identities and lineage before its
 markers can be cleared. Handoff authorities, migration receipts, original legacy
 records, and completion proofs are retained for diagnosis; automatic retention
 does not collect a referenced authority.
+
+## Retry budget
+
+Targeted automatic replacement does not inherit the ordinary heal task execution deadline (`RUSTFS_HEAL_TASK_TIMEOUT_SECS`). Long rebuilds can continue under the same generation and retain their checkpoint. Cancellation still takes effect at safe boundaries and storage failures still use the rebuild-attempt budget.
+
+On upgrade, an exhausted rebuild whose recorded failure is exactly `Heal task timeout` can receive one retry. Recovery confirms the original mount identities and generation markers under the target locks, checks for a completion proof, and rewinds the checkpoint before publishing the retry. An absent target must come back with its recorded mount identity. A different mount or a conflicting marker stays blocked for inspection. Keep the fixed version on the recovering node through verification and marker cleanup.
+
+`max_retries` counts rebuild attempts only. A rebuild attempt starts after the
+target is formatted and the generation is `rebuilding`; a failure in that phase
+consumes one attempt, and a pass that ends with failed or skipped versions
+consumes one attempt when the target is ready. Nothing else consumes it:
+
+- a format fence rejection or any other failure before `format.json` exists;
+- a target that is unmounted, restarting, or otherwise not ready;
+- a dangling-delete grace wait;
+- a mount change and the handoff it causes, including the handoff preparation
+  and marker transfer; a successor inherits its predecessor's attempt count
+  unchanged;
+- a generation or ownership conflict found while resolving the durable record.
+
+Each of those keeps the durable error message for status reporting. Only the
+handoff lineage bound (32 links) limits repeated interruptions.
+
+## Retired generations and blocked entries
+
+A generation that is `abandoned` with a committed handoff, or that was retired
+by an approved legacy migration, has transferred its responsibility. It no
+longer owns its set: a fresh generation for other target slots can be admitted
+while the retired record is retained for diagnosis. Once its successor is
+`verified`, `cleanup_pending`, or has published a completion proof, the retired
+record is a retention candidate; GC never collects a predecessor whose
+successor has not reached that point, and never collects an uncommitted one.
+An `abandoned` record without a handoff keeps reserving its target slots until
+every slot's `healing.bin` names another generation of the same set.
+
+Recovery status reports a retired generation as `transferred` with the
+successor's task ID in `successorTaskId`; an `abandoned` generation without a
+committed transfer stays `unrecoverable`. A successor that has since been
+collected does not make its predecessor look like unfinished work, because the
+predecessor still names the generation its responsibility moved to.
+
+During a rolling upgrade, a node answers a caller below protocol version 2 with
+`unrecoverable` in place of `transferred` and without `successorTaskId`, which
+an older decoder rejects. That answer has lost the transfer, so it is marked
+`definitive: false` and the older coordinator does not certify the generation
+as unrecoverable. An upgraded coordinator cannot tell whether a version 1
+peer's `unrecoverable` record is a transferred generation, so while only such
+peers report one, the cluster status keeps the record but sets
+`definitive: false` with reason `peer_replacement_recovery_status_legacy`. A
+`transferred` record from an upgraded peer with the same task, generation, set,
+target slots and verification resolves every such copy, whatever order peers
+answer in. A real peer conflict takes precedence over the legacy reason and is
+still reported as `peer_replacement_recovery_status_conflict`; topology,
+availability and non-definitive reasons keep their earlier precedence. An older
+coordinator still classifies its own local records with its own rules, so query
+replacement status through an upgraded node until the rollout completes.
+
+Discovery blocks one generation at a time, never a whole set. A record whose
+durable copies diverge at the same revision, that cannot be loaded, that binds
+to a different set than the disk it was found on, or that cannot be resolved is
+recorded as blocked with its reason and the time it was first observed. Every
+discovery pass re-reads the record; a block clears as soon as the record merges
+and resolves cleanly, and is refreshed otherwise. Sibling generations of the
+same set and all other sets keep recovering. Fresh admission for a set is
+deferred only while a blocked generation of that set still reserves its
+targets. The heal manager exposes the current blocked entries, with reasons,
+to the admin status surface.
+
+## Blocked checkpoints
+
+`<task>_ahm_checkpoint.blocked` isolates a checkpoint snapshot that the reader
+could not verify. The marker is a small JSON record with the reason, the time
+it was written, and the earliest time of the next revalidation; older binaries
+wrote the literal `blocked` and treat any content as blocked. The current
+reader revalidates a blocked snapshot at most once per hour, at the moment a
+resume selector or executor consults the marker. If the snapshot verifies with
+the current reader (for example, a field order the previous reader could not
+digest), the marker is removed and `unblocked_by_revalidation` is logged.
+Tampered or genuinely corrupt snapshots stay blocked and the marker's next
+revalidation time is advanced. A marker whose snapshot has been removed is
+cleared on the next revalidation. Downgrading to an older binary keeps every
+marker in place and never clears one.
+
+## Root heal records
+
+Administrator root heal records are inventoried one record at a time. A record
+with two durable owners, an unreadable quarantine marker, or a quarantine
+marker whose source changed is reported as conflicting with its reason; the
+remaining accepted responsibilities are still replayed. A conflicting task ID
+is refused for new admission, and its status query reports `failed` with the
+same reason until an operator repairs the record.
+
+The authenticated `GET /rustfs/admin/v4/heal/replacement-recovery` response
+includes `localDiagnostics` with `scope: "local_disks"`, `rootBlocked`, and
+`checkpointBlocked`. Root entries identify conflicting or quarantined task IDs
+and their reasons. Checkpoint entries include the task ID, available disk UUID,
+reason, and any recorded block/revalidation times. Legacy or unreadable marker
+contents have an explicit unknown reason; invalid task filenames are reported
+without opening their paths. An inventory failure sets `definitive: false` and
+an explicit reason. These lists describe only the receiving node and do not
+change the cluster's replacement proof. Querying them never admits root work,
+writes quarantine markers, or revalidates, resets or removes checkpoints.
+
+Each checkpoint entry's `validation` summarizes a bounded read of the original
+snapshot and, when applicable, its legacy digest sidecar. It reports the schema,
+validation stage, signature presence and validity, task identity match, and
+whether the existing reader would rewind legacy progress. Unchecked values are
+`null`, including when evidence is unreadable, exceeds the read limit, or the
+inspection budget is exhausted. Malformed data, digest mismatch, future schema,
+and identity conflict have distinct stages. The response never includes the
+checkpoint payload, object keys, bucket inventory, or signature bytes.
+
+`readerAccepted: true` only means the snapshot passes the reader's checks.
+An isolated snapshot remains `candidate_execution_unauthorized`, with
+`ownerFence: "unknown"` and `executionAuthorized: false`. This endpoint cannot
+verify the current executor's owner, topology, or commit fence. Recovery still
+requires a separate matching task/scope/owner/topology CAS and proof that the old
+executor has stopped. Do not remove markers or restart an old executor based on
+this diagnostic. The read leaves checkpoint, sidecar, and marker bytes unchanged;
+it neither upgrades the persisted schema nor establishes old-binary execution
+compatibility. Real old-binary and rolling-upgrade validation remain separate
+acceptance requirements.
+
+## Ambiguous legacy delete residue
+
+Delete recovery that finds a legacy residue it cannot classify no longer
+reports request-rate pressure. The heal returns a dedicated storage error that
+is not a recoverable scheduler error; the object remains readable and the residue is
+retained for operator inspection.
+
+Repeated occurrences of that typed error share a node-local log gate across
+storage, task and scheduler layers, keyed by bucket, object, version and
+pool/set scope. The first occurrence is logged as an error; repeats during the
+next 15 minutes are debug events, including when a producer creates a new task
+ID. Every attempt still fails and keeps its outcome counters and durable
+responsibility. Existing disposition backoff and retry pacing are unchanged.
+The gate keeps at most 4096 identities and resets on process restart. At
+capacity it preserves existing suppression windows and demotes further new
+identities, with one aggregate capacity warning per 15 minutes; those failures
+remain visible in task status and counters.
+
+## Recover selected historical delete markers
+
+Use `POST /rustfs/admin/v3/heal/{bucket}/{object}?historicalMarkerRecovery=true` with the heal administrative permission. The bucket and object in the JSON body must match the URI exactly. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
+
+Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
+
+Recovery checks every disk and reads sibling journals to account for purge evidence. An unselected sibling in the prepared or quorum-committed state on any disk blocks recovery until ordinary delete recovery settles it. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
 
 ## Schema 5/6 maintenance migration
 
@@ -78,6 +226,12 @@ A successor that has already started retains its recorded scan plan.
 Keep the new binary for an unfinished schema 7 recovery. An older binary rejects
 that schema and cannot safely continue its ownership protocol. Finish and verify
 recovery before any downgrade; never edit the schema number to force acceptance.
+The same holds for a drive replacement pass in flight: this release runs the
+identity-bound bucket pass as replacement execution protocol 2 (recording the
+pass order in `replacement_bucket_pass_order`), and a previous release refuses
+such an intent with `replacement recovery conflict: replacement execution
+protocol or predecessor is invalid`. Finish drive replacements before a
+downgrade.
 
 ## Acceptance after a VM restart
 

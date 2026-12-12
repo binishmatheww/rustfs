@@ -14,13 +14,14 @@
 
 use crate::common::{
     RustFSTestClusterEnvironment, RustFSTestEnvironment, admin_request, init_logging, replication_fast_env, rustfs_binary_path,
-    signed_request,
+    signal_process, signed_request,
 };
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, Operation as FakeTargetOperation};
 use crate::on_demand_migration::common::{ODM_SERVER_ENV, OdmTestEnv, SeedObject, fake_source_client};
 use crate::replication_extension_test::{
     LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, put_bucket_replication, set_replication_target_with_options,
 };
+use crate::storage_api::upgrade_compatibility::RUSTFS_META_MULTIPART_BUCKET;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
@@ -34,9 +35,10 @@ use aws_sdk_s3::types::{
 use http::{Method, StatusCode};
 use serde_json::Value;
 use std::future::Future;
-use std::io::Write;
+use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -45,13 +47,23 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const SOURCE_BINARY_ENV: &str = "RUSTFS_UPGRADE_SOURCE_BINARY";
 const G09_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_G09_EVIDENCE_DIR";
+const BETA11_SETS_TARGET: &str = concat!("rustfs_ecstore", "::core::sets");
+const BETA11_LOCKING_TARGET: &str = concat!("rustfs_ecstore", "::set_disk::ops::locking");
+const BETA11_COMMIT: &str = "1c8088d0b2af0a1afc8df128014b2176037a0622";
+const RC2_COMMIT: &str = "e9f53180273b32a9c2b0aa8b5a384047bc7e875c";
 const RC5_COMMIT: &str = "40a2470feb567201165a5b809b7598bb4b1f68f5";
 const STABLE_1_0_1_COMMIT: &str = "6de965ae3c965a78ff819fbcd7acd4aa44177d92";
+const STABLE_1_0_4_COMMIT: &str = "46337942d55f3a8e6a97b147ca98d9ea8115555d";
+const STABLE_1_0_5_COMMIT: &str = "34e6449ed90e3d3a106f6655342e0b3127f33082";
+const STABLE_1_0_6_COMMIT: &str = "de9009d882644effc2628e777650025c3d8e7c65";
+const STABLE_1_0_7_COMMIT: &str = "03c8a1733d57a6ffc3095f63f765d396f5d04a3a";
 const SSE_MASTER_KEY_ENV: &str = "RUSTFS_SSE_S3_MASTER_KEY";
 const SSE_MASTER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
 const PLAIN_BUCKET: &str = "upgrade-plain-data";
 const VERSIONED_BUCKET: &str = "upgrade-versioned-data";
 const MIXED_BUCKET: &str = "upgrade-mixed-version-data";
+const PENDING_MULTIPART_BUCKET: &str = "upgrade-mpu-continuity";
+const PENDING_MULTIPART_KEY: &str = "pending/legacy-multipart.bin";
 const MIXED_NODE_COUNT: usize = 4;
 const UPGRADE_READINESS_BODY: &[u8] = b"upgrade write readiness";
 // Written by the "previous-seed" readiness probe through node 0 before any
@@ -138,6 +150,41 @@ fn current_source_revision() -> Result<String, BoxError> {
     Ok(revision.to_string())
 }
 
+pub(crate) struct UpgradeSourceCapabilities {
+    supports_delete_recovery: bool,
+    supports_multipart_publication: bool,
+    pub(crate) requires_list_parts_read_quorum: bool,
+}
+
+impl UpgradeSourceCapabilities {
+    fn from_revision(revision: &str) -> Result<Self, BoxError> {
+        // 1.0.4 supports the delete decision protocol (#8468). Version 1.0.5 also
+        // shipped native MPU publication (#8919) and strict ListParts evidence (#9037, #9149).
+        match revision {
+            BETA11_COMMIT | RC2_COMMIT | RC5_COMMIT | STABLE_1_0_1_COMMIT => Ok(Self {
+                supports_delete_recovery: false,
+                supports_multipart_publication: false,
+                requires_list_parts_read_quorum: false,
+            }),
+            STABLE_1_0_4_COMMIT => Ok(Self {
+                supports_delete_recovery: true,
+                supports_multipart_publication: false,
+                requires_list_parts_read_quorum: false,
+            }),
+            STABLE_1_0_5_COMMIT | STABLE_1_0_6_COMMIT | STABLE_1_0_7_COMMIT => Ok(Self {
+                supports_delete_recovery: true,
+                supports_multipart_publication: true,
+                requires_list_parts_read_quorum: true,
+            }),
+            _ => Err(format!("no pinned upgrade expectations for source revision {revision}").into()),
+        }
+    }
+
+    pub(crate) async fn from_binary(binary: &Path) -> Result<Self, BoxError> {
+        Self::from_revision(&binary_source_revision(binary).await?)
+    }
+}
+
 async fn binary_source_revision(binary: &Path) -> Result<String, BoxError> {
     let output = tokio::process::Command::new(binary).arg("--version").output().await?;
     if !output.status.success() {
@@ -222,6 +269,26 @@ mod g09_evidence_tests {
     use tempfile::TempDir;
 
     #[test]
+    fn pinned_upgrade_sources_keep_distinct_delete_and_list_parts_contracts() -> TestResult {
+        for (revision, delete_recovery, multipart_publication, list_parts_quorum) in [
+            (RC2_COMMIT, false, false, false),
+            (RC5_COMMIT, false, false, false),
+            (STABLE_1_0_1_COMMIT, false, false, false),
+            (STABLE_1_0_4_COMMIT, true, false, false),
+            (STABLE_1_0_5_COMMIT, true, true, true),
+            (STABLE_1_0_6_COMMIT, true, true, true),
+            (STABLE_1_0_7_COMMIT, true, true, true),
+        ] {
+            let source = UpgradeSourceCapabilities::from_revision(revision)?;
+            assert_eq!(source.supports_delete_recovery, delete_recovery, "{revision}");
+            assert_eq!(source.supports_multipart_publication, multipart_publication, "{revision}");
+            assert_eq!(source.requires_list_parts_read_quorum, list_parts_quorum, "{revision}");
+        }
+        assert!(UpgradeSourceCapabilities::from_revision("ffffffffffffffffffffffffffffffffffffffff").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn source_revision_parser_requires_lowercase_forty_byte_sha() -> TestResult {
         let binary = Path::new("rustfs");
         assert_eq!(
@@ -301,18 +368,27 @@ async fn read_object(
     Ok((encryption, body))
 }
 
-async fn write_multipart(client: &Client, bucket: &str, key: &str, parts: &[Vec<u8>]) -> TestResult {
-    let created = client.create_multipart_upload().bucket(bucket).key(key).send().await?;
-    let upload_id = created.upload_id().ok_or("CreateMultipartUpload omitted upload ID")?;
-    let mut completed_parts = Vec::with_capacity(parts.len());
+struct PendingMultipart {
+    upload_id: String,
+    completed_parts: Vec<CompletedPart>,
+    part_sizes: Vec<i64>,
+}
 
+async fn stage_multipart(client: &Client, bucket: &str, key: &str, parts: &[Vec<u8>]) -> Result<PendingMultipart, BoxError> {
+    let created = client.create_multipart_upload().bucket(bucket).key(key).send().await?;
+    let upload_id = created
+        .upload_id()
+        .ok_or("CreateMultipartUpload omitted upload ID")?
+        .to_owned();
+    let mut completed_parts = Vec::with_capacity(parts.len());
+    let mut part_sizes = Vec::with_capacity(parts.len());
     for (index, part) in parts.iter().enumerate() {
         let part_number = i32::try_from(index + 1)?;
         let uploaded = client
             .upload_part()
             .bucket(bucket)
             .key(key)
-            .upload_id(upload_id)
+            .upload_id(&upload_id)
             .part_number(part_number)
             .body(ByteStream::from(part.clone()))
             .send()
@@ -323,16 +399,38 @@ async fn write_multipart(client: &Client, bucket: &str, key: &str, parts: &[Vec<
                 .e_tag(uploaded.e_tag().ok_or("UploadPart omitted ETag")?)
                 .build(),
         );
+        part_sizes.push(i64::try_from(part.len())?);
     }
+    Ok(PendingMultipart {
+        upload_id,
+        completed_parts,
+        part_sizes,
+    })
+}
 
-    client
+async fn complete_pending_multipart(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    pending: &PendingMultipart,
+) -> Result<aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput, BoxError> {
+    Ok(client
         .complete_multipart_upload()
         .bucket(bucket)
         .key(key)
-        .upload_id(upload_id)
-        .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(completed_parts)).build())
+        .upload_id(&pending.upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(pending.completed_parts.clone()))
+                .build(),
+        )
         .send()
-        .await?;
+        .await?)
+}
+
+pub(crate) async fn write_multipart(client: &Client, bucket: &str, key: &str, parts: &[Vec<u8>]) -> TestResult {
+    let pending = stage_multipart(client, bucket, key, parts).await?;
+    complete_pending_multipart(client, bucket, key, &pending).await?;
     Ok(())
 }
 
@@ -377,6 +475,388 @@ async fn write_multipart_load(clients: &[Client], phase: &str) -> Result<Vec<Str
         keys.extend(result??);
     }
     Ok(keys)
+}
+
+async fn write_mixed_put_load(clients: &[Client], phase: &str) -> Result<Vec<String>, BoxError> {
+    let mut tasks = JoinSet::new();
+    for worker in 0..MULTIPART_WORKERS {
+        let node = worker % clients.len();
+        let client = clients[node].clone();
+        let phase = phase.to_owned();
+        tasks.spawn(async move {
+            let mut keys = Vec::with_capacity(MULTIPART_UPLOADS_PER_WORKER);
+            for upload in 0..MULTIPART_UPLOADS_PER_WORKER {
+                let key = format!("{phase}/put/{worker:02}/{upload:02}");
+                tokio::time::timeout(
+                    MIXED_MULTIPART_UPLOAD_TIMEOUT,
+                    client
+                        .put_object()
+                        .bucket(MIXED_BUCKET)
+                        .key(&key)
+                        .body(ByteStream::from(vec![u8::try_from(worker)?; 64 * 1024]))
+                        .send(),
+                )
+                .await
+                .map_err(|_| format!("node {node}: PUT {key} acknowledgement deadline exceeded"))??;
+                keys.push(key);
+            }
+            Ok::<_, BoxError>(keys)
+        });
+    }
+    let mut keys = Vec::with_capacity(MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER);
+    while let Some(result) = tasks.join_next().await {
+        keys.extend(result??);
+    }
+    Ok(keys)
+}
+
+fn is_service_unavailable_error(error: &BoxError) -> bool {
+    error
+        .downcast_ref::<aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>>()
+        .is_some_and(|sdk_err| {
+            sdk_err.as_service_error().and_then(ProvideErrorMetadata::code) == Some("ServiceUnavailable")
+                || sdk_err.raw_response().map(|response| response.status().as_u16()) == Some(503)
+        })
+}
+
+async fn read_object_retrying_legacy_lock_timeout(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<(Option<ServerSideEncryption>, Vec<u8>), BoxError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match read_object(client, bucket, key, None).await {
+            Ok(result) => return Ok(result),
+            Err(error) if is_service_unavailable_error(&error) && tokio::time::Instant::now() < deadline => {
+                tracing::debug!(
+                    target: "e2e_test::upgrade_compatibility_test",
+                    bucket,
+                    key,
+                    error = %error,
+                    "retrying transient 503 ServiceUnavailable read on legacy reader"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => {
+                if is_service_unavailable_error(&error) {
+                    tracing::warn!(
+                        target: "e2e_test::upgrade_compatibility_test",
+                        bucket,
+                        key,
+                        error = %error,
+                        "legacy 503 ServiceUnavailable read retry budget exhausted"
+                    );
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn verify_load_bodies(clients: &[Client], phase: &str, operation: &str) -> TestResult {
+    verify_load_bodies_with_retry(clients, phase, operation, None).await
+}
+
+async fn verify_load_bodies_with_retry(
+    clients: &[Client],
+    phase: &str,
+    operation: &str,
+    legacy_retry_timeout: Option<Duration>,
+) -> TestResult {
+    for worker in 0..MULTIPART_WORKERS {
+        let reader = &clients[(worker + 1) % clients.len()];
+        for upload in 0..MULTIPART_UPLOADS_PER_WORKER {
+            let key = format!("{phase}/{operation}/{worker:02}/{upload:02}");
+            let body = match legacy_retry_timeout {
+                Some(timeout) => {
+                    read_object_retrying_legacy_lock_timeout(reader, MIXED_BUCKET, &key, timeout)
+                        .await?
+                        .1
+                }
+                None => read_object(reader, MIXED_BUCKET, &key, None).await?.1,
+            };
+            assert_eq!(body, vec![u8::try_from(worker)?; 64 * 1024], "{phase}: acknowledged {key} body");
+        }
+    }
+    Ok(())
+}
+
+async fn exercise_homogeneous_multipart(cluster: &RustFSTestClusterEnvironment, phase: &str) -> TestResult {
+    let clients = cluster.create_all_clients()?;
+    wait_for_upgrade_write_readiness(&clients, MIXED_BUCKET, phase, LISTING_CONVERGENCE_TIMEOUT).await?;
+    wait_for_drive_readmission(&clients, MIXED_BUCKET, phase, DRIVE_READMISSION_TIMEOUT).await?;
+    let keys = match write_multipart_load(&clients, phase).await {
+        Ok(keys) => keys,
+        Err(error) => {
+            let log_dir = std::env::var_os("RUSTFS_E2E_LOG_DIR");
+            return observe_mixed_multipart_failure(cluster, phase, error, log_dir.as_deref().map(Path::new)).await;
+        }
+    };
+    assert_eq!(keys.len(), MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER);
+    verify_load_bodies(&clients, phase, "multipart").await?;
+    for (reader, client) in clients.iter().enumerate() {
+        wait_for_phase_listing(client, phase, keys.len(), &format!("homogeneous reader {reader}")).await?;
+    }
+    Ok(())
+}
+
+struct PendingSourceBytes {
+    root: PathBuf,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+fn pending_source_bytes(
+    cluster: &RustFSTestClusterEnvironment,
+    pending: &PendingMultipart,
+) -> Result<Vec<PendingSourceBytes>, BoxError> {
+    let source_hash =
+        rustfs_utils::hex_sha256(format!("{PENDING_MULTIPART_BUCKET}/{PENDING_MULTIPART_KEY}").as_bytes(), str::to_owned);
+    let mut sources = Vec::new();
+    for volume in cluster.nodes.iter().flat_map(|node| &node.data_dirs) {
+        let hash_root = Path::new(volume).join(RUSTFS_META_MULTIPART_BUCKET).join(&source_hash);
+        let roots = std::fs::read_dir(&hash_root)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(entry.file_type()?.is_dir().then(|| entry.path()))
+            })
+            .collect::<Result<Vec<_>, std::io::Error>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "pending upload source has not settled").into());
+        }
+        assert_eq!(roots.len(), 1, "the dedicated key has exactly one real pending upload");
+        let root = roots.into_iter().next().ok_or("pending upload source missing")?;
+        let mut files = vec![(PathBuf::from("xl.meta"), std::fs::read(root.join("xl.meta"))?)];
+        let data_dirs = std::fs::read_dir(&root)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_type()?.is_dir() && entry.path().join("part.1").is_file()).then(|| entry.path()))
+            })
+            .collect::<Result<Vec<_>, std::io::Error>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if data_dirs.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "selected part publication has not settled").into());
+        }
+        assert_eq!(data_dirs.len(), 1, "the upload has one actual selected-part directory");
+        let data_dir = data_dirs.into_iter().next().ok_or("pending upload parts missing")?;
+        for part in &pending.completed_parts {
+            let number = part.part_number().ok_or("acknowledged part omitted its number")?;
+            for name in [format!("part.{number}"), format!("part.{number}.meta")] {
+                let path = data_dir.join(name);
+                files.push((path.strip_prefix(&root)?.to_owned(), std::fs::read(path)?));
+            }
+        }
+        sources.push(PendingSourceBytes { root, files });
+    }
+    assert_eq!(
+        sources.len(),
+        MIXED_NODE_COUNT,
+        "the controlled legacy fixture requires every physical source"
+    );
+    Ok(sources)
+}
+
+async fn wait_for_pending_source_bytes(
+    cluster: &RustFSTestClusterEnvironment,
+    pending: &PendingMultipart,
+) -> Result<Vec<PendingSourceBytes>, BoxError> {
+    let deadline = Instant::now() + DRIVE_READMISSION_TIMEOUT;
+    loop {
+        match pending_source_bytes(cluster, pending) {
+            Ok(sources) => return Ok(sources),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && Instant::now() < deadline =>
+            {
+                sleep(Duration::from_millis(500)).await
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn assert_pending_parts(client: &Client, pending: &PendingMultipart) -> TestResult {
+    let listed = client
+        .list_parts()
+        .bucket(PENDING_MULTIPART_BUCKET)
+        .key(PENDING_MULTIPART_KEY)
+        .upload_id(&pending.upload_id)
+        .send()
+        .await?;
+    assert_eq!(listed.upload_id(), Some(pending.upload_id.as_str()));
+    assert_ne!(listed.is_truncated(), Some(true));
+    assert_eq!(listed.parts().len(), pending.completed_parts.len());
+    for ((actual, expected), expected_size) in listed.parts().iter().zip(&pending.completed_parts).zip(&pending.part_sizes) {
+        assert_eq!(actual.part_number(), expected.part_number());
+        assert_eq!(actual.e_tag(), expected.e_tag());
+        assert_eq!(actual.size(), Some(*expected_size));
+    }
+    Ok(())
+}
+
+async fn assert_mixed_pending_refusal(
+    cluster: &RustFSTestClusterEnvironment,
+    pending: &PendingMultipart,
+    sources: &[PendingSourceBytes],
+) -> TestResult {
+    let clients = cluster.create_all_clients()?;
+    assert_pending_parts(&clients[0], pending).await?;
+    let error = upgrade_probe_client(&clients[0])
+        .complete_multipart_upload()
+        .bucket(PENDING_MULTIPART_BUCKET)
+        .key(PENDING_MULTIPART_KEY)
+        .upload_id(&pending.upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(pending.completed_parts.clone()))
+                .build(),
+        )
+        .send()
+        .await
+        .expect_err("one native participant cannot authorize a legacy MPU completion");
+    assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(503), "{error:?}");
+    assert_eq!(error.as_service_error().and_then(ProvideErrorMetadata::code), Some("ServiceUnavailable"));
+    for client in &clients {
+        assert_pending_parts(client, pending).await?;
+        let error = client
+            .get_object()
+            .bucket(PENDING_MULTIPART_BUCKET)
+            .key(PENDING_MULTIPART_KEY)
+            .send()
+            .await
+            .expect_err("the rejected Complete must not publish a target");
+        assert_eq!(error.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchKey"));
+    }
+    for source in sources {
+        for entry in std::fs::read_dir(&source.root)? {
+            assert!(
+                !entry?.file_name().to_string_lossy().starts_with(".mpu-"),
+                "the failed preflight must not upgrade one physical legacy source"
+            );
+        }
+        for (relative, expected) in &source.files {
+            let actual = std::fs::read(source.root.join(relative))?;
+            assert!(actual == *expected, "rejected Complete changed actual source {}", relative.display());
+        }
+    }
+    Ok(())
+}
+
+struct CompletedPendingMultipart {
+    version_id: String,
+    etag: String,
+    body: Vec<u8>,
+}
+
+async fn assert_resumed_multipart(clients: &[Client], completed: &CompletedPendingMultipart) -> TestResult {
+    for (node, client) in clients.iter().enumerate() {
+        let response = client
+            .get_object()
+            .bucket(PENDING_MULTIPART_BUCKET)
+            .key(PENDING_MULTIPART_KEY)
+            .version_id(&completed.version_id)
+            .send()
+            .await?;
+        assert_eq!(response.version_id(), Some(completed.version_id.as_str()), "reader {node}");
+        assert_eq!(response.e_tag(), Some(completed.etag.as_str()), "reader {node}");
+        assert_eq!(
+            response.body.collect().await?.into_bytes().as_ref(),
+            completed.body.as_slice(),
+            "reader {node}"
+        );
+        assert_eq!(
+            read_object(client, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, None)
+                .await?
+                .1,
+            completed.body
+        );
+        let versions = client
+            .list_object_versions()
+            .bucket(PENDING_MULTIPART_BUCKET)
+            .prefix(PENDING_MULTIPART_KEY)
+            .send()
+            .await?;
+        assert_eq!(versions.versions().len(), 1, "same-upload replay must not add a version");
+        assert_eq!(versions.versions()[0].version_id(), Some(completed.version_id.as_str()));
+        assert!(versions.delete_markers().is_empty());
+    }
+    Ok(())
+}
+
+async fn finish_pending_multipart(
+    clients: &[Client],
+    pending: &PendingMultipart,
+    body: Vec<u8>,
+) -> Result<CompletedPendingMultipart, BoxError> {
+    let complete = complete_pending_multipart(&clients[0], PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, pending).await?;
+    let version_id = complete
+        .version_id()
+        .filter(|version| !version.is_empty() && *version != "null")
+        .ok_or("versioned legacy upload completion omitted a concrete version")?
+        .to_owned();
+    let etag = complete.e_tag().ok_or("CompleteMultipartUpload omitted ETag")?.to_owned();
+    let replay = complete_pending_multipart(&clients[0], PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, pending).await?;
+    assert_eq!(replay.version_id(), Some(version_id.as_str()));
+    assert_eq!(replay.e_tag(), Some(etag.as_str()));
+    let completed = CompletedPendingMultipart { version_id, etag, body };
+    assert_resumed_multipart(clients, &completed).await?;
+    Ok(completed)
+}
+
+async fn wait_for_multipart_quiescence(cluster: &RustFSTestClusterEnvironment, sources: &[PendingSourceBytes]) -> TestResult {
+    let deadline = Instant::now() + LISTING_CONVERGENCE_TIMEOUT;
+    loop {
+        let pending_roots = sources.iter().filter(|source| source.root.exists()).count();
+        let mut native_controls = 0;
+        let mut remaining_upload_roots = 0;
+        for volume in cluster.nodes.iter().flat_map(|node| &node.data_dirs) {
+            let root = Path::new(volume).join(RUSTFS_META_MULTIPART_BUCKET);
+            if !root.exists() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(root) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error)
+                        if error
+                            .io_error()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        native_controls += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                // Every fixture upload lives at MPI/<SHA>/<upload>. A born-only
+                // source can contain just xl.meta and its data directory, with
+                // no .mpu-* record. Only empty SHA parents may survive rollback.
+                if entry.depth() == 2 || (entry.depth() == 1 && !entry.file_type().is_dir()) {
+                    remaining_upload_roots += 1;
+                }
+                if entry.file_name().to_string_lossy().starts_with(".mpu-") {
+                    native_controls += 1;
+                }
+            }
+        }
+        if pending_roots == 0 && remaining_upload_roots == 0 && native_controls == 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "downgrade requires settled native MPU state: {pending_roots} fixed pending roots, {remaining_upload_roots} inventoried upload roots, {native_controls} native controls"
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn mixed_multipart_before(
@@ -596,7 +1076,8 @@ async fn exercise_mixed_cluster(
     phase: &str,
     current_node: usize,
     previous_node: usize,
-) -> TestResult {
+    previous_has_delete_recovery: bool,
+) -> Result<Option<String>, BoxError> {
     let clients = cluster.create_all_clients()?;
     wait_for_upgrade_write_readiness(&clients, MIXED_BUCKET, phase, LISTING_CONVERGENCE_TIMEOUT).await?;
     wait_for_drive_readmission(&clients, MIXED_BUCKET, phase, DRIVE_READMISSION_TIMEOUT).await?;
@@ -625,14 +1106,11 @@ async fn exercise_mixed_cluster(
         .await?;
     assert_eq!(read_object(current_client, MIXED_BUCKET, &previous_key, None).await?.1, previous_body);
 
-    let multipart_keys = match write_multipart_load(&clients, phase).await {
-        Ok(keys) => keys,
-        Err(error) => {
-            let log_dir = std::env::var_os("RUSTFS_E2E_LOG_DIR");
-            return observe_mixed_multipart_failure(cluster, phase, error, log_dir.as_deref().map(Path::new)).await;
-        }
-    };
-    let expected_count = multipart_keys.len() + 2;
+    // Native MPU mutations are operationally paused while RPC generations
+    // differ. Keep the same mixed traffic volume with ordinary PUT instead.
+    let written_keys = write_mixed_put_load(&clients, phase).await?;
+    let expected_count = written_keys.len() + 2;
+    verify_load_bodies(&clients, phase, "put").await?;
     for (label, client) in [("current", current_client), ("previous", previous_client)] {
         assert_eq!(
             read_object(client, MIXED_BUCKET, PREVIOUS_RELEASE_SEED_KEY, None).await?.1,
@@ -648,11 +1126,34 @@ async fn exercise_mixed_cluster(
         .await?;
     }
 
-    let last_multipart_key = format!("{phase}/multipart/{:02}/{:02}", MULTIPART_WORKERS - 1, MULTIPART_UPLOADS_PER_WORKER - 1);
+    let last_put_key = format!("{phase}/put/{:02}/{:02}", MULTIPART_WORKERS - 1, MULTIPART_UPLOADS_PER_WORKER - 1);
     assert_eq!(
-        read_object(previous_client, MIXED_BUCKET, &last_multipart_key, None).await?.1,
+        read_object(previous_client, MIXED_BUCKET, &last_put_key, None).await?.1,
         vec![u8::try_from(MULTIPART_WORKERS - 1)?; 64 * 1024]
     );
+
+    // Use a separate old-writer key so the original seed still spans the entire rollout.
+    if previous_has_delete_recovery {
+        let key = format!(".upgrade-delete/{phase}/previous-writer");
+        previous_client
+            .put_object()
+            .bucket(MIXED_BUCKET)
+            .key(&key)
+            .body(ByteStream::from_static(UPGRADE_READINESS_BODY))
+            .send()
+            .await?;
+        for client in &clients {
+            assert_eq!(read_object(client, MIXED_BUCKET, &key, None).await?.1, UPGRADE_READINESS_BODY);
+        }
+        upgrade_probe_client(current_client)
+            .delete_object()
+            .bucket(MIXED_BUCKET)
+            .key(&key)
+            .send()
+            .await?;
+        assert_mixed_deletes_visible(&clients, std::slice::from_ref(&key)).await?;
+        return Ok(Some(key));
+    }
 
     // Every online participant must understand the delete decision protocol.
     // An upgrade phase can serve reads/writes while intentionally refusing a
@@ -674,6 +1175,31 @@ async fn exercise_mixed_cluster(
         );
     }
 
+    Ok(None)
+}
+
+async fn assert_mixed_deletes_visible(clients: &[Client], keys: &[String]) -> TestResult {
+    for (node, client) in clients.iter().enumerate() {
+        for key in keys {
+            let error = upgrade_probe_client(client)
+                .get_object()
+                .bucket(MIXED_BUCKET)
+                .key(key)
+                .send()
+                .await
+                .expect_err("a successful mixed-version DELETE must remain visible through every reader");
+            assert_eq!(
+                error.raw_response().map(|response| response.status().as_u16()),
+                Some(404),
+                "node {node}: {key}"
+            );
+            assert_eq!(
+                error.as_service_error().and_then(ProvideErrorMetadata::code),
+                Some("NoSuchKey"),
+                "node {node}: {key}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -711,7 +1237,7 @@ pub(crate) async fn wait_for_upgrade_write_readiness(
 /// reduced-redundancy class then fails with 503 `ServiceUnavailable` until the
 /// serving node writes through every drive, on the previous release and on
 /// the current build alike.
-async fn wait_for_drive_readmission(clients: &[Client], bucket: &str, context: &str, budget: Duration) -> TestResult {
+pub(crate) async fn wait_for_drive_readmission(clients: &[Client], bucket: &str, context: &str, budget: Duration) -> TestResult {
     wait_for_upgrade_writes(
         clients,
         bucket,
@@ -757,8 +1283,9 @@ async fn wait_for_upgrade_writes(
             match response {
                 Ok(Ok(_)) => break,
                 Ok(Err(error)) => {
+                    let code = error.as_service_error().and_then(ProvideErrorMetadata::code);
                     if error.raw_response().map(|response| response.status().as_u16()) != Some(503)
-                        || error.as_service_error().and_then(ProvideErrorMetadata::code) != Some("ServiceUnavailable")
+                        || !matches!(code, Some("ServiceUnavailable" | "SlowDown" | "SlowDownRead"))
                     {
                         return Err(format!("{phase}: node {node} {probe} failed: {error:?}").into());
                     }
@@ -789,13 +1316,139 @@ fn previous_baseline_writers(clients: &[Client], restarted_node: usize) -> &[Cli
     &clients[..ready_end]
 }
 
+fn capture_beta11_reconnect_offsets(
+    cluster: &mut RustFSTestClusterEnvironment,
+    nodes: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(PathBuf, u64)>, BoxError> {
+    nodes
+        .into_iter()
+        .map(|node| {
+            let path = if let Some(path) = &cluster.node_capture_log_paths[node] {
+                PathBuf::from(path)
+            } else {
+                let path = Path::new(&cluster.temp_dir).join(format!("beta11-reconnect-node-{node}.log"));
+                cluster.set_node_capture_log_path(node, path.to_string_lossy().into_owned())?;
+                path
+            };
+            let offset = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+            Ok((path, offset))
+        })
+        .collect()
+}
+
+fn beta11_reconnect_sweep_complete(log: &[u8], drives: &[&str]) -> bool {
+    let mut monitor_started = false;
+    let mut next = 0;
+    for line in log.split(|byte| *byte == b'\n') {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let message = record["message"].as_str().unwrap_or_default();
+        match record["target"].as_str() {
+            Some(BETA11_SETS_TARGET) if message == "start monitor_and_connect_endpoints" => {
+                monitor_started = true;
+                next = 0;
+            }
+            Some(BETA11_LOCKING_TARGET) if monitor_started => {
+                if message.starts_with("will renew disk,") {
+                    next = 0;
+                    continue;
+                }
+                let Some(endpoint) = message
+                    .strip_prefix("Disk \"")
+                    .and_then(|value| value.strip_suffix("\" is online"))
+                else {
+                    continue;
+                };
+                if drives.get(next).is_some_and(|drive| endpoint.ends_with(*drive)) {
+                    next += 1;
+                    if next == drives.len() {
+                        return true;
+                    }
+                } else {
+                    next = usize::from(drives.first().is_some_and(|drive| endpoint.ends_with(*drive)));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn beta11_has_complete_idle_heal(status: &Value) -> bool {
+    let operations = &status["healOperations"];
+    status["clusterStatusComplete"] == Value::Bool(true)
+        && status["state"].as_str() == Some("idle")
+        && ["queueLength", "activeTasks", "retryingTasks"]
+            .into_iter()
+            .all(|counter| operations[counter].as_u64() == Some(0))
+}
+
+async fn wait_for_beta11_rollback_quiescence(
+    cluster: &RustFSTestClusterEnvironment,
+    offsets: &[(PathBuf, u64)],
+    phase: &str,
+) -> TestResult {
+    let drives: Vec<_> = cluster.nodes.iter().map(|node| node.data_dir.as_str()).collect();
+    let url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].url);
+    let deadline = Instant::now() + DRIVE_READMISSION_TIMEOUT;
+    let mut saw_reconnect = vec![false; offsets.len()];
+    let mut heal_state = String::from("waiting for disk reconnect");
+    while Instant::now() < deadline {
+        for ((path, offset), ready) in offsets.iter().zip(&mut saw_reconnect) {
+            if *ready {
+                continue;
+            }
+            let mut log = tokio::fs::File::open(path).await?;
+            log.seek(SeekFrom::Start(*offset)).await?;
+            let mut contents = Vec::new();
+            log.read_to_end(&mut contents).await?;
+            *ready = beta11_reconnect_sweep_complete(&contents, &drives);
+        }
+        if saw_reconnect.iter().all(|ready| *ready) {
+            let status = tokio::time::timeout_at(deadline.min(Instant::now() + Duration::from_secs(2)), async {
+                let response = signed_request(Method::POST, &url, &cluster.access_key, &cluster.secret_key, None, None).await?;
+                let response = response.error_for_status()?;
+                Ok::<Value, BoxError>(response.json().await?)
+            })
+            .await;
+            match status {
+                Ok(Ok(status)) if beta11_has_complete_idle_heal(&status) => return Ok(()),
+                Ok(Ok(status)) => {
+                    heal_state = format!(
+                        "state={}, complete={}, operations={}",
+                        status["state"], status["clusterStatusComplete"], status["healOperations"]
+                    )
+                }
+                Ok(Err(error)) => heal_state = error.to_string(),
+                Err(_) => heal_state = "Heal status request timed out".into(),
+            }
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(500))).await;
+    }
+    Err(format!("{phase}: beta.11 rollback did not settle; reconnect={saw_reconnect:?}; {heal_state}").into())
+}
+
 async fn prepare_previous_release_baseline(cluster: &mut RustFSTestClusterEnvironment, previous_binary: &Path) -> TestResult {
+    prepare_release_baseline(cluster, previous_binary, "previous", false).await
+}
+
+async fn prepare_release_baseline(
+    cluster: &mut RustFSTestClusterEnvironment,
+    previous_binary: &Path,
+    prefix: &str,
+    beta11_rollback: bool,
+) -> TestResult {
     let clients: Vec<_> = cluster.create_all_clients()?.iter().map(upgrade_probe_client).collect();
     // rc.5 can latch a non-elected node's write fence while its first startup
     // waits for pool metadata (#7473). First prove the elected writer can
     // persist data, then restart each old process once with three peers still
-    // readable. This preparation ends before any current binary is started.
-    wait_for_upgrade_write_readiness(&clients[..1], MIXED_BUCKET, "previous-seed", LISTING_CONVERGENCE_TIMEOUT).await?;
+    // readable. The same preparation is reused only after a quiescent homogeneous rollback.
+    wait_for_upgrade_write_readiness(&clients[..1], MIXED_BUCKET, &format!("{prefix}-seed"), LISTING_CONVERGENCE_TIMEOUT).await?;
     // A node that just came back is still replaying its startup traffic against
     // every peer. Killing the next node during that burst gives the fresh node
     // two failures in a row and it drops that peer's drive to Offline, where
@@ -804,8 +1457,12 @@ async fn prepare_previous_release_baseline(cluster: &mut RustFSTestClusterEnviro
     // restart may retain the startup write fence and cannot coordinate a PUT.
     for node in [1, 2, 3, 0] {
         cluster.stop_node(node)?;
+        // Node 0 is last. Check the baseline immediately after its RRS writes.
+        let reconnect = (beta11_rollback && node != 0)
+            .then(|| capture_beta11_reconnect_offsets(cluster, [node]))
+            .transpose()?;
         cluster.start_node_from_binary(node, previous_binary).await?;
-        let context = format!("previous-restart-{node}");
+        let context = format!("{prefix}-restart-{node}");
         wait_for_upgrade_write_readiness(
             std::slice::from_ref(&clients[node]),
             MIXED_BUCKET,
@@ -820,17 +1477,22 @@ async fn prepare_previous_release_baseline(cluster: &mut RustFSTestClusterEnviro
             DRIVE_READMISSION_TIMEOUT,
         )
         .await?;
+        if let Some(offsets) = reconnect {
+            wait_for_beta11_rollback_quiescence(cluster, &offsets, &context).await?;
+        }
     }
 
-    wait_for_upgrade_write_readiness(&clients, MIXED_BUCKET, "previous-baseline", LISTING_CONVERGENCE_TIMEOUT).await?;
+    wait_for_upgrade_write_readiness(&clients, MIXED_BUCKET, &format!("{prefix}-baseline"), LISTING_CONVERGENCE_TIMEOUT).await?;
     for (reader, client) in clients.iter().enumerate() {
         assert_eq!(
-            read_object(client, MIXED_BUCKET, PREVIOUS_RELEASE_SEED_KEY, None).await?.1,
+            read_object(client, MIXED_BUCKET, &format!(".upgrade-readiness/{prefix}-seed/node-0"), None)
+                .await?
+                .1,
             UPGRADE_READINESS_BODY,
             "previous-release node {reader} must retain the seed across its rolling restart"
         );
         for writer in 0..clients.len() {
-            let key = format!(".upgrade-readiness/previous-baseline/node-{writer}");
+            let key = format!(".upgrade-readiness/{prefix}-baseline/node-{writer}");
             assert_eq!(
                 read_object(client, MIXED_BUCKET, &key, None).await?.1,
                 UPGRADE_READINESS_BODY,
@@ -998,56 +1660,86 @@ mod upgrade_write_readiness_tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn waits_for_each_writer_after_metadata_is_ready() -> TestResult {
-        let target = FakeS3Target::start().await?;
-        let bucket = "distributed-upgrade-history";
-        target.create_bucket(bucket);
-        let client = fake_source_client(&target);
-        client.head_bucket().bucket(bucket).send().await?;
+        use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation};
+        use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+        use aws_smithy_types::body::SdkBody;
 
+        let bucket = "distributed-upgrade-history";
         let phase = "one-previous-node";
         let first_key = format!(".upgrade-readiness/{phase}/node-0");
         let second_key = format!(".upgrade-readiness/{phase}/node-1");
-        target.inject_for_key(
-            FakeTargetOperation::PutObject,
-            &first_key,
-            FaultAction::Status(StatusCode::SERVICE_UNAVAILABLE),
-            2,
+        let endpoint = "http://upgrade-readiness.example.invalid";
+        let event = |method: Method, key: &str, status: StatusCode| {
+            let (body, query) = if method == Method::PUT {
+                (SdkBody::from(UPGRADE_READINESS_BODY), "?x-id=PutObject")
+            } else {
+                (SdkBody::empty(), "")
+            };
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(method)
+                    .uri(format!("{endpoint}/{bucket}/{key}{query}"))
+                    .body(body)
+                    .unwrap(),
+                http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/xml")
+                    .body(if status == StatusCode::SERVICE_UNAVAILABLE {
+                        SdkBody::from("<Error><Code>ServiceUnavailable</Code></Error>")
+                    } else {
+                        SdkBody::empty()
+                    })
+                    .unwrap(),
+            )
+        };
+        // Keep transport scheduling outside the probe's time budget. The
+        // replay checks every writer's key and body without real network I/O.
+        let transport = StaticReplayClient::new(vec![
+            event(Method::HEAD, "", StatusCode::OK),
+            event(Method::PUT, &first_key, StatusCode::SERVICE_UNAVAILABLE),
+            event(Method::PUT, &first_key, StatusCode::SERVICE_UNAVAILABLE),
+            event(Method::PUT, &first_key, StatusCode::OK),
+            event(Method::PUT, &second_key, StatusCode::SERVICE_UNAVAILABLE),
+            event(Method::PUT, &second_key, StatusCode::OK),
+        ]);
+        let client = Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .credentials_provider(Credentials::new(FAKE_ACCESS_KEY, FAKE_SECRET_KEY, None, None, "readiness-test"))
+                .region(Region::new("us-east-1"))
+                .endpoint_url(endpoint)
+                .force_path_style(true)
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .http_client(transport.clone())
+                .build(),
         );
-        target.inject_for_key(
-            FakeTargetOperation::PutObject,
-            &second_key,
-            FaultAction::Status(StatusCode::SERVICE_UNAVAILABLE),
-            1,
-        );
+        client.head_bucket().bucket(bucket).send().await?;
+
         // Metadata readiness does not prove that a data write can succeed.
         let premature = client
             .put_object()
             .bucket(bucket)
             .key(&first_key)
-            .body(ByteStream::from_static(b"upgrade write readiness"))
+            .body(ByteStream::from_static(UPGRADE_READINESS_BODY))
             .send()
             .await
             .expect_err("metadata readiness does not prove write readiness");
         assert_eq!(premature.raw_response().map(|response| response.status().as_u16()), Some(503));
 
-        wait_for_upgrade_write_readiness(&[client.clone(), client.clone()], bucket, phase, Duration::from_secs(5)).await?;
-        assert_eq!(target.count_requests(FakeTargetOperation::PutObject, &first_key), 3);
-        assert_eq!(target.count_requests(FakeTargetOperation::PutObject, &second_key), 2);
-        assert!(target.has_object(bucket, &first_key));
-        assert!(target.has_object(bucket, &second_key));
-        assert!(
-            client
-                .list_objects_v2()
-                .bucket(bucket)
-                .prefix(format!("{phase}/"))
-                .send()
-                .await?
-                .contents()
-                .is_empty()
+        let started = Instant::now();
+        wait_for_upgrade_write_readiness(&[client.clone(), client], bucket, phase, Duration::from_secs(5)).await?;
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "each unavailable writer must be polled again");
+        transport.assert_requests_match(&[]);
+        assert_eq!(
+            transport
+                .actual_requests()
+                .map(|request| request.method().to_string())
+                .collect::<Vec<_>>(),
+            ["HEAD", "PUT", "PUT", "PUT", "PUT", "PUT"],
         );
-        target.shutdown().await;
         Ok(())
     }
 
@@ -1255,6 +1947,145 @@ mod upgrade_write_readiness_tests {
     }
 }
 
+async fn stop_scanner_handoff_server(env: &mut RustFSTestEnvironment) -> TestResult {
+    let process = env.process.as_mut().ok_or("handoff server is not running")?;
+    signal_process(process.id(), "TERM")?;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if let Some(status) = process.try_wait()? {
+                assert!(status.success(), "handoff shutdown failed: {status}");
+                return Ok::<(), BoxError>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    env.process.take();
+    Ok(())
+}
+
+fn scanner_handoff_identity(env: &RustFSTestEnvironment) -> Result<String, BoxError> {
+    let receipt: Value = serde_json::from_slice(&std::fs::read(Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown"))?)?;
+    assert_eq!(receipt["schema"], 1);
+    assert_eq!(receipt["owner"], env.address);
+    Ok(receipt["checkpoint_instance_id"]
+        .as_str()
+        .ok_or("handoff receipt omitted checkpoint identity")?
+        .to_owned())
+}
+
+async fn assert_scanner_handoff_consumed(marker: &Path) -> TestResult {
+    let marker = tokio::fs::read_to_string(marker).await?;
+    // Heal may replace the startup marker with its ordinary timestamp before
+    // readiness. Neither form carries the prior checkpoint identity.
+    assert!(
+        marker == "running" || marker.parse::<u64>().is_ok(),
+        "readiness must expose an ordinary unclean marker, never a handoff receipt"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scanner_read_only_handoff_requires_explicit_opt_in() -> TestResult {
+    const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
+    assert!(std::env::var_os(HANDOFF).is_none(), "this scenario tests the unset default");
+    let mut env = RustFSTestEnvironment::new().await?;
+    let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
+    env.start_rustfs_server_without_cleanup(vec![]).await?;
+    stop_scanner_handoff_server(&mut env).await?;
+    assert!(!marker.exists(), "the default must not create a receipt");
+
+    env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
+    stop_scanner_handoff_server(&mut env).await?;
+    let previous = scanner_handoff_identity(&env)?;
+    env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
+    assert_scanner_handoff_consumed(&marker).await?;
+    stop_scanner_handoff_server(&mut env).await?;
+    assert_eq!(scanner_handoff_identity(&env)?, previous, "opted-in read-only boots retain identity");
+
+    for disabled in ["invalid", "false"] {
+        let before_disabled = scanner_handoff_identity(&env)?;
+        env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, disabled)])
+            .await?;
+        assert_scanner_handoff_consumed(&marker).await?;
+        stop_scanner_handoff_server(&mut env).await?;
+        assert!(!marker.exists(), "disabled shutdown must not recreate the receipt");
+        env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
+        stop_scanner_handoff_server(&mut env).await?;
+        assert_ne!(scanner_handoff_identity(&env)?, before_disabled, "opt-out breaks the prior lineage");
+    }
+    Ok(())
+}
+
+// Exercise the receipt protocol in the existing pinned-release rollback lane.
+async fn assert_scanner_handoff_prepares_legacy_rollback(previous_binary: &Path) -> TestResult {
+    const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
+    let mut env = RustFSTestEnvironment::new().await?;
+    let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
+    if binary_source_revision(previous_binary).await? == BETA11_COMMIT {
+        // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
+        // initialize on beta.11 (pool.bin v2) before exercising current handoff + rollback.
+        env.start_rustfs_server_from_binary_without_cleanup(
+            previous_binary,
+            vec![],
+            &[
+                ("RUSTFS_SCANNER_ENABLED", "false"),
+                ("RUSTFS_HEAL_ENABLED", "false"),
+                ("RUSTFS_HEAL_AUTO_HEAL_ENABLE", "false"),
+                ("RUSTFS_HEAL_MRF_ENABLE", "false"),
+            ],
+        )
+        .await?;
+        stop_scanner_handoff_server(&mut env).await?;
+    }
+    env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
+    stop_scanner_handoff_server(&mut env).await?;
+    let previous = scanner_handoff_identity(&env)?;
+
+    // Complete the current reader's rollback preparation before any old writer
+    // opens storage, including an old writer with all background services off.
+    env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "false")])
+        .await?;
+    assert_scanner_handoff_consumed(&marker).await?;
+    stop_scanner_handoff_server(&mut env).await?;
+    assert!(!marker.exists());
+    env.start_rustfs_server_from_binary_without_cleanup(
+        previous_binary,
+        vec![],
+        &[
+            ("RUSTFS_SCANNER_ENABLED", "false"),
+            ("RUSTFS_HEAL_ENABLED", "false"),
+            ("RUSTFS_HEAL_AUTO_HEAL_ENABLE", "false"),
+            ("RUSTFS_HEAL_MRF_ENABLE", "false"),
+        ],
+    )
+    .await?;
+    let client = env.create_s3_client();
+    env.create_test_bucket("handoff-rollback").await?;
+    client
+        .put_object()
+        .bucket("handoff-rollback")
+        .key("legacy-write")
+        .body(ByteStream::from_static(b"legacy writer survived rollback preparation"))
+        .send()
+        .await?;
+    env.stop_server();
+    assert!(!marker.exists(), "the legacy crash cannot resurrect a consumed receipt");
+
+    env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
+    assert_eq!(
+        read_object(&client, "handoff-rollback", "legacy-write", None).await?.1,
+        b"legacy writer survived rollback preparation"
+    );
+    stop_scanner_handoff_server(&mut env).await?;
+    assert_ne!(
+        scanner_handoff_identity(&env)?,
+        previous,
+        "a legacy write must not retain the old lineage"
+    );
+    Ok(())
+}
+
 /// Pins the published old writer's limitation and the supported recovery
 /// procedure. This is not a promise that mixed-version ODM is supported.
 /// Replace the loss assertion when ODM gains independent persistence;
@@ -1339,6 +2170,353 @@ async fn rc5_rollback_requires_restoring_odm_configuration() -> TestResult {
         read_object(&env.client, bucket, "source-only", None).await?.1,
         b"source read after recovery"
     );
+    Ok(())
+}
+
+struct Rc5CheckpointCapture {
+    disk: PathBuf,
+    path: PathBuf,
+    task_id: String,
+    bytes: Vec<u8>,
+}
+
+async fn capture_rc5_checkpoint(drives: &[PathBuf], writer_pid: u32) -> Result<Rc5CheckpointCapture, BoxError> {
+    let has_signed_progress = |value: &Value| {
+        value["schema_version"].as_u64() == Some(6)
+            && value["successful_objects"].as_u64().is_some_and(|count| count > 0)
+            && value["processed_objects"]
+                .as_array()
+                .is_some_and(|objects| !objects.is_empty())
+            && value["integrity_digest"].as_str().is_some_and(|digest| !digest.is_empty())
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            for drive in drives {
+                let mut entries = match tokio::fs::read_dir(drive.join(".rustfs.sys/buckets")).await {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                while let Some(entry) = entries.next_entry().await? {
+                    if !entry.file_name().to_string_lossy().ends_with("_ahm_checkpoint.json") {
+                        continue;
+                    }
+                    let metadata = entry.metadata().await?;
+                    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+                        return Err("the old checkpoint is not a bounded regular file".into());
+                    }
+                    let bytes = match tokio::fs::read(entry.path()).await {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    if !has_signed_progress(&value) {
+                        continue;
+                    }
+
+                    // Freeze only this fixture's writer before copying its actual
+                    // bytes. The environment's normal stop path kills a stopped child.
+                    signal_process(writer_pid, "STOP")?;
+                    let bytes = tokio::fs::read(entry.path()).await?;
+                    let value: Value = serde_json::from_slice(&bytes)?;
+                    if !has_signed_progress(&value) {
+                        return Err("the stopped rc.5 writer did not retain signed checkpoint progress".into());
+                    }
+                    let task_id = value["task_id"].as_str().ok_or("the old checkpoint has no task id")?;
+                    uuid::Uuid::parse_str(task_id)?;
+                    if entry.file_name() != std::ffi::OsStr::new(&format!("{task_id}_ahm_checkpoint.json")) {
+                        return Err("the old checkpoint task id does not match its filename".into());
+                    }
+                    return Ok(Rc5CheckpointCapture {
+                        disk: drive.clone(),
+                        path: entry.path(),
+                        task_id: task_id.to_owned(),
+                        bytes,
+                    });
+                }
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| "rc.5 did not produce a signed checkpoint with progress within 60 seconds")?
+}
+
+fn rc5_checkpoint_object(index: usize) -> (String, Vec<u8>) {
+    (
+        format!("object-{index:05}.bin"),
+        format!("rc.5 checkpoint upgrade object {index:05}\n")
+            .repeat(256)
+            .into_bytes(),
+    )
+}
+
+fn checkpoint_binary_sha256(path: &Path) -> Result<String, BoxError> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut input = std::fs::File::open(path)?;
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(hex_simd::encode_to_string(digest.finalize(), hex_simd::AsciiCase::Lower))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned 1.0.0-rc.5 release binary"]
+async fn rc5_checkpoint_upgrade_rewinds_signed_progress_without_losing_objects() -> TestResult {
+    use crate::storage_api::upgrade_compatibility::{DiskOption, Endpoint, new_disk};
+    use futures::{StreamExt, TryStreamExt, stream};
+    use rustfs_heal::heal::CheckpointManager;
+
+    const BUCKET: &str = "upgrade-rc5-checkpoint";
+    const OBJECTS: usize = 1600;
+
+    init_logging();
+    let previous_binary = source_binary()?;
+    assert_eq!(binary_source_revision(&previous_binary).await?, RC5_COMMIT);
+    let current_binary = rustfs_binary_path();
+    let evidence_dir = std::env::var_os(G09_EVIDENCE_DIR_ENV)
+        .map(|root| PathBuf::from(root).join(format!("rc5-checkpoint-upgrade-{}", uuid::Uuid::new_v4())));
+    if let Some(directory) = &evidence_dir {
+        std::fs::create_dir_all(directory)?;
+    }
+
+    // Declare the server after its extra drives so error unwinding stops it
+    // before the fixture directories are removed.
+    let fixture = tempfile::TempDir::new()?;
+    let extra_drives = (0..3)
+        .map(|index| {
+            let path = fixture.path().join(format!("drive-{index}"));
+            std::fs::create_dir(&path)?;
+            Ok(path.to_str().ok_or("fixture drive path is not UTF-8")?.to_owned())
+        })
+        .collect::<Result<Vec<_>, BoxError>>()?;
+    let mut env = RustFSTestEnvironment::new().await?;
+    let log_path = evidence_dir.as_deref().unwrap_or(fixture.path()).join("server.log");
+    env.capture_log_path = Some(log_path.to_str().ok_or("fixture log path is not UTF-8")?.to_owned());
+    let server_env = [
+        ("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", "true"),
+        ("RUSTFS_DURABILITY_MODE", "strict"),
+        ("RUSTFS_NEW_BUCKET_DURABILITY_MODE", "strict"),
+        ("RUST_LOG", "warn,rustfs::heal=debug"),
+    ];
+    env.start_rustfs_server_from_binary(&previous_binary, extra_drives.iter().map(String::as_str).collect(), &server_env)
+        .await?;
+    env.create_test_bucket(BUCKET).await?;
+    let (status, durability) = admin_request(
+        &env.url,
+        Method::GET,
+        &format!("/rustfs/admin/v3/bucket-durability/{BUCKET}"),
+        None,
+        &env.access_key,
+        &env.secret_key,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "old bucket durability: {durability}");
+    assert_eq!(serde_json::from_str::<Value>(&durability)?["mode"], "strict");
+
+    let old_client = env.create_s3_client();
+    let manifest = stream::iter(0..OBJECTS)
+        .map(|index| {
+            let client = old_client.clone();
+            async move {
+                let (key, body) = rc5_checkpoint_object(index);
+                let entry = serde_json::json!({
+                    "bucket": BUCKET,
+                    "key": key,
+                    "length": body.len(),
+                    "sha256": rustfs_utils::hex_sha256(&body, str::to_owned),
+                });
+                client
+                    .put_object()
+                    .bucket(BUCKET)
+                    .key(&key)
+                    .body(ByteStream::from(body))
+                    .send()
+                    .await?;
+                Ok::<_, BoxError>(entry)
+            }
+        })
+        .buffered(4)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let drives = extra_drives
+        .iter()
+        .map(PathBuf::from)
+        .chain(std::iter::once(PathBuf::from(&env.temp_dir)))
+        .collect::<Vec<_>>();
+    let writer_pid = env.process.as_ref().ok_or("rc.5 writer is not running")?.id();
+    let start_heal = async {
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(15),
+            admin_request(
+                &env.url,
+                Method::POST,
+                "/rustfs/admin/v3/heal/",
+                Some(
+                    serde_json::json!({
+                        "recursive": true, "dryRun": false, "remove": false, "recreate": false,
+                        "scanMode": 2, "updateParity": false, "nolock": false, "pool": 0, "set": 0,
+                    })
+                    .to_string(),
+                ),
+                &env.access_key,
+                &env.secret_key,
+            ),
+        )
+        .await??;
+        if status != StatusCode::OK {
+            return Err(format!("rc.5 root heal was not accepted: {status} {body}").into());
+        }
+        Ok::<_, BoxError>(body)
+    };
+    let (capture, heal_start) = tokio::try_join!(capture_rc5_checkpoint(&drives, writer_pid), start_heal)?;
+    env.stop_server();
+    assert_eq!(
+        std::fs::read(&capture.path)?,
+        capture.bytes,
+        "stopping the old writer must preserve captured bytes"
+    );
+    let checkpoint_dir = capture.disk.join(".rustfs.sys/buckets");
+    let resume_path = checkpoint_dir.join(format!("{}_ahm_resume_state.json", capture.task_id));
+    let resume_bytes = std::fs::read(&resume_path)?;
+    let old_checkpoint: Value = serde_json::from_slice(&capture.bytes)?;
+    if let Some(directory) = &evidence_dir {
+        std::fs::write(directory.join("checkpoint.rc5.json"), &capture.bytes)?;
+        std::fs::write(directory.join("resume.rc5.json"), &resume_bytes)?;
+        std::fs::write(directory.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+        std::fs::write(
+            directory.join("source.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "kind": "old-release-checkpoint-reader-upgrade",
+                "scope": "schema-6 reader authentication, safe rewind and object reads; not full G09 qualification",
+                "writer_revision": RC5_COMMIT,
+                "writer_binary_sha256": checkpoint_binary_sha256(&previous_binary)?,
+                "candidate_revision": current_source_revision()?,
+                "candidate_binary_sha256": checkpoint_binary_sha256(&current_binary)?,
+                "layout": "one process and four logical drives; not physical fault qualification",
+                "task_id": capture.task_id,
+                "checkpoint_sha256": rustfs_utils::hex_sha256(&capture.bytes, str::to_owned),
+                "resume_sha256": rustfs_utils::hex_sha256(&resume_bytes, str::to_owned),
+                "acknowledged_objects": manifest.len(),
+                "bucket_durability": serde_json::from_str::<Value>(&durability)?,
+                "heal_start": serde_json::from_str::<Value>(&heal_start)?,
+            }))?,
+        )?;
+    }
+
+    let blocked_path = checkpoint_dir.join(format!("{}_ahm_checkpoint.blocked", capture.task_id));
+    assert!(!blocked_path.try_exists()?, "the original checkpoint must not already be blocked");
+    let disk_options = DiskOption {
+        cleanup: false,
+        health_check: false,
+    };
+    // Reopen with the same member order passed to the old writer.
+    let disk_index = drives
+        .iter()
+        .position(|drive| drive == &capture.disk)
+        .ok_or("captured disk is not a fixture member")?;
+    let mut endpoint = Endpoint::try_from(capture.disk.to_str().ok_or("captured drive path is not UTF-8")?)?;
+    endpoint.set_pool_index(0);
+    endpoint.set_set_index(0);
+    endpoint.set_disk_index(disk_index);
+    let disk = new_disk(&endpoint, &disk_options).await?;
+    let manager = CheckpointManager::load_from_disk(disk.clone(), &capture.task_id).await?;
+    let rewound = manager.get_checkpoint().await;
+    assert_eq!(rewound.schema_version, 7);
+    assert_eq!(rewound.task_id, capture.task_id);
+    assert_eq!((rewound.current_bucket_index, rewound.current_object_index), (0, 0));
+    assert!(rewound.processed_objects.is_empty() && rewound.failed_objects.is_empty() && rewound.skipped_objects.is_empty());
+    assert_eq!(rewound.successful_objects, 0);
+    assert_eq!(rewound.failed_object_count, 0);
+    assert_eq!(rewound.skipped_object_count, 0);
+    assert_eq!(rewound.processed_bytes, 0);
+    assert_eq!((rewound.total_objects, rewound.total_bytes), (0, 0));
+    assert!(rewound.baseline_generation.is_none() && !rewound.baseline_known && !rewound.counter_unknown);
+    assert!(!blocked_path.try_exists()?, "an authentic old checkpoint must not be quarantined");
+    assert_eq!(
+        std::fs::read(&capture.path)?,
+        capture.bytes,
+        "the reader must not rewrite the old checkpoint"
+    );
+    assert_eq!(std::fs::read(&resume_path)?, resume_bytes, "the reader must not take over the old task");
+    drop(manager);
+    drop(disk);
+
+    // A separate copy with one digest byte changed proves that successful
+    // rewind above did not bypass authentication of the original wire bytes.
+    let corrupt_root = fixture.path().join("corrupt-reader-control");
+    let corrupt_metadata = corrupt_root.join(".rustfs.sys/buckets");
+    std::fs::create_dir_all(&corrupt_metadata)?;
+    let mut corrupted = capture.bytes.clone();
+    let digest = old_checkpoint["integrity_digest"]
+        .as_str()
+        .ok_or("old checkpoint digest is not a string")?;
+    let offset = corrupted
+        .windows(digest.len())
+        .position(|bytes| bytes == digest.as_bytes())
+        .ok_or("the digest is absent from the captured bytes")?;
+    corrupted[offset] = if corrupted[offset] == b'A' { b'B' } else { b'A' };
+    let corrupt_path = corrupt_metadata.join(format!("{}_ahm_checkpoint.json", capture.task_id));
+    std::fs::write(&corrupt_path, &corrupted)?;
+    let endpoint = Endpoint::try_from(corrupt_root.to_str().ok_or("control disk path is not UTF-8")?)?;
+    let corrupt_disk = new_disk(&endpoint, &disk_options).await?;
+    let Err(error) = CheckpointManager::load_from_disk(corrupt_disk.clone(), &capture.task_id).await else {
+        return Err("the current checkpoint reader accepted a corrupted signature".into());
+    };
+    assert!(matches!(error, rustfs_heal::Error::InvalidCheckpoint(ref reason) if reason.contains("digest")));
+    let corrupt_blocked = corrupt_metadata.join(format!("{}_ahm_checkpoint.blocked", capture.task_id));
+    assert!(corrupt_blocked.try_exists()?, "the corrupted copy must retain a blocked marker");
+    assert_eq!(std::fs::read(&corrupt_path)?, corrupted, "quarantine must preserve the invalid bytes");
+    if let Some(directory) = &evidence_dir {
+        std::fs::write(directory.join("checkpoint.corrupted.json"), &corrupted)?;
+        std::fs::copy(&corrupt_blocked, directory.join("checkpoint.corrupted.blocked"))?;
+    }
+    drop(corrupt_disk);
+
+    env.restart_server_preserving_data(extra_drives.iter().map(String::as_str).collect(), &server_env)
+        .await?;
+    let current_client = env.create_s3_client();
+    stream::iter(0..OBJECTS)
+        .map(|index| {
+            let client = current_client.clone();
+            async move {
+                let (key, expected) = rc5_checkpoint_object(index);
+                let (_, actual) = read_object(&client, BUCKET, &key, None).await?;
+                assert_eq!(actual, expected, "old object {key} changed during the upgrade");
+                Ok::<_, BoxError>(())
+            }
+        })
+        .buffer_unordered(4)
+        .try_collect::<Vec<_>>()
+        .await?;
+    env.stop_server();
+    if let Some(directory) = &evidence_dir {
+        std::fs::write(
+            directory.join("result.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "status": "passed",
+                "scope": "old-release checkpoint reader and object-data upgrade only",
+                "authenticated_original_bytes": true,
+                "original_checkpoint_unchanged_after_read": true,
+                "old_successful_objects": old_checkpoint["successful_objects"],
+                "rewound_schema": rewound.schema_version,
+                "rewound_successful_objects": rewound.successful_objects,
+                "corrupt_digest_rejected_and_retained": true,
+                "verified_objects": OBJECTS,
+            }))?,
+        )?;
+    }
     Ok(())
 }
 
@@ -1497,6 +2675,9 @@ async fn direct_upgrade_from_previous_release_preserves_object_contracts() -> Te
 async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts() -> TestResult {
     init_logging();
     let previous_binary = source_binary()?;
+    // Bind the expected protocol to the verified release source, never to the
+    // DELETE result itself. The older CI source pins retain their 503 contract.
+    let source = UpgradeSourceCapabilities::from_binary(&previous_binary).await?;
     let evidence_context = g09_evidence_context(&previous_binary).await?;
     let current_binary = rustfs_binary_path();
     let mut cluster = RustFSTestClusterEnvironment::new(MIXED_NODE_COUNT).await?;
@@ -1506,21 +2687,52 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     cluster.start_with_binary(&previous_binary).await?;
     cluster.create_test_bucket(MIXED_BUCKET).await?;
     prepare_previous_release_baseline(&mut cluster, &previous_binary).await?;
+    exercise_homogeneous_multipart(&cluster, "homogeneous-previous").await?;
+    cluster.create_test_bucket(PENDING_MULTIPART_BUCKET).await?;
+    let previous_clients = cluster.create_all_clients()?;
+    enable_versioning(&previous_clients[0], PENDING_MULTIPART_BUCKET).await?;
+    let pending_parts = vec![vec![0x63; 5 * 1024 * 1024], vec![0x7d; 4096]];
+    let pending = stage_multipart(&previous_clients[0], PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, &pending_parts).await?;
+    let sources = wait_for_pending_source_bytes(&cluster, &pending).await?;
+    assert_pending_parts(&previous_clients[0], &pending).await?;
 
     cluster.stop_node(0)?;
     cluster.start_node_from_binary(0, &current_binary).await?;
-    exercise_mixed_cluster(&cluster, "one-current-node", 0, 1).await?;
+    let mut mixed_deleted_keys = Vec::new();
+    if let Some(key) = exercise_mixed_cluster(&cluster, "one-current-node", 0, 1, source.supports_delete_recovery).await? {
+        mixed_deleted_keys.push(key);
+    }
+    let mixed_completion = if source.supports_multipart_publication {
+        let clients = cluster.create_all_clients()?;
+        Some(finish_pending_multipart(&clients, &pending, pending_parts.concat()).await?)
+    } else {
+        assert_mixed_pending_refusal(&cluster, &pending, &sources).await?;
+        None
+    };
 
     for (node_idx, phase) in [(1, "two-current-nodes"), (2, "one-previous-node")] {
         cluster.stop_node(node_idx)?;
         cluster.start_node_from_binary(node_idx, &current_binary).await?;
-        exercise_mixed_cluster(&cluster, phase, 0, 3).await?;
+        if let Some(key) = exercise_mixed_cluster(&cluster, phase, 0, 3, source.supports_delete_recovery).await? {
+            mixed_deleted_keys.push(key);
+        }
     }
 
     cluster.stop_node(3)?;
     cluster.start_node_from_binary(3, &current_binary).await?;
     let clients = cluster.create_all_clients()?;
     wait_for_drive_readmission(&clients, MIXED_BUCKET, "homogeneous-current", DRIVE_READMISSION_TIMEOUT).await?;
+    let completed_pending = finish_pending_multipart(&clients, &pending, pending_parts.concat()).await?;
+    if let Some(mixed) = mixed_completion {
+        assert_eq!(
+            completed_pending.version_id, mixed.version_id,
+            "full upgrade changed the completed version"
+        );
+        assert_eq!(completed_pending.etag, mixed.etag, "full upgrade changed the completed ETag");
+    }
+    exercise_homogeneous_multipart(&cluster, "homogeneous-current").await?;
+    verify_load_bodies(&clients, "homogeneous-previous", "multipart").await?;
+    assert_mixed_deletes_visible(&clients, &mixed_deleted_keys).await?;
 
     for (node_idx, client) in clients.iter().enumerate() {
         assert_eq!(
@@ -1537,47 +2749,6 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
             )
             .await?;
         }
-    }
-
-    if let Some(context) = evidence_context.as_ref() {
-        let phases = ["one-current-node", "two-current-nodes", "one-previous-node"];
-        let objects_per_phase = MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER + 2;
-        write_g09_evidence(
-            context,
-            "mixed_version_reader_evidence",
-            "mixed-version-reader",
-            &["old-writer-new-reader", "new-writer-old-reader"],
-            "upgrade_compatibility_test::rolling_upgrade_from_previous_release_preserves_mixed_version_contracts",
-            serde_json::json!({
-                "bucket": MIXED_BUCKET,
-                "phases": phases,
-                "objects_per_phase": objects_per_phase,
-                "assertions": [
-                    "current node reads objects written through previous-release client",
-                    "previous-release node reads objects written through current client",
-                    "all nodes list every mixed-version object after homogeneous-current convergence",
-                    "the previous-release seed survives the baseline restart and every upgrade phase"
-                ],
-            }),
-        )?;
-        write_g09_evidence(
-            context,
-            "mixed_version_writer_evidence",
-            "mixed-version-writer",
-            &["old-reader-new-writer", "new-reader-old-writer"],
-            "upgrade_compatibility_test::rolling_upgrade_from_previous_release_preserves_mixed_version_contracts",
-            serde_json::json!({
-                "bucket": MIXED_BUCKET,
-                "phases": phases,
-                "objects_per_phase": objects_per_phase,
-                "assertions": [
-                    "current writer publishes objects readable by previous-release node",
-                    "previous-release writer publishes objects readable by current node",
-                    "multipart writers continue at every individual node upgrade",
-                    "modern DELETE fails closed and preserves every byte while old peers remain"
-                ],
-            }),
-        )?;
     }
 
     let clients = cluster.create_all_clients()?;
@@ -1601,6 +2772,149 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
             Some("NoSuchKey"),
             "node {node}"
         );
+    }
+
+    wait_for_multipart_quiescence(&cluster, &sources).await?;
+    // No MPU mutation runs during a heterogeneous downgrade. All current
+    // callbacks and source controls settle before old binaries reopen volumes.
+    cluster.stop();
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let beta11_rollback = previous_revision == BETA11_COMMIT;
+    // beta.11 predates #7189. Let its reconnect sweep and background Heal
+    // settle while all peers are up before asking it to restart another peer.
+    let reconnect = if beta11_rollback {
+        cluster.set_env(
+            "RUST_LOG",
+            format!("rustfs=warn,rustfs_notify=warn,{BETA11_SETS_TARGET}=info,{BETA11_LOCKING_TARGET}=info"),
+        );
+        Some(capture_beta11_reconnect_offsets(&mut cluster, 0..MIXED_NODE_COUNT)?)
+    } else {
+        None
+    };
+    cluster.start_with_binary(&previous_binary).await?;
+    if let Some(offsets) = reconnect {
+        wait_for_beta11_rollback_quiescence(&cluster, &offsets, "rollback-initial").await?;
+    }
+    prepare_release_baseline(&mut cluster, &previous_binary, "rollback", beta11_rollback).await?;
+    let old_clients = cluster.create_all_clients()?;
+    assert_mixed_deletes_visible(&old_clients, &mixed_deleted_keys).await?;
+    assert_resumed_multipart(&old_clients, &completed_pending).await?;
+    // Older previous releases (such as 1.0.0-beta.11 and 1.0.0-rc.5) may leave a
+    // 30s distributed lock lease behind when `prepare_release_baseline` restarts
+    // a node while background heal holds an object lock; retry transient 503s on
+    // rolled-back legacy readers past that lease TTL while keeping strict checks
+    // on current-build and newer-release readers.
+    let legacy_rollback_read_timeout =
+        matches!(previous_revision.as_str(), BETA11_COMMIT | RC5_COMMIT).then_some(Duration::from_secs(45));
+    for phase in ["homogeneous-previous", "homogeneous-current"] {
+        verify_load_bodies_with_retry(&old_clients, phase, "multipart", legacy_rollback_read_timeout).await?;
+        for client in &old_clients {
+            wait_for_phase_listing(
+                client,
+                phase,
+                MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER,
+                "previous reader after rollback",
+            )
+            .await?;
+        }
+    }
+    for phase in ["one-current-node", "two-current-nodes", "one-previous-node"] {
+        verify_load_bodies_with_retry(&old_clients, phase, "put", legacy_rollback_read_timeout).await?;
+        for client in &old_clients {
+            wait_for_phase_listing(
+                client,
+                phase,
+                MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER + 2,
+                "previous reader after rollback",
+            )
+            .await?;
+            for (key, body) in [
+                ("written-by-current", format!("{phase}: current RustFS build")),
+                ("written-by-previous", format!("{phase}: previous RustFS release")),
+            ] {
+                assert_eq!(
+                    read_object(client, MIXED_BUCKET, &format!("{phase}/{key}"), None).await?.1,
+                    body.as_bytes()
+                );
+            }
+        }
+    }
+    for (node, client) in old_clients.iter().enumerate() {
+        let error = client
+            .get_object()
+            .bucket(MIXED_BUCKET)
+            .key(PREVIOUS_RELEASE_SEED_KEY)
+            .send()
+            .await
+            .expect_err("current DELETE must remain visible to previous readers after rollback");
+        assert_eq!(
+            error.as_service_error().and_then(ProvideErrorMetadata::code),
+            Some("NoSuchKey"),
+            "reader {node}"
+        );
+    }
+    exercise_homogeneous_multipart(&cluster, "homogeneous-rollback").await?;
+
+    if let Some(context) = evidence_context.as_ref() {
+        let phases = ["one-current-node", "two-current-nodes", "one-previous-node"];
+        let objects_per_phase = MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER + 2;
+        write_g09_evidence(
+            context,
+            "mixed_version_reader_evidence",
+            "mixed-version-reader",
+            &["old-writer-new-reader", "new-writer-old-reader"],
+            "upgrade_compatibility_test::rolling_upgrade_from_previous_release_preserves_mixed_version_contracts",
+            serde_json::json!({
+                "bucket": MIXED_BUCKET,
+                "phases": phases,
+                "objects_per_phase": objects_per_phase,
+                "mixed_load": "plain-put",
+                "mixed_delete_protocol_supported": source.supports_delete_recovery,
+                "mixed_deleted_keys": mixed_deleted_keys,
+                "homogeneous_multipart_phases": ["homogeneous-previous", "homogeneous-current", "homogeneous-rollback"],
+                "multipart_objects_per_homogeneous_phase": MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER,
+                "assertions": [
+                    "current node reads objects written through previous-release client",
+                    "previous-release node reads objects written through current client",
+                    "all nodes list every mixed-version object after homogeneous-current convergence",
+                    "the previous-release seed survives the baseline restart and every upgrade phase",
+                    "previous readers read every current-native MPU body after quiescent rollback",
+                    "the same previous-release upload remains readable after full upgrade and rollback"
+                ],
+            }),
+        )?;
+        write_g09_evidence(
+            context,
+            "mixed_version_writer_evidence",
+            "mixed-version-writer",
+            &["old-reader-new-writer", "new-reader-old-writer"],
+            "upgrade_compatibility_test::rolling_upgrade_from_previous_release_preserves_mixed_version_contracts",
+            serde_json::json!({
+                "bucket": MIXED_BUCKET,
+                "phases": phases,
+                "objects_per_phase": objects_per_phase,
+                "mixed_load": "plain-put",
+                "homogeneous_multipart_phases": ["homogeneous-previous", "homogeneous-current", "homogeneous-rollback"],
+                "multipart_objects_per_homogeneous_phase": MULTIPART_WORKERS * MULTIPART_UPLOADS_PER_WORKER,
+                "assertions": [
+                    "current writer publishes objects readable by previous-release node",
+                    "previous-release writer publishes objects readable by current node",
+                    "mixed phases retain 16x16 plain PUT writers while positive multipart writers are paused",
+                    "16x16 multipart load runs in homogeneous previous, current and rollback phases",
+                    if source.supports_multipart_publication {
+                        "one-current-node Complete and replay return the same version and ETag, and all readers agree on the body"
+                    } else {
+                        "one-current-node Complete returns typed 503 and preserves actual source authority and parts"
+                    },
+                    "fully upgraded readers see the same body, ETag and sole version after replay",
+                    if source.supports_delete_recovery {
+                        "mixed-version DELETE succeeds and stays absent through every reader after upgrade and rollback"
+                    } else {
+                        "modern DELETE fails closed and preserves every byte while old peers remain"
+                    }
+                ],
+            }),
+        )?;
     }
 
     Ok(())
@@ -1805,7 +3119,7 @@ async fn stable_upgrade_deletes_foreign_reservations_without_losing_live_objects
             "key": object.key,
             "version": object.version,
             "etag": object.etag,
-            "xl_meta_sha256": hex_simd::encode_to_string(&sha2::Sha256::digest(&metadata), hex_simd::AsciiCase::Lower),
+            "xl_meta_sha256": hex_simd::encode_to_string(sha2::Sha256::digest(&metadata), hex_simd::AsciiCase::Lower),
         }));
     }
     if let Some(directory) = std::env::var_os("RUSTFS_E2E_LOG_DIR") {
@@ -1940,7 +3254,7 @@ async fn restart_from_binary(env: &mut RustFSTestEnvironment, binary: &Path, ser
     env.start_rustfs_server_from_binary(binary, vec![], server_env).await
 }
 
-async fn set_bucket_quota(env: &RustFSTestEnvironment, bucket: &str, quota_bytes: u64) -> TestResult {
+pub(crate) async fn set_bucket_quota(env: &RustFSTestEnvironment, bucket: &str, quota_bytes: u64) -> TestResult {
     let path = format!("/rustfs/admin/v3/quota/{bucket}");
     let body = serde_json::json!({ "quota": quota_bytes, "quota_type": "HARD" }).to_string();
     let deadline = Instant::now() + QUOTA_READINESS_TIMEOUT;
@@ -2494,16 +3808,29 @@ async fn direct_upgrade_from_previous_release_preserves_bucket_configuration() -
 #[tokio::test]
 #[ignore = "requires a pinned previous RustFS release binary"]
 async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestResult {
+    use sha2::Digest;
+
     init_logging();
     let previous_binary = source_binary()?;
     let evidence_context = g09_evidence_context(&previous_binary).await?;
+    assert_scanner_handoff_prepares_legacy_rollback(&previous_binary).await?;
 
     let replication_target = FakeS3Target::start().await?;
     replication_target.create_bucket(ROLLBACK_REPLICA_BUCKET);
 
     let mut env = RustFSTestEnvironment::new().await?;
     let server_env = bucket_config_server_env();
-    env.start_rustfs_server_with_env(vec![], &server_env).await?;
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    if previous_revision == BETA11_COMMIT {
+        // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
+        // initialize on beta.11 (pool.bin v2) and upgrade in place to current before
+        // exercising bucket-metadata rollback.
+        env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
+            .await?;
+        env.restart_server_preserving_data(vec![], &server_env).await?;
+    } else {
+        env.start_rustfs_server_with_env(vec![], &server_env).await?;
+    }
     let new_client = env.create_s3_client();
 
     env.create_test_bucket(ROLLBACK_BUCKET).await?;
@@ -2531,6 +3858,16 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
     let multipart_bytes = multipart_parts.concat();
     write_multipart(&new_client, ROLLBACK_BUCKET, multipart_key, &multipart_parts).await?;
 
+    // This release can finish an upload staged by the current gateway.
+    let inflight = if previous_revision == STABLE_1_0_5_COMMIT {
+        env.create_test_bucket(PENDING_MULTIPART_BUCKET).await?;
+        let parts = [vec![1; LAYOUT_PART_SIZE], vec![2; LAYOUT_PART_SIZE], vec![3; 4096]];
+        let pending = stage_multipart(&new_client, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, &parts).await?;
+        Some((pending, parts.concat()))
+    } else {
+        None
+    };
+
     restart_from_binary(&mut env, &previous_binary, &server_env).await?;
     let old_client = env.create_s3_client();
 
@@ -2539,12 +3876,27 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
     assert_bucket_tag(&old_client, ROLLBACK_BUCKET, "after the rollback").await?;
     assert_remote_target_preserved(&env, ROLLBACK_BUCKET, &target_arn, "after the rollback").await?;
 
-    let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, single_key, Some(&single_version)).await?;
-    assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
-    assert_eq!(body, single_bytes);
-    let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, multipart_key, None).await?;
-    assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
-    assert_eq!(body, multipart_bytes, "the multipart object did not survive the rollback");
+    if previous_revision != BETA11_COMMIT {
+        // 1.0.0-beta.11 predates LocalSseDekEnvelope (backlog#1567) written for
+        // current SSE-S3 objects; bucket-metadata decode, post-rollback encrypted
+        // PUTs, and roll-forward readability of all objects are still verified below.
+        let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, single_key, Some(&single_version)).await?;
+        assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
+        assert_eq!(body, single_bytes);
+        let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, multipart_key, None).await?;
+        assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
+        assert_eq!(body, multipart_bytes, "the multipart object did not survive the rollback");
+    }
+
+    let rollback_multipart = if let Some((pending, expected)) = inflight {
+        assert_pending_parts(&old_client, &pending).await?;
+        complete_pending_multipart(&old_client, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, &pending).await?;
+        let (_, body) = read_object(&old_client, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, None).await?;
+        assert_eq!(body, expected);
+        Some((pending.part_sizes, body))
+    } else {
+        None
+    };
 
     // A PUT on the rolled-back release must still honour the encryption
     // configuration it decoded out of the current build's metadata blob.
@@ -2585,6 +3937,25 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
         read_object(&current_again, ROLLBACK_BUCKET, post_rollback_key, None).await?.1,
         post_rollback_bytes
     );
+
+    if let Some((part_sizes, rollback_read)) = rollback_multipart {
+        let (_, current_read) = read_object(&current_again, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, None).await?;
+        assert_eq!(current_read, rollback_read);
+        if let Some(context) = &evidence_context {
+            let evidence = serde_json::json!({
+                "previous_revision": context.previous_revision,
+                "current_revision": context.current_revision,
+                "part_sizes": part_sizes,
+                "bytes": current_read.len(),
+                "rollback_read_sha256": hex_simd::encode_to_string(sha2::Sha256::digest(&rollback_read), hex_simd::AsciiCase::Lower),
+                "roll_forward_read_sha256": hex_simd::encode_to_string(sha2::Sha256::digest(&current_read), hex_simd::AsciiCase::Lower),
+            });
+            std::fs::write(
+                context.directory.join("inflight-multipart-rollback.json"),
+                serde_json::to_vec_pretty(&evidence)?,
+            )?;
+        }
+    }
 
     if let Some(context) = evidence_context.as_ref() {
         write_g09_evidence(
@@ -3204,7 +4575,18 @@ async fn replicate_layouts(
 async fn direct_upgrade_from_previous_release_preserves_multipart_layouts() -> TestResult {
     init_logging();
     let previous_binary = source_binary()?;
-    let server_env = layout_server_env();
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let beta11_source = previous_revision == BETA11_COMMIT;
+    let server_env = if beta11_source {
+        // 1.0.0-beta.11 predates the LZ4 framing/compress_index fixes (#8893):
+        // beta.11 itself fails to read back compressed objects it writes with
+        // `LZ4 error: ERROR_frameType_unknown`. Exercise all 11 single,
+        // multipart, SSE-C, and SSE-S3 upgrade and replication layouts without
+        // disk compression for beta.11.
+        bucket_config_server_env()
+    } else {
+        layout_server_env()
+    };
 
     let mut env = RustFSTestEnvironment::new().await?;
     env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
@@ -3407,4 +4789,136 @@ async fn existing_object_replication_drives_each_layout_once() -> TestResult {
     }
     assert!(duplicates.is_empty(), "each existing object must be driven exactly once: {duplicates:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::config::http::HttpResponse;
+    use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation};
+    use aws_sdk_s3::error::SdkError;
+    use aws_sdk_s3::operation::get_object::GetObjectError;
+    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_types::body::SdkBody;
+    use aws_smithy_types::error::ErrorMetadata;
+
+    fn mock_http_response(status: StatusCode) -> HttpResponse {
+        HttpResponse::try_from(
+            http::Response::builder()
+                .status(status)
+                .body(SdkBody::empty())
+                .expect("valid mock response"),
+        )
+        .expect("valid smithy response")
+    }
+
+    #[test]
+    fn beta11_rollback_quiescence_requires_a_complete_reconnect_sweep() {
+        let start = serde_json::json!({
+            "target": BETA11_SETS_TARGET,
+            "message": "start monitor_and_connect_endpoints"
+        });
+        let disk_event = |message: &str| serde_json::json!({"target": BETA11_LOCKING_TARGET, "message": message});
+        let disk0 = disk_event(r#"Disk "/data/node0" is online"#);
+        let disk1 = disk_event(r#"Disk "http://127.0.0.1:9001/data/node1" is online"#);
+        let renewing = disk_event("will renew disk, opdisk: Some(disk)");
+        let drives = ["/data/node0", "/data/node1"];
+        let before_monitor = format!("{disk0}\n{disk1}\n{start}\n");
+        assert!(!beta11_reconnect_sweep_complete(before_monitor.as_bytes(), &drives));
+        let interrupted = format!("{start}\n{disk0}\n{renewing}\n{disk1}\n");
+        assert!(!beta11_reconnect_sweep_complete(interrupted.as_bytes(), &drives));
+        let complete = format!("{interrupted}{disk0}\n{disk1}\n");
+        assert!(beta11_reconnect_sweep_complete(complete.as_bytes(), &drives));
+    }
+
+    #[test]
+    fn beta11_rollback_quiescence_requires_complete_idle_heal() {
+        let mut status = serde_json::json!({
+            "clusterStatusComplete": true,
+            "state": "idle",
+            "healOperations": {"queueLength": 0, "activeTasks": 0, "retryingTasks": 0}
+        });
+        assert!(beta11_has_complete_idle_heal(&status));
+        status["clusterStatusComplete"] = Value::Bool(false);
+        assert!(!beta11_has_complete_idle_heal(&status));
+        status["clusterStatusComplete"] = Value::Bool(true);
+        status["healOperations"]["retryingTasks"] = Value::from(1);
+        assert!(!beta11_has_complete_idle_heal(&status));
+        status["healOperations"]["retryingTasks"] = Value::Null;
+        assert!(!beta11_has_complete_idle_heal(&status));
+    }
+
+    #[test]
+    fn is_service_unavailable_error_matches_sdk_service_code_and_503_status() {
+        let code_only: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("ServiceUnavailable").build()),
+            mock_http_response(StatusCode::OK),
+        ));
+        assert!(!code_only.to_string().contains("ServiceUnavailable"));
+        assert!(is_service_unavailable_error(&code_only));
+
+        let status_503: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("SlowDownRead").build()),
+            mock_http_response(StatusCode::SERVICE_UNAVAILABLE),
+        ));
+        assert!(is_service_unavailable_error(&status_503));
+
+        let not_found: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("NoSuchKey").build()),
+            mock_http_response(StatusCode::NOT_FOUND),
+        ));
+        assert!(!is_service_unavailable_error(&not_found));
+
+        let plain_error: BoxError = Box::new(std::io::Error::other("ServiceUnavailable"));
+        assert!(!is_service_unavailable_error(&plain_error));
+    }
+
+    #[tokio::test]
+    async fn read_object_retrying_legacy_lock_timeout_retries_503_until_success() -> TestResult {
+        let bucket = "retry-bucket";
+        let key = "retry-key";
+        let endpoint = "http://legacy-lock-retry.example.invalid";
+        let transport = StaticReplayClient::new(vec![
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{endpoint}/{bucket}/{key}?x-id=GetObject"))
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/xml")
+                    .body(SdkBody::from("<Error><Code>ServiceUnavailable</Code></Error>"))
+                    .unwrap(),
+            ),
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{endpoint}/{bucket}/{key}?x-id=GetObject"))
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(SdkBody::from("recovered-body"))
+                    .unwrap(),
+            ),
+        ]);
+        let client = Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .credentials_provider(Credentials::new(FAKE_ACCESS_KEY, FAKE_SECRET_KEY, None, None, "retry-test"))
+                .region(Region::new("us-east-1"))
+                .endpoint_url(endpoint)
+                .force_path_style(true)
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .http_client(transport.clone())
+                .build(),
+        );
+
+        let (_sse, body) = read_object_retrying_legacy_lock_timeout(&client, bucket, key, Duration::from_secs(5)).await?;
+        assert_eq!(body, b"recovered-body");
+        transport.assert_requests_match(&[]);
+        Ok(())
+    }
 }

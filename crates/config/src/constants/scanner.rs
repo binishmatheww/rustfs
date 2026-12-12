@@ -44,6 +44,21 @@ pub const SCANNER_CYCLE_MAX_OBJECTS: &str = "cycle_max_objects";
 /// Scanner config key capping directories entered by one cycle.
 pub const SCANNER_CYCLE_MAX_DIRECTORIES: &str = "cycle_max_directories";
 
+/// Per-bucket admission limit in seconds; zero disables this dimension.
+pub const SCANNER_BUCKET_QUANTUM_DURATION: &str = "bucket_quantum_duration";
+
+/// Per-bucket admission limit in objects; zero disables this dimension.
+pub const SCANNER_BUCKET_QUANTUM_OBJECTS: &str = "bucket_quantum_objects";
+
+/// Per-bucket admission limit in directories; zero disables this dimension.
+pub const SCANNER_BUCKET_QUANTUM_DIRECTORIES: &str = "bucket_quantum_directories";
+
+/// Per-bucket admission limit in raw entries; zero disables this dimension.
+pub const SCANNER_BUCKET_QUANTUM_ENTRIES: &str = "bucket_quantum_entries";
+
+/// Per-bucket admission limit in raw entry-name bytes; zero disables this dimension.
+pub const SCANNER_BUCKET_QUANTUM_NAME_BYTES: &str = "bucket_quantum_name_bytes";
+
 /// Scanner config key setting the periodic bitrot scan cycle in seconds.
 pub const SCANNER_BITROT_CYCLE: &str = "bitrot_cycle";
 
@@ -53,6 +68,9 @@ pub const SCANNER_IDLE_MODE: &str = "idle_mode";
 /// Scanner config key controlling scanner cache save timeout in seconds.
 pub const SCANNER_CACHE_SAVE_TIMEOUT: &str = "cache_save_timeout";
 
+/// Scanner config key capping automatic recovery retry waits in seconds.
+pub const SCANNER_RECOVERY_BACKOFF_CAP: &str = "recovery_backoff_cap";
+
 /// Scanner config key capping concurrent scanner set tasks.
 pub const SCANNER_MAX_CONCURRENT_SET_SCANS: &str = "max_concurrent_set_scans";
 
@@ -61,6 +79,12 @@ pub const SCANNER_MAX_CONCURRENT_DISK_SCANS: &str = "max_concurrent_disk_scans";
 
 /// Scanner config key setting how many bucket walkers each local disk runs.
 pub const SCANNER_WALKERS_PER_DISK: &str = "walkers_per_disk";
+
+/// Per-local-disk scanner I/O ceiling in operations per second.
+pub const SCANNER_DISK_IO_BUDGET_IOPS: &str = "disk_io_budget_iops";
+
+/// Per-local-disk scanner I/O ceiling in bytes per second.
+pub const SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC: &str = "disk_io_budget_bytes_per_sec";
 
 /// Scanner config key controlling how often object loops yield.
 pub const SCANNER_YIELD_EVERY_N_OBJECTS: &str = "yield_every_n_objects";
@@ -84,12 +108,20 @@ pub const SCANNER_KEYS: &[&str] = &[
     SCANNER_CYCLE_MAX_DURATION,
     SCANNER_CYCLE_MAX_OBJECTS,
     SCANNER_CYCLE_MAX_DIRECTORIES,
+    SCANNER_BUCKET_QUANTUM_DURATION,
+    SCANNER_BUCKET_QUANTUM_OBJECTS,
+    SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+    SCANNER_BUCKET_QUANTUM_ENTRIES,
+    SCANNER_BUCKET_QUANTUM_NAME_BYTES,
     SCANNER_BITROT_CYCLE,
     SCANNER_IDLE_MODE,
     SCANNER_CACHE_SAVE_TIMEOUT,
+    SCANNER_RECOVERY_BACKOFF_CAP,
     SCANNER_MAX_CONCURRENT_SET_SCANS,
     SCANNER_MAX_CONCURRENT_DISK_SCANS,
     SCANNER_WALKERS_PER_DISK,
+    SCANNER_DISK_IO_BUDGET_IOPS,
+    SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
     SCANNER_YIELD_EVERY_N_OBJECTS,
     SCANNER_ALERT_EXCESS_VERSIONS,
     SCANNER_ALERT_EXCESS_VERSION_SIZE,
@@ -128,6 +160,36 @@ pub const ENV_SCANNER_CYCLE_MAX_OBJECTS: &str = "RUSTFS_SCANNER_CYCLE_MAX_OBJECT
 /// A value of `0` disables the per-cycle directory budget.
 /// - Example: `export RUSTFS_SCANNER_CYCLE_MAX_DIRECTORIES=100000`
 pub const ENV_SCANNER_CYCLE_MAX_DIRECTORIES: &str = "RUSTFS_SCANNER_CYCLE_MAX_DIRECTORIES";
+
+/// Per-bucket admission limit in seconds; zero disables this dimension.
+pub const ENV_SCANNER_BUCKET_QUANTUM_DURATION_SECS: &str = "RUSTFS_SCANNER_BUCKET_QUANTUM_DURATION_SECS";
+
+/// Disabled until controlled-fleet acceptance selects production limits.
+pub const DEFAULT_SCANNER_BUCKET_QUANTUM_DURATION_SECS: u64 = 0;
+
+/// Per-bucket admission limit in objects; zero disables this dimension.
+pub const ENV_SCANNER_BUCKET_QUANTUM_OBJECTS: &str = "RUSTFS_SCANNER_BUCKET_QUANTUM_OBJECTS";
+
+/// Disabled until controlled-fleet acceptance selects production limits.
+pub const DEFAULT_SCANNER_BUCKET_QUANTUM_OBJECTS: u64 = 0;
+
+/// Per-bucket admission limit in directories; zero disables this dimension.
+pub const ENV_SCANNER_BUCKET_QUANTUM_DIRECTORIES: &str = "RUSTFS_SCANNER_BUCKET_QUANTUM_DIRECTORIES";
+
+/// Disabled until controlled-fleet acceptance selects production limits.
+pub const DEFAULT_SCANNER_BUCKET_QUANTUM_DIRECTORIES: u64 = 0;
+
+/// Per-bucket admission limit in raw entries; zero disables this dimension.
+pub const ENV_SCANNER_BUCKET_QUANTUM_ENTRIES: &str = "RUSTFS_SCANNER_BUCKET_QUANTUM_ENTRIES";
+
+/// Disabled until controlled-fleet acceptance selects production limits.
+pub const DEFAULT_SCANNER_BUCKET_QUANTUM_ENTRIES: u64 = 0;
+
+/// Per-bucket admission limit in raw entry-name bytes; zero disables this dimension.
+pub const ENV_SCANNER_BUCKET_QUANTUM_NAME_BYTES: &str = "RUSTFS_SCANNER_BUCKET_QUANTUM_NAME_BYTES";
+
+/// Disabled until controlled-fleet acceptance selects production limits.
+pub const DEFAULT_SCANNER_BUCKET_QUANTUM_NAME_BYTES: u64 = 0;
 
 /// Environment variable that selects the scanner speed preset.
 /// Valid values: `fastest`, `fast`, `default`, `slow`, `slowest`.
@@ -208,6 +270,14 @@ pub const ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS: &str = "RUSTFS_SCANNER_CACHE_SAVE
 /// Default scanner cache save timeout in seconds.
 pub const DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS: u64 = 14;
 
+/// Environment variable that caps automatic scanner recovery retry waits.
+/// The value must be a positive integer number of seconds within the timer range.
+/// - Example: `export RUSTFS_SCANNER_RECOVERY_BACKOFF_CAP_SECS=600`
+pub const ENV_SCANNER_RECOVERY_BACKOFF_CAP_SECS: &str = "RUSTFS_SCANNER_RECOVERY_BACKOFF_CAP_SECS";
+
+/// Default maximum wait between automatic scanner recovery retries.
+pub const DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS: u64 = 10 * 60;
+
 /// Environment variable that caps concurrent scanner set tasks.
 /// A value of `0` keeps the existing topology-based concurrency.
 /// - Example: `export RUSTFS_SCANNER_MAX_CONCURRENT_SET_SCANS=2`
@@ -225,6 +295,10 @@ pub const ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS: &str = "RUSTFS_SCANNER_MAX_CONC
 /// caps; the disk count stays the floor. Valid range is `1` through `16`.
 /// - Example: `export RUSTFS_SCANNER_WALKERS_PER_DISK=4`
 pub const ENV_SCANNER_WALKERS_PER_DISK: &str = "RUSTFS_SCANNER_WALKERS_PER_DISK";
+
+pub const ENV_SCANNER_DISK_IO_BUDGET_IOPS: &str = "RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS";
+
+pub const ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC: &str = "RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC";
 
 /// Environment variable that controls how often scanner object loops yield to the async runtime.
 /// A value of `0` disables this extra object-count yield.
@@ -251,6 +325,24 @@ pub const DEFAULT_SCANNER_WALKERS_PER_DISK: usize = 1;
 /// Upper bound for `walkers_per_disk`; a larger factor only multiplies
 /// contention on one spindle or NVMe queue without more disks to spread it.
 pub const MAX_SCANNER_WALKERS_PER_DISK: usize = 16;
+
+/// Default spelling of both per-disk scanner I/O budget keys: resolve the
+/// rate from the detected media. `off` removes the cap; a number is explicit.
+pub const DEFAULT_SCANNER_DISK_IO_BUDGET: &str = "auto";
+
+/// Rotational media budget, also used when media cannot be detected: about
+/// half of a 7200 rpm spindle's random reads stay available to foreground
+/// requests, and the byte ceiling sits well above the steady ~2 MB/s a paced
+/// single-disk scan was measured at once admission landed (rustfs/rustfs#8377).
+pub const DEFAULT_SCANNER_DISK_IO_BUDGET_ROTATIONAL_IOPS: u64 = 100;
+
+pub const DEFAULT_SCANNER_DISK_IO_BUDGET_ROTATIONAL_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
+
+/// Flash media budget: a few percent of a SATA SSD's random-read capacity,
+/// enough to keep metadata walks far from saturating the device.
+pub const DEFAULT_SCANNER_DISK_IO_BUDGET_FLASH_IOPS: u64 = 4000;
+
+pub const DEFAULT_SCANNER_DISK_IO_BUDGET_FLASH_BYTES_PER_SEC: u64 = 256 * 1024 * 1024;
 
 /// Default object interval for cooperative scanner yields.
 pub const DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS: u64 = 128;

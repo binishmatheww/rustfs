@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![recursion_limit = "256"]
-
 //! RustFS — high-performance S3-compatible object storage.
 //!
 //! This library exposes the [`embedded`] module which lets you start a
@@ -76,7 +74,10 @@ pub mod allocator_reclaim;
 pub mod app;
 pub mod auth;
 pub mod auth_keystone;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod background_admission;
 pub(crate) mod bitrot_selftest;
+pub mod bucket_engine;
 pub mod capacity;
 pub mod cgroup_resources;
 pub mod cluster_snapshot;
@@ -86,14 +87,20 @@ pub mod delete_tail_activity;
 pub mod diagnose;
 pub mod embedded;
 pub mod error;
+pub mod foreground_observation;
+#[cfg(test)]
+pub(crate) mod guard_sources;
 pub mod init;
 pub mod inspect;
 pub(crate) mod kms_deletion_gate;
 pub(crate) mod kms_rekey;
+#[cfg(feature = "bucket-engines")]
+pub mod kvcache_engine;
 pub mod license;
 pub mod memory_observability;
 pub mod module_switches;
 pub mod on_demand_migration;
+pub(crate) mod pool_reload;
 pub mod profiling;
 #[cfg(any(feature = "ftps", feature = "webdav", feature = "sftp"))]
 pub mod protocols;
@@ -132,6 +139,7 @@ pub(crate) mod storage_api;
 pub(crate) mod table_catalog;
 pub mod tls;
 pub mod update;
+pub(crate) mod vector;
 pub mod version;
 pub mod workload_admission;
 

@@ -1,12 +1,10 @@
 # Site Replication Operations
 
 **Use this when:** operating a site-replication deployment, diagnosing a peer
-outage or incomplete topology change, pairing sites that already contain data,
-or planning an upgrade.
+outage or incomplete topology change, changing a site's address, pairing sites
+that already contain data, or planning an upgrade.
 
-**Source of truth:** `rustfs/src/admin/handlers/site_replication.rs`,
-`rustfs/src/site_replication/`, and the bucket-replication worker under
-`crates/ecstore/src/bucket/replication/`.
+**Source of truth:** `rustfs/src/admin/handlers/site_replication.rs`, `crates/site-replication/` (`rustfs/src/site_replication.rs` for server host wiring), and the bucket-replication worker under `crates/ecstore/src/bucket/replication/`.
 
 Site replication combines two different convergence paths:
 
@@ -74,12 +72,27 @@ or the remote endpoint.
 
 ### `remove`
 
-The original topology and each peer acknowledgement are persisted before the
-operation finalizes. While peers remain in `pendingPeers`, restore access to
-them and wait for reconciliation. If a peer is permanently gone, a new remove
-request may remove all currently active unacknowledged peers; RustFS permits
-that request and then finalizes against the remaining topology. Removing the
-local site or all sites is also an explicit completion path.
+The original topology and each peer acknowledgement are persisted before the operation finalizes. Ordinary removal requires every original remote peer to acknowledge, including the removed peer. Repeating ordinary removal, including with `--all`, resumes the recorded operation and does not bypass that acknowledgement requirement.
+
+For a permanently retired peer, use durable decommissioning after upgrading every node in the surviving sites to support the v2 removal protocol:
+
+```bash
+rc admin replicate remove primary --site "Site 2" --force --yes
+```
+
+The CLI first requests a preview and binds execution to its operation ID, exact deployment identities, deletion scope, and current topology. Only the selected retired site is exempt from acknowledgement. Other participating sites must durably clean their local bucket replication rules and targets before acknowledging. There is no fallback to legacy removal when the server does not support the v2 route.
+
+To dissolve the group, explicitly name every permanently retired remote site whose acknowledgement may be skipped:
+
+```bash
+rc admin replicate remove primary --all --force --decommissioned-site "Site 2" --yes
+```
+
+An existing `pending_remove` can be converted only when the request preserves its original deletion scope; the server resolves removed identities from the recorded original topology. A `Partial` response remains pending across restarts and the heavyweight reconciler retries it. Resume it with the same selectors and `--operation-id <id>`. Never erase the pending state object manually.
+
+Decommissioning cleans site-derived rules, unreferenced site-derived targets, control-plane retries, and the removed targets' durable resync intents. Independent operator bucket replication rules and ILM targets remain. A successful response means configuration cleanup completed; it does not delete ordinary data, historical versions, or Object Lock protections. The scanner and deletion worker subsequently release versions already pending deletion when their removed target is no longer configured. Other active targets must still confirm their part of a pending purge. Use ordinary S3 version cleanup and bucket deletion afterwards.
+
+Completed v2 removal identities and the topology timestamp remain durable to fence delayed requests. Do not downgrade surviving nodes while a v2 removal is pending; older code does not understand its journal. A previously retired deployment may rejoin only through an explicit add after the removal completes. Decommissioning does not revoke shared site-replication credentials from a reachable former peer; isolate that peer before decommissioning and use the existing credential rotation procedure if credential revocation is required.
 
 Do not re-add a site merely to hide this marker. First compare the topology on
 all reachable peers. If the same operation ID makes no progress for more than
@@ -131,7 +144,10 @@ persist until the refresh settles.
 Control-plane retry begins on the 30-second drain, while heavyweight snapshots,
 pending topology operations, and bucket wiring are revisited on the 600-second
 pass. Object MRF entries are persisted every 10 seconds by default and target
-health is probed every 5 seconds. These are scheduling bounds, not delivery
+health is probed every 5 seconds. The persisted MRF journal is replayed at
+startup and then once every 5 minutes across the cluster, so a delete-marker purge or an overflowed
+replication whose target was down converges within one replay interval after
+the target returns. These are scheduling bounds, not delivery
 SLAs: network timeouts and the amount of queued work add to them.
 
 Objects that must be rediscovered by the scanner have this conservative upper
@@ -147,11 +163,100 @@ production starting point for a tighter recovery objective is
 `RUSTFS_DATA_USAGE_UPDATE_DIR_CYCLES=4`; `1` forces re-descent every cycle.
 Measure the additional disk and metadata load before lowering it further or
 tuning the scanner cadence. For an immediate operator-driven recovery, start a
-site resync with `mc admin replicate resync start` and monitor its status.
+site resync with `rc admin replicate resync start` and monitor it with
+`rc admin replicate resync status` (see [Changing a site's address](#changing-a-sites-address)
+for the arguments; `mc admin replicate resync` does not work against RustFS).
 Transfer time after discovery remains proportional to backlog size, bandwidth,
 worker capacity, and target latency. Use queue depth and the rate of
 `Metrics.errors` rather than the formula alone to decide whether convergence is
 progressing.
+
+For bucket replication resync status, `Failed` with `Error: Bucket resync scan incomplete` means the source scan or its workers did not finish. A fatal dispatch error stops and joins local workers, including tasks waiting for a target response. The target may have accepted a request before its worker stopped. RustFS drains results it has received before saving the failure. The reported counts cover the progress available at that point. Resolve the underlying problem and start a new resync to revisit versions that may have been missed. A completed scan with failed versions retains its first available per-version error. Older records and failures before scanning may have no error detail.
+
+## Changing a site's address
+
+Every site stores each peer's endpoint, its own included. The local entry is
+recorded once, when the site joins, from the address the setup request used to
+reach it. Nothing re-derives it: after a server's IP or port changes, every site
+keeps the old endpoint, and the bucket targets the other sites derive from it
+keep pointing there. Replication toward the moved site stops; replication from
+it keeps working.
+
+Reads can hide the break. A `HEAD` or `GET` on the moved site may still succeed
+because it proxies to a peer that holds the object. Confirm with
+`replicate status` (`Metrics.replMetrics` online state and `failed` counters) or
+by listing a recently written key on the moved site.
+
+An endpoint edit must reach every other peer at its stored endpoint before it
+changes anything. The edited site itself is tried at its stored endpoint and
+then at the new one, so only that one site may be unreachable at its old
+address. When another peer cannot be reached, the edit fails with
+`probe endpoint target refresh on peer ... failed` and leaves every site's
+state unchanged.
+
+### Planned change: one site at a time
+
+The commands below use the RustFS CLI `rc` (`admin replicate edit` and
+`admin replicate resync` exist since rc 0.1.30). `site-a` is the moved site and
+`site-b` stands for each other site. An alias for the moved site must use its
+new address: `rc alias set` connects to the server before saving the alias.
+`--site` takes the exact deployment ID or a site name that is unique in
+`rc admin replicate info`, and every change runs only with `--yes`.
+
+Repeat for each site:
+
+1. Change the server address and start the site on the new address.
+2. Update its endpoint from any site, including the moved site itself:
+
+   ```console
+   rc alias set site-a https://<new-address>:9000 <ACCESS_KEY> <SECRET_KEY>
+   rc admin replicate info site-a
+   rc admin replicate edit site-a --site <ID-or-name> --endpoint https://<new-address>:9000 --yes
+   ```
+
+   In the Console, use **Edit Site** on that site's row in **Site Replication**.
+   Consoles that predate local-site editing only offer it on remote rows; use a
+   peer site's Console or `rc`.
+
+   `mc admin replicate update <alias> --deployment-id <ID> --endpoint <URL>`
+   also changes the endpoint, but it sends no site name, and RustFS then renames
+   the site after the new endpoint's host. Restore the name afterwards with
+   `rc admin replicate edit <alias> --site <ID> --name <name> --yes`.
+3. Check `rc --json admin replicate info` on every site: all of them list the
+   new endpoint and none reports `pendingOperation`.
+4. From every other site, resync toward the moved site to recover the writes
+   that missed it while its stored endpoint was stale:
+
+   ```console
+   rc admin replicate resync start site-b --site <ID-or-name-of-site-a> --yes
+   rc admin replicate resync status site-b --site <ID-or-name-of-site-a>
+   ```
+
+   The alias is the site that sends the objects; `rc` refuses a resync toward
+   the alias's own site. Consoles with local-site editing also offer
+   **Start Resync** in the dialog shown after **Edit Site** saves a new peer
+   endpoint.
+   `mc admin replicate resync` cannot be used: it reads the target's
+   deployment ID from `admin info`, which RustFS nests under `info`, so mc
+   reports that the alias is not part of the replication cluster.
+
+Only then move the next site.
+
+### Every site already moved
+
+When all sites changed address together, each edit needs the other peers'
+old addresses, so every edit fails. Make the old addresses reachable again for
+the duration of the repair, for example by keeping the old IP as a secondary
+address on each host or by forwarding the old address and port to the new one.
+Then, from any one site, update every site's endpoint (its own included) with
+`rc admin replicate edit`, confirm that all sites agree, remove the temporary
+addresses, and resync from each site toward every other site.
+
+Do not change a site-replication bucket target directly with bucket-level
+remote-target edits (`mc admin bucket remote edit` or the Console's bucket
+replication form). Those targets are derived from the site topology; RustFS
+rejects a connection change on them, and the endpoint must be updated through
+the site edit above.
 
 ## Pairing sites that already contain data
 
@@ -202,6 +307,20 @@ receiving site. If a group ended up disabled on one site only, re-enable it
 there explicitly with `mc admin group enable`; a snapshot or repair will not
 do it.
 
+The managed `site-replicator-0` service account carries an embedded policy
+that the server owns. It names `s3:ForceDeleteObject` explicitly because a
+replicated force-delete (Console folder delete, `x-rustfs-force-delete: true`)
+is authorized on the peer like any other force-delete and `s3:*` does not
+grant that action. The reconcile tick refreshes an account whose stored policy
+predates the grant; do not edit the policy by hand, the next repair rewrites
+it. A bucket-replication target configured with its own credentials needs the
+same `s3:ForceDeleteObject` grant on the target side, or its force-deletes are
+rejected and counted as replication failures.
+
+The same policy grants `kms:GenerateDataKey` on every key, because a site running with `RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY=true` authorizes each SSE-KMS replica write against the key it resolves to. An account whose stored policy predates this grant is refreshed the same way; until that happens SSE-KMS objects stay `FAILED` with `AccessDenied` from the peer and catch up afterwards. The account holds no `kms:Decrypt`, so a read proxied to a peer for an SSE-KMS object that has not arrived yet is refused under enforcement. See [Per-key KMS authorization](kms-per-key-authorization.md#sse-kms-data-path).
+
+The same policy grants `s3:BypassGovernanceRetention` on every object. A site lets a replicated version purge through GOVERNANCE retention only when the replication credentials hold that action, and the same check applies to a replica write that shortens or clears GOVERNANCE retention on a single-part object; for a multipart object the receiving site still refuses that change, with or without the grant. Replication forwards no bypass header, so the receiving site does not re-check the original caller: it relies on the site that took the client request to have decided the change, which includes checking the caller's own `s3:BypassGovernanceRetention` when the version was retained there. GOVERNANCE retention on a site-replicated bucket therefore guards against direct requests to a site, not against changes its peers accepted. The grant is an ordinary policy grant, not one limited to replicated requests: a request signed with the account's own credentials can also delete a GOVERNANCE-retained version, singly or through a multi-object delete, or shorten its retention, by sending `x-amz-bypass-governance-retention: true`. The account's secret is exchanged between sites only; treat its disclosure as the loss of GOVERNANCE protection on every site. A version that is retained on one site only, for example because a retention change has not replicated yet, is purged on that site by a plain version delete accepted on the other. Without the grant, a version deleted on one site with `x-amz-bypass-governance-retention: true` stays on the peer, the deleting site logs `replication_purge_object_lock_denied`, and the sites stay diverged until the lock on the replica lapses. An account whose stored policy predates this grant is refreshed the same way, and the deleting site retries a refused purge when the scanner next reaches the version after its one-hour backoff expires. The refresh does not run while an endpoint refresh, a secret rotation, or a site removal is pending, on a site whose stored state records no parent for the account (logged as `service_account_parent_unknown`), or when the recorded parent differs from the account's and is no longer usable (logged as `service_account_parent_missing`); such a site keeps refusing these purges until the account is reconciled. COMPLIANCE retention and legal hold are never bypassed, with or without the grant. To keep replicated changes from bypassing GOVERNANCE retention on a bucket, deny `s3:BypassGovernanceRetention` in that bucket's policy; an explicit Deny still wins. A bucket-replication target configured with its own credentials needs the same `s3:BypassGovernanceRetention` grant on the target side, or such purges are refused there in the same way.
+
 Treat IAM divergence as a security incident: a user deleted on one site can
 remain usable on an unreachable peer until replay or repair completes. A peer
 whose IAM entry is escalated does not receive scheduled snapshots either -
@@ -212,12 +331,34 @@ including the one a bulk import schedules - until the repair settles it.
 | Source form | Replication behavior | Fail-closed condition |
 |---|---|---|
 | SSE-S3 | The source decrypts the object; the request sends only `AES256` intent; the destination encrypts with its own KMS. Source envelope material never leaves the site. | The destination cannot satisfy the encryption request, or the source metadata is incomplete/unsupported. The replica is `FAILED`; plaintext is not silently stored. |
-| SSE-KMS | The source decrypts the object; the request sends `aws:kms` intent without the source-local key ID; the destination selects its own configured KMS key. | Either side cannot decrypt/encrypt, or the metadata mixes incompatible encryption evidence. |
+| SSE-KMS | The source decrypts the object and the destination re-encrypts it; envelope material and the encryption context never leave the site. To a site-replication peer the request sends `aws:kms` and the name of the key the source object was sealed under, and the peer seals the replica under its own key of that name (see [KMS keys must carry the same name on every site](#kms-keys-must-carry-the-same-name-on-every-site)). To a bucket-replication remote target the request sends `aws:kms` intent only, and the destination selects its bucket default or site default key. | Either side cannot decrypt/encrypt, the peer holds no key of that name, or the metadata mixes incompatible encryption evidence. |
 | SSE-C | Stored ciphertext and the required SSE-C replication transport metadata pass through. RustFS verifies target evidence before accepting the replica. | The target does not echo the customer-algorithm evidence, required material/layout is absent, or the metadata is ambiguous. |
 
 Unknown MinIO/RustFS encryption markers are never forwarded as ordinary user
 metadata. They fail replication so an operator must migrate or repair the
 object with a supported format.
+
+### KMS keys must carry the same name on every site
+
+**Delivery requirement.** Site replication copies bucket default-encryption configuration verbatim, including `KMSMasterKeyID`, copies IAM policies verbatim, including key-scoped `kms:*` resources, and sends the key name of every SSE-KMS object with its replica write. It never copies KMS keys or KMS configuration. Each site therefore resolves a synchronized key name in its own KMS, so every key name that appears in a bucket default, in a policy, or in a write request must exist on every site before it is used. This is a deployment precondition; RustFS does not translate key names between sites.
+
+- Create each key in every site's KMS under the same name. The key material is independent per site: a replica is always re-encrypted under the receiving site's key of that name, as the table above describes. This holds whichever way the key was chosen on the source: a request header, the bucket default, or the site default. A caller scoped to one key name can therefore read the object on every site.
+- Give every site the same default key name (`RUSTFS_KMS_DEFAULT_KEY_ID`). An `aws:kms` object written without naming a key is sealed under the site default and replicated under that name, and a bucket default of `aws:kms` set without a `KMSMasterKeyID` is stored with the originating site's default key name and synchronized in that form, so differing default key names break the peer the same way a missing named key does.
+- A key-scoped policy statement needs one resource per key name, `arn:aws:kms:::key/<name>`; the synchronized policy then names the same key on every site.
+- When one site uses AWS KMS, AWS decides the names. AWS assigns key IDs and RustFS does not manage aliases, so the AWS site cannot adopt another site's key name. Create the key in AWS first, then create a key on every Vault site whose name is the AWS key ID (the bare UUID, not the ARN). Configure the AWS site's default key as the bare key ID too.
+
+What a missing key looks like on the site that lacks it, observed on a Vault and AWS KMS pair:
+
+| Request | Result |
+|---|---|
+| `PUT` with no SSE headers, or with `aws:kms` and no key ID, into a bucket whose synchronized default names the missing key | `400 KMS.NotFoundException`; no object is created. |
+| `PUT` with an explicit `AES256` header into the same bucket | `200`; the object is sealed under the local default key. |
+| SSE-KMS object written on the site that has the key, whether the key came from a request header, the bucket default, or the site default | The `PUT` returns `200`, but the source replication status stays `FAILED` and is retried every scanner cycle; the peer stores nothing. Creating the key on the peer lets the retry succeed. |
+| `GET` of that object on the peer | `200` with the correct bytes, proxied from the source site. This is not evidence of a replica: check `HEAD` for `x-amz-replication-status: REPLICA` (`GET` does not return that header). |
+
+The object-level failure is silent to the writer, so verify key names before enabling a bucket default rather than relying on client errors. Bucket replication through remote targets is not affected by this requirement: it synchronizes no bucket configuration and sends no key name, so the destination bucket's own default, or the destination's site default, decides the key.
+
+Replicas written before a site sent key names stay sealed under the key the peer selected at the time. They remain readable and are not rewritten.
 
 ## Rolling upgrades and rollback
 

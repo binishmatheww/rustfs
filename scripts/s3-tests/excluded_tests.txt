@@ -153,7 +153,6 @@ test_delete_objects_if_match_size
 test_delete_objects_version_if_match
 test_delete_objects_version_if_match_last_modified_time
 test_delete_objects_version_if_match_size
-test_get_multipart_checksum_object_attributes
 test_head_bucket_usage
 # -----------------------------------------------------------------------------
 # Lifecycle behavior (backlog#1148 ilm-10, master plan #1155)
@@ -315,3 +314,18 @@ test_lifecycle_cloud_transition_target_by_bucket
 test_lifecycle_cloud_transition_target_by_bucket_multiple_buckets
 test_list_object_versions_restore_status
 test_list_objects_restore_status
+
+# Require per-account bucket ownership across distinct S3 accounts
+# A RustFS deployment owns one bucket namespace and records no bucket owner, so every
+# authorized requester is the bucket's owner: a duplicate CreateBucket returns the
+# legacy 200 in the default region and BucketAlreadyOwnedByYou elsewhere, never
+# BucketAlreadyExists for a second account. The deployment-level behavior is covered by
+# crates/e2e_test/src/create_bucket_region_test.rs.
+test_bucket_create_exists_nonowner
+
+# Assert behaviour live S3 does not have
+# test_multipart_resend_first_finishes_last completes one upload with two entries for
+# PartNumber 1. Live S3 (us-east-1, 2026-12-09) rejects duplicate part numbers with 400
+# InvalidPartOrder, and RustFS now matches it (rustfs/rustfs#10187), so the test's
+# success expectation cannot hold on an AWS-compatible server.
+test_multipart_resend_first_finishes_last

@@ -49,11 +49,17 @@
 #[macro_use]
 extern crate metrics;
 
+mod local_batch_read;
+pub use local_batch_read::{
+    LocalBatchReadDecision, LocalBatchReadMetrics, LocalBatchReadStage, record_local_batch_read_decision,
+};
+
 use std::collections::HashMap;
 use std::sync::{
     LazyLock, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 /// Global switch for detailed per-stage PUT metrics (path label, stage durations).
 /// When `false`, `record_put_object_path` and `record_put_object_stage_duration`
@@ -68,7 +74,7 @@ static GET_STAGE_LOCAL_SUMMARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 type GetStageLocalSummaryKey = (&'static str, &'static str, &'static str, &'static str);
 
-/// Sampled local aggregate for one bounded GetObject stage label set.
+/// Sampled local aggregate for one bounded stage label set.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetStageLocalSummary {
     pub path: &'static str,
@@ -79,7 +85,21 @@ pub struct GetStageLocalSummary {
     pub duration_nanoseconds: u64,
 }
 
-static GET_STAGE_LOCAL_SUMMARY: LazyLock<Mutex<HashMap<GetStageLocalSummaryKey, GetStageLocalSummary>>> =
+impl GetStageLocalSummary {
+    fn key(&self) -> GetStageLocalSummaryKey {
+        (self.path, self.stage, self.object_class, self.size_bucket)
+    }
+}
+
+/// A local summary row with its peak in the same sampling window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GetStageLocalSummaryWithMax {
+    pub summary: GetStageLocalSummary,
+    /// Largest sampled duration since the previous drain.
+    pub max_duration_nanoseconds: u64,
+}
+
+static GET_STAGE_LOCAL_SUMMARY: LazyLock<Mutex<HashMap<GetStageLocalSummaryKey, GetStageLocalSummaryWithMax>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Global switch for all remaining (non GET/PUT-stage) metric emission in this
@@ -124,12 +144,23 @@ pub fn get_stage_local_summary_sample_rate() -> u64 {
 }
 
 pub fn take_get_stage_local_summary() -> Vec<GetStageLocalSummary> {
+    let mut rows = drain_get_stage_local_summary(|row| row.summary);
+    rows.sort_unstable_by_key(GetStageLocalSummary::key);
+    rows
+}
+
+/// Drain the same sampling window as [`take_get_stage_local_summary`] and include each sorted row's maximum.
+pub fn take_get_stage_local_summary_with_max() -> Vec<GetStageLocalSummaryWithMax> {
+    let mut rows = drain_get_stage_local_summary(std::convert::identity);
+    rows.sort_unstable_by_key(|row| row.summary.key());
+    rows
+}
+
+fn drain_get_stage_local_summary<T>(mut project: impl FnMut(GetStageLocalSummaryWithMax) -> T) -> Vec<T> {
     let Ok(mut summary) = GET_STAGE_LOCAL_SUMMARY.lock() else {
         return Vec::new();
     };
-    let mut rows = summary.drain().map(|(_, row)| row).collect::<Vec<_>>();
-    rows.sort_unstable_by_key(|row| (row.path, row.stage, row.object_class, row.size_bucket));
-    rows
+    summary.drain().map(|(_, row)| project(row)).collect()
 }
 
 fn record_get_stage_local_summary(
@@ -159,23 +190,28 @@ fn record_get_stage_local_summary(
     let Ok(mut summary) = GET_STAGE_LOCAL_SUMMARY.lock() else {
         return;
     };
-    let row = summary.entry(key).or_insert_with(|| GetStageLocalSummary {
-        path,
-        stage,
-        object_class,
-        size_bucket,
-        sampled_count: 0,
-        duration_nanoseconds: 0,
+    let row = summary.entry(key).or_insert_with(|| GetStageLocalSummaryWithMax {
+        summary: GetStageLocalSummary {
+            path,
+            stage,
+            object_class,
+            size_bucket,
+            sampled_count: 0,
+            duration_nanoseconds: 0,
+        },
+        max_duration_nanoseconds: 0,
     });
-    row.sampled_count = row.sampled_count.saturating_add(1);
-    row.duration_nanoseconds = row.duration_nanoseconds.saturating_add(duration_nanoseconds);
+    row.summary.sampled_count = row.summary.sampled_count.saturating_add(1);
+    row.summary.duration_nanoseconds = row.summary.duration_nanoseconds.saturating_add(duration_nanoseconds);
+    row.max_duration_nanoseconds = row.max_duration_nanoseconds.max(duration_nanoseconds);
 }
 
 /// Enable or disable general (non GET/PUT-stage) metric emission.
 ///
 /// Called once during startup, typically gated by `rustfs_obs::observability_metric_enabled()`.
+/// Enable after installing the recorder; the release/acquire pair publishes it to handle caches.
 pub fn set_metrics_enabled(enabled: bool) {
-    METRICS_ENABLED.store(enabled, Ordering::Relaxed);
+    METRICS_ENABLED.store(enabled, Ordering::Release);
 }
 
 /// Returns `true` if detailed per-stage PUT metrics are enabled.
@@ -225,6 +261,9 @@ pub const PUT_STAGE_PUT_OBJECT_OPERATION_AWAIT_TOTAL: &str = "put_object_operati
 pub const PUT_STAGE_PUT_OBJECT_OPERATION_BODY_TO_COMMIT_SUBMIT: &str = "put_object_operation_body_to_commit_submit";
 pub const PUT_STAGE_PUT_OBJECT_OPERATION_RESULT_RETURN: &str = "put_object_operation_result_return";
 pub const PUT_STAGE_PUT_OBJECT_OPERATION_FIRST_POLL_DELAY: &str = "put_object_operation_first_poll_delay";
+pub const PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_LIFECYCLE_LOCK: &str = "put_object_commit_ready_snapshot_lifecycle_lock";
+pub const PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_METADATA_LOCK: &str = "put_object_commit_ready_snapshot_metadata_lock";
+pub const PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_AUTHORITY_READ: &str = "put_object_commit_ready_snapshot_authority_read";
 pub const PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_ACQUIRED_TO_COMMIT_READY: &str =
     "put_object_commit_namespace_lock_acquired_to_commit_ready";
 pub const PUT_STAGE_PUT_OBJECT_COMMIT_READY_PRECONDITION_AND_TIMESTAMP: &str =
@@ -254,6 +293,7 @@ pub const PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_SNAPSHOT_ADMISSION: &str = "put_objec
 pub const PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_OBJECT_STORE_LOOKUP: &str = "put_object_quota_begin_object_store_lookup";
 pub const PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_CONTEXT_BUILD: &str = "put_object_quota_begin_context_build";
 pub const PUT_STAGE_PUT_OBJECT_COMMIT_SUBMIT_TO_CLOSURE_ENTER: &str = "put_object_commit_submit_to_closure_enter";
+pub const PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START: &str = "app_put_commit_owner_submit_to_start";
 pub const PUT_STAGE_PUT_OBJECT_COMMIT_CLOSURE_ENTER_TO_FIRST_AWAIT: &str = "put_object_commit_closure_enter_to_first_await";
 pub const PUT_STAGE_PUT_OBJECT_COMMIT_CLOSURE_TOTAL: &str = "put_object_commit_closure_total";
 pub const PUT_STAGE_PUT_OBJECT_COMMIT_BEFORE_RENAME: &str = "put_object_commit_before_rename";
@@ -353,6 +393,13 @@ pub const PUT_STAGE_SET_DISK_RENAME_DISK_WAIT: &str = "set_disk_rename_disk_wait
 pub const PUT_STAGE_SET_DISK_RENAME_DISK_WAIT_LOCAL: &str = "set_disk_rename_disk_wait_local";
 pub const PUT_STAGE_SET_DISK_RENAME_DISK_WAIT_REMOTE: &str = "set_disk_rename_disk_wait_remote";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_PREPARE: &str = "set_disk_rename_remote_client_prepare";
+pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_JSON_ENCODE: &str = "set_disk_rename_remote_client_json_encode";
+pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_MSGPACK_ENCODE: &str = "set_disk_rename_remote_client_msgpack_encode";
+pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_JSON_BYTES: &str = "set_disk_rename_remote_client_json_bytes";
+pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_MSGPACK_BYTES: &str = "set_disk_rename_remote_client_msgpack_bytes";
+pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT: &str = "set_disk_rename_remote_client_get_client";
+pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST: &str =
+    "set_disk_rename_remote_client_canonical_body_digest";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC: &str = "set_disk_rename_remote_client_rpc";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT: &str = "set_disk_rename_remote_client_rpc_await";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_POLL_PENDING_COUNT: &str =
@@ -419,8 +466,10 @@ pub const PUT_COMMIT_LOCK_ADMISSION_OUTCOME_LOCK_ERROR: &str = "lock_error";
 
 pub const PUT_RENAME_FDATASYNC_BATCH_MODE_SERIAL: &str = "serial";
 pub const PUT_RENAME_FDATASYNC_BATCH_MODE_PARALLEL: &str = "parallel";
+pub const PUT_RENAME_FDATASYNC_BATCH_MODE_GROUPED: &str = "grouped";
 pub const PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_LEADER: &str = "leader";
 pub const PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER: &str = "follower";
+pub const PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER_TIMEOUT: &str = "follower_timeout";
 pub const PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_ENQUEUE_WAITERS: &str = "enqueue_waiters";
 pub const PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_ENQUEUE_FILES: &str = "enqueue_files";
 pub const PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_BATCH_WAITERS: &str = "batch_waiters";
@@ -433,6 +482,125 @@ pub const PUT_RENAME_QUORUM_FANOUT_STATE_PANIC: &str = "panic";
 pub const PUT_RENAME_DISK_WAIT_COMPLETION_POSITION_QUORUM_FIRST: &str = "quorum_first";
 pub const PUT_RENAME_DISK_WAIT_COMPLETION_POSITION_QUORUM_TAIL: &str = "quorum_tail";
 pub const PUT_RENAME_DISK_WAIT_COMPLETION_POSITION_ERROR: &str = "error";
+pub const ECSTORE_RENAME_RPC_KIND_ORDINARY: &str = "ordinary";
+pub const ECSTORE_RENAME_RPC_KIND_QUOTA_FENCE: &str = "quota_fence";
+pub const ECSTORE_RENAME_RPC_KIND_INCARNATION: &str = "incarnation";
+pub const ECSTORE_RENAME_RPC_KIND_MULTIPART: &str = "multipart";
+pub const ECSTORE_RENAME_RPC_KIND_SCANNER_LEASE: &str = "scanner_lease";
+pub const ECSTORE_RENAME_RPC_KIND_POOL_META_CAS: &str = "pool_meta_cas";
+pub const ECSTORE_RENAME_RPC_KINDS: [&str; 6] = [
+    ECSTORE_RENAME_RPC_KIND_ORDINARY,
+    ECSTORE_RENAME_RPC_KIND_QUOTA_FENCE,
+    ECSTORE_RENAME_RPC_KIND_INCARNATION,
+    ECSTORE_RENAME_RPC_KIND_MULTIPART,
+    ECSTORE_RENAME_RPC_KIND_SCANNER_LEASE,
+    ECSTORE_RENAME_RPC_KIND_POOL_META_CAS,
+];
+pub const ECSTORE_RENAME_PEER_WIDTHS: [&str; 18] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "gt16",
+];
+pub const ECSTORE_RENAME_COVERAGE: [&str; 3] = ["none", "partial", "full"];
+pub const ECSTORE_RENAME_BATCH_EXECUTION: [&str; 10] = [
+    "planned_groups",
+    "planned_items",
+    "stream_groups",
+    "stream_items",
+    "completed_items",
+    "fallback_groups",
+    "fallback_items",
+    "not_dispatched_items",
+    "may_have_published_items",
+    "terminal_missing_items",
+];
+pub const ECSTORE_RENAME_ADMISSION: [&str; 10] = [
+    "unary_attempts",
+    "unary_items",
+    "unary_wait_ns_total",
+    "unary_wait_ns_max",
+    "unary_timeouts",
+    "batch_attempts",
+    "batch_items",
+    "batch_wait_ns_total",
+    "batch_wait_ns_max",
+    "batch_timeouts",
+];
+pub const ECSTORE_RENAME_QUARANTINE: [&str; 12] = [
+    "unary_events",
+    "unary_items",
+    "unary_hold_ns_total",
+    "unary_hold_ns_max",
+    "unary_released_items",
+    "unary_no_runtime_items",
+    "batch_events",
+    "batch_items",
+    "batch_hold_ns_total",
+    "batch_hold_ns_max",
+    "batch_released_items",
+    "batch_no_runtime_items",
+];
+pub const ECSTORE_RENAME_BATCH_TIMING: [&str; 4] = [
+    "client_stream_to_first",
+    "client_first_to_last",
+    "server_dispatch_to_first",
+    "server_first_to_last",
+];
+
+static ECSTORE_RENAME_RPC_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static ECSTORE_RENAME_REMOTE_WIDTH_COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static ECSTORE_RENAME_BATCHABLE_WIDTH_COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static ECSTORE_RENAME_COVERAGE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static ECSTORE_RENAME_BATCH_EXECUTION_COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static ECSTORE_RENAME_ADMISSION_COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static ECSTORE_RENAME_QUARANTINE_COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static ECSTORE_RENAME_BATCH_TIMING_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static ECSTORE_RENAME_BATCH_TIMING_TOTAL_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static ECSTORE_RENAME_BATCH_TIMING_MAX_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EcstoreRenameDiagnosticsSnapshot {
+    pub rpc_counts: [u64; 6],
+    pub remote_width_counts: [u64; 18],
+    pub batchable_width_counts: [u64; 18],
+    pub coverage_counts: [u64; 3],
+    pub batch_execution_counts: [u64; 10],
+    pub admission_counts: [u64; 10],
+    pub quarantine_counts: [u64; 12],
+    pub batch_timing_counts: [u64; 4],
+    pub batch_timing_total_ns: [u64; 4],
+    pub batch_timing_max_ns: [u64; 4],
+}
+
+impl EcstoreRenameDiagnosticsSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.rpc_counts
+            .iter()
+            .chain(self.remote_width_counts.iter())
+            .chain(self.batchable_width_counts.iter())
+            .chain(self.coverage_counts.iter())
+            .chain(self.batch_execution_counts.iter())
+            .chain(self.admission_counts.iter())
+            .chain(self.quarantine_counts.iter())
+            .chain(self.batch_timing_counts.iter())
+            .chain(self.batch_timing_total_ns.iter())
+            .chain(self.batch_timing_max_ns.iter())
+            .all(|count| *count == 0)
+    }
+}
+
+pub fn snapshot_ecstore_rename_diagnostics() -> EcstoreRenameDiagnosticsSnapshot {
+    EcstoreRenameDiagnosticsSnapshot {
+        rpc_counts: std::array::from_fn(|index| ECSTORE_RENAME_RPC_COUNTS[index].load(Ordering::Relaxed)),
+        remote_width_counts: std::array::from_fn(|index| ECSTORE_RENAME_REMOTE_WIDTH_COUNTS[index].load(Ordering::Relaxed)),
+        batchable_width_counts: std::array::from_fn(|index| ECSTORE_RENAME_BATCHABLE_WIDTH_COUNTS[index].load(Ordering::Relaxed)),
+        coverage_counts: std::array::from_fn(|index| ECSTORE_RENAME_COVERAGE_COUNTS[index].load(Ordering::Relaxed)),
+        batch_execution_counts: std::array::from_fn(|index| ECSTORE_RENAME_BATCH_EXECUTION_COUNTS[index].load(Ordering::Relaxed)),
+        admission_counts: std::array::from_fn(|index| ECSTORE_RENAME_ADMISSION_COUNTS[index].load(Ordering::Relaxed)),
+        quarantine_counts: std::array::from_fn(|index| ECSTORE_RENAME_QUARANTINE_COUNTS[index].load(Ordering::Relaxed)),
+        batch_timing_counts: std::array::from_fn(|index| ECSTORE_RENAME_BATCH_TIMING_COUNTS[index].load(Ordering::Relaxed)),
+        batch_timing_total_ns: std::array::from_fn(|index| ECSTORE_RENAME_BATCH_TIMING_TOTAL_NS[index].load(Ordering::Relaxed)),
+        batch_timing_max_ns: std::array::from_fn(|index| ECSTORE_RENAME_BATCH_TIMING_MAX_NS[index].load(Ordering::Relaxed)),
+    }
+}
 
 #[inline(always)]
 pub fn get_stage_metrics_enabled() -> bool {
@@ -442,7 +610,7 @@ pub fn get_stage_metrics_enabled() -> bool {
 /// Returns `true` if general (non GET/PUT-stage) metric emission is enabled.
 #[inline(always)]
 pub fn metrics_enabled() -> bool {
-    METRICS_ENABLED.load(Ordering::Relaxed)
+    METRICS_ENABLED.load(Ordering::Acquire)
 }
 
 // Handle-cached emission for hot, LABEL-LESS metrics. The `metrics` macros
@@ -483,6 +651,20 @@ macro_rules! gauge_set_cached {
     }};
 }
 
+macro_rules! gauge_update_cached {
+    ($name:literal, $operation:ident, $value:expr) => {{
+        #[cfg(not(test))]
+        {
+            static HANDLE: std::sync::LazyLock<metrics::Gauge> = std::sync::LazyLock::new(|| metrics::gauge!($name));
+            HANDLE.$operation($value);
+        }
+        #[cfg(test)]
+        {
+            metrics::gauge!($name).$operation($value);
+        }
+    }};
+}
+
 macro_rules! histogram_record_cached {
     ($name:literal, $value:expr) => {{
         #[cfg(not(test))]
@@ -505,6 +687,7 @@ pub mod cache_config;
 pub mod capacity_metrics;
 pub mod collector;
 pub mod deadlock_metrics;
+pub mod foreground_write_metrics;
 pub mod internode_metrics;
 pub mod io_metrics;
 pub mod list_objects_metrics;
@@ -516,8 +699,14 @@ pub mod s3_http_metrics;
 pub mod sampler;
 pub mod system_path_metrics;
 pub mod timeout_metrics;
+pub mod walk_metrics;
 
 pub use autotuner::{AutoTuner, TunerConfig, TuningResult};
+pub use foreground_write_metrics::{
+    FOREGROUND_WRITE_COMPLETED_BYTES_TOTAL_METRIC, FOREGROUND_WRITE_STAGE_TOTAL_METRIC, ForegroundWriteOp,
+    ForegroundWriteOpSnapshot, ForegroundWriteStageGuard, ForegroundWriteStageOutcome, foreground_write_metrics_snapshot,
+    foreground_write_op_snapshot, record_foreground_write_admitted, record_foreground_write_rejected,
+};
 
 // Cache config exports
 pub use cache_config::{AdaptiveTTL, CacheConfig, CacheConfigError, CacheHealthStatus, CacheStats};
@@ -546,10 +735,8 @@ pub use io_metrics::{
 pub use list_objects_metrics::{
     LIST_OBJECTS_GATHER_OUTCOME_INPUT_CLOSED, LIST_OBJECTS_GATHER_OUTCOME_LIMIT_REACHED,
     LIST_OBJECTS_LOCAL_READ_DIR_OUTCOME_ERROR, LIST_OBJECTS_LOCAL_READ_DIR_OUTCOME_OK, LIST_OBJECTS_SOURCE_WALKER,
-    ListObjectsGatherCaller, ListObjectsGatherObservation, ListObjectsIndexPageObservation, ListObjectsLocalReadDirObservation,
-    init_list_objects_metrics, record_list_objects_gather, record_list_objects_index_attempt, record_list_objects_index_fallback,
-    record_list_objects_index_live_verify_failure, record_list_objects_index_served, record_list_objects_local_read_dir,
-    record_list_objects_merge,
+    ListObjectsGatherCaller, ListObjectsGatherObservation, ListObjectsLocalReadDirObservation, init_list_objects_metrics,
+    record_list_objects_gather, record_list_objects_local_read_dir, record_list_objects_merge,
 };
 
 // Backpressure metrics exports
@@ -566,10 +753,11 @@ pub use deadlock_metrics::{
 
 // Lock metrics exports
 pub use lock_metrics::{
-    LockMetricsSummary, record_contention_event, record_early_release, record_lock_hold_time, record_lock_optimization_enabled,
-    record_object_lock_acquire_failure, record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled,
-    record_object_lock_diag_hold_duration, record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold,
-    record_spin_attempt, record_spin_count_change,
+    LockMetricsSummary, record_commit_lock_held_rename, record_commit_lock_hold, record_commit_lock_local_queue_canceled,
+    record_commit_lock_local_queue_rejected, record_commit_lock_wait, record_commit_vote_rpcs, record_contention_event,
+    record_early_release, record_lock_hold_time, record_lock_optimization_enabled, record_object_lock_acquire_failure,
+    record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled, record_object_lock_diag_hold_duration,
+    record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold, record_spin_attempt, record_spin_count_change,
 };
 
 pub use process_lock_metrics::{
@@ -1099,6 +1287,155 @@ pub fn record_get_object_stage_duration_by_size(
         "size_bucket" => size_bucket
     )
     .record(duration_secs);
+}
+
+/// Record the shape of a quantized Range request.
+///
+/// These counters deliberately use bounded labels. The requested-byte and
+/// quorum-window totals estimate program-visible read amplification without
+/// pretending to measure physical media or RPC bytes.
+#[inline(always)]
+pub fn record_get_object_quantized_range_request(
+    path: &'static str,
+    object_class: &'static str,
+    size_bucket: &'static str,
+    quantum: &'static str,
+    requested_bytes: u64,
+) {
+    if !get_stage_metrics_enabled() {
+        return;
+    }
+    counter!(
+        "rustfs_io_get_object_quantized_range_requests_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(1);
+    counter!(
+        "rustfs_io_get_object_quantized_range_requested_bytes_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(requested_bytes);
+}
+
+/// Record one q-aligned segment planned for a quantized Range request.
+#[inline(always)]
+pub fn record_get_object_quantized_range_segment(
+    path: &'static str,
+    object_class: &'static str,
+    size_bucket: &'static str,
+    quantum: &'static str,
+) {
+    if !get_stage_metrics_enabled() {
+        return;
+    }
+    counter!(
+        "rustfs_io_get_object_quantized_range_segments_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(1);
+}
+
+/// Record one reader setup performed for a quantized Range segment.
+#[inline(always)]
+pub fn record_get_object_quantized_range_reader_setup(
+    path: &'static str,
+    object_class: &'static str,
+    size_bucket: &'static str,
+    quantum: &'static str,
+) {
+    if !get_stage_metrics_enabled() {
+        return;
+    }
+    counter!(
+        "rustfs_io_get_object_quantized_range_reader_setups_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(1);
+}
+
+/// Record the q-window bytes made available by one quantized Range setup.
+#[inline(always)]
+pub fn record_get_object_quantized_range_quorum_window_bytes(
+    path: &'static str,
+    object_class: &'static str,
+    size_bucket: &'static str,
+    quantum: &'static str,
+    bytes: u64,
+) {
+    if !get_stage_metrics_enabled() {
+        return;
+    }
+    counter!(
+        "rustfs_io_get_object_quantized_range_quorum_window_bytes_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(bytes);
+}
+
+/// Record authenticated bitrot frames consumed by one quantized Range decode.
+///
+/// This is a program-visible read-shape counter. It does not represent physical
+/// disk I/O, network RPCs, or the number of returned bytes.
+#[inline(always)]
+pub fn record_get_object_quantized_range_frames(
+    path: &'static str,
+    object_class: &'static str,
+    size_bucket: &'static str,
+    quantum: &'static str,
+    frames: u64,
+) {
+    if !get_stage_metrics_enabled() {
+        return;
+    }
+    counter!(
+        "rustfs_io_get_object_quantized_range_frames_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(frames);
+}
+
+/// Record underlying AsyncRead dispatches used by one quantized Range decode.
+///
+/// A dispatch is one call into the shard reader. It is intentionally separate
+/// from frames because a partial reader can require multiple dispatches, while
+/// an in-memory/chunk handoff can require none.
+#[inline(always)]
+pub fn record_get_object_quantized_range_read_dispatches(
+    path: &'static str,
+    object_class: &'static str,
+    size_bucket: &'static str,
+    quantum: &'static str,
+    dispatches: u64,
+) {
+    if !get_stage_metrics_enabled() {
+        return;
+    }
+    counter!(
+        "rustfs_io_get_object_quantized_range_read_dispatches_total",
+        "path" => path,
+        "object_class" => object_class,
+        "size_bucket" => size_bucket,
+        "quantum" => quantum
+    )
+    .increment(dispatches);
 }
 
 /// Record GetObject metadata fanout duration.
@@ -2111,6 +2448,17 @@ pub fn record_zero_copy_fallback(reason: &str) {
 // BytesPool Metrics
 // ============================================================================
 
+#[inline]
+fn pool_tier_label(tier: &str) -> std::borrow::Cow<'static, str> {
+    match tier {
+        "small" => std::borrow::Cow::Borrowed("small"),
+        "medium" => std::borrow::Cow::Borrowed("medium"),
+        "large" => std::borrow::Cow::Borrowed("large"),
+        "xlarge" => std::borrow::Cow::Borrowed("xlarge"),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
 /// Record BytesPool buffer acquisition.
 ///
 /// # Arguments
@@ -2123,13 +2471,14 @@ pub fn record_bytes_pool_acquire(tier: &str, size: usize, from_pool: bool) {
     if !metrics_enabled() {
         return;
     }
-    counter!("rustfs_bytes_pool_acquisitions_total", "tier" => tier.to_string()).increment(1);
-    gauge!("rustfs_bytes_pool_size_bytes", "tier" => tier.to_string()).set(size as f64);
+    let tier_label = pool_tier_label(tier);
+    counter!("rustfs_bytes_pool_acquisitions_total", "tier" => tier_label.clone()).increment(1);
+    gauge!("rustfs_bytes_pool_size_bytes", "tier" => tier_label.clone()).set(size as f64);
 
     if from_pool {
-        counter!("rustfs_bytes_pool_hits_total", "tier" => tier.to_string()).increment(1);
+        counter!("rustfs_bytes_pool_hits_total", "tier" => tier_label).increment(1);
     } else {
-        counter!("rustfs_bytes_pool_misses_total", "tier" => tier.to_string()).increment(1);
+        counter!("rustfs_bytes_pool_misses_total", "tier" => tier_label).increment(1);
     }
 }
 
@@ -2143,7 +2492,7 @@ pub fn record_bytes_pool_return(tier: &str) {
     if !metrics_enabled() {
         return;
     }
-    counter!("rustfs_bytes_pool_returns_total", "tier" => tier.to_string()).increment(1);
+    counter!("rustfs_bytes_pool_returns_total", "tier" => pool_tier_label(tier)).increment(1);
 }
 
 /// Record current BytesPool allocated bytes.
@@ -2157,7 +2506,7 @@ pub fn record_bytes_pool_allocated(tier: &str, bytes: u64) {
     if !metrics_enabled() {
         return;
     }
-    gauge!("rustfs_bytes_pool_allocated_bytes", "tier" => tier.to_string()).set(bytes as f64);
+    gauge!("rustfs_bytes_pool_allocated_bytes", "tier" => pool_tier_label(tier)).set(bytes as f64);
 }
 
 /// Get BytesPool hit rate as a gauge metric.
@@ -2171,7 +2520,7 @@ pub fn record_bytes_pool_hit_rate(tier: &str, hit_rate: f64) {
     if !metrics_enabled() {
         return;
     }
-    gauge!("rustfs_bytes_pool_hit_rate", "tier" => tier.to_string()).set(hit_rate * 100.0);
+    gauge!("rustfs_bytes_pool_hit_rate", "tier" => pool_tier_label(tier)).set(hit_rate * 100.0);
 }
 
 /// Record a BytesPool buffer acquisition attempt.
@@ -2389,6 +2738,10 @@ pub fn record_put_object_stage_duration(stage: &'static str, duration_ms: f64) {
     if !put_stage_metrics_enabled() {
         return;
     }
+    if get_stage_local_summary_enabled() {
+        record_get_stage_local_summary("put", stage, "", "", duration_ms / 1000.0);
+        return;
+    }
     histogram!("rustfs_s3_put_object_stage_duration_ms", "stage" => stage).record(duration_ms);
 }
 
@@ -2405,6 +2758,116 @@ pub fn record_put_object_stage_count(stage: &'static str, count: u64) {
         return;
     }
     counter!("rustfs_s3_put_object_stage_count", "stage" => stage).increment(count);
+}
+
+#[inline(always)]
+pub fn record_put_object_stage_bytes(stage: &'static str, bytes: usize) {
+    if !put_stage_metrics_enabled() {
+        return;
+    }
+    histogram!("rustfs_s3_put_object_stage_bytes", "stage" => stage).record(bytes as f64);
+}
+
+#[derive(Default)]
+struct DiskFsyncWorkerMetricsState {
+    workers: AtomicU64,
+    workers_peak: AtomicU64,
+    spinning_workers: AtomicU64,
+    spinning_workers_peak: AtomicU64,
+}
+
+static DISK_FSYNC_WORKER_METRICS: LazyLock<DiskFsyncWorkerMetricsState> = LazyLock::new(DiskFsyncWorkerMetricsState::default);
+
+fn record_disk_fsync_worker_peak(peak: &AtomicU64, current: u64, increment_gauge: impl FnOnce(f64)) {
+    let previous = peak.fetch_max(current, Ordering::Relaxed);
+    if current > previous {
+        // Positive deltas commute even when workers publish their peaks out of order.
+        increment_gauge(f64::from(u32::try_from(current - previous).unwrap_or(u32::MAX)));
+    }
+}
+
+/// Tracks an executing fsync worker from closure entry through retirement.
+///
+/// Counts are aggregated across this process. Workers queued in a blocking pool
+/// are excluded. Enabled guards finish their accounting even if detailed PUT
+/// metrics are subsequently disabled. Peak gauges cover the process lifetime.
+#[must_use]
+pub struct DiskFsyncWorkerMetricsGuard<'a> {
+    state: &'a DiskFsyncWorkerMetricsState,
+}
+
+/// Start diagnostics when a native fsync worker actually enters its closure.
+///
+/// Call outside the disk queue lock. With detailed PUT metrics disabled, this
+/// performs only the gate check and allocates no guard or metric handles.
+#[inline]
+pub fn start_disk_fsync_worker_metrics() -> Option<DiskFsyncWorkerMetricsGuard<'static>> {
+    if !put_stage_metrics_enabled() {
+        return None;
+    }
+    Some(start_disk_fsync_worker_metrics_with_state(&DISK_FSYNC_WORKER_METRICS))
+}
+
+fn start_disk_fsync_worker_metrics_with_state(state: &DiskFsyncWorkerMetricsState) -> DiskFsyncWorkerMetricsGuard<'_> {
+    let current = state.workers.fetch_add(1, Ordering::Relaxed) + 1;
+    gauge_update_cached!("rustfs_disk_fsync_workers_current", increment, 1.0);
+    record_disk_fsync_worker_peak(&state.workers_peak, current, |delta| {
+        gauge_update_cached!("rustfs_disk_fsync_workers_peak", increment, delta);
+    });
+    DiskFsyncWorkerMetricsGuard { state }
+}
+
+impl DiskFsyncWorkerMetricsGuard<'_> {
+    /// Start one idle-spin episode after releasing the disk queue lock.
+    ///
+    /// The returned guard borrows this worker so idle accounting finishes before
+    /// worker retirement. Its timer begins after publishing the entry metrics.
+    pub fn start_idle_spin(&self) -> DiskFsyncIdleSpinMetricsGuard<'_> {
+        let current = self.state.spinning_workers.fetch_add(1, Ordering::Relaxed) + 1;
+        gauge_update_cached!("rustfs_disk_fsync_spinning_workers_current", increment, 1.0);
+        record_disk_fsync_worker_peak(&self.state.spinning_workers_peak, current, |delta| {
+            gauge_update_cached!("rustfs_disk_fsync_spinning_workers_peak", increment, delta);
+        });
+        DiskFsyncIdleSpinMetricsGuard {
+            state: self.state,
+            started_at: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for DiskFsyncWorkerMetricsGuard<'_> {
+    fn drop(&mut self) {
+        self.state.workers.fetch_sub(1, Ordering::Relaxed);
+        gauge_update_cached!("rustfs_disk_fsync_workers_current", decrement, 1.0);
+    }
+}
+
+/// Tracks actual idle-spin activity, excluding queued or executing operations.
+#[must_use]
+pub struct DiskFsyncIdleSpinMetricsGuard<'a> {
+    state: &'a DiskFsyncWorkerMetricsState,
+    started_at: std::time::Instant,
+}
+
+impl DiskFsyncIdleSpinMetricsGuard<'_> {
+    /// Finish an episode and report its loop count once, outside the spin loop.
+    ///
+    /// Duration is elapsed wall time, which can include descheduling. It ends
+    /// before metric publication and must be interpreted alongside CPU profiles.
+    pub fn finish(self, iterations: usize) {
+        let duration_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        drop(self);
+        counter_increment_cached!("rustfs_disk_fsync_idle_spin_episodes", 1);
+        counter_increment_cached!("rustfs_disk_fsync_idle_spin_iterations", u64::try_from(iterations).unwrap_or(u64::MAX));
+        histogram_record_cached!("rustfs_disk_fsync_idle_spin_duration_ms", duration_ms);
+    }
+}
+
+impl Drop for DiskFsyncIdleSpinMetricsGuard<'_> {
+    fn drop(&mut self) {
+        self.state.spinning_workers.fetch_sub(1, Ordering::Relaxed);
+        gauge_update_cached!("rustfs_disk_fsync_spinning_workers_current", decrement, 1.0);
+    }
 }
 
 /// Observe a future's latency and wakeup behavior only while detailed PUT
@@ -2466,6 +2929,41 @@ fn put_stage_count_value(value: usize) -> f64 {
     }
 }
 
+/// Record an accepted destination-directory waiter or the capacity limit it reached.
+#[inline(always)]
+pub fn record_put_rename_dst_dir_fsync_group_enqueue(outcome: &'static str) {
+    if put_stage_metrics_enabled() {
+        counter!("rustfs_s3_put_object_rename_dst_dir_fsync_group_enqueue_total", "outcome" => outcome).increment(1);
+    }
+}
+
+/// Record one nonempty drained batch before waiting for its physical sync.
+#[inline(always)]
+pub fn record_put_rename_dst_dir_fsync_group_batch(waiters: usize) {
+    if put_stage_metrics_enabled() {
+        let kind = if waiters == 1 { "single" } else { "multi" };
+        histogram!("rustfs_s3_put_object_rename_dst_dir_fsync_group_batch_waiters", "kind" => kind)
+            .record(put_stage_count_value(waiters));
+    }
+}
+
+/// Record one waiter's time from enqueue until its batch was drained.
+#[inline(always)]
+pub fn record_put_rename_dst_dir_fsync_group_queue_wait(wait: std::time::Duration) {
+    if put_stage_metrics_enabled() {
+        histogram!("rustfs_s3_put_object_rename_dst_dir_fsync_group_queue_wait_ms").record(wait.as_secs_f64() * 1000.0);
+    }
+}
+
+/// Record one completed native directory sync, including a returned error.
+#[inline(always)]
+pub fn record_put_rename_dst_dir_fsync_group_physical_sync(succeeded: bool) {
+    if put_stage_metrics_enabled() {
+        let outcome = if succeeded { "success" } else { "error" };
+        counter!("rustfs_s3_put_object_rename_dst_dir_fsync_group_physical_sync_total", "outcome" => outcome).increment(1);
+    }
+}
+
 #[inline(always)]
 pub fn record_put_rename_fdatasync_batch(mode: &'static str, files: usize) {
     if !put_stage_metrics_enabled() {
@@ -2520,11 +3018,198 @@ pub fn record_put_rename_quorum_wait_fanout(
     }
 }
 
+/// Records a rename RPC after its canonical request digest has been attached.
+///
+/// This uses the PUT-stage diagnostics switch because it is temporary hot-path
+/// evidence, but the metric is ECStore-scoped: scanner and pool metadata
+/// renames are not S3 PutObject operations.
+#[inline(always)]
+pub fn record_ecstore_rename_remote_rpc(kind: &'static str) {
+    if !put_stage_metrics_enabled() {
+        return;
+    }
+    let Some(index) = ECSTORE_RENAME_RPC_KINDS.iter().position(|candidate| *candidate == kind) else {
+        return;
+    };
+    ECSTORE_RENAME_RPC_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn rename_peer_width_index(width: usize) -> usize {
+    width.min(17)
+}
+
+/// Records the per-peer opportunity for a future body-bound rename batch.
+#[inline(always)]
+pub fn record_ecstore_rename_batch_candidate_peer(remote_disks: usize, batchable_disks: usize) {
+    if !put_stage_metrics_enabled() || remote_disks == 0 {
+        return;
+    }
+    ECSTORE_RENAME_REMOTE_WIDTH_COUNTS[rename_peer_width_index(remote_disks)].fetch_add(1, Ordering::Relaxed);
+    ECSTORE_RENAME_BATCHABLE_WIDTH_COUNTS[rename_peer_width_index(batchable_disks)].fetch_add(1, Ordering::Relaxed);
+    let coverage_index = if batchable_disks == 0 {
+        0
+    } else if batchable_disks == remote_disks {
+        2
+    } else {
+        1
+    };
+    ECSTORE_RENAME_COVERAGE_COUNTS[coverage_index].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn record_ecstore_rename_batch_execution(index: usize, count: usize) {
+    if put_stage_metrics_enabled() {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        ECSTORE_RENAME_BATCH_EXECUTION_COUNTS[index].fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_planned(items: usize) {
+    record_ecstore_rename_batch_execution(0, 1);
+    record_ecstore_rename_batch_execution(1, items);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_stream_started(items: usize) {
+    record_ecstore_rename_batch_execution(2, 1);
+    record_ecstore_rename_batch_execution(3, items);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_item_completed() {
+    record_ecstore_rename_batch_execution(4, 1);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_fallback(items: usize) {
+    record_ecstore_rename_batch_execution(5, 1);
+    record_ecstore_rename_batch_execution(6, items);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_not_dispatched(items: usize) {
+    record_ecstore_rename_batch_execution(7, items);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_may_have_published(items: usize) {
+    record_ecstore_rename_batch_execution(8, items);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_terminal_missing(items: usize) {
+    record_ecstore_rename_batch_execution(9, items);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_admission(batch: bool, items: usize, wait: Duration, timed_out: bool) {
+    if timed_out {
+        metrics::counter!(
+            "rustfs_ecstore_rename_admission_timeouts_total",
+            "mode" => if batch { "batch" } else { "unary" }
+        )
+        .increment(1);
+    }
+    if !put_stage_metrics_enabled() {
+        return;
+    }
+    let base = usize::from(batch) * 5;
+    let items = u64::try_from(items).unwrap_or(u64::MAX);
+    let wait_ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+    ECSTORE_RENAME_ADMISSION_COUNTS[base].fetch_add(1, Ordering::Relaxed);
+    ECSTORE_RENAME_ADMISSION_COUNTS[base + 1].fetch_add(items, Ordering::Relaxed);
+    ECSTORE_RENAME_ADMISSION_COUNTS[base + 2].fetch_add(wait_ns, Ordering::Relaxed);
+    ECSTORE_RENAME_ADMISSION_COUNTS[base + 3].fetch_max(wait_ns, Ordering::Relaxed);
+    if timed_out {
+        ECSTORE_RENAME_ADMISSION_COUNTS[base + 4].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_quarantine(batch: bool, items: usize, hold: Duration) {
+    let mode = if batch { "batch" } else { "unary" };
+    let active_items = f64::from(u32::try_from(items).unwrap_or(u32::MAX));
+    let items = u64::try_from(items).unwrap_or(u64::MAX);
+    metrics::counter!("rustfs_ecstore_rename_quarantine_events_total", "mode" => mode).increment(1);
+    metrics::counter!("rustfs_ecstore_rename_quarantine_items_total", "mode" => mode).increment(items);
+    metrics::gauge!("rustfs_ecstore_rename_quarantine_active_items", "mode" => mode).increment(active_items);
+    if !put_stage_metrics_enabled() {
+        return;
+    }
+    let base = usize::from(batch) * 6;
+    let hold_ns = u64::try_from(hold.as_nanos()).unwrap_or(u64::MAX);
+    ECSTORE_RENAME_QUARANTINE_COUNTS[base].fetch_add(1, Ordering::Relaxed);
+    ECSTORE_RENAME_QUARANTINE_COUNTS[base + 1].fetch_add(items, Ordering::Relaxed);
+    ECSTORE_RENAME_QUARANTINE_COUNTS[base + 2].fetch_add(hold_ns, Ordering::Relaxed);
+    ECSTORE_RENAME_QUARANTINE_COUNTS[base + 3].fetch_max(hold_ns, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_quarantine_released(batch: bool, items: usize) {
+    let mode = if batch { "batch" } else { "unary" };
+    let active_items = f64::from(u32::try_from(items).unwrap_or(u32::MAX));
+    let items = u64::try_from(items).unwrap_or(u64::MAX);
+    metrics::counter!("rustfs_ecstore_rename_quarantine_released_items_total", "mode" => mode).increment(items);
+    metrics::gauge!("rustfs_ecstore_rename_quarantine_active_items", "mode" => mode).decrement(active_items);
+    if put_stage_metrics_enabled() {
+        let base = usize::from(batch) * 6;
+        ECSTORE_RENAME_QUARANTINE_COUNTS[base + 4].fetch_add(items, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_quarantine_no_runtime(batch: bool, items: usize) {
+    let mode = if batch { "batch" } else { "unary" };
+    let items = u64::try_from(items).unwrap_or(u64::MAX);
+    metrics::counter!("rustfs_ecstore_rename_quarantine_no_runtime_items_total", "mode" => mode).increment(items);
+    if put_stage_metrics_enabled() {
+        let base = usize::from(batch) * 6;
+        ECSTORE_RENAME_QUARANTINE_COUNTS[base + 5].fetch_add(items, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn record_ecstore_rename_batch_timing(index: usize, duration: Duration) {
+    if !put_stage_metrics_enabled() {
+        return;
+    }
+    let duration_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    ECSTORE_RENAME_BATCH_TIMING_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+    ECSTORE_RENAME_BATCH_TIMING_TOTAL_NS[index].fetch_add(duration_ns, Ordering::Relaxed);
+    ECSTORE_RENAME_BATCH_TIMING_MAX_NS[index].fetch_max(duration_ns, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_client_stream_to_first(duration: Duration) {
+    record_ecstore_rename_batch_timing(0, duration);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_client_first_to_last(duration: Duration) {
+    record_ecstore_rename_batch_timing(1, duration);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_server_dispatch_to_first(duration: Duration) {
+    record_ecstore_rename_batch_timing(2, duration);
+}
+
+#[inline(always)]
+pub fn record_ecstore_rename_batch_server_first_to_last(duration: Duration) {
+    record_ecstore_rename_batch_timing(3, duration);
+}
+
 /// Record generic internal operation stage duration (non-PUT paths).
 /// Use this for metacache walks, listing, lifecycle, and other background
 /// operations that are NOT part of the PUT object hot path.
 #[inline(always)]
 pub fn record_stage_duration(stage: &'static str, duration_ms: f64) {
+    if get_stage_local_summary_enabled() {
+        record_get_stage_local_summary("internal", stage, "", "", duration_ms / 1000.0);
+        return;
+    }
     if !metrics_enabled() {
         return;
     }
@@ -2772,17 +3457,47 @@ pub struct AllocatorMemoryObservation {
     pub reserved_bytes: Option<u64>,
     pub committed_bytes: Option<u64>,
     pub page_committed_bytes: Option<u64>,
+    /// Allocator-reported block bytes, including size-class rounding and delayed statistics updates.
+    /// This is not live requested bytes or resident memory.
+    pub allocated_bytes: Option<u64>,
     pub malloc_requested_bytes: Option<u64>,
     pub malloc_requested_peak_bytes: Option<u64>,
     pub malloc_requested_total_bytes: Option<u64>,
     pub heap_count: Option<u64>,
+    /// Bytes submitted to allocator reset operations, including failed attempts.
+    pub reset_bytes_total: Option<u64>,
+    /// Bytes submitted to allocator purge operations, not OS-released RSS.
+    pub purged_bytes_total: Option<u64>,
+    pub commit_calls_total: Option<u64>,
+    pub reset_calls_total: Option<u64>,
+    pub purge_calls_total: Option<u64>,
+    /// Arena purge passes after the allocator's eligibility checks.
+    pub arena_purge_passes_total: Option<u64>,
 }
 
 /// Record allocator-level memory attribution when supported by the allocator.
+///
+/// Availability describes this observation; byte gauges retain their last value
+/// when unavailable. Consumers also need observation progress to detect a stalled
+/// sampler across its configured sampling interval, rather than every scrape.
+/// The observation counter includes unavailable samples. These metric families
+/// do not form an atomic snapshot. Reclaim-stat availability means the field
+/// was present and valid, not that statistical accounting is enabled or that
+/// memory was successfully returned to the OS. Cumulative allocator statistics
+/// are sampled as gauges so a lower observation is not hidden by a counter.
 #[inline(always)]
 pub fn record_allocator_memory_observation(backend: &'static str, observation: AllocatorMemoryObservation) {
     if !metrics_enabled() {
         return;
+    }
+    gauge!("rustfs_memory_allocator_reserved_bytes_available", "backend" => backend)
+        .set(if observation.reserved_bytes.is_some() { 1.0 } else { 0.0 });
+    gauge!("rustfs_memory_allocator_committed_bytes_available", "backend" => backend)
+        .set(if observation.committed_bytes.is_some() { 1.0 } else { 0.0 });
+    gauge!("rustfs_memory_allocator_allocated_bytes_available", "backend" => backend)
+        .set(if observation.allocated_bytes.is_some() { 1.0 } else { 0.0 });
+    if let Some(allocated_bytes) = observation.allocated_bytes {
+        gauge!("rustfs_memory_allocator_allocated_bytes", "backend" => backend).set(allocated_bytes as f64);
     }
     if let Some(reserved_bytes) = observation.reserved_bytes {
         gauge!("rustfs_memory_allocator_reserved_bytes", "backend" => backend).set(reserved_bytes as f64);
@@ -2814,6 +3529,44 @@ pub fn record_allocator_memory_observation(backend: &'static str, observation: A
     if let Some(heap_count) = observation.heap_count {
         gauge!("rustfs_memory_allocator_heap_count", "backend" => backend).set(heap_count as f64);
     }
+    for (metric, availability_metric, value) in [
+        (
+            "rustfs_memory_allocator_reset_bytes_total",
+            "rustfs_memory_allocator_reset_bytes_total_available",
+            observation.reset_bytes_total,
+        ),
+        (
+            "rustfs_memory_allocator_purged_bytes_total",
+            "rustfs_memory_allocator_purged_bytes_total_available",
+            observation.purged_bytes_total,
+        ),
+        (
+            "rustfs_memory_allocator_commit_calls_total",
+            "rustfs_memory_allocator_commit_calls_total_available",
+            observation.commit_calls_total,
+        ),
+        (
+            "rustfs_memory_allocator_reset_calls_total",
+            "rustfs_memory_allocator_reset_calls_total_available",
+            observation.reset_calls_total,
+        ),
+        (
+            "rustfs_memory_allocator_purge_calls_total",
+            "rustfs_memory_allocator_purge_calls_total_available",
+            observation.purge_calls_total,
+        ),
+        (
+            "rustfs_memory_allocator_arena_purge_passes_total",
+            "rustfs_memory_allocator_arena_purge_passes_total_available",
+            observation.arena_purge_passes_total,
+        ),
+    ] {
+        gauge!(availability_metric, "backend" => backend).set(if value.is_some() { 1.0 } else { 0.0 });
+        if let Some(value) = value {
+            gauge!(metric, "backend" => backend).set(value as f64);
+        }
+    }
+    counter!("rustfs_memory_allocator_observations_total", "backend" => backend).increment(1);
 }
 
 /// Track encoded bytes in the queue hand-off between erasure encode and disk writers.
@@ -3220,6 +3973,239 @@ mod tests {
         }
     }
 
+    #[test]
+    fn allocator_block_bytes_preserve_decreases_missing_and_zero() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sequence = [
+            (None, None, 0.0),
+            (Some(128), Some(128.0), 1.0),
+            (Some(64), Some(64.0), 1.0),
+            (None, Some(64.0), 0.0),
+            (Some(0), Some(0.0), 1.0),
+        ];
+        for (index, (_, expected, available)) in sequence.into_iter().enumerate() {
+            // Debugging snapshots consume values; replay each prefix before its only snapshot.
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                set_metrics_enabled(true);
+                for (current, ..) in sequence.iter().take(index + 1) {
+                    record_allocator_memory_observation(
+                        "mimalloc",
+                        AllocatorMemoryObservation {
+                            allocated_bytes: *current,
+                            ..Default::default()
+                        },
+                    );
+                }
+                set_metrics_enabled(false);
+            });
+            let rows = snapshotter.snapshot().into_vec();
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_allocated_bytes_available"), Some(available));
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_allocated_bytes"), expected);
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_malloc_requested_bytes_available"), Some(0.0));
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_malloc_requested_bytes"), None);
+        }
+    }
+
+    #[test]
+    fn allocator_current_availability_tracks_missing_zero_and_recovery() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sequence = [
+            (None, None, None, None, 0.0, 0.0),
+            (Some(128), None, Some(128.0), None, 1.0, 0.0),
+            (None, Some(256), Some(128.0), Some(256.0), 0.0, 1.0),
+            (None, None, Some(128.0), Some(256.0), 0.0, 0.0),
+            (Some(0), Some(0), Some(0.0), Some(0.0), 1.0, 1.0),
+            (Some(64), Some(32), Some(64.0), Some(32.0), 1.0, 1.0),
+        ];
+        for (index, (_, _, expected_reserved, expected_committed, reserved_available, committed_available)) in
+            sequence.into_iter().enumerate()
+        {
+            // Debugging snapshots consume values, so replay each prefix before its only snapshot.
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                set_metrics_enabled(true);
+                for (reserved, committed, ..) in sequence.iter().take(index + 1) {
+                    record_allocator_memory_observation(
+                        "mimalloc",
+                        AllocatorMemoryObservation {
+                            reserved_bytes: *reserved,
+                            committed_bytes: *committed,
+                            ..Default::default()
+                        },
+                    );
+                }
+                set_metrics_enabled(false);
+            });
+            let rows = snapshotter.snapshot().into_vec();
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_reserved_bytes"), expected_reserved);
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_committed_bytes"), expected_committed);
+            assert_eq!(
+                gauge_value(&rows, "rustfs_memory_allocator_reserved_bytes_available"),
+                Some(reserved_available),
+            );
+            assert_eq!(
+                gauge_value(&rows, "rustfs_memory_allocator_committed_bytes_available"),
+                Some(committed_available),
+            );
+            assert_eq!(
+                counter_total(&rows, "rustfs_memory_allocator_observations_total"),
+                Some(u64::try_from(index + 1).expect("test sequence length fits in u64")),
+                "unavailable samples must still advance the observation count",
+            );
+        }
+    }
+
+    const ALLOCATOR_RECLAIM_TOTAL_METRICS: [(&str, &str); 6] = [
+        (
+            "rustfs_memory_allocator_reset_bytes_total",
+            "rustfs_memory_allocator_reset_bytes_total_available",
+        ),
+        (
+            "rustfs_memory_allocator_purged_bytes_total",
+            "rustfs_memory_allocator_purged_bytes_total_available",
+        ),
+        (
+            "rustfs_memory_allocator_commit_calls_total",
+            "rustfs_memory_allocator_commit_calls_total_available",
+        ),
+        (
+            "rustfs_memory_allocator_reset_calls_total",
+            "rustfs_memory_allocator_reset_calls_total_available",
+        ),
+        (
+            "rustfs_memory_allocator_purge_calls_total",
+            "rustfs_memory_allocator_purge_calls_total_available",
+        ),
+        (
+            "rustfs_memory_allocator_arena_purge_passes_total",
+            "rustfs_memory_allocator_arena_purge_passes_total_available",
+        ),
+    ];
+
+    fn allocator_reclaim_observation(values: [Option<u64>; 6]) -> AllocatorMemoryObservation {
+        AllocatorMemoryObservation {
+            reset_bytes_total: values[0],
+            purged_bytes_total: values[1],
+            commit_calls_total: values[2],
+            reset_calls_total: values[3],
+            purge_calls_total: values[4],
+            arena_purge_passes_total: values[5],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn allocator_reclaim_totals_track_presence_zero_decrease_and_recovery() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sequence = [
+            [None; 6],
+            [Some(8192), Some(4096), Some(30), Some(20), Some(10), Some(5)],
+            [None, Some(2048), None, Some(15), None, Some(4)],
+            [Some(0); 6],
+            [None; 6],
+            [Some(1024), Some(2048), Some(3), Some(4), Some(5), Some(6)],
+        ];
+        for (index, current) in sequence.iter().enumerate() {
+            // Recorder snapshots consume values; replay each prefix before its only snapshot.
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || {
+                set_metrics_enabled(true);
+                for values in sequence.iter().take(index + 1) {
+                    record_allocator_memory_observation("mimalloc", allocator_reclaim_observation(*values));
+                }
+                set_metrics_enabled(false);
+            });
+            let rows = recorder.snapshotter().snapshot().into_vec();
+            for (field, (metric, availability_metric)) in ALLOCATOR_RECLAIM_TOTAL_METRICS.iter().enumerate() {
+                let expected = sequence[..=index]
+                    .iter()
+                    .rev()
+                    .find_map(|values| values[field])
+                    .map(|value| value as f64);
+                assert_eq!(gauge_value(&rows, metric), expected, "sample {index}, {metric}");
+                assert_eq!(
+                    gauge_value(&rows, availability_metric),
+                    Some(if current[field].is_some() { 1.0 } else { 0.0 }),
+                    "sample {index}, {availability_metric}",
+                );
+            }
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_reserved_bytes_available"), Some(0.0));
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_committed_bytes_available"), Some(0.0));
+            assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_malloc_requested_bytes_available"), Some(0.0));
+            assert_eq!(
+                counter_total(&rows, "rustfs_memory_allocator_observations_total"),
+                Some(u64::try_from(index + 1).expect("sample count fits in u64")),
+            );
+        }
+    }
+
+    #[test]
+    fn allocator_reclaim_totals_respect_disabled_recording() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            set_metrics_enabled(false);
+            record_allocator_memory_observation("mimalloc", allocator_reclaim_observation([Some(128); 6]));
+        });
+        let rows = recorder.snapshotter().snapshot().into_vec();
+        for (metric, availability_metric) in ALLOCATOR_RECLAIM_TOTAL_METRICS {
+            assert_eq!(gauge_value(&rows, metric), None);
+            assert_eq!(gauge_value(&rows, availability_metric), None);
+        }
+        assert_eq!(counter_total(&rows, "rustfs_memory_allocator_observations_total"), None);
+    }
+
+    #[test]
+    fn allocator_observation_progress_includes_unavailable_samples() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            set_metrics_enabled(true);
+            record_allocator_memory_observation("mimalloc", AllocatorMemoryObservation::default());
+            record_allocator_memory_observation("mimalloc", AllocatorMemoryObservation::default());
+            set_metrics_enabled(false);
+        });
+        let rows = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_total(&rows, "rustfs_memory_allocator_observations_total"), Some(2));
+        assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_reserved_bytes"), None);
+        assert_eq!(gauge_value(&rows, "rustfs_memory_allocator_committed_bytes"), None);
+        // The first snapshot consumed the counter; reading again must add no observations.
+        let unchanged = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_total(&unchanged, "rustfs_memory_allocator_observations_total"), Some(0));
+    }
+
+    #[test]
+    fn allocator_observation_metrics_respect_disabled_recording() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            set_metrics_enabled(false);
+            record_allocator_memory_observation(
+                "mimalloc",
+                AllocatorMemoryObservation {
+                    reserved_bytes: Some(64),
+                    committed_bytes: Some(32),
+                    ..Default::default()
+                },
+            );
+        });
+        let rows = snapshotter.snapshot().into_vec();
+        for name in [
+            "rustfs_memory_allocator_reserved_bytes_available",
+            "rustfs_memory_allocator_committed_bytes_available",
+            "rustfs_memory_allocator_reserved_bytes",
+            "rustfs_memory_allocator_committed_bytes",
+        ] {
+            assert_eq!(gauge_value(&rows, name), None);
+        }
+        assert_eq!(counter_total(&rows, "rustfs_memory_allocator_observations_total"), None);
+    }
+
     /// Replaces four smoke tests that called the zero-copy and bytes-pool recorders
     /// and asserted nothing (rustfs/backlog#1836). The same calls now run against a
     /// local recorder: every metric name these helpers own must be emitted, the
@@ -3342,6 +4328,16 @@ mod tests {
     fn test_record_get_object_stage_metrics() {
         record_get_object_stage_duration("s3_handler", "request_context", 0.001);
         record_get_object_stage_duration_by_size("legacy_duplex", "metadata", "plain_single_part", "le_4kib", 0.001);
+        record_get_object_quantized_range_request("legacy_duplex", "plain_single_part", "le_1mib", "1mib", 64 * 1024);
+        record_get_object_quantized_range_segment("legacy_duplex", "plain_single_part", "le_1mib", "1mib");
+        record_get_object_quantized_range_reader_setup("legacy_duplex", "plain_single_part", "le_1mib", "1mib");
+        record_get_object_quantized_range_quorum_window_bytes(
+            "legacy_duplex",
+            "plain_single_part",
+            "le_1mib",
+            "1mib",
+            2 * 1024 * 1024,
+        );
         record_get_object_reader_path("codec_streaming");
         record_get_object_reader_path_by_size("codec_streaming", "plain_single_part", "le_1mib");
         record_get_object_codec_streaming_fallback("range");
@@ -3426,6 +4422,26 @@ mod tests {
         });
 
         assert!(0.005_f64.is_sign_positive());
+    }
+
+    #[test]
+    fn quantized_range_shape_metrics_capture_frame_and_dispatch_totals() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            set_get_stage_metrics_enabled(true);
+            record_get_object_quantized_range_frames("legacy_duplex", "plain_single_part", "le_1mib", "256kib", 8);
+            record_get_object_quantized_range_read_dispatches("legacy_duplex", "plain_single_part", "le_1mib", "256kib", 11);
+            set_get_stage_metrics_enabled(false);
+        });
+
+        let rows = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_total(&rows, "rustfs_io_get_object_quantized_range_frames_total"), Some(8));
+        assert_eq!(
+            counter_total(&rows, "rustfs_io_get_object_quantized_range_read_dispatches_total"),
+            Some(11)
+        );
     }
 
     #[test]
@@ -3617,6 +4633,9 @@ mod tests {
             PUT_STAGE_PUT_OBJECT_OPERATION_BODY_TO_COMMIT_SUBMIT,
             PUT_STAGE_PUT_OBJECT_OPERATION_RESULT_RETURN,
             PUT_STAGE_PUT_OBJECT_OPERATION_FIRST_POLL_DELAY,
+            PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_LIFECYCLE_LOCK,
+            PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_METADATA_LOCK,
+            PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_AUTHORITY_READ,
             PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_ACQUIRED_TO_COMMIT_READY,
             PUT_STAGE_PUT_OBJECT_COMMIT_READY_PRECONDITION_AND_TIMESTAMP,
             PUT_STAGE_PUT_OBJECT_COMMIT_READY_EXPECTED_VERSION_LOOKUP,
@@ -3640,6 +4659,7 @@ mod tests {
             PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_SNAPSHOT_ADMISSION,
             PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_OBJECT_STORE_LOOKUP,
             PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_CONTEXT_BUILD,
+            PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START,
             PUT_STAGE_PUT_OBJECT_COMMIT_SUBMIT_TO_CLOSURE_ENTER,
             PUT_STAGE_PUT_OBJECT_COMMIT_CLOSURE_ENTER_TO_FIRST_AWAIT,
             PUT_STAGE_PUT_OBJECT_COMMIT_CLOSURE_TOTAL,
@@ -3719,6 +4739,10 @@ mod tests {
             PUT_STAGE_SET_DISK_RENAME_DISK_WAIT_LOCAL,
             PUT_STAGE_SET_DISK_RENAME_DISK_WAIT_REMOTE,
             PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_PREPARE,
+            PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_JSON_ENCODE,
+            PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_MSGPACK_ENCODE,
+            PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT,
+            PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST,
             PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC,
             PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT,
             PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_FIRST_PENDING_TO_READY,
@@ -3777,6 +4801,7 @@ mod tests {
                 || *stage == PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_ACQUIRED_TO_COMMIT_READY
                 || stage.starts_with("put_object_commit_ready_")
                 || stage.starts_with("put_object_quota_begin_")
+                || *stage == PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START
                 || *stage == PUT_STAGE_PUT_OBJECT_COMMIT_SUBMIT_TO_CLOSURE_ENTER
                 || *stage == PUT_STAGE_PUT_OBJECT_COMMIT_CLOSURE_ENTER_TO_FIRST_AWAIT
                 || *stage == PUT_STAGE_PUT_OBJECT_COMMIT_CLOSURE_TOTAL
@@ -3793,6 +4818,14 @@ mod tests {
             PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_TRANSPORT_CALL_POLL_PENDING_COUNT,
         ];
         assert_eq!(count_stages.iter().copied().collect::<HashSet<_>>().len(), count_stages.len());
+        let byte_samples = [
+            (PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_JSON_BYTES, 0_usize),
+            (PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_MSGPACK_BYTES, 17_usize),
+        ];
+        assert_eq!(
+            byte_samples.iter().map(|(stage, _)| *stage).collect::<HashSet<_>>().len(),
+            byte_samples.len()
+        );
 
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
@@ -3804,12 +4837,18 @@ mod tests {
             for stage in count_stages {
                 record_put_object_stage_count(stage, 1);
             }
+            for (stage, bytes) in byte_samples {
+                record_put_object_stage_bytes(stage, bytes + 1);
+            }
             set_put_stage_metrics_enabled(true);
             for stage in stages {
                 record_put_object_stage_duration(stage, 1.0);
             }
             for stage in count_stages {
                 record_put_object_stage_count(stage, 1);
+            }
+            for (stage, bytes) in byte_samples {
+                record_put_object_stage_bytes(stage, bytes);
             }
             set_put_stage_metrics_enabled(false);
         });
@@ -3819,6 +4858,25 @@ mod tests {
             counter_total(&rows, "rustfs_s3_put_object_stage_count"),
             Some(u64::try_from(count_stages.len()).expect("count stage length fits u64")),
         );
+        let recorded_bytes = rows
+            .iter()
+            .filter(|(composite, _, _, _)| {
+                composite.kind() == MetricKind::Histogram && composite.key().name() == "rustfs_s3_put_object_stage_bytes"
+            })
+            .flat_map(|(composite, _, _, _)| {
+                composite
+                    .key()
+                    .labels()
+                    .filter(|label| label.key() == "stage")
+                    .map(|label| label.value().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(recorded_bytes.len(), byte_samples.len());
+        assert!(byte_samples.iter().all(|(stage, _)| recorded_bytes.contains(*stage)));
+        let mut byte_values = histogram_samples(&rows, "rustfs_s3_put_object_stage_bytes");
+        byte_values.sort_by(f64::total_cmp);
+        assert_eq!(byte_values, vec![0.0, 17.0]);
         let recorded = rows
             .into_iter()
             .filter(|(composite, _, _, _)| {
@@ -3972,6 +5030,68 @@ mod tests {
     }
 
     #[test]
+    fn put_rename_dst_dir_fsync_group_metrics_are_static_and_gated() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let wait = std::time::Duration::from_millis(2);
+        metrics::with_local_recorder(&recorder, || {
+            set_put_stage_metrics_enabled(false);
+            record_put_rename_dst_dir_fsync_group_enqueue("accepted");
+            record_put_rename_dst_dir_fsync_group_batch(3);
+            record_put_rename_dst_dir_fsync_group_queue_wait(wait);
+            record_put_rename_dst_dir_fsync_group_physical_sync(true);
+
+            assert!(snapshotter.snapshot().into_vec().is_empty());
+            set_put_stage_metrics_enabled(true);
+            record_put_rename_dst_dir_fsync_group_enqueue("accepted");
+            record_put_rename_dst_dir_fsync_group_enqueue("group_limit");
+            record_put_rename_dst_dir_fsync_group_enqueue("group_limit");
+            record_put_rename_dst_dir_fsync_group_enqueue("waiter_limit");
+            record_put_rename_dst_dir_fsync_group_batch(1);
+            record_put_rename_dst_dir_fsync_group_batch(2);
+            record_put_rename_dst_dir_fsync_group_queue_wait(wait);
+            record_put_rename_dst_dir_fsync_group_physical_sync(true);
+            record_put_rename_dst_dir_fsync_group_physical_sync(true);
+            record_put_rename_dst_dir_fsync_group_physical_sync(false);
+            set_put_stage_metrics_enabled(false);
+        });
+
+        let rows = snapshotter.snapshot().into_vec();
+        assert_eq!(rows.len(), 8);
+        let enqueue = "rustfs_s3_put_object_rename_dst_dir_fsync_group_enqueue_total";
+        let batch = "rustfs_s3_put_object_rename_dst_dir_fsync_group_batch_waiters";
+        let queue_wait = "rustfs_s3_put_object_rename_dst_dir_fsync_group_queue_wait_ms";
+        let physical = "rustfs_s3_put_object_rename_dst_dir_fsync_group_physical_sync_total";
+        let value = |name: &str, label: Option<(&str, &str)>| {
+            rows.iter()
+                .find(|(key, _, _, _)| {
+                    key.key().name() == name && key.key().labels().map(|item| (item.key(), item.value())).eq(label)
+                })
+                .map(|(_, _, _, value)| value)
+                .expect("metric with the expected label set")
+        };
+
+        assert!(matches!(value(enqueue, Some(("outcome", "accepted"))), DebugValue::Counter(1)));
+        assert!(matches!(value(enqueue, Some(("outcome", "group_limit"))), DebugValue::Counter(2)));
+        assert!(matches!(value(enqueue, Some(("outcome", "waiter_limit"))), DebugValue::Counter(1)));
+        assert!(matches!(value(physical, Some(("outcome", "success"))), DebugValue::Counter(2)));
+        assert!(matches!(value(physical, Some(("outcome", "error"))), DebugValue::Counter(1)));
+        assert!(matches!(
+            value(batch, Some(("kind", "single"))),
+            DebugValue::Histogram(samples) if samples.len() == 1 && samples[0].0 == 1.0
+        ));
+        assert!(matches!(
+            value(batch, Some(("kind", "multi"))),
+            DebugValue::Histogram(samples) if samples.len() == 1 && samples[0].0 == 2.0
+        ));
+        assert!(matches!(
+            value(queue_wait, None),
+            DebugValue::Histogram(samples) if samples.len() == 1 && samples[0].0 == 2.0
+        ));
+    }
+
+    #[test]
     fn put_rename_code_level_metrics_are_static_and_gated() {
         let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let recorder = DebuggingRecorder::new();
@@ -3980,13 +5100,16 @@ mod tests {
             set_put_stage_metrics_enabled(false);
             record_put_rename_fdatasync_batch(PUT_RENAME_FDATASYNC_BATCH_MODE_SERIAL, 2);
             record_put_rename_fdatasync_group_wait(PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_LEADER, 1.0);
+            record_put_rename_fdatasync_group_wait(PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER_TIMEOUT, 3.0);
             record_put_rename_fdatasync_group_outstanding(PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_ENQUEUE_WAITERS, 2);
             record_put_rename_disk_wait_completion(PUT_RENAME_DISK_WAIT_COMPLETION_POSITION_QUORUM_FIRST, 3.0);
             record_put_rename_quorum_wait_fanout(4, 3, 3, 1, 0);
 
             set_put_stage_metrics_enabled(true);
             record_put_rename_fdatasync_batch(PUT_RENAME_FDATASYNC_BATCH_MODE_PARALLEL, 9);
+            record_put_rename_fdatasync_batch(PUT_RENAME_FDATASYNC_BATCH_MODE_GROUPED, 4);
             record_put_rename_fdatasync_group_wait(PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_LEADER, 1.0);
+            record_put_rename_fdatasync_group_wait(PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER_TIMEOUT, 3.0);
             record_put_rename_fdatasync_group_wait(PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER, 2.0);
             record_put_rename_fdatasync_group_outstanding(PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_ENQUEUE_WAITERS, 2);
             record_put_rename_fdatasync_group_outstanding(PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_ENQUEUE_FILES, 4);
@@ -4000,7 +5123,10 @@ mod tests {
         });
 
         let rows = snapshotter.snapshot().into_vec();
-        assert_eq!(histogram_samples(&rows, "rustfs_s3_put_object_rename_fdatasync_batch_files"), vec![9.0]);
+        assert_eq!(
+            histogram_samples(&rows, "rustfs_s3_put_object_rename_fdatasync_batch_files"),
+            vec![4.0, 9.0]
+        );
         let batch_modes = rows
             .iter()
             .filter(|(composite, _, _, _)| {
@@ -4016,13 +5142,19 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect::<HashSet<_>>();
-        assert_eq!(batch_modes, HashSet::from([PUT_RENAME_FDATASYNC_BATCH_MODE_PARALLEL.to_string()]));
+        assert_eq!(
+            batch_modes,
+            HashSet::from([
+                PUT_RENAME_FDATASYNC_BATCH_MODE_GROUPED.to_string(),
+                PUT_RENAME_FDATASYNC_BATCH_MODE_PARALLEL.to_string(),
+            ])
+        );
 
         let quorum_samples = histogram_samples(&rows, "rustfs_s3_put_object_rename_quorum_wait_fanout_disks");
         assert_eq!(quorum_samples, vec![0.0, 1.0, 3.0, 3.0, 4.0]);
         assert_eq!(
             histogram_samples(&rows, "rustfs_s3_put_object_rename_fdatasync_group_wait_ms"),
-            vec![1.0, 2.0]
+            vec![1.0, 2.0, 3.0]
         );
         assert_eq!(
             histogram_samples(&rows, "rustfs_s3_put_object_rename_fdatasync_group_outstanding"),
@@ -4052,6 +5184,7 @@ mod tests {
             HashSet::from([
                 PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_LEADER.to_string(),
                 PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER.to_string(),
+                PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER_TIMEOUT.to_string(),
             ])
         );
         let group_outstanding_states = rows
@@ -4126,6 +5259,158 @@ mod tests {
                 PUT_RENAME_QUORUM_FANOUT_STATE_PANIC.to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn ecstore_rename_fault_metrics_remain_visible_without_stage_metrics() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            set_put_stage_metrics_enabled(false);
+            record_ecstore_rename_admission(false, 1, Duration::from_nanos(10), false);
+            record_ecstore_rename_admission(false, 1, Duration::ZERO, true);
+            record_ecstore_rename_admission(true, 4, Duration::ZERO, true);
+            record_ecstore_rename_quarantine(false, 1, Duration::from_secs(1));
+            record_ecstore_rename_quarantine_released(false, 1);
+            record_ecstore_rename_quarantine(true, 3, Duration::from_secs(1));
+            record_ecstore_rename_quarantine_no_runtime(true, 3);
+        });
+
+        let rows = snapshotter.snapshot().into_vec();
+        let counter_by_mode = |name: &str, mode: &str| {
+            rows.iter()
+                .filter(|(composite, _, _, _)| {
+                    composite.kind() == MetricKind::Counter
+                        && composite.key().name() == name
+                        && composite
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "mode" && label.value() == mode)
+                })
+                .map(|(_, _, _, value)| match value {
+                    DebugValue::Counter(value) => *value,
+                    other => panic!("{name} is registered as a counter but holds {other:?}"),
+                })
+                .sum::<u64>()
+        };
+        assert_eq!(counter_by_mode("rustfs_ecstore_rename_admission_timeouts_total", "unary"), 1);
+        assert_eq!(counter_by_mode("rustfs_ecstore_rename_admission_timeouts_total", "batch"), 1);
+        assert_eq!(counter_total(&rows, "rustfs_ecstore_rename_quarantine_events_total"), Some(2));
+        assert_eq!(counter_total(&rows, "rustfs_ecstore_rename_quarantine_items_total"), Some(4));
+        assert_eq!(counter_by_mode("rustfs_ecstore_rename_quarantine_released_items_total", "unary"), 1);
+        assert_eq!(counter_by_mode("rustfs_ecstore_rename_quarantine_released_items_total", "batch"), 0);
+        assert_eq!(counter_by_mode("rustfs_ecstore_rename_quarantine_no_runtime_items_total", "unary"), 0);
+        assert_eq!(counter_by_mode("rustfs_ecstore_rename_quarantine_no_runtime_items_total", "batch"), 3);
+
+        let mut active_items = rows
+            .iter()
+            .filter(|(composite, _, _, _)| {
+                composite.kind() == MetricKind::Gauge && composite.key().name() == "rustfs_ecstore_rename_quarantine_active_items"
+            })
+            .map(|(composite, _, _, value)| {
+                let mode = composite
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "mode")
+                    .map(|label| label.value().to_string())
+                    .expect("rename quarantine gauge must carry the bounded mode label");
+                let DebugValue::Gauge(value) = value else {
+                    panic!("rename quarantine active items must be a gauge")
+                };
+                (mode, value.0)
+            })
+            .collect::<Vec<_>>();
+        active_items.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(active_items, vec![("batch".to_owned(), 3.0), ("unary".to_owned(), 0.0)]);
+
+        assert!(
+            rows.iter()
+                .filter(|(composite, _, _, _)| composite.key().name().starts_with("rustfs_ecstore_rename_"))
+                .flat_map(|(composite, _, _, _)| composite.key().labels())
+                .all(|label| label.key() == "mode" && matches!(label.value(), "batch" | "unary")),
+            "fault metrics must use only the bounded rename mode label"
+        );
+        set_put_stage_metrics_enabled(false);
+    }
+
+    #[test]
+    fn ecstore_rename_batch_candidate_metrics_are_gated_and_bounded() {
+        let _guard = METRICS_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_put_stage_metrics_enabled(false);
+        let disabled_before = snapshot_ecstore_rename_diagnostics();
+        record_ecstore_rename_remote_rpc(ECSTORE_RENAME_RPC_KIND_ORDINARY);
+        record_ecstore_rename_batch_candidate_peer(4, 4);
+        record_ecstore_rename_admission(false, 1, Duration::from_nanos(10), false);
+        record_ecstore_rename_quarantine(true, 4, Duration::from_nanos(30));
+        record_ecstore_rename_batch_client_stream_to_first(Duration::from_nanos(10));
+        assert_eq!(snapshot_ecstore_rename_diagnostics(), disabled_before);
+
+        set_put_stage_metrics_enabled(true);
+        let before = snapshot_ecstore_rename_diagnostics();
+        for kind in ECSTORE_RENAME_RPC_KINDS {
+            record_ecstore_rename_remote_rpc(kind);
+        }
+        record_ecstore_rename_batch_candidate_peer(4, 4);
+        record_ecstore_rename_batch_candidate_peer(4, 3);
+        record_ecstore_rename_batch_candidate_peer(4, 0);
+        record_ecstore_rename_batch_candidate_peer(20, 20);
+        record_ecstore_rename_batch_planned(4);
+        record_ecstore_rename_batch_stream_started(4);
+        record_ecstore_rename_batch_item_completed();
+        record_ecstore_rename_batch_fallback(3);
+        record_ecstore_rename_batch_not_dispatched(2);
+        record_ecstore_rename_batch_may_have_published(4);
+        record_ecstore_rename_batch_terminal_missing(1);
+        record_ecstore_rename_admission(false, 1, Duration::from_nanos(10), false);
+        record_ecstore_rename_admission(true, 4, Duration::from_nanos(20), true);
+        record_ecstore_rename_quarantine(true, 4, Duration::from_nanos(30));
+        record_ecstore_rename_quarantine_released(true, 3);
+        record_ecstore_rename_quarantine_no_runtime(true, 1);
+        record_ecstore_rename_batch_client_stream_to_first(Duration::from_nanos(10));
+        record_ecstore_rename_batch_client_first_to_last(Duration::from_nanos(20));
+        record_ecstore_rename_batch_server_dispatch_to_first(Duration::from_nanos(30));
+        record_ecstore_rename_batch_server_first_to_last(Duration::from_nanos(40));
+        set_put_stage_metrics_enabled(false);
+
+        let after = snapshot_ecstore_rename_diagnostics();
+        for index in 0..ECSTORE_RENAME_RPC_KINDS.len() {
+            assert_eq!(after.rpc_counts[index] - before.rpc_counts[index], 1);
+        }
+        assert_eq!(after.remote_width_counts[4] - before.remote_width_counts[4], 3);
+        assert_eq!(after.remote_width_counts[17] - before.remote_width_counts[17], 1);
+        assert_eq!(after.batchable_width_counts[0] - before.batchable_width_counts[0], 1);
+        assert_eq!(after.batchable_width_counts[3] - before.batchable_width_counts[3], 1);
+        assert_eq!(after.batchable_width_counts[4] - before.batchable_width_counts[4], 1);
+        assert_eq!(after.batchable_width_counts[17] - before.batchable_width_counts[17], 1);
+        assert_eq!(after.coverage_counts[0] - before.coverage_counts[0], 1);
+        assert_eq!(after.coverage_counts[1] - before.coverage_counts[1], 1);
+        assert_eq!(after.coverage_counts[2] - before.coverage_counts[2], 2);
+        assert_eq!(
+            std::array::from_fn::<_, 10, _>(|index| {
+                after.batch_execution_counts[index] - before.batch_execution_counts[index]
+            }),
+            [1, 4, 1, 4, 1, 1, 3, 2, 4, 1]
+        );
+        assert_eq!(
+            std::array::from_fn::<_, 10, _>(|index| after.admission_counts[index] - before.admission_counts[index]),
+            [1, 1, 10, 10, 0, 1, 4, 20, 20, 1]
+        );
+        assert_eq!(
+            std::array::from_fn::<_, 12, _>(|index| after.quarantine_counts[index] - before.quarantine_counts[index]),
+            [0, 0, 0, 0, 0, 0, 1, 4, 30, 30, 3, 1]
+        );
+        assert_eq!(
+            std::array::from_fn::<_, 4, _>(|index| after.batch_timing_counts[index] - before.batch_timing_counts[index]),
+            [1, 1, 1, 1]
+        );
+        assert_eq!(
+            std::array::from_fn::<_, 4, _>(|index| { after.batch_timing_total_ns[index] - before.batch_timing_total_ns[index] }),
+            [10, 20, 30, 40]
+        );
+        for (actual, expected) in after.batch_timing_max_ns.into_iter().zip([10, 20, 30, 40]) {
+            assert!(actual >= expected);
+        }
     }
 
     #[test]
@@ -4681,6 +5966,130 @@ mod tests {
             worker.join().expect("stage worker should not panic");
         }
         assert_eq!(current(), current_before);
+    }
+
+    #[test]
+    fn disk_fsync_worker_metrics_gate_and_finish_existing_guards() {
+        let _lock = METRICS_FLAG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            set_put_stage_metrics_enabled(false);
+            assert!(start_disk_fsync_worker_metrics().is_none());
+            assert!(snapshotter.snapshot().into_vec().is_empty());
+
+            set_put_stage_metrics_enabled(true);
+            let worker = start_disk_fsync_worker_metrics().expect("enabled worker diagnostics");
+            let spin = worker.start_idle_spin();
+            set_put_stage_metrics_enabled(false);
+            spin.finish(17);
+            drop(worker);
+        });
+        let rows = snapshotter.snapshot().into_vec();
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_workers_current"), Some(0.0));
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_spinning_workers_current"), Some(0.0));
+        assert_eq!(counter_total(&rows, "rustfs_disk_fsync_idle_spin_iterations"), Some(17));
+        assert_eq!(counter_total(&rows, "rustfs_disk_fsync_idle_spin_episodes"), Some(1));
+        assert_eq!(DISK_FSYNC_WORKER_METRICS.workers.load(Ordering::Relaxed), 0);
+        assert_eq!(DISK_FSYNC_WORKER_METRICS.spinning_workers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn disk_fsync_worker_metrics_record_concurrent_peaks_and_spin_iterations() {
+        const WORKERS: usize = 4;
+        let state = DiskFsyncWorkerMetricsState::default();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let entered = Barrier::new(WORKERS + 1);
+        let release = Barrier::new(WORKERS + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                scope.spawn(|| {
+                    metrics::with_local_recorder(&recorder, || {
+                        let worker = start_disk_fsync_worker_metrics_with_state(&state);
+                        let spin = worker.start_idle_spin();
+                        entered.wait();
+                        release.wait();
+                        spin.finish(256);
+                    });
+                });
+            }
+            entered.wait();
+            let observed = (
+                state.workers.load(Ordering::Relaxed),
+                state.spinning_workers.load(Ordering::Relaxed),
+                state.workers_peak.load(Ordering::Relaxed),
+                state.spinning_workers_peak.load(Ordering::Relaxed),
+            );
+            release.wait();
+            assert_eq!(observed, (4, 4, 4, 4));
+        });
+        let rows = snapshotter.snapshot().into_vec();
+        assert_eq!(state.workers.load(Ordering::Relaxed), 0);
+        assert_eq!(state.spinning_workers.load(Ordering::Relaxed), 0);
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_workers_current"), Some(0.0));
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_spinning_workers_current"), Some(0.0));
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_workers_peak"), Some(4.0));
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_spinning_workers_peak"), Some(4.0));
+        assert_eq!(counter_total(&rows, "rustfs_disk_fsync_idle_spin_episodes"), Some(4));
+        assert_eq!(counter_total(&rows, "rustfs_disk_fsync_idle_spin_iterations"), Some(1024));
+        assert_eq!(histogram_samples(&rows, "rustfs_disk_fsync_idle_spin_duration_ms").len(), 4);
+        assert!(rows.iter().all(|(key, _, _, _)| key.key().labels().next().is_none()));
+    }
+
+    #[test]
+    fn disk_fsync_worker_metrics_balance_panicking_workers() {
+        let state = DiskFsyncWorkerMetricsState::default();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics::with_local_recorder(&recorder, || {
+                let worker = start_disk_fsync_worker_metrics_with_state(&state);
+                let _spin = worker.start_idle_spin();
+                panic!("worker unwound while idle diagnostics were active");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(state.workers.load(Ordering::Relaxed), 0);
+        assert_eq!(state.spinning_workers.load(Ordering::Relaxed), 0);
+        let rows = snapshotter.snapshot().into_vec();
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_workers_current"), Some(0.0));
+        assert_eq!(gauge_value(&rows, "rustfs_disk_fsync_spinning_workers_current"), Some(0.0));
+        assert_eq!(counter_total(&rows, "rustfs_disk_fsync_idle_spin_episodes"), None);
+    }
+
+    #[test]
+    fn disk_fsync_worker_metrics_keep_peak_when_publication_is_reordered() {
+        let peak = AtomicU64::new(0);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let peak = &peak;
+            let recorder = &recorder;
+            scope.spawn(move || {
+                record_disk_fsync_worker_peak(peak, 1, |delta| {
+                    first_tx.send(()).expect("first peak was observed");
+                    release_rx.recv().expect("allow delayed publication");
+                    metrics::with_local_recorder(recorder, || {
+                        gauge_update_cached!("rustfs_disk_fsync_workers_peak", increment, delta);
+                    });
+                });
+            });
+            first_rx.recv().expect("first peak publication is delayed");
+            record_disk_fsync_worker_peak(peak, 2, |delta| {
+                metrics::with_local_recorder(recorder, || {
+                    gauge_update_cached!("rustfs_disk_fsync_workers_peak", increment, delta);
+                });
+            });
+            release_tx.send(()).expect("release first peak publication");
+        });
+        assert_eq!(peak.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            gauge_value(&snapshotter.snapshot().into_vec(), "rustfs_disk_fsync_workers_peak"),
+            Some(2.0)
+        );
     }
 
     #[test]

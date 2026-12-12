@@ -28,6 +28,7 @@ use crate::{
 use crate::data_usage::load_data_usage_cache;
 use crate::storage_api_contracts::admin::StorageAdminApi;
 use crate::storage_api_contracts::bucket::BucketOptions;
+use futures::FutureExt as _;
 use rustfs_heal_contracts::heal_channel::DriveState;
 use rustfs_madmin::{
     BackendDisks, Disk, ErasureSetInfo, ITEM_INITIALIZING, ITEM_OFFLINE, ITEM_ONLINE, ITEM_UNKNOWN, InfoMessage, MemStats,
@@ -50,9 +51,9 @@ const EVENT_SERVER_INFO: &str = "server_info";
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_DIAGNOSTICS: &str = "diagnostics";
 
-use shadow_rs::shadow;
+mod inventory;
 
-shadow!(build);
+static BUILD_COMMIT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 const SERVER_PING_TIMEOUT: Duration = Duration::from_secs(1);
 const DATA_USAGE_UNAVAILABLE_ERROR: &str = "data usage snapshot unavailable";
@@ -276,121 +277,138 @@ fn collect_runtime_server_stats() -> (MemStats, u64, u64) {
 }
 
 pub async fn get_server_info(get_pools: bool) -> InfoMessage {
-    let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
+    get_server_info_with_inventory(get_pools, false).await.0
+}
 
-    let local = get_local_server_property().await;
+pub async fn get_server_info_with_inventory(
+    get_pools: bool,
+    include_inventory: bool,
+) -> (InfoMessage, Option<rustfs_madmin::ClusterInventory>) {
+    async move {
+        let mut inventory = include_inventory.then(rustfs_madmin::ClusterInventory::default);
+        let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
 
-    let mut servers = {
-        if let Some(sys) = runtime_sources::notification_sys() {
-            sys.server_info().await
-        } else {
-            vec![]
-        }
-    };
+        let local = get_local_server_property().await;
 
-    servers.push(local);
+        let mut servers = {
+            if let Some(sys) = runtime_sources::notification_sys() {
+                sys.server_info().await
+            } else {
+                vec![]
+            }
+        };
 
-    let mut buckets = rustfs_madmin::Buckets::default();
-    let mut objects = rustfs_madmin::Objects::default();
-    let mut versions = rustfs_madmin::Versions::default();
-    let mut delete_markers = rustfs_madmin::DeleteMarkers::default();
-    let mut usage = rustfs_madmin::Usage::default();
-    let mut mode = ITEM_INITIALIZING;
-    let mut backend = rustfs_madmin::ErasureBackend::default();
-    let mut pools: HashMap<i32, HashMap<i32, ErasureSetInfo>> = HashMap::new();
+        servers.push(local);
 
-    if let Some(store) = runtime_sources::object_store_handle() {
-        mode = ITEM_ONLINE;
-        apply_data_usage_result(
-            load_server_info_usage_snapshot(store.clone()).await,
-            &mut buckets,
-            &mut objects,
-            &mut versions,
-            &mut delete_markers,
-            &mut usage,
-        );
-        if buckets.error.is_some() {
-            apply_bucket_namespace_count(
-                store
-                    .list_bucket_for_scanner(&BucketOptions {
-                        cached: true,
-                        no_metadata: true,
-                        ..Default::default()
-                    })
-                    .await,
-                &mut buckets,
-            );
-        }
+        let mut buckets = rustfs_madmin::Buckets::default();
+        let mut objects = rustfs_madmin::Objects::default();
+        let mut versions = rustfs_madmin::Versions::default();
+        let mut delete_markers = rustfs_madmin::DeleteMarkers::default();
+        let mut usage = rustfs_madmin::Usage::default();
+        let mut mode = ITEM_INITIALIZING;
+        let mut backend = rustfs_madmin::ErasureBackend::default();
+        let mut pools: HashMap<i32, HashMap<i32, ErasureSetInfo>> = HashMap::new();
 
-        let backend_info = StorageAdminApi::backend_info(store.as_ref()).await;
+        if let Some(store) = runtime_sources::object_store_handle() {
+            mode = ITEM_ONLINE;
+            let namespace_options = BucketOptions {
+                cached: true,
+                no_metadata: true,
+                ..Default::default()
+            };
+            let load_snapshot = load_server_info_usage_snapshot(store.clone());
+            let (snapshot, namespace) = if include_inventory {
+                let (snapshot, namespace, measured) =
+                    inventory::collect(&store, load_snapshot, store.list_bucket_for_scanner(&namespace_options)).await;
+                inventory = Some(measured);
+                (snapshot, Some(namespace))
+            } else {
+                (load_snapshot.await, None)
+            };
+            apply_data_usage_result(snapshot, &mut buckets, &mut objects, &mut versions, &mut delete_markers, &mut usage);
+            if buckets.error.is_some() {
+                let listing =
+                    inventory::namespace_or_fallback(namespace, store.list_bucket_for_scanner(&namespace_options)).await;
+                apply_bucket_namespace_count(listing, &mut buckets);
+            }
 
-        if let Some(endpoints) = runtime_sources::endpoint_pools() {
-            let (added, report) = reconcile_servers_with_endpoint_topology(&mut servers, &endpoints);
-            if added > 0 || !report.is_complete() {
-                warn!(
-                    event = "admin_v3_info_topology_incomplete",
-                    synthesized_servers = added,
-                    expected_drives = report.expected_drives,
-                    observed_drives = report.observed_drives,
-                    missing_drives = report.missing_drive_ids.len(),
-                    duplicate_drives = report.duplicate_drive_ids.len(),
-                    "admin v3 server_info reconciled endpoint topology before computing backend counters"
-                );
+            let backend_info = StorageAdminApi::backend_info(store.as_ref()).await;
+
+            if let Some(endpoints) = runtime_sources::endpoint_pools() {
+                let (added, report) = reconcile_servers_with_endpoint_topology(&mut servers, &endpoints);
+                if added > 0 || !report.is_complete() {
+                    warn!(
+                        event = "admin_v3_info_topology_incomplete",
+                        synthesized_servers = added,
+                        expected_drives = report.expected_drives,
+                        observed_drives = report.observed_drives,
+                        missing_drives = report.missing_drive_ids.len(),
+                        duplicate_drives = report.duplicate_drive_ids.len(),
+                        "admin v3 server_info reconciled endpoint topology before computing backend counters"
+                    );
+                }
+            }
+
+            let mut all_disks: Vec<Disk> = Vec::new();
+            for server in servers.iter() {
+                all_disks.extend(server.disks.clone());
+            }
+            let (online_disks, offline_disks, unknown_disks) = get_online_offline_disks_stats(&all_disks);
+
+            backend = rustfs_madmin::ErasureBackend {
+                backend_type: rustfs_madmin::BackendType::ErasureType,
+                online_disks: online_disks.sum(),
+                offline_disks: offline_disks.sum(),
+                unknown_disks: unknown_disks.sum(),
+                standard_sc_parity: backend_info.standard_sc_parity,
+                rr_sc_parity: backend_info.rr_sc_parity,
+                total_sets: backend_info.total_sets,
+                drives_per_set: backend_info.drives_per_set,
+            };
+            if get_pools {
+                pools = get_pools_info(&all_disks).await.unwrap_or_default();
             }
         }
 
-        let mut all_disks: Vec<Disk> = Vec::new();
-        for server in servers.iter() {
-            all_disks.extend(server.disks.clone());
-        }
-        let (online_disks, offline_disks, unknown_disks) = get_online_offline_disks_stats(&all_disks);
+        let services = rustfs_madmin::Services::default();
 
-        backend = rustfs_madmin::ErasureBackend {
-            backend_type: rustfs_madmin::BackendType::ErasureType,
-            online_disks: online_disks.sum(),
-            offline_disks: offline_disks.sum(),
-            unknown_disks: unknown_disks.sum(),
-            standard_sc_parity: backend_info.standard_sc_parity,
-            rr_sc_parity: backend_info.rr_sc_parity,
-            total_sets: backend_info.total_sets,
-            drives_per_set: backend_info.drives_per_set,
+        if let Some(started) = started {
+            trace!(
+                event = EVENT_SERVER_INFO,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DIAGNOSTICS,
+                state = "completed",
+                mode,
+                include_pools = get_pools,
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "Server info collected"
+            );
+        }
+
+        let info = InfoMessage {
+            mode: Some(mode.to_string()),
+            domain: None,
+            region: None,
+            sqs_arn: None,
+            deployment_id: runtime_sources::deployment_id(),
+            buckets: Some(buckets),
+            objects: Some(objects),
+            versions: Some(versions),
+            delete_markers: Some(delete_markers),
+            usage: Some(usage),
+            backend: Some(backend),
+            services: Some(services),
+            servers: Some(servers),
+            pools: Some(pools),
         };
-        if get_pools {
-            pools = get_pools_info(&all_disks).await.unwrap_or_default();
-        }
+        (info, inventory)
     }
+    .boxed()
+    .await
+}
 
-    let services = rustfs_madmin::Services::default();
-
-    if let Some(started) = started {
-        trace!(
-            event = EVENT_SERVER_INFO,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_DIAGNOSTICS,
-            state = "completed",
-            mode,
-            include_pools = get_pools,
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Server info collected"
-        );
-    }
-
-    InfoMessage {
-        mode: Some(mode.to_string()),
-        domain: None,
-        region: None,
-        sqs_arn: None,
-        deployment_id: runtime_sources::deployment_id(),
-        buckets: Some(buckets),
-        objects: Some(objects),
-        versions: Some(versions),
-        delete_markers: Some(delete_markers),
-        usage: Some(usage),
-        backend: Some(backend),
-        services: Some(services),
-        servers: Some(servers),
-        pools: Some(pools),
-    }
+fn is_online_drive_state(state: &str) -> bool {
+    state == DriveState::Ok.to_string() || state == DriveState::Unformatted.to_string()
 }
 
 /// Classify every drive into online / offline / unknown buckets.
@@ -400,7 +418,7 @@ pub async fn get_server_info(get_pools: bool) -> InfoMessage {
 /// out of the `offline` bucket means a transient probe miss no longer inflates
 /// the offline count for a healthy member, while `online + offline + unknown`
 /// still sums to the pool's total drive count (rustfs/backlog#1049).
-fn get_online_offline_disks_stats(disks_info: &[Disk]) -> (BackendDisks, BackendDisks, BackendDisks) {
+pub fn get_online_offline_disks_stats(disks_info: &[Disk]) -> (BackendDisks, BackendDisks, BackendDisks) {
     let mut online_disks: HashMap<String, usize> = HashMap::new();
     let mut offline_disks: HashMap<String, usize> = HashMap::new();
     let mut unknown_disks: HashMap<String, usize> = HashMap::new();
@@ -412,6 +430,7 @@ fn get_online_offline_disks_stats(disks_info: &[Disk]) -> (BackendDisks, Backend
         unknown_disks.entry(ep.clone()).or_insert(0);
     }
 
+    let mut online_root_disk_count = 0;
     for disk in disks_info {
         let ep = &disk.endpoint;
         let state = &disk.state;
@@ -419,30 +438,28 @@ fn get_online_offline_disks_stats(disks_info: &[Disk]) -> (BackendDisks, Backend
             *unknown_disks.get_mut(ep).expect("endpoint should be in disk map") += 1;
             continue;
         }
-        if *state != DriveState::Ok.to_string() && *state != DriveState::Unformatted.to_string() {
+        if !is_online_drive_state(state) {
             *offline_disks.get_mut(ep).expect("endpoint should be in disk map") += 1;
             continue;
         }
         *online_disks.get_mut(ep).expect("endpoint should be in disk map") += 1;
-    }
-
-    let mut root_disk_count = 0;
-    for di in disks_info {
-        if di.root_disk {
-            root_disk_count += 1;
+        if disk.root_disk {
+            online_root_disk_count += 1;
         }
     }
 
     // When every non-offline, non-unknown drive is a root mount, leave the
     // online tally as-is instead of demoting all of them (matches the prior
     // behavior; the unknown bucket is simply carried through untouched).
-    if disks_info.len() == (root_disk_count + offline_disks.values().sum::<usize>() + unknown_disks.values().sum::<usize>()) {
+    if disks_info.len()
+        == (online_root_disk_count + offline_disks.values().sum::<usize>() + unknown_disks.values().sum::<usize>())
+    {
         return (BackendDisks(online_disks), BackendDisks(offline_disks), BackendDisks(unknown_disks));
     }
 
     for disk in disks_info {
         let ep = &disk.endpoint;
-        if disk.root_disk {
+        if disk.root_disk && is_online_drive_state(&disk.state) {
             *offline_disks.get_mut(ep).expect("endpoint should be in disk map") += 1;
             *online_disks.get_mut(ep).expect("endpoint should be in disk map") -= 1;
         }
@@ -518,7 +535,7 @@ impl EndpointTopology {
                     }
                 };
 
-                topology.aliases.entry(host_port.clone()).or_insert(member_index);
+                topology.aliases.entry(host_port).or_insert(member_index);
                 topology.aliases.entry(ep.to_string()).or_insert(member_index);
                 if let Some(display_endpoint) = ep.url.host_str() {
                     match display_aliases.entry(display_endpoint.to_owned()) {
@@ -679,15 +696,11 @@ async fn get_pools_info(all_disks: &[Disk]) -> Result<HashMap<i32, HashMap<i32, 
         return Err(Error::other("ServerNotInitialized"));
     };
 
-    let mut pools_info: HashMap<i32, HashMap<i32, ErasureSetInfo>> = HashMap::new();
-    for d in all_disks {
-        let pool_info = pools_info.entry(d.pool_index).or_default();
-        let erasure_set = pool_info.entry(d.set_index).or_default();
-
-        if erasure_set.id == 0 {
-            erasure_set.id = d.set_index;
+    collect_pools_info(all_disks, |pool_index, set_index| {
+        let store = store.clone();
+        async move {
             let load = load_data_usage_cache(
-                store.pools[d.pool_index as usize].disk_set[d.set_index as usize].as_ref(),
+                store.pools[pool_index as usize].disk_set[set_index as usize].as_ref(),
                 DATA_USAGE_CACHE_NAME,
             );
             #[cfg(feature = "diagnostic-read-version-caller")]
@@ -695,11 +708,34 @@ async fn get_pools_info(all_disks: &[Disk]) -> Result<HashMap<i32, HashMap<i32, 
                 rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ServerInfoPools,
                 load,
             );
-            match load.await {
-                Ok(cache) => apply_erasure_set_usage(&cache, erasure_set),
-                Err(_) => erasure_set.usage_error = Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
-            }
+            load.await
         }
+    })
+    .await
+}
+
+async fn collect_pools_info<F, Fut>(all_disks: &[Disk], mut load_usage: F) -> Result<HashMap<i32, HashMap<i32, ErasureSetInfo>>>
+where
+    F: FnMut(i32, i32) -> Fut,
+    Fut: std::future::Future<Output = Result<rustfs_data_usage::DataUsageCache>>,
+{
+    let mut pools_info: HashMap<i32, HashMap<i32, ErasureSetInfo>> = HashMap::new();
+    for d in all_disks {
+        let pool_info = pools_info.entry(d.pool_index).or_default();
+        let erasure_set = match pool_info.entry(d.set_index) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let erasure_set = entry.insert(ErasureSetInfo {
+                    id: d.set_index,
+                    ..Default::default()
+                });
+                match load_usage(d.pool_index, d.set_index).await {
+                    Ok(cache) => apply_erasure_set_usage(&cache, erasure_set),
+                    Err(_) => erasure_set.usage_error = Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
+                }
+                erasure_set
+            }
+        };
 
         erasure_set.raw_capacity += d.total_space;
         erasure_set.raw_usage += d.used_space;
@@ -724,17 +760,17 @@ fn apply_erasure_set_usage(cache: &rustfs_data_usage::DataUsageCache, erasure_se
     erasure_set.usage_error = None;
 }
 
-#[allow(clippy::const_is_empty)]
-pub fn get_commit_id() -> String {
-    let ver = if !build::TAG.is_empty() {
-        build::TAG.to_string()
-    } else if !build::SHORT_COMMIT.is_empty() {
-        build::SHORT_COMMIT.to_string()
-    } else {
-        build::PKG_VERSION.to_string()
-    };
+/// Register the build commit identifier produced by the top-level binary.
+/// Subsequent calls are ignored once initialized.
+pub fn set_build_commit_id(commit_id: impl Into<String>) {
+    let _ = BUILD_COMMIT_ID.set(commit_id.into());
+}
 
-    format!("{}@{}", build::COMMIT_DATE_3339, ver)
+pub fn get_commit_id() -> String {
+    BUILD_COMMIT_ID
+        .get()
+        .cloned()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
 #[cfg(test)]
@@ -828,6 +864,35 @@ mod tests {
         assert_eq!(online.sum(), 2, "the two healthy drives are online");
         assert_eq!(offline.sum(), 1, "only the confirmed-offline drive is offline");
         assert_eq!(unknown.sum(), 1, "the unreachable member's drive is unknown, not offline");
+        assert_eq!(
+            online.sum() + offline.sum() + unknown.sum(),
+            disks.len(),
+            "online + offline + unknown must equal the total drive count"
+        );
+    }
+
+    #[test]
+    fn disk_stats_only_demote_online_root_disks() {
+        let mut offline_root = disk_with_state("http://n3:9000/data", ITEM_OFFLINE);
+        offline_root.root_disk = true;
+        let mut unknown_root = disk_with_state("http://n4:9000/data", ITEM_UNKNOWN);
+        unknown_root.root_disk = true;
+        let mut online_root = disk_with_state("http://n5:9000/data", "ok");
+        online_root.root_disk = true;
+
+        let disks = vec![
+            disk_with_state("http://n1:9000/data", "ok"),
+            disk_with_state("http://n2:9000/data", "ok"),
+            offline_root,
+            unknown_root,
+            online_root,
+        ];
+
+        let (online, offline, unknown) = get_online_offline_disks_stats(&disks);
+
+        assert_eq!(online.sum(), 2, "only the two non-root online drives remain online");
+        assert_eq!(offline.sum(), 2, "the offline root drive and demoted online root drive are offline");
+        assert_eq!(unknown.sum(), 1, "the unknown root drive stays in unknown without underflowing online");
         assert_eq!(
             online.sum() + offline.sum() + unknown.sum(),
             disks.len(),
@@ -982,16 +1047,26 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn server_info_reads_complete_observation_without_promoting_authority() {
-        use crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
         use crate::config::com::{read_config, save_config};
         use crate::data_usage::{
             DATA_USAGE_OBJ_NAME_PATH, DATA_USAGE_OBSERVED_OBJ_NAME_PATH, invalidate_data_usage_snapshot_cache,
             load_data_usage_from_backend_cached,
         };
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
         use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
         use std::time::{Duration, SystemTime};
 
         let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket("bucket", &MakeBucketOptions::default())
+            .await
+            .expect("create a real observed bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk("bucket")
+            .await
+            .expect("read current storage-owned incarnation");
         let primary = DataUsageInfo {
             last_update: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
             scanner_epoch: Some(1),
@@ -1015,6 +1090,7 @@ mod tests {
                     versions_count: 4,
                     delete_markers_count: 1,
                     size: 6,
+                    bucket_incarnation: Some(incarnation.to_string()),
                     ..Default::default()
                 },
             )]
@@ -1064,6 +1140,46 @@ mod tests {
             primary_bytes
         );
         invalidate_data_usage_snapshot_cache().await;
+    }
+
+    #[test]
+    fn identity_filtered_usage_remains_unknown_in_server_info() {
+        let mut info = rustfs_data_usage::DataUsageInfo {
+            last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+            buckets_count: 1,
+            objects_total_count: 107,
+            objects_total_size: 1024,
+            buckets_usage: [(
+                "bucket".to_string(),
+                rustfs_data_usage::BucketUsageInfo {
+                    objects_count: 107,
+                    size: 1024,
+                    bucket_incarnation: Some("11111111-1111-4111-8111-111111111111".to_string()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            usage_snapshot_complete: true,
+            ..Default::default()
+        };
+        let current =
+            std::collections::HashMap::from([("bucket".to_string(), "22222222-2222-4222-8222-222222222222".to_string())]);
+        assert_eq!(info.retain_current_bucket_usage_for_admin(&current), 1);
+        assert!(info.buckets_usage.is_empty());
+        assert!(info.usage_snapshot_admin_projection);
+        assert_eq!(info.usage_snapshot_converged, Some(false));
+        let mut buckets = rustfs_madmin::Buckets::default();
+        let mut objects = rustfs_madmin::Objects::default();
+        let mut versions = rustfs_madmin::Versions::default();
+        let mut delete_markers = rustfs_madmin::DeleteMarkers::default();
+        let mut usage = rustfs_madmin::Usage::default();
+        apply_data_usage_result(Ok(info), &mut buckets, &mut objects, &mut versions, &mut delete_markers, &mut usage);
+        assert_eq!(buckets.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
+        assert_eq!(objects.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
+        assert_eq!(versions.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
+        assert_eq!(delete_markers.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
+        assert_eq!(usage.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
     }
 
     #[test]
@@ -1207,6 +1323,59 @@ mod tests {
         let info = get_server_info(false).await;
 
         assert_eq!(info.deployment_id, expected_deployment_id);
+    }
+
+    #[tokio::test]
+    async fn pool_usage_is_loaded_once_per_set_including_set_zero() {
+        let mut disks = Vec::new();
+        for (pool, set, count) in [(0, 0, 16), (1, 0, 16), (1, 1, 4)] {
+            disks.extend((0..count).map(|_| Disk {
+                pool_index: pool,
+                set_index: set,
+                used_space: 10,
+                total_space: 100,
+                ..Default::default()
+            }));
+        }
+        let mut loads = Vec::new();
+        let info = super::collect_pools_info(&disks, |pool, set| {
+            loads.push((pool, set));
+            async move {
+                if pool == 1 && set == 0 {
+                    return Err(crate::error::Error::other("usage unavailable"));
+                }
+                let mut cache = rustfs_data_usage::DataUsageCache::default();
+                cache.info.name = DATA_USAGE_ROOT.to_owned();
+                cache.info.last_update = Some(std::time::SystemTime::UNIX_EPOCH);
+                cache.info.snapshot_complete = true;
+                cache.replace(
+                    DATA_USAGE_ROOT,
+                    "",
+                    rustfs_data_usage::DataUsageEntry {
+                        size: 25,
+                        objects: 2,
+                        ..Default::default()
+                    },
+                );
+                Ok(cache)
+            }
+        })
+        .await
+        .expect("collect mixed successful and unavailable usage");
+        assert_eq!(loads, [(0, 0), (1, 0), (1, 1)]);
+        for (pool, set, count) in [(0, 0, 16), (1, 0, 16), (1, 1, 4)] {
+            let set_info = &info[&pool][&set];
+            assert_eq!(set_info.id, set);
+            assert_eq!(set_info.raw_usage, count * 10);
+            assert_eq!(set_info.raw_capacity, count * 100);
+            if pool == 1 && set == 0 {
+                assert_eq!(set_info.usage_error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
+            } else {
+                assert_eq!(set_info.usage, 25, "logical usage must not multiply by drive count");
+                assert_eq!(set_info.objects_count, 2);
+                assert!(set_info.usage_error.is_none());
+            }
+        }
     }
 
     #[serial]

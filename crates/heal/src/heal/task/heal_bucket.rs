@@ -21,25 +21,33 @@ const MAX_DEFERRED_OBJECTS: usize = 256;
 const MAX_DEFERRED_BYTES: usize = 256 * 1024;
 const MAX_DEFERRED_FORWARD_PAGES: u64 = 2;
 const MAX_DEFERRED_AGE: Duration = Duration::from_secs(30);
+const MAX_RATE_LIMITED_OBJECTS: usize = 3;
 
 struct DeferredObject {
     name: String,
     version_id: Option<String>,
     attempt: u32,
     page: u64,
-    first_failure: Option<tokio::time::Instant>,
-    due: tokio::time::Instant,
+    first_failure: Option<HealInstant>,
+    due: HealInstant,
+    rate_limited: bool,
 }
 
 impl DeferredObject {
+    #[cfg(test)]
     fn new(item: HealListItem, page: u64) -> Self {
+        Self::new_at(item, page, HealRuntime::default().now_instant())
+    }
+
+    fn new_at(item: HealListItem, page: u64, now: HealInstant) -> Self {
         Self {
             name: item.name,
             version_id: item.version_id,
             attempt: 0,
             page,
             first_failure: None,
-            due: tokio::time::Instant::now(),
+            due: now,
+            rate_limited: false,
         }
     }
 
@@ -49,12 +57,22 @@ impl DeferredObject {
             .saturating_add(self.version_id.as_ref().map_or(0, String::capacity))
     }
 
+    #[cfg(test)]
     fn expired(&self) -> bool {
-        self.first_failure.is_some_and(|first| first.elapsed() >= MAX_DEFERRED_AGE)
+        self.expired_at(HealRuntime::default().now_instant())
     }
 
+    fn expired_at(&self, now: HealInstant) -> bool {
+        self.first_failure
+            .is_some_and(|first| now.saturating_duration_since(first) >= MAX_DEFERRED_AGE)
+    }
+
+    #[cfg(test)]
     fn defer(&mut self, delay: Duration) {
-        let now = tokio::time::Instant::now();
+        self.defer_at(delay, HealRuntime::default().now_instant());
+    }
+
+    fn defer_at(&mut self, delay: Duration, now: HealInstant) {
         let first = *self.first_failure.get_or_insert(now);
         self.attempt += 1;
         self.due = (now + delay).min(first + MAX_DEFERRED_AGE);
@@ -89,20 +107,31 @@ impl DeferredWindow {
         Ok(())
     }
 
+    #[cfg(test)]
     fn pop_due(&mut self) -> Option<DeferredObject> {
-        let now = tokio::time::Instant::now();
+        self.pop_due_at(HealRuntime::default().now_instant())
+    }
+
+    fn pop_due_at(&mut self, now: HealInstant) -> Option<DeferredObject> {
         let index = self.objects.iter().position(|item| item.due <= now)?;
         let item = self.objects.remove(index)?;
         self.bytes -= item.payload_bytes();
         Some(item)
     }
 
-    fn next_due(&self) -> Option<tokio::time::Instant> {
+    fn next_due(&self) -> Option<HealInstant> {
         self.objects.iter().map(|item| item.due).min()
     }
 
+    fn can_admit_object(&self) -> bool {
+        // Probe past an isolated SlowDown, but do not start an entire page's
+        // retry age while several objects already report rate pressure.
+        self.objects.iter().filter(|item| item.rate_limited).count() < MAX_RATE_LIMITED_OBJECTS
+    }
+
     fn can_advance(&self, page: u64) -> bool {
-        self.objects.len() < MAX_DEFERRED_OBJECTS
+        self.can_admit_object()
+            && self.objects.len() < MAX_DEFERRED_OBJECTS
             && self.bytes < MAX_DEFERRED_BYTES
             && self
                 .objects
@@ -275,7 +304,7 @@ impl HealTask {
                     !heal_opts.remove && self.recover_bucket_delete_transactions(bucket, &recovery_opts).await?;
 
                 if self.options.recursive {
-                    self.heal_bucket_objects(bucket, "").await?;
+                    self.heal_bucket_objects(bucket, "", self.bucket_incarnation_id).await?;
                 }
                 if unresolved_delete_recovery {
                     return Err(Error::transient_skip("Delete recovery remains unresolved after ordinary bucket heal"));
@@ -306,9 +335,9 @@ impl HealTask {
                     let mut progress = self.progress.write().await;
                     progress.update_stage(3, 3);
                 }
-                Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to heal bucket {bucket}: {e}"),
-                })
+                // Keep storage/quorum identity for the cluster retry classifier.
+                // The structured log above already carries the bucket context.
+                Err(e)
             }
         }
     }
@@ -339,7 +368,7 @@ impl HealTask {
                     .await?
                 {
                     let incarnation = self
-                        .await_with_control(self.storage.admit_bucket_incarnation(&bucket.name))
+                        .await_with_control(self.storage.admit_bucket_heal(&bucket.name, !self.options.no_lock))
                         .await?;
                     buckets.insert(bucket.name, incarnation);
                 }
@@ -409,7 +438,9 @@ impl HealTask {
                         if err.is_recoverable_heal() && retry_attempt < MAX_BUCKET_OBJECT_HEAL_RETRIES {
                             retry_attempt = retry_attempt.saturating_add(1);
                             self.await_with_control(async {
-                                tokio::time::sleep(Self::bucket_object_retry_delay(&self.id, retry_attempt)).await;
+                                self.runtime
+                                    .sleep(Self::bucket_object_retry_delay(&self.id, retry_attempt))
+                                    .await;
                                 Ok(())
                             })
                             .await?;
@@ -520,9 +551,7 @@ impl HealTask {
                     error = %err,
                     "Heal cluster pool metadata failed"
                 );
-                Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to heal cluster pool metadata: {err}"),
-                })
+                Err(err)
             }
             Err(Error::TaskCancelled) => Err(Error::TaskCancelled),
             Err(Error::TaskTimeout) => Err(Error::TaskTimeout),
@@ -539,9 +568,7 @@ impl HealTask {
                     error = %err,
                     "Heal cluster pool metadata failed"
                 );
-                Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to heal cluster pool metadata: {err}"),
-                })
+                Err(err)
             }
         }
     }
@@ -567,21 +594,20 @@ impl HealTask {
             set: self.options.set_index,
             ..Default::default()
         };
+        let bucket_incarnation = self.bucket_incarnation_for_repair(bucket).await?;
         let mut unresolved_delete_recovery = false;
         if let Some(result) = self
-            .await_with_control(self.storage.recover_delete_prefix_transactions(
-                bucket,
-                prefix,
-                self.bucket_incarnation_id,
-                &opts,
-            ))
+            .await_with_control(
+                self.storage
+                    .recover_delete_prefix_transactions(bucket, prefix, bucket_incarnation, &opts),
+            )
             .await?
         {
             unresolved_delete_recovery = result.delete_recovery.is_some_and(|status| status.has_unresolved());
             self.record_result_item(result).await;
         }
 
-        self.heal_bucket_objects(bucket, prefix).await?;
+        self.heal_bucket_objects(bucket, prefix, bucket_incarnation).await?;
         if unresolved_delete_recovery {
             return Err(Error::transient_skip("Delete recovery remains unresolved after ordinary prefix heal"));
         }
@@ -589,7 +615,7 @@ impl HealTask {
     }
 
     #[hotpath::measure]
-    async fn heal_bucket_objects(&self, bucket: &str, prefix: &str) -> Result<()> {
+    async fn heal_bucket_objects(&self, bucket: &str, prefix: &str, traversal_incarnation_id: Option<Uuid>) -> Result<()> {
         let previous_progress = self.get_progress().await;
         let mut scanned = 0u64;
         let mut healed = 0u64;
@@ -631,17 +657,6 @@ impl HealTask {
                 .collect(),
         };
 
-        // Cluster and prefix requests have no bucket identity at admission.
-        // Pin it before enumeration and retain it across sets and object retries:
-        // a deleted candidate must never be repaired or certified in a successor bucket.
-        let traversal_incarnation_id = match self.bucket_incarnation_id {
-            Some(expected) => Some(expected),
-            None if self.source == HealRequestSource::Admin && !heal_opts.dry_run => {
-                Some(self.await_with_control(self.storage.admit_bucket_incarnation(bucket)).await?)
-            }
-            None => None,
-        };
-
         for (set_disk_id, heal_opts) in listing_scopes {
             let bucket_incarnation_id = match traversal_incarnation_id {
                 Some(expected) => {
@@ -659,7 +674,7 @@ impl HealTask {
             let mut pending = Vec::<HealListItem>::new().into_iter();
             let mut listing_finished = false;
             let mut listing_attempt = 0;
-            let mut listing_due = tokio::time::Instant::now();
+            let mut listing_due = self.runtime.now_instant();
             let scope_result: Result<()> = async {
                 loop {
                     self.check_control_flags().await?;
@@ -670,21 +685,22 @@ impl HealTask {
                     self.pace_mainline().await?;
                     // Listing and object retries share this safe boundary. A
                     // failed listing never hides an already-due object retry.
-                    let item = deferred.pop_due().or_else(|| {
-                        if inline_retry
-                            .as_ref()
-                            .is_some_and(|item| item.due <= tokio::time::Instant::now())
-                        {
+                    let now = self.runtime.now_instant();
+                    let item = deferred.pop_due_at(now).or_else(|| {
+                        if inline_retry.as_ref().is_some_and(|item| item.due <= now) {
                             inline_retry.take()
-                        } else if inline_retry.is_none() {
-                            pending.next().map(|item| DeferredObject::new(item, page_number))
+                        } else if inline_retry.is_none() && deferred.can_admit_object() {
+                            pending.next().map(|item| DeferredObject::new_at(item, page_number, now))
                         } else {
                             None
                         }
                     });
                     let Some(mut item) = item else {
-                        let can_list = !listing_finished && inline_retry.is_none() && deferred.can_advance(page_number);
-                        if can_list && listing_due <= tokio::time::Instant::now() {
+                        let can_list = !listing_finished
+                            && pending.as_slice().is_empty()
+                            && inline_retry.is_none()
+                            && deferred.can_advance(page_number);
+                        if can_list && listing_due <= self.runtime.now_instant() {
                             let page = if let Some(set_disk_id) = set_disk_id.as_deref() {
                                 self.await_with_control(self.storage.list_versions_for_heal_page_disk_walk(
                                     set_disk_id,
@@ -709,7 +725,7 @@ impl HealTask {
                                     continuation_token = next_heal_listing_token(bucket, prefix, next_token, is_truncated)?;
                                     listing_finished = continuation_token.is_none();
                                     listing_attempt = 0;
-                                    listing_due = tokio::time::Instant::now();
+                                    listing_due = self.runtime.now_instant();
                                     pending = objects.into_iter();
                                 }
                                 Err(error @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(error),
@@ -717,7 +733,7 @@ impl HealTask {
                                     self.outcome.write().await.attempt_failed();
                                     if error.is_recoverable_heal() && listing_attempt < MAX_BUCKET_OBJECT_HEAL_RETRIES {
                                         listing_attempt += 1;
-                                        listing_due = tokio::time::Instant::now()
+                                        listing_due = self.runtime.now_instant()
                                             + Self::bucket_object_retry_delay(&self.id, listing_attempt);
                                         continue;
                                     }
@@ -738,7 +754,7 @@ impl HealTask {
                                 .min();
                             if let Some(due) = due {
                                 self.await_with_control(async {
-                                    tokio::time::sleep_until(due).await;
+                                    self.runtime.sleep_until(due).await;
                                     Ok(())
                                 })
                                 .await?;
@@ -765,7 +781,7 @@ impl HealTask {
                     }
 
                     let mut terminal_outcome = true;
-                    let age_exhausted = item.expired();
+                    let age_exhausted = item.expired_at(self.runtime.now_instant());
                     let error = if age_exhausted {
                         Some(Error::other("heal object retry age exhausted"))
                     } else {
@@ -796,16 +812,27 @@ impl HealTask {
                                 match unavailable_recreate_error(&storage_result.item, &heal_opts) {
                                     Some(error) => Some(error),
                                     None => {
-                                        telemetry_unknown |= !increment_counter(&mut healed);
-                                        telemetry_unknown |= !add_bytes(
-                                            &mut bytes,
-                                            u64::try_from(storage_result.item.object_size).unwrap_or(u64::MAX),
-                                        );
-                                        recorded_authoritative_outcome = self
-                                            .record_verified_storage_receipt(identity.clone(), storage_result.receipt)
-                                            .await;
-                                        self.record_result_item(storage_result.item).await;
-                                        None
+                                        #[cfg(test)]
+                                        super::pause_storage_receipt(&self.id).await;
+                                        recorded_authoritative_outcome =
+                                            self.record_verified_storage_receipt(&identity, storage_result.receipt).await;
+                                        if !recorded_authoritative_outcome && self.cancel_token.is_cancelled() {
+                                            Some(Error::TaskCancelled)
+                                        } else {
+                                            telemetry_unknown |= !increment_counter(&mut healed);
+                                            telemetry_unknown |= !add_bytes(
+                                                &mut bytes,
+                                                u64::try_from(storage_result.item.object_size).unwrap_or(u64::MAX),
+                                            );
+                                            if !recorded_authoritative_outcome
+                                                && !heal_opts.dry_run
+                                                && !storage_result.item.detail.is_empty()
+                                            {
+                                                detail = Some(storage_result.item.detail.clone());
+                                            }
+                                            self.record_result_item(storage_result.item).await;
+                                            None
+                                        }
                                     }
                                 }
                             }
@@ -847,6 +874,8 @@ impl HealTask {
                                     }
                                 };
                                 self.outcome.write().await.record(HealObjectOutcome {
+                                    deep_check_observed: false,
+                                    quorum_selected_data_dir: None,
                                     identity,
                                     disposition,
                                     detail: None,
@@ -919,7 +948,11 @@ impl HealTask {
                                 result = "object_retry_scheduled",
                                 "Heal bucket object retry scheduled"
                             );
-                            item.defer(Self::bucket_object_retry_delay(&self.id, retry_attempt + 1));
+                            item.defer_at(
+                                Self::bucket_object_retry_delay(&self.id, retry_attempt + 1),
+                                self.runtime.now_instant(),
+                            );
+                            item.rate_limited |= err.is_slow_down();
                             if let Err(item) = deferred.push(item) {
                                 inline_retry = Some(item);
                             }
@@ -965,6 +998,8 @@ impl HealTask {
 
                     if !recorded_authoritative_outcome {
                         self.outcome.write().await.record(HealObjectOutcome {
+                            deep_check_observed: false,
+                            quorum_selected_data_dir: None,
                             identity,
                             disposition,
                             detail,
@@ -1000,6 +1035,8 @@ impl HealTask {
                 // No detached sleepers survive abort.
                 for item in deferred.objects.into_iter().chain(inline_retry) {
                     self.outcome.write().await.record(HealObjectOutcome {
+                        deep_check_observed: false,
+                        quorum_selected_data_dir: None,
                         identity: self.outcome_identity(
                             bucket,
                             &item.name,

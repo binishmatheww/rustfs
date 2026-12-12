@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-/// object-level heal: metadata dir canonicalization and missing-object recreation
+/// object-level heal: metadata dir canonicalization and the storage-decided absent verdict
 use super::*;
 
 impl HealTask {
@@ -47,7 +47,7 @@ impl HealTask {
         if let Some(error) = storage_result.error {
             return Err(error);
         }
-        if !self.record_verified_storage_receipt(expected, storage_result.receipt).await {
+        if !self.record_verified_storage_receipt(&expected, storage_result.receipt).await {
             return Err(Error::TaskExecutionFailed {
                 message: format!("delete-marker purge returned no exact storage proof for {bucket}/{object}/{version_id}"),
             });
@@ -57,7 +57,7 @@ impl HealTask {
     }
 
     // specific heal implementation method
-    #[tracing::instrument(skip(self), fields(bucket = %bucket, object = %object, version_id = ?version_id))]
+    #[tracing::instrument(level = "trace", skip(self), fields(bucket = %bucket, object = %object, version_id = ?version_id))]
     #[hotpath::measure]
     pub(super) async fn heal_object(&self, bucket: &str, object: &str, version_id: Option<&str>) -> Result<()> {
         debug!(
@@ -111,6 +111,16 @@ impl HealTask {
             pool: self.options.pool_index,
             set: self.options.set_index,
         };
+        let repair_incarnation = if self.source == HealRequestSource::Admin && !heal_opts.dry_run {
+            if let Some(incarnation) = self.single_object_incarnation.get() {
+                *incarnation
+            } else {
+                let incarnation = self.bucket_incarnation_for_repair(bucket).await?;
+                *self.single_object_incarnation.get_or_init(|| incarnation)
+            }
+        } else {
+            self.bucket_incarnation_id
+        };
         let mut recovery_handled = false;
         if matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal) {
             let recovery_opts = HealOpts {
@@ -121,7 +131,7 @@ impl HealTask {
                 .await_with_control(self.storage.recover_delete_transactions(
                     bucket,
                     Some(object),
-                    self.bucket_incarnation_id,
+                    repair_incarnation,
                     &recovery_opts,
                 ))
                 .await?
@@ -179,36 +189,22 @@ impl HealTask {
                 recreate_missing = self.options.recreate_missing,
                 "Heal target object is missing"
             });
-            if self.options.recreate_missing {
-                debug!(
-                    target: "rustfs::heal::task",
-                    event = EVENT_HEAL_OBJECT_STAGE,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_OBJECT,
-                    task_id = %self.id,
-                    bucket,
-                    object,
-                    stage = "recreate_missing",
-                    "Heal object recreate requested"
-                );
-                return self.recreate_missing_object(bucket, object, version_id).await;
-            } else if self.source == HealRequestSource::Scanner {
-                debug!(
-                    target: "rustfs::heal::task",
-                    event = EVENT_HEAL_OBJECT_STAGE,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_OBJECT,
-                    task_id = %self.id,
-                    bucket,
-                    object,
-                    stage = "scanner_missing_probe",
-                    "Heal scanner missing object will be checked by storage layer"
-                );
-            } else {
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Object not found: {bucket}/{object}"),
-                });
-            }
+            // The unlocked existence check is only a hint. The locked storage
+            // heal below reads every disk; its object-level not-found is the
+            // absence verdict for every source and every `recreate_missing`
+            // value. A recreate from parity happens only on the durable MRF
+            // path above, which carries the write anchor.
+            debug!(
+                target: "rustfs::heal::task",
+                event = EVENT_HEAL_OBJECT_STAGE,
+                component = LOG_COMPONENT_HEAL,
+                subsystem = LOG_SUBSYSTEM_OBJECT,
+                task_id = %self.id,
+                bucket,
+                object,
+                stage = "missing_probe",
+                "Heal missing object will be checked by storage layer"
+            );
         }
 
         {
@@ -233,9 +229,33 @@ impl HealTask {
         );
         let mut expected_identity =
             self.outcome_identity(bucket, object, version_id, self.options.pool_index, self.options.set_index);
-        expected_identity.bucket_incarnation_id = self.outcome_bucket_incarnation_id(bucket, self.options.dry_run).await?;
+        expected_identity.bucket_incarnation_id = if self.options.dry_run {
+            None
+        } else if let Some(expected) = repair_incarnation {
+            Some(expected)
+        } else {
+            self.outcome_bucket_incarnation_id(bucket, false).await?
+        };
+        if matches!(self.heal_type, HealType::Object { .. }) {
+            expected_identity.bucket_incarnation_id = *self
+                .single_object_incarnation
+                .get_or_init(|| expected_identity.bucket_incarnation_id);
+        }
 
-        let heal_fut = self.storage.heal_object_with_receipt(bucket, object, version_id, &heal_opts);
+        let heal_fut = async {
+            if !self.options.dry_run
+                && !self.options.no_lock
+                && let Some(expected) = expected_identity.bucket_incarnation_id.filter(|id| !id.is_nil())
+            {
+                self.storage
+                    .heal_object_at_incarnation(bucket, object, version_id, expected, &heal_opts)
+                    .await
+            } else {
+                self.storage
+                    .heal_object_with_receipt(bucket, object, version_id, &heal_opts)
+                    .await
+            }
+        };
         let heal_result = if self.source == HealRequestSource::ReadRepair {
             let result = heal_fut.await;
             if self.cancel_token.is_cancelled() {
@@ -267,37 +287,23 @@ impl HealTask {
                         return Ok(());
                     }
 
-                    if Self::is_object_not_found_heal_error(&e) {
-                        debug!(
-                            target: "rustfs::heal::task",
-                            event = EVENT_HEAL_OBJECT_RESULT,
-                            component = LOG_COMPONENT_HEAL,
-                            subsystem = LOG_SUBSYSTEM_OBJECT,
-                            task_id = %self.id,
-                            bucket,
-                            object,
-                            result = "treated_as_deleted",
-                            "Heal missing object treated as deleted"
-                        );
-                        {
-                            let mut progress = self.progress.write().await;
-                            progress.update_stage(3, 3);
-                        }
-                        return Ok(());
+                    if e.is_object_absent() {
+                        return self.complete_absent_object(bucket, object, &e).await;
                     }
 
-                    error!(
-                        target: "rustfs::heal::task",
+                    demote_to_debug_when!(
+                        !self.should_log_failure(&e),
+                        error, target: "rustfs::heal::task", {
                         event = EVENT_HEAL_OBJECT_RESULT,
                         component = LOG_COMPONENT_HEAL,
                         subsystem = LOG_SUBSYSTEM_OBJECT,
+                        result = "failed",
                         task_id = %self.id,
                         bucket,
                         object,
-                        result = "failed",
                         error = %e,
                         "Heal object operation failed"
-                    );
+                    });
 
                     {
                         let mut progress = self.progress.write().await;
@@ -357,8 +363,19 @@ impl HealTask {
                     let mut progress = self.progress.write().await;
                     progress.update_object_progress(1, 1, 0, 0, object_size);
                 }
-                self.record_verified_storage_receipt(expected_identity, storage_result.receipt)
-                    .await;
+                if !self
+                    .record_verified_storage_receipt(&expected_identity, storage_result.receipt)
+                    .await
+                    && !self.options.dry_run
+                {
+                    self.outcome.write().await.record(HealObjectOutcome {
+                        deep_check_observed: false,
+                        quorum_selected_data_dir: None,
+                        identity: expected_identity,
+                        disposition: HealObjectDisposition::Unknown,
+                        detail: (!result.detail.is_empty()).then(|| result.detail.clone()),
+                    });
+                }
                 self.record_result_item(result).await;
                 Ok(())
             }
@@ -373,37 +390,23 @@ impl HealTask {
                     return Ok(());
                 }
 
-                if Self::is_object_not_found_heal_error(&e) {
-                    debug!(
-                        target: "rustfs::heal::task",
-                        event = EVENT_HEAL_OBJECT_RESULT,
-                        component = LOG_COMPONENT_HEAL,
-                        subsystem = LOG_SUBSYSTEM_OBJECT,
-                        task_id = %self.id,
-                        bucket,
-                        object,
-                        result = "treated_as_deleted",
-                        "Heal missing object treated as deleted"
-                    );
-                    {
-                        let mut progress = self.progress.write().await;
-                        progress.update_stage(3, 3);
-                    }
-                    return Ok(());
+                if e.is_object_absent() {
+                    return self.complete_absent_object(bucket, object, &e).await;
                 }
 
-                error!(
-                    target: "rustfs::heal::task",
+                demote_to_debug_when!(
+                    !self.should_log_failure(&e),
+                    error, target: "rustfs::heal::task", {
                     event = EVENT_HEAL_OBJECT_RESULT,
                     component = LOG_COMPONENT_HEAL,
                     subsystem = LOG_SUBSYSTEM_OBJECT,
+                    result = "failed",
                     task_id = %self.id,
                     bucket,
                     object,
-                    result = "failed",
                     error = %e,
                     "Heal object operation failed"
-                );
+                });
 
                 {
                     let mut progress = self.progress.write().await;
@@ -455,133 +458,11 @@ impl HealTask {
         }
     }
 
-    /// Recreate missing object (for EC decode scenarios)
-    async fn recreate_missing_object(&self, bucket: &str, object: &str, version_id: Option<&str>) -> Result<()> {
-        debug!(
-            target: "rustfs::heal::task",
-            event = EVENT_HEAL_OBJECT_STAGE,
-            component = LOG_COMPONENT_HEAL,
-            subsystem = LOG_SUBSYSTEM_OBJECT,
-            task_id = %self.id,
-            bucket,
-            object,
-            version_id = ?version_id,
-            stage = "recreate_missing",
-            "Heal object recreate started"
-        );
-
-        // Use ecstore's heal_object with recreate option
-        let heal_opts = HealOpts {
-            recursive: false,
-            dry_run: self.options.dry_run,
-            remove: false,
-            recreate: true,
-            scan_mode: HealScanMode::Deep,
-            update_parity: true,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: None,
-            set: None,
-        };
-
-        match self
-            .await_with_control(self.storage.heal_object(bucket, object, version_id, &heal_opts))
-            .await
-        {
-            Ok((result, error)) => {
-                if let Some(e) = error {
-                    if self.skip_missing_usage_observation(bucket, object, version_id, &e).await
-                        || self.skip_scanner_synthetic_object_dir_missing(bucket, object, &e).await
-                    {
-                        return Ok(());
-                    }
-
-                    error!(
-                        target: "rustfs::heal::task",
-                        event = EVENT_HEAL_OBJECT_RESULT,
-                        component = LOG_COMPONENT_HEAL,
-                        subsystem = LOG_SUBSYSTEM_OBJECT,
-                        task_id = %self.id,
-                        bucket,
-                        object,
-                        result = "recreate_failed",
-                        error = %e,
-                        "Heal object recovery failed"
-                    );
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to recreate missing object {bucket}/{object}: {e}"),
-                    });
-                }
-
-                let object_size = result.object_size as u64;
-                debug!(
-                    target: "rustfs::heal::task",
-                    event = EVENT_HEAL_OBJECT_RESULT,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_OBJECT,
-                    task_id = %self.id,
-                    bucket,
-                    object,
-                    object_size,
-                    result = "recreated",
-                    "Heal object recreated"
-                );
-
-                {
-                    let mut progress = self.progress.write().await;
-                    progress.update_object_progress(1, 1, 0, 0, object_size);
-                }
-                self.record_result_item(result).await;
-                Ok(())
-            }
-            Err(Error::TaskCancelled) => Err(Error::TaskCancelled),
-            Err(Error::TaskTimeout) => Err(Error::TaskTimeout),
-            Err(e) => {
-                if self.skip_missing_usage_observation(bucket, object, version_id, &e).await
-                    || self.skip_scanner_synthetic_object_dir_missing(bucket, object, &e).await
-                {
-                    return Ok(());
-                }
-
-                error!(
-                    target: "rustfs::heal::task",
-                    event = EVENT_HEAL_OBJECT_RESULT,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_OBJECT,
-                    task_id = %self.id,
-                    bucket,
-                    object,
-                    result = "recreate_failed",
-                    error = %e,
-                    "Heal object recovery failed"
-                );
-                Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to recreate missing object {bucket}/{object}: {e}"),
-                })
-            }
-        }
-    }
-
-    async fn skip_missing_usage_observation(&self, bucket: &str, object: &str, version_id: Option<&str>, err: &Error) -> bool {
-        // Usage publication may delete an obsolete observation after a degraded
-        // GET has queued read repair. Its absence is not lost user data. Keep
-        // durable MRF completion on its separate, proof-bearing storage path.
-        if self.source != HealRequestSource::ReadRepair
-            || version_id.is_some()
-            || bucket != RUSTFS_META_BUCKET
-            || object
-                .strip_prefix(BUCKET_META_PREFIX)
-                .and_then(|suffix| suffix.strip_prefix('/'))
-                != Some(rustfs_data_usage::DATA_USAGE_OBSERVED_OBJECT_NAME)
-            || !matches!(
-                err,
-                Error::Disk(DiskError::FileNotFound)
-                    | Error::Storage(EcstoreError::FileNotFound | EcstoreError::ObjectNotFound(_, _))
-            )
-        {
-            return false;
-        }
-
+    /// The locked storage read found no replica: there is nothing to repair
+    /// and the heal completes for every source. No absence proof is recorded;
+    /// only storage's incarnation-fenced receipt can carry one.
+    async fn complete_absent_object(&self, bucket: &str, object: &str, err: &Error) -> Result<()> {
+        self.mark_object_absent();
         debug!(
             target: "rustfs::heal::task",
             event = EVENT_HEAL_OBJECT_RESULT,
@@ -591,14 +472,14 @@ impl HealTask {
             bucket,
             object,
             source = self.source.as_str(),
-            result = "usage_observation_missing",
-            "Heal skipped an absent usage observation"
+            result = "treated_as_deleted",
+            error = %err,
+            "Heal missing object treated as deleted"
         );
         let mut progress = self.progress.write().await;
-        progress.set_current_object(Some(format!("skipped: {bucket}/{object}")));
         progress.update_object_progress(1, 0, 0, 1, 0);
-        progress.update_stage(4, 4);
-        true
+        progress.update_stage(3, 3);
+        Ok(())
     }
 
     /// Durable MRF partial writes may complete only with an incarnation-fenced storage proof.
@@ -628,8 +509,9 @@ impl HealTask {
                 message: format!("Missing source bucket incarnation for durable MRF repair {bucket}/{object}"),
             })?;
         if current_bucket_incarnation_id != bucket_incarnation_id {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Bucket incarnation changed before durable MRF repair {bucket}/{object}"),
+            return Err(Error::StaleBucketIncarnation {
+                bucket: bucket.to_owned(),
+                expected: Some(bucket_incarnation_id),
             });
         }
         expected.bucket_incarnation_id = Some(bucket_incarnation_id);
@@ -644,9 +526,13 @@ impl HealTask {
             ))
             .await?;
         if let Some(error) = storage_result.error {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Failed to recreate missing object {bucket}/{object}: {error}"),
-            });
+            if error.is_dangling_delete_grace() {
+                // Preserve the existing MRF grace retry ownership.
+                return Err(Error::TaskExecutionFailed {
+                    message: format!("Failed to recreate missing object {bucket}/{object}: {error}"),
+                });
+            }
+            return Err(error);
         }
 
         let object_size = storage_result.item.object_size as u64;
@@ -655,31 +541,49 @@ impl HealTask {
             Some(HealObjectDisposition::AuthoritativelyAbsent)
         );
         let receipt_missing = storage_result.receipt.is_none();
-        if !self
-            .record_verified_storage_receipt(expected.clone(), storage_result.receipt)
-            .await
-        {
-            let ok_drive_state = DriveState::Ok.to_string();
-            let healthy_legacy_without_repair = receipt_missing
-                && storage_result.item.detail == rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL
-                && storage_result.item.drives_healed() == Some(0)
-                && !storage_result.item.after.drives.is_empty()
-                && storage_result
-                    .item
-                    .after
-                    .drives
-                    .iter()
-                    .all(|drive| drive.state == ok_drive_state);
-            if healthy_legacy_without_repair {
+        if !self.record_verified_storage_receipt(&expected, storage_result.receipt).await {
+            let item = &storage_result.item;
+            // A legacy heal can restore redundancy without verifying the original
+            // content. Only the complete report for the selected version can park it.
+            let proof_rejection = if !receipt_missing {
+                Some("storage receipt did not verify the requested identity and disposition")
+            } else if !item.legacy_identity_unverified {
+                Some("storage returned no verified receipt or legacy identity observation")
+            } else if !item
+                .resolved_version_id
+                .is_some_and(|resolved| match version_id.filter(|version| !version.is_empty()) {
+                    Some(requested) => Uuid::parse_str(requested).is_ok_and(|version| version.as_bytes() == &resolved),
+                    None => resolved == [0; 16],
+                })
+            {
+                Some("selected version does not match")
+            } else if item.drives_reported() != Some(item.disk_count) || item.before.drives.len() != item.disk_count {
+                Some("drive report is incomplete")
+            } else {
+                item.before.drives.iter().zip(&item.after.drives).find_map(|(before, after)| {
+                    if before.endpoint != after.endpoint {
+                        Some("drive report endpoints changed")
+                    } else if after.state != DriveState::Ok.to_str() {
+                        Some("a reported drive is not healthy")
+                    } else {
+                        None
+                    }
+                })
+            };
+            if proof_rejection.is_none() {
                 self.outcome.write().await.record(HealObjectOutcome {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
                     identity: expected,
                     disposition: HealObjectDisposition::Unknown,
                     detail: Some(storage_result.item.detail.clone()),
                 });
             }
             self.record_result_item(storage_result.item).await;
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Missing exact storage proof for durable MRF repair {bucket}/{object}"),
+            let target = format!("{bucket}/{object}");
+            return Err(match proof_rejection {
+                Some(reason) => Error::MrfStorageProofUnavailable { target, reason },
+                None => Error::LegacyMrfUnverified { target },
             });
         }
 

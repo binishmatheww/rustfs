@@ -14,7 +14,6 @@
 
 use crate::config::RustFSBufferConfig;
 use crate::runtime_sources as root_runtime_sources;
-use crate::storage::storage_api::NotificationSys;
 use crate::storage::storage_api::runtime_sources_consumer::ECStore;
 use rustfs_credentials::Credentials;
 use rustfs_iam::{error::Result as IamResult, store::object::ObjectStore, sys::IamSys};
@@ -26,7 +25,7 @@ use rustfs_kms::ObjectEncryptionService;
 use rustfs_lock::LockClient;
 use std::sync::Arc;
 
-pub(crate) use crate::runtime_sources::{AppContext, ServerContextSlot};
+pub(crate) use crate::runtime_sources::{AppContext, HealTopologyFingerprintCache, ServerContextSlot};
 #[cfg(test)]
 pub(crate) use crate::runtime_sources::{IamInterface, KmsInterface};
 
@@ -40,10 +39,6 @@ pub(crate) fn current_object_store_handle() -> Option<Arc<ECStore>> {
 
 pub(crate) fn current_object_store_handle_for_context(context: Option<&AppContext>) -> Option<Arc<ECStore>> {
     root_runtime_sources::current_object_store_handle_for_context(context)
-}
-
-pub(crate) fn current_notification_system_for_context(context: Option<&AppContext>) -> Option<Arc<NotificationSys>> {
-    root_runtime_sources::current_notification_system_for_context(context)
 }
 
 pub(crate) fn current_replication_stats_handle_for_context(
@@ -65,7 +60,7 @@ pub(crate) async fn current_local_node_name() -> String {
 }
 
 pub(crate) fn try_current_local_node_name() -> Option<String> {
-    rustfs_common::try_get_global_local_node_name()
+    rustfs_common::try_get_global_local_node_name().or_else(crate::pool_reload::bootstrap_local_node_name)
 }
 
 pub(crate) fn current_action_credentials() -> Option<Credentials> {
@@ -84,7 +79,7 @@ pub(crate) async fn current_encryption_service() -> Option<Arc<ObjectEncryptionS
     root_runtime_sources::current_encryption_service().await
 }
 
-pub(crate) fn current_region() -> Option<s3s::region::Region> {
+pub(crate) fn current_region() -> Option<rustfs_s3_types::Region> {
     root_runtime_sources::current_region()
 }
 

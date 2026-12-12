@@ -13,16 +13,19 @@
 // limitations under the License.
 
 use super::iam_error::iam_error_to_s3_error;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::{
     admin::runtime_sources::current_action_credentials,
     admin::{
-        auth::authorize_admin_request,
+        auth::authorize_admin_envelope,
         handlers::site_replication::site_replication_iam_change_hook,
-        router::{AdminOperation, Operation, S3Router},
+        router::{AdminOperation, S3Router},
         utils::{encode_compatible_admin_payload, has_space_be, read_compatible_admin_body},
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, StatusCode};
 use hyper::Method;
 use matchit::Params;
@@ -37,11 +40,7 @@ use rustfs_policy::policy::{
     Policy,
     action::{Action, AdminAction},
 };
-use s3s::{
-    Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
-    header::{CONTENT_LENGTH, CONTENT_TYPE},
-    s3_error,
-};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_urlencoded::from_bytes;
 use std::collections::HashMap;
@@ -115,15 +114,15 @@ pub struct BucketQuery {
 pub struct ListCannedPolicies {}
 #[async_trait::async_trait]
 impl Operation for ListCannedPolicies {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ListUserPoliciesAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListUserPoliciesAdminAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: BucketQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -149,9 +148,9 @@ impl Operation for ListCannedPolicies {
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
 
-        let kvs: HashMap<String, Policy> = policies
+        let kvs: HashMap<_, _> = policies
             .into_iter()
-            .filter(|(_, v)| serde_json::to_string(v).is_ok())
+            .filter_map(|(name, policy)| policy.to_export_value().ok().map(|document| (name, document)))
             .collect();
 
         let body = serde_json::to_vec(&kvs).map_err(|e| s3_error!(InternalError, "failed to serialize response: {:?}", e))?;
@@ -159,7 +158,7 @@ impl Operation for ListCannedPolicies {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(body)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), header))
     }
 }
 
@@ -171,15 +170,15 @@ pub struct PolicyNameQuery {
 pub struct AddCannedPolicy {}
 #[async_trait::async_trait]
 impl Operation for AddCannedPolicy {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::CreatePolicyAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::CreatePolicyAdminAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: PolicyNameQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -196,7 +195,7 @@ impl Operation for AddCannedPolicy {
             return Err(s3_error!(InvalidArgument, "policy name contains spaces"));
         }
 
-        let mut input = req.input;
+        let mut input = req.take_body();
         let policy_bytes = match input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await {
             Ok(b) => b,
             Err(e) => {
@@ -273,22 +272,22 @@ impl Operation for AddCannedPolicy {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
 pub struct InfoCannedPolicy {}
 #[async_trait::async_trait]
 impl Operation for InfoCannedPolicy {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::GetPolicyAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetPolicyAdminAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: PolicyNameQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -328,22 +327,22 @@ impl Operation for InfoCannedPolicy {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(body)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), header))
     }
 }
 
 pub struct RemoveCannedPolicy {}
 #[async_trait::async_trait]
 impl Operation for RemoveCannedPolicy {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::DeletePolicyAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DeletePolicyAdminAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: PolicyNameQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -397,7 +396,7 @@ impl Operation for RemoveCannedPolicy {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
@@ -415,15 +414,15 @@ pub struct SetPolicyForUserOrGroupQuery {
 pub struct SetPolicyForUserOrGroup {}
 #[async_trait::async_trait]
 impl Operation for SetPolicyForUserOrGroup {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::AttachPolicyAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::AttachPolicyAdminAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: SetPolicyForUserOrGroupQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -543,7 +542,7 @@ impl Operation for SetPolicyForUserOrGroup {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
@@ -709,322 +708,330 @@ fn build_policy_mappings(
     results
 }
 
-async fn collect_group_policy_mappings(
-    iam_store: &std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
-    requested_groups: &[String],
-) -> S3Result<HashMap<String, GroupPolicyEntities>> {
-    let mut mappings = HashMap::new();
-    let groups = if requested_groups.is_empty() {
-        iam_store
-            .list_groups_load()
-            .await
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?
-    } else {
-        requested_groups.to_vec()
-    };
-
-    for group in groups {
-        let group_desc = iam_store.get_group_description(&group).await.map_err(|e| {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_POLICY,
-                event = "policy_group_lookup_failed",
-                group = %group,
-                error = ?e,
-                "Failed to load group policy mapping"
-            );
-            iam_error_to_s3_error(e)
-        })?;
-        let policies = split_policy_names(&group_desc.policy);
-        if policies.is_empty() {
-            continue;
-        }
-        mappings.insert(group.clone(), GroupPolicyEntities { group, policies });
-    }
-
-    Ok(mappings)
-}
-
-async fn handle_builtin_policy_entities(req: S3Request<Body>) -> S3Result<S3Response<(StatusCode, Body)>> {
-    let cred = authorize_admin_request(
-        &req,
-        vec![
-            Action::AdminAction(AdminAction::ListGroupsAdminAction),
-            Action::AdminAction(AdminAction::ListUsersAdminAction),
-            Action::AdminAction(AdminAction::ListUserPoliciesAdminAction),
-        ],
-    )
-    .await?;
-
-    let query = parse_policy_entities_query(req.uri.query());
-
-    let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
-        return Err(s3_error!(InternalError, "iam not init"));
-    };
-
-    let all_group_policy_mappings = collect_group_policy_mappings(&iam_store, &[]).await?;
-    let users = iam_store.list_users().await.map_err(|e| {
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_POLICY,
-            event = "policy_user_list_failed",
-            error = ?e,
-            "Failed to list users for policy entities"
-        );
-        S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
-    })?;
-
-    let all_user_policy_mappings = users
-        .iter()
-        .filter_map(|(user, user_info)| {
-            let policies = split_policy_list(user_info.policy_name.as_ref());
-            if policies.is_empty() {
-                return None;
-            }
-            Some(UserPolicyEntities {
-                user: user.clone(),
-                policies,
-                member_of_mappings: Vec::new(),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let user_mappings = if query.users.is_empty() {
-        Vec::new()
-    } else {
-        let mut mappings = Vec::new();
-        for user in &query.users {
-            let Some(user_info) = users.get(user) else {
-                continue;
-            };
-
-            let mut member_of_mappings = user_info
-                .member_of
-                .as_ref()
-                .map(|groups| {
-                    groups
-                        .iter()
-                        .filter_map(|group| all_group_policy_mappings.get(group).cloned())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            member_of_mappings = sorted_group_policy_entities(member_of_mappings);
-
-            let policies = split_policy_list(user_info.policy_name.as_ref());
-            if policies.is_empty() && member_of_mappings.is_empty() {
-                continue;
-            }
-
-            mappings.push(UserPolicyEntities {
-                user: user.clone(),
-                policies,
-                member_of_mappings,
-            });
-        }
-        mappings.sort_by(|left, right| left.user.cmp(&right.user));
-        mappings
-    };
-
-    let mut group_mappings = if query.groups.is_empty() {
-        Vec::new()
-    } else {
-        query
-            .groups
-            .iter()
-            .filter_map(|group| all_group_policy_mappings.get(group).cloned())
-            .collect::<Vec<_>>()
-    };
-    group_mappings = sorted_group_policy_entities(group_mappings);
-
-    let policy_mappings = if query.users.is_empty() && query.groups.is_empty() && query.policies.is_empty() {
-        build_policy_mappings(
-            &all_user_policy_mappings,
-            &all_group_policy_mappings.values().cloned().collect::<Vec<_>>(),
-            &[],
-        )
-    } else if !query.policies.is_empty() {
-        build_policy_mappings(
-            &all_user_policy_mappings,
-            &all_group_policy_mappings.values().cloned().collect::<Vec<_>>(),
-            &query.policies,
-        )
-    } else {
-        Vec::new()
-    };
-
-    let resp = PolicyEntitiesResult {
-        timestamp: OffsetDateTime::now_utc(),
-        user_mappings,
-        group_mappings,
-        policy_mappings,
-    };
-
-    let req_path = req.uri.path().to_string();
-    let body =
-        serde_json::to_vec(&resp).map_err(|e| s3_error!(InternalError, "marshal policy entities body failed, e: {:?}", e))?;
-    let (body, content_type) = encode_compatible_admin_payload(&req_path, &cred.secret_key, body)?;
-
-    let mut header = HeaderMap::new();
-    header.insert(CONTENT_TYPE, content_type.parse().expect("valid header value"));
-    header.insert(CONTENT_LENGTH, body.len().to_string().parse().expect("valid header value"));
-    Ok(S3Response::with_headers((StatusCode::OK, Body::from(body)), header))
-}
-
-pub(crate) async fn handle_builtin_policy_association(
-    req: S3Request<Body>,
-    is_attach: bool,
-) -> S3Result<S3Response<(StatusCode, Body)>> {
-    let cred = authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::AttachPolicyAdminAction)]).await?;
-
-    let req_path = req.uri.path().to_string();
-    let body = read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, &req_path, &cred.secret_key).await?;
-    let assoc_req: PolicyAssociationReq = serde_json::from_slice(&body)
-        .map_err(|e| s3_error!(InvalidRequest, "unmarshal policy association body failed, e: {:?}", e))?;
-    validate_policy_association_req(&assoc_req)?;
-
-    let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
-        return Err(s3_error!(InternalError, "iam not init"));
-    };
-
-    let (target_name, is_group, existing_policies) = if !assoc_req.user.is_empty() {
-        match iam_store.is_temp_user(&assoc_req.user).await {
-            Ok((true, _)) => return Err(s3_error!(InvalidArgument, "temp user can't set policy")),
-            Ok((false, _)) => {}
-            Err(err) => {
-                if !is_err_no_such_user(&err) {
-                    warn!(
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_POLICY,
-                        event = EVENT_ADMIN_POLICY_STATE,
-                        target = %assoc_req.user,
-                        check = "is_temp_user",
-                        result = "target_validation_failed",
-                        error = ?err,
-                        "admin policy state"
-                    );
-                    return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
-                }
-            }
-        }
-
-        let Some(sys_cred) = current_action_credentials() else {
-            return Err(s3_error!(InternalError, "get global action cred failed"));
+fn collect_group_policy_mappings<'a>(
+    iam_store: &'a std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
+    requested_groups: &'a [String],
+) -> BoxFuture<'a, S3Result<HashMap<String, GroupPolicyEntities>>> {
+    Box::pin(async move {
+        let mut mappings = HashMap::new();
+        let groups = if requested_groups.is_empty() {
+            iam_store
+                .list_groups_load()
+                .await
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?
+        } else {
+            requested_groups.to_vec()
         };
 
-        if assoc_req.user == sys_cred.access_key {
-            return Err(s3_error!(InvalidArgument, "can't set policy for system user"));
+        for group in groups {
+            let group_desc = iam_store.get_group_description(&group).await.map_err(|e| {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_POLICY,
+                    event = "policy_group_lookup_failed",
+                    group = %group,
+                    error = ?e,
+                    "Failed to load group policy mapping"
+                );
+                iam_error_to_s3_error(e)
+            })?;
+            let policies = split_policy_names(&group_desc.policy);
+            if policies.is_empty() {
+                continue;
+            }
+            mappings.insert(group.clone(), GroupPolicyEntities { group, policies });
         }
 
-        if iam_store.get_user(&assoc_req.user).await.is_none() {
-            return Err(s3_error!(InvalidArgument, "user not exist"));
-        }
+        Ok(mappings)
+    })
+}
 
-        let user_info = iam_store.get_user_info(&assoc_req.user).await.map_err(|e| {
+fn handle_builtin_policy_entities(req: AdminRequest) -> BoxFuture<'static, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let cred = authorize_admin_envelope(
+            req.envelope(),
+            vec![
+                Action::AdminAction(AdminAction::ListGroupsAdminAction),
+                Action::AdminAction(AdminAction::ListUsersAdminAction),
+                Action::AdminAction(AdminAction::ListUserPoliciesAdminAction),
+            ],
+        )
+        .await?;
+
+        let query = parse_policy_entities_query(req.uri().query());
+
+        let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
+            return Err(s3_error!(InternalError, "iam not init"));
+        };
+
+        let all_group_policy_mappings = collect_group_policy_mappings(&iam_store, &[]).await?;
+        let users = iam_store.list_users().await.map_err(|e| {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_POLICY,
-                event = EVENT_ADMIN_POLICY_STATE,
-                target = %assoc_req.user,
-                result = "user_info_failed",
+                event = "policy_user_list_failed",
                 error = ?e,
-                "admin policy state"
+                "Failed to list users for policy entities"
             );
-            iam_error_to_s3_error(e)
+            S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
 
-        (assoc_req.user, false, direct_user_policy_names(&user_info))
-    } else {
-        let group_desc = iam_store.get_group_description(&assoc_req.group).await.map_err(|e| {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_POLICY,
-                event = EVENT_ADMIN_POLICY_STATE,
-                group = %assoc_req.group,
-                result = "group_lookup_failed",
-                error = ?e,
-                "admin policy state"
-            );
-            iam_error_to_s3_error(e)
-        })?;
+        let all_user_policy_mappings = users
+            .iter()
+            .filter_map(|(user, user_info)| {
+                let policies = split_policy_list(user_info.policy_name.as_ref());
+                if policies.is_empty() {
+                    return None;
+                }
+                Some(UserPolicyEntities {
+                    user: user.clone(),
+                    policies,
+                    member_of_mappings: Vec::new(),
+                })
+            })
+            .collect::<Vec<_>>();
 
-        (assoc_req.group, true, split_policy_names(&group_desc.policy))
-    };
+        let user_mappings = if query.users.is_empty() {
+            Vec::new()
+        } else {
+            let mut mappings = Vec::new();
+            for user in &query.users {
+                let Some(user_info) = users.get(user) else {
+                    continue;
+                };
 
-    let (updated_policies, changed_policies) = if is_attach {
-        attach_policy_names(&existing_policies, &assoc_req.policies)
-    } else {
-        detach_policy_names(&existing_policies, &assoc_req.policies)
-    };
+                let mut member_of_mappings = user_info
+                    .member_of
+                    .as_ref()
+                    .map(|groups| {
+                        groups
+                            .iter()
+                            .filter_map(|group| all_group_policy_mappings.get(group).cloned())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                member_of_mappings = sorted_group_policy_entities(member_of_mappings);
 
-    let updated_at = iam_store
-        .policy_db_set(&target_name, rustfs_iam::store::UserType::Reg, is_group, &updated_policies.join(","))
+                let policies = split_policy_list(user_info.policy_name.as_ref());
+                if policies.is_empty() && member_of_mappings.is_empty() {
+                    continue;
+                }
+
+                mappings.push(UserPolicyEntities {
+                    user: user.clone(),
+                    policies,
+                    member_of_mappings,
+                });
+            }
+            mappings.sort_by(|left, right| left.user.cmp(&right.user));
+            mappings
+        };
+
+        let mut group_mappings = if query.groups.is_empty() {
+            Vec::new()
+        } else {
+            query
+                .groups
+                .iter()
+                .filter_map(|group| all_group_policy_mappings.get(group).cloned())
+                .collect::<Vec<_>>()
+        };
+        group_mappings = sorted_group_policy_entities(group_mappings);
+
+        let policy_mappings = if query.users.is_empty() && query.groups.is_empty() && query.policies.is_empty() {
+            build_policy_mappings(
+                &all_user_policy_mappings,
+                &all_group_policy_mappings.values().cloned().collect::<Vec<_>>(),
+                &[],
+            )
+        } else if !query.policies.is_empty() {
+            build_policy_mappings(
+                &all_user_policy_mappings,
+                &all_group_policy_mappings.values().cloned().collect::<Vec<_>>(),
+                &query.policies,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let resp = PolicyEntitiesResult {
+            timestamp: OffsetDateTime::now_utc(),
+            user_mappings,
+            group_mappings,
+            policy_mappings,
+        };
+
+        let req_path = req.uri().path().to_string();
+        let body =
+            serde_json::to_vec(&resp).map_err(|e| s3_error!(InternalError, "marshal policy entities body failed, e: {:?}", e))?;
+        let (body, content_type) = encode_compatible_admin_payload(&req_path, &cred.secret_key, body)?;
+
+        let mut header = HeaderMap::new();
+        header.insert(CONTENT_TYPE, content_type.parse().expect("valid header value"));
+        header.insert(CONTENT_LENGTH, body.len().to_string().parse().expect("valid header value"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), header))
+    })
+}
+
+pub(crate) fn handle_builtin_policy_association(
+    req: AdminRequest,
+    is_attach: bool,
+) -> BoxFuture<'static, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let mut req = req;
+        let actions = vec![Action::AdminAction(AdminAction::AttachPolicyAdminAction)];
+        let cred = authorize_admin_envelope(req.envelope(), actions).await?;
+
+        let req_path = req.uri().path().to_string();
+        let body = read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &req_path, &cred.secret_key).await?;
+        let assoc_req: PolicyAssociationReq = serde_json::from_slice(&body)
+            .map_err(|e| s3_error!(InvalidRequest, "unmarshal policy association body failed, e: {:?}", e))?;
+        validate_policy_association_req(&assoc_req)?;
+
+        let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
+            return Err(s3_error!(InternalError, "iam not init"));
+        };
+
+        let (target_name, is_group, existing_policies) = if !assoc_req.user.is_empty() {
+            match iam_store.is_temp_user(&assoc_req.user).await {
+                Ok((true, _)) => return Err(s3_error!(InvalidArgument, "temp user can't set policy")),
+                Ok((false, _)) => {}
+                Err(err) => {
+                    if !is_err_no_such_user(&err) {
+                        warn!(
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_POLICY,
+                            event = EVENT_ADMIN_POLICY_STATE,
+                            target = %assoc_req.user,
+                            check = "is_temp_user",
+                            result = "target_validation_failed",
+                            error = ?err,
+                            "admin policy state"
+                        );
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
+                    }
+                }
+            }
+
+            let Some(sys_cred) = current_action_credentials() else {
+                return Err(s3_error!(InternalError, "get global action cred failed"));
+            };
+
+            if assoc_req.user == sys_cred.access_key {
+                return Err(s3_error!(InvalidArgument, "can't set policy for system user"));
+            }
+
+            if iam_store.get_user(&assoc_req.user).await.is_none() {
+                return Err(s3_error!(InvalidArgument, "user not exist"));
+            }
+
+            let user_info = iam_store.get_user_info(&assoc_req.user).await.map_err(|e| {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_POLICY,
+                    event = EVENT_ADMIN_POLICY_STATE,
+                    target = %assoc_req.user,
+                    result = "user_info_failed",
+                    error = ?e,
+                    "admin policy state"
+                );
+                iam_error_to_s3_error(e)
+            })?;
+
+            (assoc_req.user, false, direct_user_policy_names(&user_info))
+        } else {
+            let group_desc = iam_store.get_group_description(&assoc_req.group).await.map_err(|e| {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_POLICY,
+                    event = EVENT_ADMIN_POLICY_STATE,
+                    group = %assoc_req.group,
+                    result = "group_lookup_failed",
+                    error = ?e,
+                    "admin policy state"
+                );
+                iam_error_to_s3_error(e)
+            })?;
+
+            (assoc_req.group, true, split_policy_names(&group_desc.policy))
+        };
+
+        let (updated_policies, changed_policies) = if is_attach {
+            attach_policy_names(&existing_policies, &assoc_req.policies)
+        } else {
+            detach_policy_names(&existing_policies, &assoc_req.policies)
+        };
+
+        let updated_at = iam_store
+            .policy_db_set(&target_name, rustfs_iam::store::UserType::Reg, is_group, &updated_policies.join(","))
+            .await
+            .map_err(|e| {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_POLICY,
+                    event = EVENT_ADMIN_POLICY_STATE,
+                    target = %target_name,
+                    policy_count = updated_policies.len(),
+                    is_group,
+                    result = "mapping_set_failed",
+                    error = ?e,
+                    "admin policy state"
+                );
+                S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
+            })?;
+
+        if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
+            r#type: "policy-mapping".to_string(),
+            policy_mapping: Some(SRPolicyMapping {
+                user_or_group: target_name.clone(),
+                user_type: rustfs_iam::store::sr_wire_user_type(rustfs_iam::store::UserType::Reg, is_group),
+                is_group,
+                policy: updated_policies.join(","),
+                updated_at: Some(updated_at),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            }),
+            updated_at: Some(updated_at),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            ..Default::default()
+        })
         .await
-        .map_err(|e| {
+        {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_POLICY,
                 event = EVENT_ADMIN_POLICY_STATE,
                 target = %target_name,
-                policy_count = updated_policies.len(),
-                is_group,
-                result = "mapping_set_failed",
-                error = ?e,
+                action = if is_attach { "attach_policy" } else { "detach_policy" },
+                result = "site_replication_hook_failed",
+                error = ?err,
                 "admin policy state"
             );
-            S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
-        })?;
+        }
 
-    if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
-        r#type: "policy-mapping".to_string(),
-        policy_mapping: Some(SRPolicyMapping {
-            user_or_group: target_name.clone(),
-            user_type: rustfs_iam::store::sr_wire_user_type(rustfs_iam::store::UserType::Reg, is_group),
-            is_group,
-            policy: updated_policies.join(","),
-            updated_at: Some(updated_at),
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            ..Default::default()
-        }),
-        updated_at: Some(updated_at),
-        api_version: Some(SITE_REPL_API_VERSION.to_string()),
-        ..Default::default()
+        let policies_attached = if is_attach { changed_policies.clone() } else { Vec::new() };
+        let policies_detached = if is_attach { Vec::new() } else { changed_policies };
+
+        let resp = PolicyAssociationResp {
+            policies_attached,
+            policies_detached,
+            updated_at,
+        };
+
+        let body = serde_json::to_vec(&resp).map_err(|e| s3_error!(InternalError, "marshal body failed, e: {:?}", e))?;
+        let (body, content_type) = encode_compatible_admin_payload(&req_path, &cred.secret_key, body)?;
+
+        let mut header = HeaderMap::new();
+        header.insert(CONTENT_TYPE, content_type.parse().expect("valid header value"));
+        header.insert(CONTENT_LENGTH, body.len().to_string().parse().expect("valid header value"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), header))
     })
-    .await
-    {
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_POLICY,
-            event = EVENT_ADMIN_POLICY_STATE,
-            target = %target_name,
-            action = if is_attach { "attach_policy" } else { "detach_policy" },
-            result = "site_replication_hook_failed",
-            error = ?err,
-            "admin policy state"
-        );
-    }
-
-    let policies_attached = if is_attach { changed_policies.clone() } else { Vec::new() };
-    let policies_detached = if is_attach { Vec::new() } else { changed_policies };
-
-    let resp = PolicyAssociationResp {
-        policies_attached,
-        policies_detached,
-        updated_at,
-    };
-
-    let body = serde_json::to_vec(&resp).map_err(|e| s3_error!(InternalError, "marshal body failed, e: {:?}", e))?;
-    let (body, content_type) = encode_compatible_admin_payload(&req_path, &cred.secret_key, body)?;
-
-    let mut header = HeaderMap::new();
-    header.insert(CONTENT_TYPE, content_type.parse().expect("valid header value"));
-    header.insert(CONTENT_LENGTH, body.len().to_string().parse().expect("valid header value"));
-    Ok(S3Response::with_headers((StatusCode::OK, Body::from(body)), header))
 }
 
 pub struct AttachPolicyBuiltin {}
 #[async_trait::async_trait]
 impl Operation for AttachPolicyBuiltin {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         handle_builtin_policy_association(req, true).await
     }
 }
@@ -1032,7 +1039,7 @@ impl Operation for AttachPolicyBuiltin {
 pub struct DetachPolicyBuiltin {}
 #[async_trait::async_trait]
 impl Operation for DetachPolicyBuiltin {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         handle_builtin_policy_association(req, false).await
     }
 }
@@ -1040,7 +1047,7 @@ impl Operation for DetachPolicyBuiltin {
 pub struct ListPolicyEntitiesBuiltin {}
 #[async_trait::async_trait]
 impl Operation for ListPolicyEntitiesBuiltin {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         handle_builtin_policy_entities(req).await
     }
 }
@@ -1051,18 +1058,12 @@ mod tests {
     use http::Uri;
     use rustfs_madmin::UserInfo;
 
-    fn credential_less_request(method: Method, uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn credential_less_request(method: Method, uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     async fn assert_missing_credentials(operation: &dyn Operation, method: Method, uri: &'static str) {
@@ -1113,7 +1114,7 @@ mod tests {
         })
         .expect_err("request should be invalid");
 
-        assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument);
+        assert_eq!(*err.code(), rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 
     #[test]
@@ -1211,17 +1212,24 @@ mod tests {
             .split_once(marker)
             .unwrap_or_else(|| panic!("{marker} should exist"))
             .1;
-        let end = ["\npub struct ", "\nasync fn ", "\npub(crate) async fn ", "\n#[cfg(test)]"]
-            .into_iter()
-            .filter_map(|boundary| block.find(boundary))
-            .min()
-            .unwrap_or(block.len());
+        let end = [
+            "\npub struct ",
+            "\nfn ",
+            "\npub(crate) fn ",
+            "\nasync fn ",
+            "\npub(crate) async fn ",
+            "\n#[cfg(test)]",
+        ]
+        .into_iter()
+        .filter_map(|boundary| block.find(boundary))
+        .min()
+        .unwrap_or(block.len());
         &block[..end]
     }
 
     fn assert_shared_gate_wiring(block: &str, item: &str, actions: &[&str], binds_credentials: bool) {
         assert_eq!(
-            block.matches("authorize_admin_request(").count(),
+            block.matches("authorize_admin_envelope(").count(),
             1,
             "{item} must use exactly one shared gate"
         );
@@ -1234,7 +1242,7 @@ mod tests {
             assert!(block.contains(&format!("AdminAction::{action}")), "{item} must authorize with {action}");
         }
         assert_eq!(
-            block.contains("let cred = authorize_admin_request("),
+            block.contains("let cred = authorize_admin_envelope("),
             binds_credentials,
             "{item} credential binding must match its payload-processing contract"
         );
@@ -1258,7 +1266,7 @@ mod tests {
             assert_shared_gate_wiring(block, handler, &[action], false);
         }
 
-        let entities = source_block(production, "async fn handle_builtin_policy_entities");
+        let entities = source_block(production, "fn handle_builtin_policy_entities");
         assert_shared_gate_wiring(
             entities,
             "handle_builtin_policy_entities",
@@ -1266,7 +1274,7 @@ mod tests {
             true,
         );
 
-        let association = source_block(production, "pub(crate) async fn handle_builtin_policy_association");
+        let association = source_block(production, "pub(crate) fn handle_builtin_policy_association");
         assert_shared_gate_wiring(association, "handle_builtin_policy_association", &["AttachPolicyAdminAction"], true);
 
         assert!(!production.contains("check_key_valid(get_session_token"));

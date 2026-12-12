@@ -27,41 +27,118 @@
 
 use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
-use std::sync::{Arc, OnceLock};
+use crate::storage_api::cluster::EndpointServerPools;
+use arc_swap::ArcSwapOption;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+/// Lock-free, hot-reloadable cache for a server's heal-control topology fingerprint.
+#[derive(Default)]
+pub struct HealTopologyFingerprintCache {
+    value: ArcSwapOption<String>,
+}
+
+impl std::fmt::Debug for HealTopologyFingerprintCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealTopologyFingerprintCache")
+            .field("initialized", &self.value.load().is_some())
+            .finish()
+    }
+}
+
+impl HealTopologyFingerprintCache {
+    pub fn new() -> Self {
+        Self {
+            value: ArcSwapOption::const_empty(),
+        }
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.value.load_full().map(|value| (*value).clone())
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.value.load().is_some()
+    }
+
+    /// Initialize once if empty; returns `Err(value)` when already populated.
+    pub fn set(&self, value: String) -> Result<(), String> {
+        let prev = self
+            .value
+            .compare_and_swap(&None::<Arc<String>>, Some(Arc::new(value.clone())));
+        if prev.is_none() { Ok(()) } else { Err(value) }
+    }
+
+    /// Atomically replace the cached fingerprint on live topology hot-reload.
+    pub fn replace(&self, value: String) -> Option<String> {
+        self.value.swap(Some(Arc::new(value))).map(|previous| (*previous).clone())
+    }
+}
 
 /// Late-bound, per-server handle to the application context.
 #[derive(Default)]
 pub struct ServerContextSlot {
-    app_context: OnceLock<Arc<AppContext>>,
-    bootstrap_target: Option<BootstrapLocalTarget>,
-    heal_topology_fingerprint: Arc<tokio::sync::OnceCell<String>>,
+    app_context: ArcSwapOption<AppContext>,
+    instance_ctx: Option<Arc<InstanceContext>>,
+    #[cfg(feature = "internode-transport")]
+    peer_control: std::sync::Weak<crate::app::storage_api::context::InstalledControlService>,
+    heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
 }
 
 // Manual Debug: AppContext is not Debug, so summarize installation state.
 impl std::fmt::Debug for ServerContextSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerContextSlot")
-            .field("app_context_installed", &self.app_context.get().is_some())
-            .field("heal_topology_fingerprint_initialized", &self.heal_topology_fingerprint.get().is_some())
+            .field("app_context_installed", &self.app_context.load().is_some())
+            .field("heal_topology_fingerprint_initialized", &self.heal_topology_fingerprint.is_initialized())
             .finish()
+    }
+}
+
+impl rustfs_table_catalog::CatalogServerContext for ServerContextSlot {
+    fn installed_object_store(&self) -> Option<Arc<crate::app::storage_api::context::ECStore>> {
+        self.installed_app_context().map(|context| context.object_store())
+    }
+
+    fn has_installed_app_context(&self) -> bool {
+        self.installed_app_context().is_some()
     }
 }
 
 impl ServerContextSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            app_context: OnceLock::new(),
-            bootstrap_target: None,
-            heal_topology_fingerprint: Arc::new(tokio::sync::OnceCell::new()),
+            app_context: ArcSwapOption::const_empty(),
+            instance_ctx: None,
+            #[cfg(feature = "internode-transport")]
+            peer_control: std::sync::Weak::new(),
+            heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
         })
     }
 
     /// Bind the listener to its foundation before it can accept requests.
     pub fn with_instance_context(ctx: Arc<InstanceContext>) -> Arc<Self> {
         Arc::new(Self {
-            bootstrap_target: Some(BootstrapLocalTarget::new(ctx)),
+            instance_ctx: Some(ctx),
             ..Self::default()
         })
+    }
+
+    #[cfg(feature = "internode-transport")]
+    pub(crate) fn with_peer_control(
+        ctx: Arc<InstanceContext>,
+        control: Option<&Arc<crate::app::storage_api::context::InstalledControlService>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            instance_ctx: Some(ctx),
+            peer_control: control.map(Arc::downgrade).unwrap_or_default(),
+            ..Self::default()
+        })
+    }
+
+    #[cfg(feature = "internode-transport")]
+    pub(crate) fn peer_control(&self) -> Option<Arc<crate::app::storage_api::context::InstalledControlService>> {
+        self.peer_control.upgrade()
     }
 
     /// Install this server's application context (once). Returns `false` if
@@ -75,8 +152,7 @@ impl ServerContextSlot {
     /// Repeated installation, even of the same Arc, is an explicit conflict.
     pub fn try_install(&self, context: Arc<AppContext>) -> std::io::Result<()> {
         if self
-            .bootstrap_target
-            .as_ref()
+            .bootstrap_target()
             .is_some_and(|target| !target.is_for_store(&context.object_store()))
         {
             return Err(std::io::Error::new(
@@ -84,14 +160,61 @@ impl ServerContextSlot {
                 "application context does not belong to this server foundation",
             ));
         }
-        self.app_context.set(context).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "server application context is already installed")
-        })
+        let previous = self.app_context.compare_and_swap(&None::<Arc<AppContext>>, Some(context));
+        if previous.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "server application context is already installed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically swap the installed application context for the same server
+    /// foundation during a live zero-downtime topology hot-reload.
+    pub fn swap_app_context(&self, context: Arc<AppContext>) -> std::io::Result<Arc<AppContext>> {
+        if self
+            .bootstrap_target()
+            .is_some_and(|target| !target.is_for_store(&context.object_store()))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hot-reloaded application context does not belong to this server foundation",
+            ));
+        }
+        loop {
+            let current = self.app_context.load_full().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "server application context is not installed yet")
+            })?;
+            let prev = self
+                .app_context
+                .compare_and_swap(&Some(Arc::clone(&current)), Some(Arc::clone(&context)));
+            if prev.as_ref().is_some_and(|observed| Arc::ptr_eq(observed, &current)) {
+                return Ok(current);
+            }
+        }
     }
 
     /// Immutable, restricted startup capability; never resolves an ambient store.
     pub fn bootstrap_target(&self) -> Option<BootstrapLocalTarget> {
-        self.bootstrap_target.clone()
+        self.instance_ctx.clone().map(BootstrapLocalTarget::new)
+    }
+
+    /// Pin the listener's endpoint topology, including before application startup completes.
+    pub(crate) fn transport_endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
+        self.installed_object_store()
+            .and_then(|store| store.instance_endpoint_snapshot())
+            .or_else(|| self.instance_ctx.as_ref()?.endpoint_snapshot())
+    }
+
+    pub(crate) fn subscribe_transport_topology(&self) -> Option<watch::Receiver<u64>> {
+        self.installed_object_store()
+            .map(|store| store.subscribe_topology_generation())
+            .or_else(|| {
+                self.instance_ctx
+                    .as_ref()
+                    .map(|instance| instance.subscribe_topology_generation())
+            })
     }
 
     /// This server's installed application context, if startup has completed.
@@ -99,7 +222,7 @@ impl ServerContextSlot {
     /// Request-scoped resolution must use this accessor so an empty slot never
     /// resolves through another server's ambient context.
     pub fn installed_app_context(&self) -> Option<Arc<AppContext>> {
-        self.app_context.get().cloned()
+        self.app_context.load_full()
     }
 
     /// This server's installed object store, if startup has completed.
@@ -121,7 +244,7 @@ impl ServerContextSlot {
         self.app_context().map(|context| context.object_store())
     }
 
-    pub fn heal_topology_fingerprint(&self) -> Arc<tokio::sync::OnceCell<String>> {
+    pub fn heal_topology_fingerprint(&self) -> Arc<HealTopologyFingerprintCache> {
         Arc::clone(&self.heal_topology_fingerprint)
     }
 }
@@ -140,6 +263,37 @@ mod tests {
         let slot = ServerContextSlot::new();
         assert_eq!(slot.app_context().is_some(), get_global_app_context().is_some());
         assert_eq!(slot.object_store().is_some(), get_global_app_context().is_some());
+    }
+
+    #[test]
+    fn transport_endpoint_snapshot_follows_the_bound_instance() {
+        use super::{EndpointServerPools, InstanceContext};
+        use crate::storage_api::cluster::{Endpoint, Endpoints, PoolEndpoints};
+
+        let instance = Arc::new(InstanceContext::new());
+        instance.set_endpoints(EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: Endpoints::from(vec![Endpoint::try_from("http://peer.test:80/drive").unwrap()]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]));
+
+        let slot = ServerContextSlot::with_instance_context(Arc::clone(&instance));
+        assert!(slot.installed_app_context().is_none());
+        assert!(slot.subscribe_transport_topology().is_some());
+        let snapshot = slot.transport_endpoint_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &slot.transport_endpoint_snapshot().unwrap()));
+
+        let mut updated = snapshot.as_ref().clone();
+        updated.0[0].endpoints = Endpoints::from(vec![Endpoint::try_from("http://new-peer.test:9000/drive").unwrap()]);
+        assert!(instance.replace_endpoints(updated).is_some());
+        let current = slot.transport_endpoint_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&snapshot, &current));
+        assert_eq!(snapshot.0[0].endpoints.as_ref()[0].url.host_str(), Some("peer.test"));
+        assert_eq!(current.0[0].endpoints.as_ref()[0].url.host_str(), Some("new-peer.test"));
+        assert!(ServerContextSlot::new().transport_endpoint_snapshot().is_none());
     }
 
     #[test]

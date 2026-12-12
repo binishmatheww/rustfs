@@ -30,22 +30,22 @@ workspace = true
 
 [features]
 default = []
-hotpath = ["hotpath/hotpath"]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
-hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu"]
+# Kept as no-op compatibility features for dependents that forward the
+# workspace profiling feature set to every crate.
+hotpath = []
+hotpath-alloc = []
+hotpath-cpu = []
 
 [dependencies]
-hotpath.workspace = true
 humantime.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 rustfs-signer.workspace = true
-s3s.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-sysinfo.workspace = true
+sysinfo = { workspace = true, features = ["system"] }
 time = { workspace = true, features = ["parsing", "formatting", "macros", "serde"] }
 
 [lib]

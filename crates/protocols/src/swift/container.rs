@@ -25,7 +25,7 @@ use super::types::Container;
 use super::{SwiftError, SwiftResult};
 use super::{get_swift_bucket_metadata, get_swift_bucket_usage, resolve_swift_object_store_handle, update_swift_bucket_tagging};
 use rustfs_credentials::Credentials;
-use s3s::dto::{Tag, Tagging};
+use rustfs_gateway_types::cors_tagging::{PersistedTag as Tag, PersistedTagging as Tagging};
 use sha2::{Digest, Sha256};
 use tracing::{debug, error};
 
@@ -665,10 +665,11 @@ pub async fn list_objects(
             String::new()
         };
 
+        let bytes = obj_info.get_actual_size().unwrap_or(obj_info.size).max(0) as u64;
         swift_objects.push(Object {
             name: obj_info.name,
             hash: obj_info.etag.unwrap_or_default(),
-            bytes: obj_info.size as u64,
+            bytes,
             content_type: obj_info
                 .content_type
                 .unwrap_or_else(|| "application/octet-stream".to_string()),
@@ -1017,21 +1018,54 @@ pub async fn get_container_acl(
 ) -> SwiftResult<super::acl::ContainerAcl> {
     use super::acl::ContainerAcl;
 
-    // Validate account access
+    // Validate account access and container name
     let project_id = validate_account_access(account, credentials)?;
+    validate_container_name(container)?;
 
     // Map container to S3 bucket
     let mapper = ContainerMapper::default();
     let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
 
-    // Load bucket metadata
-    let bucket_meta = get_swift_bucket_metadata(&bucket_name).await.map_err(|e| {
-        if e.to_string().contains("not found") {
-            SwiftError::NotFound(format!("Container '{}' not found", container))
-        } else {
-            SwiftError::InternalServerError(format!("Failed to load bucket metadata: {}", e))
+    // Verify container exists in storage before reading cached bucket metadata.
+    let Some(store) = resolve_swift_object_store_handle() else {
+        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
+    };
+    store
+        .get_bucket_info(&bucket_name, &BucketOptions::default())
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("not found") || msg.contains("NoSuchBucket") || msg.contains("does not exist") {
+                SwiftError::NotFound(format!("Container '{}' not found", container))
+            } else {
+                sanitize_storage_error("Container ACL verification", e)
+            }
+        })?;
+
+    // Load bucket metadata; an existing bucket without persisted config metadata has empty ACLs.
+    let bucket_meta = match get_swift_bucket_metadata(&bucket_name).await {
+        Ok(meta) => meta,
+        Err(super::storage_api::SwiftStorageError::ConfigNotFound) => return Ok(ContainerAcl::new()),
+        Err(e) => {
+            let msg = e.to_string();
+            return Err(
+                if msg.contains("not found") || msg.contains("NoSuchBucket") || msg.contains("does not exist") {
+                    SwiftError::NotFound(format!("Container '{}' not found", container))
+                } else {
+                    sanitize_storage_error("Container ACL retrieval", e)
+                },
+            );
         }
-    })?;
+    };
+
+    // Fail closed if the persisted tagging XML is corrupt rather than falling back
+    // to an empty (default-allow) container ACL.
+    if super::has_unreadable_swift_bucket_tagging(&bucket_meta) {
+        return Err(SwiftError::InternalServerError(format!(
+            "Persisted ACL configuration for container '{}' is unreadable",
+            container
+        )));
+    }
 
     // Get tagging config
     let tagging = bucket_meta.tagging_config.as_ref();

@@ -38,7 +38,6 @@ use axum::{
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use mime_guess::from_path;
 use opentelemetry::global;
-use rust_embed::RustEmbed;
 use rustfs_iam::federation::FederatedProviderView;
 use serde::Serialize;
 use std::{
@@ -56,13 +55,9 @@ use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, error, info, instrument, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-#[derive(RustEmbed)]
-#[folder = "$CARGO_MANIFEST_DIR/static"]
-struct StaticFiles;
-
 /// Static file handler
 ///
-/// Serves static files embedded in the binary using rust-embed.
+/// Serves static files embedded in the binary via `rustfs-console-assets`.
 /// If the requested file is not found, it serves index.html as a fallback.
 /// If index.html is also not found, it returns a 404 Not Found response.
 ///
@@ -79,39 +74,39 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
     }
 
     // Try the exact path first
-    if let Some(file) = StaticFiles::get(path) {
+    if let Some(data) = rustfs_console_assets::get(path) {
         let mime_type = from_path(path).first_or_octet_stream();
         return Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(path, file.data, crate::server::console_prefix())))
+            .body(Body::from(rewrite_console_asset(path, data, crate::server::console_prefix())))
             .unwrap();
     }
 
-    // For directory paths (trailing slash), try <path>index.html
-    if path.ends_with('/') {
-        let index_path = format!("{path}index.html");
-        if let Some(file) = StaticFiles::get(&index_path) {
-            let mime_type = from_path(&index_path).first_or_octet_stream();
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", mime_type.to_string())
-                .body(Body::from(rewrite_console_asset(&index_path, file.data, crate::server::console_prefix())))
-                .unwrap();
-        }
+    // For directory paths (with or without a trailing slash), try <path>/index.html
+    // so Next.js static export routes like `/pool-decommission` and `/pool-decommission/`
+    // both resolve to their exported page instead of falling back to root `index.html`.
+    let index_path = if path.ends_with('/') {
+        format!("{path}index.html")
+    } else {
+        format!("{path}/index.html")
+    };
+    if let Some(data) = rustfs_console_assets::get(&index_path) {
+        let mime_type = from_path(&index_path).first_or_octet_stream();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", mime_type.to_string())
+            .body(Body::from(rewrite_console_asset(&index_path, data, crate::server::console_prefix())))
+            .unwrap();
     }
 
     // SPA fallback: serve root index.html for client-side routing
-    if let Some(file) = StaticFiles::get("index.html") {
+    if let Some(data) = rustfs_console_assets::get("index.html") {
         let mime_type = from_path("index.html").first_or_octet_stream();
         Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(
-                "index.html",
-                file.data,
-                crate::server::console_prefix(),
-            )))
+            .body(Body::from(rewrite_console_asset("index.html", data, crate::server::console_prefix())))
             .unwrap()
     } else {
         Response::builder()
@@ -433,6 +428,47 @@ async fn config_handler(uri: Uri, headers: HeaderMap) -> impl IntoResponse {
         .unwrap()
 }
 
+/// Buffers brotli-encoded responses to add a `Content-Length` header.
+///
+/// `tower_http`'s `CompressionLayer` streams brotli via `Transfer-Encoding: chunked`
+/// without a `Content-Length`. Firefox's incremental brotli decoder aborts on this
+/// combination (`NS_BINDING_ERROR`). Chrome and Safari buffer the full chunked body
+/// before decompressing and are unaffected.
+///
+/// This middleware collects the complete body for any brotli response that lacks a
+/// `Content-Length`, then re-emits it with the correct length so Firefox can decode it.
+pub(crate) async fn buffer_brotli_responses(request: Request, next: middleware::Next) -> Response {
+    let response = next.run(request).await;
+
+    let is_brotli = response
+        .headers()
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "br");
+
+    if !is_brotli || response.headers().contains_key(http::header::CONTENT_LENGTH) {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+    match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+        Ok(bytes) => {
+            if let Ok(value) = HeaderValue::from_str(&bytes.len().to_string()) {
+                parts.headers.insert(http::header::CONTENT_LENGTH, value);
+            }
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "Failed to buffer brotli console response; sending empty body without Content-Encoding"
+            );
+            parts.headers.remove(http::header::CONTENT_ENCODING);
+            Response::from_parts(parts, Body::empty())
+        }
+    }
+}
+
 /// Console access logging middleware
 /// Logs each console access with method, URI, status code, and duration.
 ///
@@ -605,6 +641,8 @@ fn setup_console_middleware_stack(
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         // Compress responses
         .layer(CompressionLayer::new())
+        // Buffer brotli responses to add Content-Length
+        .layer(middleware::from_fn(buffer_brotli_responses))
         .layer(middleware::from_fn(console_logging_middleware))
         .layer(cors_layer)
         // Add timeout layer - convert auth_timeout from seconds to Duration

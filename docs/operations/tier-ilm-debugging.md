@@ -24,6 +24,8 @@
 
 ## Lifecycle rule limits and evaluation
 
+For native Azure configuration, protocol compatibility and the supported Stack Hub baseline, see [Azure Blob remote tiers](azure-blob-tiering.md).
+
 Each lifecycle rule supports at most one `Transition` and one `NoncurrentVersionTransition`. A version can make one initial transition; chaining additional tiers after it reaches `complete` is not supported. Splitting stages across overlapping rules does not enable a transition chain. `PutBucketLifecycleConfiguration` rejects multiple entries in either transition array with `InvalidArgument`, including in disabled rules. Existing stored multi-entry arrays are not executed; replace each with a single intended destination. Independent expiration actions in the rule remain eligible.
 
 `Expiration.Days` and `Expiration.Date` are mutually exclusive. A request containing both is rejected instead of silently selecting the date. When expiration and transition are both eligible, expiration takes precedence; a failed earlier transition does not keep an expired object indefinitely. Deadlines select the earliest action within the same action class.
@@ -34,7 +36,13 @@ An expired restored local copy can be cleaned up under Object Lock because the r
 
 ## Free-version recovery controls
 
+S3, MinIO, and RustFS tiers can use private IP endpoints. After upgrading from a build that rejected those endpoints, keep the existing tier configuration and verify reads before checking whether pending cleanup records drain. A missing durable backend identity or an unknown remote version remains a separate cleanup blocker: beta.7 transitioned objects can lack these fields, and expiry on 1.0.1 only copies fields already present. Endpoint recovery does not backfill them. The legacy transitioned-object reconcile endpoint does not accept free-version records; retain the original metadata and backend/version evidence for a dedicated recovery procedure.
+
+Forced tier removal skips constructing the remote driver and probing the remote bucket, but still requires idle operations and a complete persisted-reference proof. Live transitioned objects, free versions, delete journals, and transition transactions continue to block removal. Do not delete those records to make a tier removable.
+
 The dedicated free-version recovery loop is enabled by default and is independent of the data scanner and heal switches. Setting `RUSTFS_SCANNER_ENABLED=false` does not stop this repair loop. Set `RUSTFS_TIER_FREE_VERSION_RECOVERY_ENABLED=false` before process startup to disable only the dedicated persisted-marker walk. That setting does not disable lifecycle workers or prevent another scanner path from discovering a free version, and it can leave remote cleanup markers pending for longer, so use it as a break-glass pressure control rather than a cleanup mechanism.
+
+Before each recovery page, the leader checks its current tier configuration. If no remote tiers are configured, it skips bucket listing and object walks, clears its in-memory continuation markers, and uses the normal idle backoff to check again. The worker stays running when configuration has not yet loaded or becomes empty. Once a tier is visible in the leader's configuration, discovery resumes from the beginning at the next check; the idle interval is capped at ten minutes. A configuration change after a page starts does not cancel that page. This pause retains persisted free-version markers and does not change explicit recovery calls, other ILM recovery workers, or the fences on already queued cleanup tasks.
 
 Enabled nodes compete for the independent `tier-free-version-recovery/leader.lock` namespace lock in the internal metadata bucket. The leader holds the renewable lock across pages, cooldowns, retries, and idle waits; followers only attempt ownership with a one-second acquisition budget and a random 15–30 second delay between attempts. This uses the existing pool 0 locker majority, so recovery pauses when that lock domain cannot form quorum even if another pool remains available. Recovery resumes when ownership can be acquired again. It does not depend on the main scanner's leader lock or enable switch.
 
@@ -46,7 +54,39 @@ Normal transitioned deletes pass a post-commit receipt directly to the lifecycle
 
 One background recovery page completes at most 10,000 logical objects across at most 100 buckets and enqueues at most 1,000 recoverable free versions. The scanner can decode one additional object to detect truncation; a continuation marker preserves the first unscanned bucket or the last completely scanned object. Every truncated page and follow-up sweep waits at least 60 seconds after the previous page completes; failed pages back off from 60 seconds to 10 minutes, and complete idle sweeps exponentially back off to 10 minutes with jitter. Individual walks have no fixed total timeout, but inherit the drive walk stall timeout so a large healthy bucket can make progress without recreating the old timeout/restart loop.
 
+If recovery cannot decode an individual object's versions or reconcile its copies across pools, it counts that object against the page budget and continues with the next key. The `free_version_recovery_unreadable_metadata` warning reports the number of unreadable objects on a completed page and one affected bucket and key. Preserve the object's `xl.meta` copies for inspection. A later sweep revisits the key, and tier removal still requires a complete reference check. A walk-level error, such as a read quorum failure, still fails the page and triggers a retry from its previous cursor.
+
 The structured `lifecycle_worker_state` recovery event reports `duration_ms`, `scanned_entries`, `buckets_scanned`, queue counts, truncation, and continuation markers. Coordinator states include `free_version_recovery_leader_acquired`, `free_version_recovery_leader_lost`, and `free_version_recovery_leader_acquire_failed`; normal follower contention is quiet. `rustfs_internal_stage_duration_ms{stage="lifecycle_free_version_recovery"}` records successful page duration; `stage="lifecycle_free_version_recovery_failed"` records failures. When comparing cluster load, include lock acquisition/refresh RPCs and the leader's cleanup backlog as well as namespace traversal work.
+
+## Tier-delete journal recovery scheduling
+
+Tier-delete journal recovery remains enabled independently of the free-version discovery switch. Journal, transition-transaction, and recovery-disposition maintenance loops each hold an independent renewable namespace lease across scans and idle waits, at every cluster size. This keeps a single periodic owner per loop after hot expansion without depending on a drive-count threshold. Followers retry ownership with a one-second acquisition budget and a random 15–30 second delay; loss of the lease cancels the loop and waits for its cooperative cleanup before relinquishing the guard. The existing per-record mutation fences remain authoritative for work already admitted.
+
+A complete, successful journal scan that finds both the dispatch-manifest and journal queues empty backs off with jitter, from 60 seconds to at most five minutes. Notifications on the owner wake its loop immediately and reset the idle delay. An Aborted-dispatch request on a follower instead submits an exact-name cleanup to the existing four-worker budget. If all four slots are occupied, at most one page of eight distinct pending names is retained locally; releasing a slot admits the next name without waiting for the owner's idle scan. Repeated names coalesce, shutdown discards pending local retries, and overflow remains durable for the owner's periodic scan. Other durable work is also discovered by that bounded periodic scan. Periodic recovery competes for ownership immediately at startup; manual job recovery remains a separate one-time operation with its wide-cluster startup stagger.
+
+Recovery passes that observe retained entries, failed pages, continuation markers, or exhausted budgets keep the original 60-second retry cadence. Foreground dispatch still queues committed work directly; the idle wait before the next scan of unnotified new durable work can grow from 60 seconds to five minutes. In-flight recovery, listing and processing time are additional; this cap bounds idle delay rather than end-to-end cleanup latency. This scheduling does not change dispatch ownership, exact-version validation, or remote-delete authorization. An empty-queue backoff therefore reduces background listing traffic while preserving durable crash recovery; it is independent of diagnosing multipart session errors.
+
+## Diagnosing a blocked tier deletion
+
+Deleting every visible object in a versioned bucket does not prove that a tier is unused. Historical versions, lifecycle references, hidden free versions, and persisted deletion/transition records can still own remote data. Tier deletion remains synchronous and checks these references again under its existing mutation protocol. The legacy `XMinioAdminTierBackendInUse` response remains unchanged, including when `force=true` cannot bypass a durable owner.
+
+`GET /rustfs/admin/v3/tier/{tier}/deletion-check` requires `admin:ListTier` and returns a read-only, bounded observation. It never probes the remote backend or schedules cleanup. `reasons[].kind` is one of:
+
+| Reason | Next action |
+|--------|-------------|
+| `LIFECYCLE_REFERENCE` | Remove or change lifecycle rules referencing the tier, including rules for noncurrent versions. |
+| `LIVE_TRANSITIONED_VERSION` | Inspect and delete the intended historical versions and delete markers, observing retention requirements. |
+| `CLEANUP_PENDING` | Retain the tier configuration while the existing free-version or deletion-journal recovery completes. |
+| `TRANSITION_PENDING` | Inspect the retained transition transaction and its existing recovery procedure. |
+| `PROOF_INCOMPLETE` | Restore local metadata/topology readability or retry the bounded check. This is not evidence that the tier is unused. |
+
+The check stops after the first observed blocker and reports `scanStatus: "stopped_after_blocker"`, `proofComplete: false`. Other reasons may also exist. A complete scan is advisory: concurrent writes and remote backend state can still prevent the subsequent DELETE. Responses include `remote.state: "not_checked"` and contain no object inventory or credential material.
+
+`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry` requires `admin:SetTier` and performs a bounded pass through the existing free-version recovery reader and expiry queue. It runs on the receiving node, so it does not depend on reaching the background recovery leader. Concurrent retry passes for the same backend identity share a distributed lock. HTTP 202 reports queue acceptance or `status: "busy"`; neither result means the tier was deleted. Lock contention or unavailable lock quorum can both produce `busy`.
+
+The pass has a 10-second work deadline, followed by at most five seconds to stop its active walk, and scans at most 100 buckets / 10,000 objects with up to 1,000 matching free versions enqueued. `enqueued` and `failed` count queue outcomes for the requested tier. `unreadableObjects` counts unreadable keys encountered anywhere in this pass, including keys whose tier could not be determined. `scanTruncated` indicates that the pass reached a scan or queue-candidate limit. Zero enqueues do not prove that there is no remaining cleanup. A full queue, cancellation, or remote cleanup failure leaves the durable owner available to existing recovery. Background recovery keeps its own cursor and continues independently; repeated manual passes start at the namespace beginning. Persisted deletion journals and transition transactions retain their existing recovery cadence and procedures.
+
+After cleanup, rerun the check and explicitly retry tier deletion. A retry request never creates a persistent task to delete the tier configuration automatically.
 
 ## Metadata key conventions
 

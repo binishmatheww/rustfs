@@ -29,8 +29,8 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["sync"] }
-uuid = { workspace = true, features = ["v4", "fast-rng", "macro-diagnostics"] }
+tokio = { workspace = true, features = ["sync", "time"] }
+uuid = { workspace = true, features = ["v4", "fast-rng", "macro-diagnostics", "serde"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

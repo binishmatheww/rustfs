@@ -22,11 +22,7 @@ sum(shard grant amounts) <= quota_limit
 shard.accounted_usage <= sum(shard grant amounts)
 ```
 
-`accounted_usage` includes committed bytes and pending positive reservation
-growth. An abort removes the pending growth; a commit removes only the pending
-record because its growth is already accounted. A reservation whose commit
-marker was persisted is removed only as a precharged reconcile candidate; the
-shard is then rebuilt from objects belonging to that shard.
+`accounted_usage` includes committed bytes and pending positive reservation growth. An abort removes pending growth. A commit removes the pending record because its growth is already accounted. Before releasing a commit-started orphan's precharged bytes, recovery revokes and drains the orphan's object publication and then reconciles the shard against its objects.
 
 ## Locking and fencing
 
@@ -37,13 +33,7 @@ caller object/upload -> metadata transaction -> operation lock -> allocator
 read lock -> shard write lock
 ```
 
-Credit refill releases the operation and shard locks before taking the
-allocator write lock. The allocator write is fenced before persistence. Shard
-reservation and settlement fence the shard before persistence. The allocator
-generation and bucket incarnation/revision are checked on every load, so a
-late writer from an older epoch fails closed. Allocator and shard paths include
-the bucket incarnation and quota revision, so a quota change starts a new epoch
-after an exact bucket bootstrap instead of reusing old grants.
+Credit refill keeps the operation lock, releases the shared allocator and shard locks, then acquires the exclusive allocator lock before reloading the requester shard. The refill may lock donor shards while it holds the exclusive allocator lock. Allocator and shard mutations are fenced before persistence. Allocator and shard paths include the bucket incarnation and quota revision, so a quota change starts a new epoch after an exact bucket bootstrap instead of reusing old grants.
 
 ## Crash and replay behavior
 
@@ -55,6 +45,8 @@ entries for exact shard reconciliation, preventing a crash window from
 releasing credit for an object that may already be durable.
 Repeated commit/abort operations are keyed by the operation ID and expected
 reservation fields; mismatches fail closed.
+
+When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. The initial allocator record can describe a populated shard before that shard is materialized. An empty requester receives regular credit only after its shard record is durable. A denied refill leaves the requester unmaterialized if it did not already exist.
 
 ## Mixed-version rollout
 
@@ -107,12 +99,130 @@ encoding that makes pre-reservation coordinators reject positive growth.
 
 ## Performance boundary
 
-Normal v2 requests take a shared allocator read lock and one shard write lock;
-the bucket-wide allocator write lock is used only to issue a new credit chunk.
-The per-grant chunk is bounded by roughly one sixteenth of the quota (or the
-requested growth when larger), so one active shard cannot consume the entire
-remaining quota through a single speculative grant. It is a conservative upper
-bound, not a best-effort token bucket.
-Unused credit is intentionally retained until the quota epoch changes or a
-future reconciliation operation returns it, trading some capacity utilization
-for a simple crash-safe upper bound.
+Normal v2 admission acquires the shared allocator lock and reads the allocator once, then acquires the shard write lock. The same allocator snapshot remains protected until the reservation is saved. When orphan recovery frees enough local credit, the recovered and new reservations are saved together under the shared allocator lock. When a write exhausts its shard credit, the exclusive allocator lock protects the recheck, refill and reservation. If the remaining unissued credit is insufficient, the allocator can reuse whole grants from other shards, scanning at most the quota's 16 shard ledgers. Donor selection uses up to four concurrent read-only shard checks and performs no object listing. A prospective donor is fenced and reread only once a set of candidates can cover the shortfall. An insufficient candidate set leaves donor records untouched. A donor-backed refill issues the exact shortfall and returns excess credit to the common pool. An empty requester at the bootstrap generation also receives only its requested growth. Ordinary refills from unissued credit aim for roughly one sixteenth of the quota, or the shortfall when larger, within the available budget.
+
+A shard can still hold idle credit inside a partly used grant. The allocator selects whole grants greedily, so it may also miss a combination of smaller grants. When the allocator cannot refill the write, the quota error reports total accounted usage across the shard ledgers, including pending growth. Deletes can leave accounted usage above the live object bytes.
+
+## Quotas saved before the reservation protocols
+
+A quota configuration without `reservation_protocol` (saved by a release
+before protocol v1) is still admitted from scanner usage snapshots: its writes
+need an authoritative or degraded usage value and fail closed with a
+retryable `503` when neither exists. Decision D3
+([scanner-usage-authority-decision.md](../architecture/scanner-usage-authority-decision.md))
+moves such buckets onto the sharded durable protocol by re-saving the same
+limit and type with `reservation_protocol: 2`; `created_at` is preserved.
+
+Two triggers exist and both go through the same guarded save:
+
+- Lazily, on the first quota read of such a bucket through the instance's
+  registered bucket metadata system (every PUT, COPY, multipart completion
+  and admin quota read). The read answers with the configuration it found and
+  schedules the re-save in the background; it is never blocked or failed by
+  the attempt. An attempt that does not settle the bucket is retried no
+  sooner than five minutes later.
+- In bulk, with `POST /rustfs/admin/v3/quota-migration`
+  (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a
+  per-bucket report:
+
+```json
+{
+  "target_reservation_protocol": 2,
+  "migrated": 1, "already_durable": 3, "no_quota": 10, "skipped": 0, "failed": 0,
+  "buckets": [
+    {"bucket": "photos", "outcome": "migrated", "reservation_protocol": 2, "updated_at": "2026-10-19T02:14:07Z"},
+    {"bucket": "logs", "outcome": "already_durable", "reservation_protocol": 1},
+    {"bucket": "tmp", "outcome": "no_quota"}
+  ]
+}
+```
+
+`outcome` is one of `migrated`, `already_durable`, `no_quota`, `skipped`
+(`reason`: `unsupported_reservation_protocol`, `quota_revision_changed`,
+`bucket_incarnation_changed`) or `failed` (`reason` carries the error). A
+failed bucket does not stop the sweep; run the command again after fixing the
+cause.
+
+The save keeps the admin save's preconditions: the whole-fleet capability
+proof must be live (a mixed-version fleet fails the attempt rather than
+exposing protocol v2 to a node that would fail closed on it), the bucket
+incarnation must still match, and the quota revision must be the one that was
+read. A quota edited in between is reported as `quota_revision_changed` and
+left for the next attempt. A protocol this node does not understand is never
+rewritten. Durable quotas (protocol v1 or v2) are not touched; the admin
+default for a new quota remains protocol v1.
+
+Each attempt logs one `quota_reservation_protocol_migration` event
+(`trigger` is `lazy` or `admin`, `result` is `migrated`, `noop`, `skipped` or
+`failed`) and increments
+`rustfs_quota_reservation_protocol_migrations_total` with the same labels.
+
+## Quota changes and peer reload reports
+
+For both reservation protocols v1 and v2, native `PUT /rustfs/admin/v3/quota/{bucket}` and `DELETE /rustfs/admin/v3/quota/{bucket}` include `metadata_reload` in the existing JSON response. The configuration is committed before peer reloads begin. A failed or unavailable reload report preserves HTTP `200` and the committed configuration; it does not turn the save or clear into a failure. The [quota handlers](../../rustfs/src/admin/handlers/quota.rs), including `notify_quota_metadata_reload`, own this response contract.
+
+For example, a successful save with one unconfirmed peer returns:
+
+```json
+{
+  "bucket": "photos",
+  "quota": 8192,
+  "size": null,
+  "quota_type": "HARD",
+  "metadata_reload": {
+    "status": "incomplete",
+    "unconfirmed_peers": ["node-b:9000"]
+  }
+}
+```
+
+| `metadata_reload.status` | `metadata_reload.unconfirmed_peers` | Meaning |
+| --- | --- | --- |
+| `complete` | `[]` | Every targeted peer acknowledged this reload request. |
+| `incomplete` | A nonempty array, such as `["node-b:9000"]` | The report is complete, and the array names every peer whose reload was not confirmed; this can include all targeted peers. |
+| `unknown` | `null` | A complete report could not be obtained; no complete list of unconfirmed peers is available. |
+
+Peer identifiers are configured cluster host identifiers, not guaranteed client-accessible URLs. The report describes acknowledgements collected for this request, without binding them to a particular quota revision or bucket incarnation. A peer may have completed its reload before a timeout prevented confirmation. Concurrent quota changes can supersede the saved value. The report does not describe current quota enforcement or site-replication outcomes.
+
+Reloads retain the existing parallel RPCs and per-peer timeout and retry budget in `PeerRestClient::load_bucket_metadata` in the [peer RPC client](../../crates/ecstore/src/cluster/rpc/peer_rest_client.rs). Reporting adds no new retry loop and does not change object PUT admission. Unconfirmed peers can converge through `refresh_buckets_metadata_loop` in the [bucket metadata service](../../crates/ecstore/src/bucket/metadata_sys.rs); its 15-minute refresh interval is a scheduling period, not an upper bound on convergence when reloads continue to fail.
+
+Read-only quota GET responses and the MinIO-compatible quota endpoints retain their existing formats, including the empty body from compatible SET. A response from an older server without `metadata_reload` means that no report was provided; clients must not interpret the missing field as confirmation from all peers. The existing Console and rc quota flows ignore the added field and require client support to display it. Clients consuming the report should keep save or clear success separate from a warning about unconfirmed or unknown reload outcomes.
+
+## Usage reporting for durable quotas
+
+For a bucket on protocol v1 or v2 the request-path quota check and the admin
+quota endpoints read scanner usage for reporting only. When no usage is
+available, `GET /rustfs/admin/v3/quota-stats/{bucket}` and
+`POST /rustfs/admin/v3/quota-check/{bucket}` answer `200` with
+`current_usage: null` and `remaining_quota: null` instead of `503`;
+quota statistics also return `usage_percentage: null`. Object writes are
+admitted by the ledger alone. Each such
+lookup logs a `quota_usage_report` event at debug level and increments
+`rustfs_quota_usage_report_unavailable_total`. A bucket without
+`reservation_protocol` keeps the previous admission behaviour until it is migrated.
+
+Read-only `GET /rustfs/admin/v3/quota/{bucket}` and
+`GET /rustfs/admin/v3/quota-stats/{bucket}` use optional usage reporting for
+all buckets, including buckets without a quota and snapshot-protocol quotas.
+They return the configured limit while a full scan is still pending:
+`size: null` on the quota response, or `current_usage: null`,
+`remaining_quota: null` and `usage_percentage: null` on statistics when no
+usage is available. Known usage, including zero, remains numeric. Missing
+buckets and configuration errors remain errors. The MinIO-compatible
+`GET /rustfs/admin/v3/get-bucket-quota?bucket=...` continues returning the
+configured quota in its existing format.
+
+These reads do not force an early scanner reload or consult a degraded floor;
+the shared usage lookup retains its normal cache/backend refresh behavior.
+They do not publish intermediate bucket-scan results, so finishing a bucket
+walk does not guarantee immediately updated usage. Legacy write admission
+and quota-check previews retain their existing usage requirements.
+
+Distributed single-bucket usage reads project the requested size directly from
+the cached snapshot. They share the full-snapshot loader's TTL, negative cache,
+serialized refresh and invalidation generation, but do not clone other buckets
+or their histograms. Refresh-only consumers also avoid copying the snapshot.
+The full-snapshot API still returns an owned copy. Cache hits therefore perform
+one bucket lookup; a cold or invalidated cache still requires the existing
+backend load. This does not change scanner publication latency or the local
+mutation cache's refresh policy.

@@ -22,7 +22,7 @@ use rustfs_madmin::{
     InfoAccessKeyResp, InfoServiceAccountResp, LDAPSpecificAccessKeyInfo, OpenIDSpecificAccessKeyInfo, ServiceAccountInfo,
 };
 use rustfs_policy::policy::{DEFAULT_VERSION, Policy};
-use s3s::{S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use tracing::debug;
@@ -240,10 +240,13 @@ pub(crate) async fn build_info_service_account_resp<T: IamStore>(
             if policy.version.is_empty() {
                 policy.version = DEFAULT_VERSION.to_owned();
             }
-            serde_json::to_string_pretty(&policy).map_err(|e| {
-                debug!("marshal policy failed, e: {:?}", e);
-                s3_error!(InternalError, "marshal policy failed")
-            })
+            policy
+                .to_export_value()
+                .and_then(|document| serde_json::to_string_pretty(&document))
+                .map_err(|e| {
+                    debug!("marshal policy failed, e: {:?}", e);
+                    s3_error!(InternalError, "marshal policy failed")
+                })
         })
         .transpose()?;
 
@@ -273,9 +276,21 @@ pub(crate) fn build_info_regular_user_resp(
     }
 }
 
+/// Provider of a full credential (with `session_token` intact for STS entries).
+/// Do not call on `IamSys::list_sts_accounts` entries whose `session_token` is blanked;
+/// use [`guess_sts_user_provider`] for listed STS credentials.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn guess_user_provider(credentials: &StoredCredentials) -> &'static str {
     AccessKeyIdentity::from_credentials(credentials).provider.as_str()
+}
+
+/// Provider of an entry returned by `IamSys::list_sts_accounts`.
+///
+/// The listing strips `session_token`, making `is_temp()` false so `guess_user_provider`
+/// would report every listed STS entry as a long-term `builtin` user; each entry is an STS
+/// credential by construction, so its decoded claims determine the provider.
+pub(crate) fn guess_sts_user_provider(credentials: &StoredCredentials) -> &'static str {
+    classify_provider_from_claims(credentials.claims.as_ref()).as_str()
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -801,7 +816,7 @@ mod tests {
             .await
             .expect_err("missing regular user should fail");
 
-        assert_eq!(err.code(), &s3s::S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("access key not exist"));
     }
 
@@ -894,10 +909,10 @@ mod tests {
         assert_eq!(resp.open_id_specific_info.display_name.as_deref(), Some("RustFS User"));
         assert_eq!(resp.open_id_specific_info.display_name_claim.as_deref(), Some("name"));
         assert_eq!(resp.open_id_specific_info.config_name, None);
-        assert_eq!(
-            resp.info.policy,
-            Some("{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": []\n}".to_string())
-        );
+        let expected_policy = json!({"Version": "2012-10-17", "Statement": []});
+        let policy: serde_json::Value =
+            serde_json::from_str(resp.info.policy.as_deref().expect("STS policy is present")).expect("STS policy is JSON");
+        assert_eq!(policy, expected_policy);
 
         let body = serde_json::to_value(&resp).expect("serialize openid sts response");
         assert_eq!(body.get("userType").and_then(|v| v.as_str()), Some("STS"));
@@ -933,9 +948,37 @@ mod tests {
         assert_eq!(body.get("accountStatus").and_then(|v| v.as_str()), Some("on"));
         assert_eq!(body.get("name").and_then(|v| v.as_str()), Some("OIDC STS"));
         assert_eq!(body.get("description").and_then(|v| v.as_str()), Some("openid derived temporary account"));
-        assert_eq!(
-            body.get("policy").and_then(|v| v.as_str()),
-            Some("{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": []\n}")
-        );
+        let policy: serde_json::Value = serde_json::from_str(
+            body.get("policy")
+                .and_then(|v| v.as_str())
+                .expect("STS response policy string"),
+        )
+        .expect("STS response policy is JSON");
+        assert_eq!(policy, expected_policy);
+    }
+
+    #[test]
+    fn guess_sts_user_provider_classifies_listed_sts_credentials_without_session_token() {
+        let listed = |claims| StoredCredentials {
+            access_key: "STSKEY123".to_string(),
+            parent_user: "parent-user".to_string(),
+            expiration: Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            claims,
+            ..Default::default()
+        };
+
+        let openid = listed(Some(HashMap::from([("sub".to_string(), json!("subject-123"))])));
+        assert_eq!(guess_sts_user_provider(&openid), "openid");
+        // Without a session token, `guess_user_provider` treats the entry as a regular builtin user.
+        assert_eq!(guess_user_provider(&openid), "builtin");
+
+        let ldap = listed(Some(HashMap::from([("ldap:username".to_string(), json!("alice"))])));
+        assert_eq!(guess_sts_user_provider(&ldap), "ldap");
+
+        let builtin = listed(Some(HashMap::from([("parent".to_string(), json!("parent-user"))])));
+        assert_eq!(guess_sts_user_provider(&builtin), "builtin");
+
+        let no_claims = listed(None);
+        assert_eq!(guess_sts_user_provider(&no_claims), "builtin");
     }
 }

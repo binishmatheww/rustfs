@@ -17,7 +17,37 @@ use rustfs_credentials::Credentials;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tracing::{debug, info};
+
+/// Proof that [`KeystoneAuthProvider::authenticate_with_token_and_proof`] validated a token: the
+/// fields are private and nothing else in or outside this crate builds one. Carries the user id
+/// and the expiry, never the token; deliberately neither `Clone` nor `Debug`.
+///
+/// ```compile_fail,E0451
+/// let _ = rustfs_keystone::ValidatedKeystoneToken {
+///     user_id: String::new(),
+///     expires_at: time::OffsetDateTime::UNIX_EPOCH,
+/// };
+/// ```
+pub struct ValidatedKeystoneToken {
+    user_id: String,
+    expires_at: OffsetDateTime,
+}
+
+impl ValidatedKeystoneToken {
+    /// The Keystone user id the token was issued to.
+    #[must_use]
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    /// The token's expiry as Keystone reported it.
+    #[must_use]
+    pub fn expires_at(&self) -> OffsetDateTime {
+        self.expires_at
+    }
+}
 
 /// Keystone authentication provider
 ///
@@ -49,13 +79,20 @@ impl KeystoneAuthProvider {
 
     /// Authenticate using Keystone token (X-Auth-Token header)
     pub async fn authenticate_with_token(&self, token: &str) -> Result<Credentials> {
+        self.authenticate_with_token_and_proof(token)
+            .await
+            .map(|(credentials, _)| credentials)
+    }
+
+    /// [`Self::authenticate_with_token`], together with the proof of that validation.
+    pub async fn authenticate_with_token_and_proof(&self, token: &str) -> Result<(Credentials, ValidatedKeystoneToken)> {
         // Check cache first
         if self.enable_cache
             && let Some(cached_token) = self.token_cache.get(token).await
             && !cached_token.is_expired()
         {
             debug!("Token cache hit: user_id={}", cached_token.user_id);
-            return Ok(self.keystone_token_to_credentials(&cached_token));
+            return Ok(self.validated(&cached_token));
         }
 
         if self.enable_cache {
@@ -71,10 +108,9 @@ impl KeystoneAuthProvider {
         }
 
         // Cache token
+        let keystone_token = Arc::new(keystone_token);
         if self.enable_cache {
-            self.token_cache
-                .insert(token.to_string(), Arc::new(keystone_token.clone()))
-                .await;
+            self.token_cache.insert(token.to_string(), Arc::clone(&keystone_token)).await;
         }
 
         info!(
@@ -82,7 +118,26 @@ impl KeystoneAuthProvider {
             keystone_token.username, keystone_token.project_name
         );
 
-        Ok(self.keystone_token_to_credentials(&keystone_token))
+        Ok(self.validated(&keystone_token))
+    }
+
+    fn validated(&self, token: &KeystoneToken) -> (Credentials, ValidatedKeystoneToken) {
+        let proof = ValidatedKeystoneToken {
+            user_id: token.user_id.clone(),
+            expires_at: token.expires_at,
+        };
+        (self.keystone_token_to_credentials(token), proof)
+    }
+
+    /// Revalidate a long-lived subscription directly with Keystone, bypassing
+    /// the request cache so token revocation terminates an existing stream.
+    /// Returns the same authentication and expiry errors as a new token login.
+    pub async fn revalidate_subscription_token(&self, token: &str) -> Result<Credentials> {
+        let validated = self.client.validate_token(token).await?;
+        if validated.is_expired() {
+            return Err(KeystoneError::TokenExpired);
+        }
+        Ok(self.keystone_token_to_credentials(&validated))
     }
 
     /// Authenticate using EC2 credentials (S3 API with AWS SigV4)
@@ -107,8 +162,9 @@ impl KeystoneAuthProvider {
         let keystone_token = self.ec2_to_keystone_token(&ec2_cred).await?;
 
         // Cache
+        let keystone_token = Arc::new(keystone_token);
         if self.enable_cache {
-            self.ec2_cache.insert(cache_key, Arc::new(keystone_token.clone())).await;
+            self.ec2_cache.insert(cache_key, Arc::clone(&keystone_token)).await;
         }
 
         info!(
@@ -138,7 +194,7 @@ impl KeystoneAuthProvider {
         let groups = Some(token.roles.clone());
 
         // Add Keystone-specific claims
-        let mut claims = HashMap::new();
+        let mut claims = HashMap::with_capacity(8);
         claims.insert("keystone_user_id".to_string(), json!(token.user_id));
         claims.insert("keystone_username".to_string(), json!(token.username));
         if let Some(ref proj_id) = token.project_id {
@@ -156,13 +212,19 @@ impl KeystoneAuthProvider {
         claims.insert("keystone_roles".to_string(), json!(token.roles));
         claims.insert("auth_source".to_string(), json!("keystone"));
 
+        // Keep `parent_user` in the `keystone:` namespace (matching `access_key`) so an external
+        // Keystone username can never collide with a local IAM user or the root access key in
+        // service-account ownership or admin checks. The username remains available in `name`
+        // and `claims["keystone_username"]`.
+        let access_key = format!("keystone:{}", token.user_id);
+
         Credentials {
-            access_key: format!("keystone:{}", token.user_id),
+            access_key: access_key.clone(),
             secret_key: String::new(), // Not used for token auth
             session_token: token.token.clone(),
             expiration: Some(token.expires_at),
             status: "active".to_string(),
-            parent_user: token.username.clone(),
+            parent_user: access_key,
             groups,
             claims: Some(claims),
             name: Some(token.username.clone()),
@@ -247,13 +309,64 @@ mod tests {
         let cred = provider.keystone_token_to_credentials(&token);
 
         assert_eq!(cred.access_key, "keystone:user123");
-        assert_eq!(cred.parent_user, "testuser");
+        assert_eq!(cred.parent_user, "keystone:user123");
+        assert_eq!(cred.name.as_deref(), Some("testuser"));
         assert_eq!(cred.groups, Some(vec!["Member".to_string(), "admin".to_string()]));
         assert!(cred.claims.is_some());
 
-        let claims = cred.claims.unwrap();
-        assert_eq!(claims.get("keystone_user_id").unwrap().as_str().unwrap(), "user123");
-        assert_eq!(claims.get("keystone_project_id").unwrap().as_str().unwrap(), "proj456");
+        let claims = cred.claims.expect("keystone claims must be populated");
+        assert_eq!(claims.get("keystone_user_id").and_then(|v| v.as_str()), Some("user123"));
+        assert_eq!(claims.get("keystone_username").and_then(|v| v.as_str()), Some("testuser"));
+        assert_eq!(claims.get("keystone_project_id").and_then(|v| v.as_str()), Some("proj456"));
+    }
+
+    #[test]
+    fn test_keystone_parent_user_uses_namespaced_identity_not_username() {
+        let client = KeystoneClient::new(
+            "http://localhost:5000".to_string(),
+            crate::KeystoneVersion::V3,
+            None,
+            None,
+            None,
+            "Default".to_string(),
+            true,
+            Duration::from_secs(30),
+        );
+
+        let provider = KeystoneAuthProvider::new(client, 100, Duration::from_secs(60), true);
+
+        for (user_id, colliding_username) in [("uid-alice", "alice"), ("uid-root-lookalike", "rustfsadmin")] {
+            let token = KeystoneToken {
+                token: "test-token".to_string(),
+                user_id: user_id.to_string(),
+                username: colliding_username.to_string(),
+                project_id: None,
+                project_name: None,
+                domain_id: Some("default".to_string()),
+                domain_name: Some("Default".to_string()),
+                roles: vec!["member".to_string()],
+                expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+                issued_at: time::OffsetDateTime::now_utc(),
+            };
+
+            let cred = provider.keystone_token_to_credentials(&token);
+            let expected_identity = format!("keystone:{user_id}");
+
+            assert_eq!(cred.access_key, expected_identity);
+            assert_eq!(cred.parent_user, expected_identity);
+            assert_ne!(
+                cred.parent_user, colliding_username,
+                "parent_user must never carry the bare Keystone username"
+            );
+            assert_eq!(cred.name.as_deref(), Some(colliding_username));
+            assert_eq!(
+                cred.claims
+                    .as_ref()
+                    .and_then(|claims| claims.get("keystone_username"))
+                    .and_then(|value| value.as_str()),
+                Some(colliding_username)
+            );
+        }
     }
 
     #[test]

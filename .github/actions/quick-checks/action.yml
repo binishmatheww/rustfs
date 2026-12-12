@@ -13,29 +13,79 @@
 # limitations under the License.
 
 name: Quick Checks
-description: Run the shared compile-free RustFS quality checks.
+description: Run the shared RustFS quality checks.
 
 runs:
   using: composite
   steps:
     - name: Install quality tools
-      uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2
+      uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
       with:
         tool: |
-          ripgrep@15.2.0
-          shellcheck@0.11.0
+          ripgrep@16.0.0
+          shellcheck@0.12.0
+          cargo-nextest@0.9.152
 
     - name: Install actionlint
       shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ASSET_DOWNLOADER: ${{ github.action_path }}/../setup/download_release_asset.py
       run: |
         actionlint_dir="$(mktemp -d "${RUNNER_TEMP}/actionlint.XXXXXX")"
-        curl --fail --location --silent --show-error \
-          --output "$actionlint_dir/actionlint.tar.gz" \
-          https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+        python3 "$ASSET_DOWNLOADER" --repository rhysd/actionlint --tag v1.7.12 --asset actionlint_1.7.12_linux_amd64.tar.gz --output "$actionlint_dir/actionlint.tar.gz" --sha256 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $actionlint_dir/actionlint.tar.gz" | sha256sum --check --status
         tar -xzf "$actionlint_dir/actionlint.tar.gz" -C "$actionlint_dir" actionlint
         rm "$actionlint_dir/actionlint.tar.gz"
         echo "$actionlint_dir" >> "$GITHUB_PATH"
+
+    - name: Install Python
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: "3.12"
+
+    - name: Read the gateway pin
+      id: gateway-pin
+      shell: bash
+      run: python3 scripts/gateway_corpus_capture.py pins >> "$GITHUB_OUTPUT"
+
+    - name: Checkout the pinned admin route inventory and collector
+      uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      with:
+        repository: rustfs/gateway
+        ref: ${{ steps.gateway-pin.outputs.rev }}
+        # The collector requires a clean RustFS checkout.
+        path: target/gateway-admin-census
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          /scripts/
+          /crates/goldens/src/migration_inventory/rustfs_admin_routes_native.json
+          /crates/dialect-rustfs-admin/Cargo.toml
+          /crates/dialect-rustfs-admin/src/lib.rs
+          /crates/dialect-rustfs-admin/src/native.rs
+          /crates/dialect-rustfs-admin/src/native/
+          /crates/dialect-rustfs-admin/src/ops/
+
+    - name: Patch and test the pinned route collector
+      shell: bash
+      env:
+        CENSUS_PATCH: ${{ github.action_path }}/gateway-admin-census-host-layout.patch
+      run: |
+        # Remove this compatibility patch when the Gateway Cargo pin recognizes the current host layout.
+        git -C target/gateway-admin-census apply --index "$CENSUS_PATCH"
+        python3 -B target/gateway-admin-census/scripts/test_metadata_listing_routes.py \
+          NativeMetadataTests.test_counted_listing_rechecks_authorization_before_metrics_and_answer \
+          NativeMetadataTests.test_http_services_accepts_returned_stateless_stack \
+          NativeMetadataTests.test_shared_edge_keeps_claimed_routes_out_of_s3
+
+    - name: Compare registered admin routes with the gateway native inventory
+      shell: bash
+      run: python3 scripts/check_gateway_admin_census.py --gateway target/gateway-admin-census
+
+    - name: Install workflow parser
+      shell: bash
+      run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -78,13 +128,47 @@ runs:
       shell: bash
       run: ./scripts/check_extension_schema_boundaries.sh
 
+    - name: Check bucket engine boundaries
+      shell: bash
+      run: ./scripts/check_bucket_engine_boundaries.sh
+
     - name: Check body-cache whitelist guard
       shell: bash
       run: ./scripts/check_body_cache_whitelist.sh
 
     - name: Check s3s footprint ratchet
       shell: bash
-      run: ./scripts/check_s3s_footprint.sh
+      env:
+        # Pull requests and merge groups compare with their base revision; a
+        # push or scheduled run holds the tree to the baseline file exactly.
+        FOOTPRINT_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      run: |
+        if [[ -z "$FOOTPRINT_BASE" ]]; then
+          ./scripts/check_s3s_footprint.sh
+          exit
+        fi
+        git cat-file -e "$FOOTPRINT_BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$FOOTPRINT_BASE"
+        ./scripts/check_s3s_footprint.sh --base "$FOOTPRINT_BASE"
+
+    - name: Check s3s edge allowlist
+      shell: bash
+      run: ./scripts/check_s3s_footprint.sh --mode allowlist
+
+    - name: Check release feature boundaries
+      shell: bash
+      run: python3 scripts/check_connect_release_boundary.py --features-only
+
+    - name: Check per-crate test-count ratchet
+      shell: bash
+      run: ./scripts/check_test_count_ratchet.sh
+
+    - name: Check cross-owner tests use test seams
+      shell: bash
+      run: python3 ./scripts/check_test_seams.py
+
+    - name: Check retired tests name existing replacements
+      shell: bash
+      run: python3 ./scripts/check_test_retirements.py
 
     - name: Check cryptographic capability wording
       shell: bash
@@ -104,7 +188,10 @@ runs:
 
     - name: Check test wiring
       shell: bash
-      run: python3 ./scripts/check_test_wiring.py
+      run: |
+        python3 ./scripts/check_test_wiring.py
+        python3 ./scripts/ci_gate.py --check-workflow
+        python3 ./scripts/validation_registry.py check
 
     - name: Check no planning docs committed
       shell: bash

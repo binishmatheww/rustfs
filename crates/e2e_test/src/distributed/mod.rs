@@ -18,7 +18,12 @@
 //! `.github/workflows/e2e-distributed.yml`. Excluded from `e2e-full` because
 //! each case starts four real `rustfs` processes.
 
+#[cfg(all(feature = "catalog-fault-worker", unix))]
+mod catalog_fault_acceptance_test;
+#[cfg(all(feature = "catalog-fault-worker", unix))]
+mod catalog_fault_worker;
 mod chaos_test;
+mod compression_observability_shutdown_test;
 mod concurrency_stability_test;
 mod concurrent_data_movement_test;
 mod data_integrity_movement_test;
@@ -26,12 +31,26 @@ mod expand_decommission_rebalance_test;
 mod extra_test;
 mod harness;
 mod heal_test;
+mod internode_tls_test;
+mod multipart_fence_acceptance_test;
+mod multipart_rpc_delay_test;
 mod object_lock_test;
 mod observability_test;
+mod overwrite_rollback_test;
+mod publication_log;
 mod replication_delete_marker_test;
 mod replication_quota_test;
 mod s3_basic_test;
 mod s3_during_data_movement_test;
+mod scanner_cluster_observation_test;
+mod scanner_heal_topology_fixture;
+mod scanner_heal_topology_test;
+mod scanner_heal_topology_tier_test;
+mod scanner_peer_bucket_fixture;
+pub(crate) use scanner_peer_bucket_fixture::ScannerBarrier;
+mod scanner_peer_bucket_test;
+mod scanner_remote_progress_test;
 mod site_replication_test;
+mod table_catalog_test;
 mod upgrade_test;
 mod versioning_test;

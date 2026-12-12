@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::authorize_admin_request;
+mod metadata_repair;
+
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    AppContext, app_context_from_req, current_notification_system_for_context, current_replication_pool_handle,
-    current_replication_stats_handle_for_context, current_runtime_port, object_store_from_req,
+    AppContext, app_context_from_envelope, current_notification_system_for_context, current_replication_pool_handle,
+    current_replication_stats_handle_for_context, current_runtime_port, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::metadata::BUCKET_TARGETS_FILE;
 use crate::admin::storage_api::bucket::metadata_sys;
@@ -39,6 +42,8 @@ use crate::admin::utils::{extract_query_params, read_compatible_admin_body};
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
+use futures::future::BoxFuture;
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use jiff::Timestamp;
@@ -46,8 +51,7 @@ use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_credentials::Credentials;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::header::CONTENT_TYPE;
-use s3s::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr as _;
@@ -109,7 +113,7 @@ enum RemoteTargetWrite {
     Update { expected: Vec<u8> },
 }
 
-async fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarnation: uuid::Uuid) -> S3Result<String> {
+fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarnation: uuid::Uuid) -> BoxFuture<'_, S3Result<String>> {
     persist_remote_target_write(
         bucket,
         target,
@@ -118,109 +122,111 @@ async fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarn
             replace_unreadable: true,
         },
     )
-    .await
 }
 
 /// Merge only into the disk snapshot protected by the metadata transaction.
 /// An update may reuse remote validation only while that target is unchanged.
-async fn persist_remote_target_write(
+fn persist_remote_target_write(
     bucket: &str,
-    mut target: BucketTarget,
+    target: BucketTarget,
     incarnation: uuid::Uuid,
     mode: RemoteTargetWrite,
-) -> S3Result<String> {
-    let mut discarded_unreadable = false;
-    let mut target_error = None;
-    let mut conflict = false;
-    let updated = metadata_sys::update_config_with(bucket, BUCKET_TARGETS_FILE, |metadata| {
-        if metadata.bucket_incarnation_id != incarnation {
-            return Err(StorageError::BucketNotFound(bucket.to_string()));
-        }
-        if target.target_type == BucketTargetType::ReplicationService
-            && !metadata.versioning_config.as_ref().is_some_and(|config| config.enabled())
-        {
-            target_error = Some(BucketTargetError::BucketReplicationSourceNotVersioned {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("source bucket versioning changed before target write"));
-        }
-        discarded_unreadable = metadata.bucket_targets_unreadable();
-        if discarded_unreadable
-            && !matches!(
-                &mode,
-                RemoteTargetWrite::Create {
-                    replace_unreadable: true
-                }
-            )
-        {
-            target_error = Some(BucketTargetError::BucketRemoteTargetsUnreadable {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("persisted remote targets cannot be decoded"));
-        }
-        let mut targets = metadata.bucket_target_config.clone().unwrap_or_default();
-        let (update, exists) = match &mode {
-            RemoteTargetWrite::Create { .. } => {
-                let (arn, exists) = BucketTargetSys::remote_arn_for_targets(&targets.targets, &target, &target.deployment_id);
-                target.arn = arn;
-                (false, exists)
+) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let mut target = target;
+        let mut discarded_unreadable = false;
+        let mut target_error = None;
+        let mut conflict = false;
+        let updated = metadata_sys::update_config_with(bucket, BUCKET_TARGETS_FILE, |metadata| {
+            if metadata.bucket_incarnation_id != incarnation {
+                return Err(StorageError::BucketNotFound(bucket.to_string()));
             }
-            RemoteTargetWrite::Update { expected } => {
-                let current = targets.targets.iter().find(|current| current.arn == target.arn);
-                if current
-                    .map(serde_json::to_vec)
-                    .transpose()
-                    .map_err(StorageError::other)?
-                    .as_ref()
-                    != Some(expected)
-                {
-                    conflict = true;
-                    return Err(StorageError::other("remote target changed during validation"));
-                }
-                (true, false)
+            if target.target_type == BucketTargetType::ReplicationService
+                && !metadata.versioning_config.as_ref().is_some_and(|config| config.enabled())
+            {
+                target_error = Some(BucketTargetError::BucketReplicationSourceNotVersioned {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("source bucket versioning changed before target write"));
             }
-        };
-        if target.arn.is_empty() {
-            target_error = Some(BucketTargetError::BucketRemoteArnInvalid {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("remote target ARN is empty"));
+            discarded_unreadable = metadata.bucket_targets_unreadable();
+            if discarded_unreadable
+                && !matches!(
+                    &mode,
+                    RemoteTargetWrite::Create {
+                        replace_unreadable: true
+                    }
+                )
+            {
+                target_error = Some(BucketTargetError::BucketRemoteTargetsUnreadable {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("persisted remote targets cannot be decoded"));
+            }
+            let mut targets = metadata.bucket_target_config.clone().unwrap_or_default();
+            let (update, exists) = match &mode {
+                RemoteTargetWrite::Create { .. } => {
+                    let (arn, exists) = BucketTargetSys::remote_arn_for_targets(&targets.targets, &target, &target.deployment_id);
+                    target.arn = arn;
+                    (false, exists)
+                }
+                RemoteTargetWrite::Update { expected } => {
+                    let current = targets.targets.iter().find(|current| current.arn == target.arn);
+                    if current
+                        .map(serde_json::to_vec)
+                        .transpose()
+                        .map_err(StorageError::other)?
+                        .as_ref()
+                        != Some(expected)
+                    {
+                        conflict = true;
+                        return Err(StorageError::other("remote target changed during validation"));
+                    }
+                    (true, false)
+                }
+            };
+            if target.arn.is_empty() {
+                target_error = Some(BucketTargetError::BucketRemoteArnInvalid {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("remote target ARN is empty"));
+            }
+            if !exists {
+                BucketTargetSys::upsert_target_entry(&mut targets.targets, &target, update).map_err(|error| {
+                    target_error = Some(error);
+                    StorageError::other("remote target merge failed")
+                })?;
+            }
+            serde_json::to_vec(&targets).map_err(StorageError::other)
+        })
+        .await;
+        if conflict {
+            return Err(S3Error::with_message(
+                S3ErrorCode::OperationAborted,
+                "remote target changed during validation; retry the request",
+            ));
         }
-        if !exists {
-            BucketTargetSys::upsert_target_entry(&mut targets.targets, &target, update).map_err(|error| {
-                target_error = Some(error);
-                StorageError::other("remote target merge failed")
-            })?;
+        if let Some(error) = target_error {
+            return Err(map_bucket_target_error(error));
         }
-        serde_json::to_vec(&targets).map_err(StorageError::other)
-    })
-    .await;
-    if conflict {
-        return Err(S3Error::with_message(
-            S3ErrorCode::OperationAborted,
-            "remote target changed during validation; retry the request",
-        ));
-    }
-    if let Some(error) = target_error {
-        return Err(map_bucket_target_error(error));
-    }
-    updated.map_err(ApiError::from)?;
+        updated.map_err(ApiError::from)?;
 
-    // Persistence also publishes the fresh target set under the transaction
-    // guard. Publishing another snapshot here could undo a concurrent repair.
-    if discarded_unreadable {
-        warn!(
-            event = EVENT_ADMIN_REMOTE_TARGET_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            action = "set_remote_target",
-            result = "unreadable_targets_replaced",
-            bucket = %bucket,
-            arn = %target.arn,
-            "admin remote target state"
-        );
-    }
-    Ok(target.arn)
+        // Persistence also publishes the fresh target set under the transaction
+        // guard. Publishing another snapshot here could undo a concurrent repair.
+        if discarded_unreadable {
+            warn!(
+                event = EVENT_ADMIN_REMOTE_TARGET_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                action = "set_remote_target",
+                result = "unreadable_targets_replaced",
+                bucket = %bucket,
+                arn = %target.arn,
+                "admin remote target state"
+            );
+        }
+        Ok(target.arn)
+    })
 }
 
 /// Field groups a `set-remote-target?update=true` request may modify, mirroring
@@ -273,6 +279,33 @@ fn site_endpoint_for(endpoint: &str, secure: bool) -> String {
     } else {
         format!("http://{endpoint}")
     }
+}
+
+/// A site-replication peer's bucket target follows the site topology: the
+/// operator never knows the site replicator's credentials, and the endpoint is
+/// rewritten by a site-replication edit. Reject a connection update on such a
+/// target instead of acknowledging it and keeping the stored values, and name
+/// the evidence that made the target peer-owned.
+fn reject_site_replication_peer_connection_update(
+    target: &BucketTarget,
+    matched_peer_deployment_id: Option<&str>,
+) -> S3Result<()> {
+    let stored_deployment_id = target.deployment_id.trim();
+    let evidence = if !stored_deployment_id.is_empty() {
+        format!("it records site-replication peer deployment id {stored_deployment_id}")
+    } else if let Some(deployment_id) = matched_peer_deployment_id {
+        format!("its endpoint {} is site-replication peer {deployment_id}", target.endpoint)
+    } else {
+        return Ok(());
+    };
+    Err(S3Error::with_message(
+        S3ErrorCode::InvalidRequest,
+        format!(
+            "cannot change the connection settings of remote target {}: {evidence}; \
+             update the peer endpoint with a site-replication edit instead",
+            target.arn
+        ),
+    ))
 }
 
 fn map_bucket_target_error(err: BucketTargetError) -> S3Error {
@@ -600,31 +633,43 @@ pub fn register_replication_route(r: &mut S3Router<AdminOperation>) -> std::io::
         AdminOperation(&ReplicationMrfHandler {}),
     )?;
 
+    metadata_repair::register_routes(r)?;
     Ok(())
 }
 
-async fn validate_replication_admin_request(req: &S3Request<Body>, action: AdminAction) -> S3Result<Credentials> {
-    authorize_admin_request(req, vec![Action::AdminAction(action)]).await
+fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<Credentials>> {
+    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])
 }
-pub(crate) async fn cluster_replication_stats(bucket: &str, context: Option<Arc<AppContext>>) -> BucketStats {
-    let Some(stats) = current_replication_stats_handle_for_context(context.clone()) else {
-        return BucketStats::default();
-    };
 
-    let local = stats.get_latest_replication_stats(bucket).await;
-    let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
-        return local;
-    };
+fn validate_replication_admin_request_with_bucket<'a>(
+    req: &'a AdminRequest,
+    action: AdminAction,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<Credentials>> {
+    authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(action)], AdminResourceScope::bucket(bucket))
+}
 
-    let (peers, expected_node_count) = unique_replication_peers(&notification_system.peer_clients);
-    let peer_results = futures_util::future::join_all(peers.into_iter().map(|peer| peer.get_bucket_stats(bucket))).await;
-    let mut snapshots = Vec::with_capacity(peer_results.len().saturating_add(1));
-    snapshots.push(local);
-    snapshots.extend(peer_results.into_iter().filter_map(Result::ok));
+pub(crate) fn cluster_replication_stats(bucket: &str, context: Option<Arc<AppContext>>) -> BoxFuture<'_, BucketStats> {
+    Box::pin(async move {
+        let Some(stats) = current_replication_stats_handle_for_context(context.clone()) else {
+            return BucketStats::default();
+        };
 
-    stats
-        .aggregate_bucket_replication_stats(bucket, snapshots, expected_node_count)
-        .await
+        let local = stats.get_latest_replication_stats(bucket).await;
+        let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
+            return local;
+        };
+
+        let (peers, expected_node_count) = unique_replication_peers(&notification_system.peer_clients);
+        let peer_results = futures_util::future::join_all(peers.into_iter().map(|peer| peer.get_bucket_stats(bucket))).await;
+        let mut snapshots = Vec::with_capacity(peer_results.len().saturating_add(1));
+        snapshots.push(local);
+        snapshots.extend(peer_results.into_iter().filter_map(Result::ok));
+
+        stats
+            .aggregate_bucket_replication_stats(bucket, snapshots, expected_node_count)
+            .await
+    })
 }
 
 /// Reload the bucket's metadata on every peer so a follow-up
@@ -635,22 +680,28 @@ pub(crate) async fn cluster_replication_stats(bucket: &str, context: Option<Arc<
 /// already persisted and live on this node, and the 15-minute refresh closes
 /// the gap, so a peer that cannot be reached must not turn a completed write
 /// into a failed request.
-async fn notify_remote_target_metadata_reload(bucket: &str, context: Option<Arc<AppContext>>, action: &'static str) {
-    let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
-        return;
-    };
-    if let Err(err) = notification_system.load_bucket_metadata(bucket).await {
-        warn!(
-            event = EVENT_ADMIN_REMOTE_TARGET_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            action = action,
-            result = "peer_metadata_reload_failed",
-            bucket = %bucket,
-            error = ?err,
-            "admin remote target state"
-        );
-    }
+fn notify_remote_target_metadata_reload<'a>(
+    bucket: &'a str,
+    context: Option<Arc<AppContext>>,
+    action: &'static str,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
+            return;
+        };
+        if let Err(err) = notification_system.load_bucket_metadata(bucket).await {
+            warn!(
+                event = EVENT_ADMIN_REMOTE_TARGET_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                action = action,
+                result = "peer_metadata_reload_failed",
+                bucket = %bucket,
+                error = ?err,
+                "admin remote target state"
+            );
+        }
+    })
 }
 
 fn unique_replication_peers(peer_clients: &[Option<PeerRestClient>]) -> (Vec<&PeerRestClient>, u32) {
@@ -670,10 +721,10 @@ pub struct GetReplicationMetricsHandler {}
 
 #[async_trait::async_trait]
 impl Operation for GetReplicationMetricsHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_replication_admin_request(&req, AdminAction::GetReplicationMetricsAction).await?;
 
-        let queries = extract_query_params(&req.uri);
+        let queries = extract_query_params(req.uri());
 
         let Some(bucket) = queries.get("bucket") else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
@@ -683,7 +734,7 @@ impl Operation for GetReplicationMetricsHandler {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         }
 
-        let Some(store) = object_store_from_req(&req) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
@@ -704,7 +755,7 @@ impl Operation for GetReplicationMetricsHandler {
             return Err(ApiError::from(err).into());
         }
 
-        let bucket_stats = cluster_replication_stats(bucket, app_context_from_req(&req)).await;
+        let bucket_stats = cluster_replication_stats(bucket, app_context_from_envelope(req.envelope())).await;
 
         // Same minio-go `replication.Metrics` wire shape as
         // `?replication-metrics` — the internal snake_case stats are the peer
@@ -715,7 +766,7 @@ impl Operation for GetReplicationMetricsHandler {
         .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "serialize failed"))?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), headers))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
     }
 }
 
@@ -723,17 +774,21 @@ pub struct SetRemoteTargetHandler {}
 
 #[async_trait::async_trait]
 impl Operation for SetRemoteTargetHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let cred = validate_replication_admin_request(&req, AdminAction::SetBucketTargetAction).await?;
-        let app_context = app_context_from_req(&req);
-
-        let queries = extract_query_params(&req.uri);
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let queries = extract_query_params(req.uri());
+        let cred = validate_replication_admin_request_with_bucket(
+            &req,
+            AdminAction::SetBucketTargetAction,
+            queries.get("bucket").map(String::as_str).unwrap_or(""),
+        )
+        .await?;
+        let app_context = app_context_from_envelope(req.envelope());
 
         let Some(bucket) = queries.get("bucket") else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
 
-        let (update, replace_unreadable) = parse_remote_target_write_modes(&req.uri)?;
+        let (update, replace_unreadable) = parse_remote_target_write_modes(req.uri())?;
 
         warn!("set remote target, bucket: {}, update: {}", bucket, update);
 
@@ -741,7 +796,7 @@ impl Operation for SetRemoteTargetHandler {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         }
 
-        let Some(store) = object_store_from_req(&req) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
@@ -751,7 +806,9 @@ impl Operation for SetRemoteTargetHandler {
             .map_err(ApiError::from)?;
 
         let body =
-            match read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, req.uri.path(), &cred.secret_key).await {
+            match read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key)
+                .await
+            {
                 Ok(body) => body,
                 Err(e) => {
                     warn!("get body failed, e: {:?}", e);
@@ -827,7 +884,7 @@ impl Operation for SetRemoteTargetHandler {
             let _targets_guard = lock_bucket_targets_metadata(bucket).await;
             let arn = persist_remote_target_repair(bucket, remote_target, incarnation).await?;
             let arn_str = serde_json::to_string(&arn).map_err(|_| s3_error!(InternalError, "Failed to serialize target ARN"))?;
-            return Ok(S3Response::new((StatusCode::OK, Body::from(arn_str))));
+            return Ok(AdminResponse::new(StatusCode::OK, Body::from(arn_str)));
         }
 
         let incarnation = metadata_sys::capture_bucket_metadata_incarnation(bucket)
@@ -860,7 +917,7 @@ impl Operation for SetRemoteTargetHandler {
                 if exists && !arn.is_empty() {
                     let body = serde_json::to_string(&arn)
                         .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Failed to serialize target ARN"))?;
-                    return Ok(S3Response::new((StatusCode::OK, Body::from(body))));
+                    return Ok(AdminResponse::new(StatusCode::OK, Body::from(body)));
                 }
             }
             metadata
@@ -892,31 +949,30 @@ impl Operation for SetRemoteTargetHandler {
             for op in &update_ops {
                 match op {
                     TargetUpdateOp::Credentials => {
-                        // Mirror MinIO: an operator never knows the site
-                        // replicator's credentials, so overwriting a peer-owned
-                        // target's connection settings would silently break sync.
-                        // Peer ownership is probed three ways — either scheme
-                        // derivation of the stored endpoint (a stale `secure` flag
-                        // must not bypass the guard via a default-port mismatch)
-                        // and the stored deployment id (covers peers registered
-                        // under an alternate NAT/rewritten address).
-                        let https_endpoint = site_endpoint_for(&target.endpoint, true);
-                        let http_endpoint = site_endpoint_for(&target.endpoint, false);
-                        let peer_owned = !target.deployment_id.trim().is_empty()
-                            || site_replication_peer_deployment_id_for_endpoint(&https_endpoint)
+                        // An operator never knows the site replicator's
+                        // credentials, so overwriting a peer-owned target's
+                        // connection settings would break sync. MinIO drops the
+                        // change and still reports success; reject it so the
+                        // caller learns the edit did not apply. Peer ownership
+                        // is probed three ways — the stored deployment id
+                        // (covers peers registered under an alternate
+                        // NAT/rewritten address) and either scheme derivation
+                        // of the stored endpoint (a stale `secure` flag must not
+                        // bypass the guard via a default-port mismatch).
+                        let matched_peer_deployment_id = if target.deployment_id.trim().is_empty() {
+                            match site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, true))
                                 .await
-                                .is_some()
-                            || site_replication_peer_deployment_id_for_endpoint(&http_endpoint)
-                                .await
-                                .is_some();
-                        if peer_owned {
-                            warn!(
-                                bucket = %bucket,
-                                arn = %target.arn,
-                                "skip credentials update for site-replication peer target"
-                            );
-                            continue;
-                        }
+                            {
+                                Some(deployment_id) => Some(deployment_id),
+                                None => {
+                                    site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, false))
+                                        .await
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        reject_site_replication_peer_connection_update(&target, matched_peer_deployment_id.as_deref())?;
                         target.credentials = remote_target.credentials.clone();
                         target.endpoint = remote_target.endpoint.clone();
                         target.secure = remote_target.secure;
@@ -960,7 +1016,7 @@ impl Operation for SetRemoteTargetHandler {
 
         // MinIO-compatible clients encrypt the request payload for this endpoint,
         // but they parse the success response directly as plain JSON string ARN.
-        Ok(S3Response::new((StatusCode::OK, Body::from(arn_str))))
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(arn_str)))
     }
 }
 
@@ -968,10 +1024,14 @@ pub struct ListRemoteTargetHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ListRemoteTargetHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        validate_replication_admin_request(&req, AdminAction::GetBucketTargetAction).await?;
-
-        let queries = extract_query_params(&req.uri);
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let queries = extract_query_params(req.uri());
+        validate_replication_admin_request_with_bucket(
+            &req,
+            AdminAction::GetBucketTargetAction,
+            queries.get("bucket").map(String::as_str).unwrap_or(""),
+        )
+        .await?;
 
         if let Some(bucket) = queries.get("bucket") {
             if bucket.is_empty() {
@@ -979,7 +1039,7 @@ impl Operation for ListRemoteTargetHandler {
                 return Err(s3_error!(InvalidRequest, "bucket is required"));
             }
 
-            let Some(store) = object_store_from_req(&req) else {
+            let Some(store) = object_store_from_envelope(req.envelope()) else {
                 return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not initialized".to_string()));
             };
 
@@ -1012,7 +1072,7 @@ impl Operation for ListRemoteTargetHandler {
             let mut header = HeaderMap::new();
             header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-            return Ok(S3Response::with_headers((StatusCode::OK, Body::from(json_targets)), header));
+            return Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(json_targets), header));
         }
 
         let targets: Vec<BucketTarget> = Vec::new();
@@ -1025,7 +1085,7 @@ impl Operation for ListRemoteTargetHandler {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(json_targets)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(json_targets), header))
     }
 }
 
@@ -1033,12 +1093,17 @@ pub struct RemoveRemoteTargetHandler {}
 
 #[async_trait::async_trait]
 impl Operation for RemoveRemoteTargetHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        validate_replication_admin_request(&req, AdminAction::SetBucketTargetAction).await?;
-        let app_context = app_context_from_req(&req);
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let queries = extract_query_params(req.uri());
+        validate_replication_admin_request_with_bucket(
+            &req,
+            AdminAction::SetBucketTargetAction,
+            queries.get("bucket").map(String::as_str).unwrap_or(""),
+        )
+        .await?;
+        let app_context = app_context_from_envelope(req.envelope());
 
         debug!("remove remote target called");
-        let queries = extract_query_params(&req.uri);
         let Some(bucket) = queries.get("bucket") else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
@@ -1053,7 +1118,7 @@ impl Operation for RemoveRemoteTargetHandler {
             return Err(s3_error!(InvalidRequest, "arn is required"));
         };
 
-        let Some(store) = object_store_from_req(&req) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not initialized".to_string()));
         };
 
@@ -1134,7 +1199,7 @@ impl Operation for RemoveRemoteTargetHandler {
 
         notify_remote_target_metadata_reload(&notification_bucket, app_context, "remove_remote_target").await;
 
-        Ok(S3Response::new((StatusCode::NO_CONTENT, Body::from("".to_string()))))
+        Ok(AdminResponse::new(StatusCode::NO_CONTENT, Body::from("".to_string())))
     }
 }
 
@@ -1144,27 +1209,29 @@ impl Operation for RemoveRemoteTargetHandler {
 /// bind it to. The pool reloads and rewrites the status under the bucket
 /// admission lock so other nodes' intents are never clobbered. Buckets with no
 /// resync history are a no-op.
-async fn cancel_active_resync_intent(bucket: &str, arn: &str) -> S3Result<()> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Ok(());
-    };
-    let canceled = pool
-        .cancel_bucket_resync_for_removed_target(bucket, arn)
-        .await
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to cancel resync: {e}")))?;
-    if let Some(opts) = canceled {
-        info!(
-            event = "replication_resync_intent_canceled",
-            component = "admin",
-            subsystem = "replication",
-            result = "canceled",
-            bucket,
-            arn,
-            resync_id = %opts.resync_id,
-            "canceled active resync intent for removed remote target"
-        );
-    }
-    Ok(())
+fn cancel_active_resync_intent<'a>(bucket: &'a str, arn: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(pool) = current_replication_pool_handle() else {
+            return Ok(());
+        };
+        let canceled = pool
+            .cancel_bucket_resync_for_removed_target(bucket, arn)
+            .await
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to cancel resync: {e}")))?;
+        if let Some(opts) = canceled {
+            info!(
+                event = "replication_resync_intent_canceled",
+                component = "admin",
+                subsystem = "replication",
+                result = "canceled",
+                bucket,
+                arn,
+                resync_id = %opts.resync_id,
+                "canceled active resync intent for removed remote target"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Upper bound on the number of object versions scanned per `POST
@@ -1275,15 +1342,15 @@ pub struct ReplicationDiffHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ReplicationDiffHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let cred = validate_replication_admin_request(&req, AdminAction::ReplicationDiff).await?;
 
-        let queries = extract_query_params(&req.uri);
+        let queries = extract_query_params(req.uri());
         let Some(bucket) = queries.get("bucket").filter(|b| !b.is_empty()).cloned() else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
 
-        let Some(store) = object_store_from_req(&req) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
@@ -1307,7 +1374,8 @@ impl Operation for ReplicationDiffHandler {
         // Optional prefix can be supplied either as a query parameter (MinIO
         // clients) or, for RustFS clients, as a small JSON body.
         let mut prefix = queries.get("prefix").cloned().unwrap_or_default();
-        let body = read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, req.uri.path(), &cred.secret_key).await?;
+        let body =
+            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key).await?;
         if prefix.is_empty() && !body.trim_ascii().is_empty() {
             match serde_json::from_slice::<ReplicationDiffRequest>(&body) {
                 Ok(parsed) => prefix = parsed.prefix,
@@ -1395,7 +1463,7 @@ impl Operation for ReplicationDiffHandler {
         if is_truncated {
             headers.insert("x-rustfs-replication-diff-truncated", HeaderValue::from_static("true"));
         }
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), headers))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
     }
 }
 
@@ -1453,6 +1521,8 @@ struct MrfResponse {
     durable_size: i64,
     #[serde(rename = "PerTargetDurableEntriesAvailable")]
     per_target_durable_entries_available: bool,
+    #[serde(rename = "Head405Retries")]
+    head405_retries: u64,
 }
 
 fn build_mrf_response(
@@ -1540,6 +1610,7 @@ fn build_mrf_response(
         durable_count,
         durable_size,
         per_target_durable_entries_available: durable.available && !missing_target_arns,
+        head405_retries: bucket_stats.replication_stats.head405_retries,
     }
 }
 
@@ -1688,8 +1759,8 @@ pub struct ReplicationMrfHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ReplicationMrfHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let queries = extract_query_params(&req.uri);
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let queries = extract_query_params(req.uri());
         let aggregate = queries.get("aggregate").map(String::as_str) == Some("true");
         // The default stream enumerates object names and version ids, which
         // a metrics-only principal must not see; gate it on the same action
@@ -1706,7 +1777,7 @@ impl Operation for ReplicationMrfHandler {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
 
-        let Some(store) = object_store_from_req(&req) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
@@ -1733,7 +1804,7 @@ impl Operation for ReplicationMrfHandler {
         }
 
         let durable = crate::admin::storage_api::replication::read_durable_mrf_backlog(store).await;
-        let bucket_stats = cluster_replication_stats(&bucket, app_context_from_req(&req)).await;
+        let bucket_stats = cluster_replication_stats(&bucket, app_context_from_envelope(req.envelope())).await;
         let response = build_mrf_response(bucket, &bucket_stats, &durable);
 
         if !durable.available && !aggregate {
@@ -1767,7 +1838,7 @@ impl Operation for ReplicationMrfHandler {
             );
         }
         ensure_complete_mrf_stream(truncated)?;
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), headers))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
     }
 }
 
@@ -1776,8 +1847,8 @@ mod tests {
     use super::{
         REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS, REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS,
         RemoteTargetCredentialsRequest, RemoteTargetRequest, ReplicationDiffEntry, SUPPORTED_REMOTE_TARGET_API, TargetUpdateOp,
-        build_mrf_response, extract_query_params, parse_remote_target_update_ops, render_mrf_backlog, render_replication_diff,
-        unique_replication_peers, validate_remote_target_tls_settings,
+        build_mrf_response, extract_query_params, parse_remote_target_update_ops, reject_site_replication_peer_connection_update,
+        render_mrf_backlog, render_replication_diff, unique_replication_peers, validate_remote_target_tls_settings,
     };
     use crate::admin::storage_api::bucket::target::{BucketTarget, Credentials as TargetCredentials, LatencyStat};
     use crate::admin::storage_api::replication::{BucketStats, DurableMrfBacklog, MrfOpKind, MrfReplicateEntry};
@@ -1825,7 +1896,7 @@ mod tests {
         let source = include_str!("replication.rs");
         for (start, end) in [
             ("impl Operation for SetRemoteTargetHandler", "pub struct ListRemoteTargetHandler"),
-            ("impl Operation for RemoveRemoteTargetHandler", "async fn cancel_active_resync_intent"),
+            ("impl Operation for RemoveRemoteTargetHandler", "fn cancel_active_resync_intent"),
         ] {
             let body = source
                 .split(start)
@@ -2119,6 +2190,30 @@ mod tests {
         assert_eq!(valid_empty_json["TotalFailedCount"], 0);
         assert_eq!(valid_empty_json["DurableCount"], 0);
         assert_eq!(valid_empty_json["PerTargetDurableEntriesAvailable"], true);
+        assert_eq!(valid_empty_json["Head405Retries"], 0);
+    }
+
+    #[test]
+    fn mrf_response_serializes_head405_retries_separately_from_total_failed() {
+        let mut stats = BucketStats::default();
+        stats.replication_stats.provider_available = true;
+        stats.replication_stats.cluster_complete = true;
+        stats.replication_stats.observed_node_count = 1;
+        stats.replication_stats.expected_node_count = 1;
+        let target = stats.replication_stats.stats.entry("arn-a".to_string()).or_default();
+        target.failed.count = 9;
+        target.failed.size = 900;
+
+        let zero_405 = build_mrf_response("bucket-a".to_string(), &stats, &DurableMrfBacklog::default());
+        let zero_json = serde_json::to_value(zero_405).expect("MRF response should serialize");
+        assert_eq!(zero_json["TotalFailedCount"], 9);
+        assert_eq!(zero_json["Head405Retries"], 0);
+
+        stats.replication_stats.head405_retries = 4;
+        let nonzero_405 = build_mrf_response("bucket-a".to_string(), &stats, &DurableMrfBacklog::default());
+        let nonzero_json = serde_json::to_value(nonzero_405).expect("MRF response should serialize");
+        assert_eq!(nonzero_json["TotalFailedCount"], 9);
+        assert_eq!(nonzero_json["Head405Retries"], 4);
     }
 
     fn sample_durable_backlog() -> DurableMrfBacklog {
@@ -2265,7 +2360,7 @@ mod tests {
             super::REPLICATION_MRF_MAX_STREAM_ENTRIES
         );
         let error = super::ensure_complete_mrf_stream(truncated).expect_err("partial streams must not return 200");
-        assert_eq!(error.code(), &s3s::S3ErrorCode::ServiceUnavailable);
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
     }
 
     #[test]
@@ -2277,6 +2372,56 @@ mod tests {
 
         assert_eq!(params.get("bucket"), Some(&"foo/bar".to_string()));
         assert_eq!(params.get("flag"), Some(&"a b".to_string()));
+    }
+
+    #[test]
+    fn peer_connection_update_rejects_target_recording_a_peer_deployment_id() {
+        let err = reject_site_replication_peer_connection_update(
+            &BucketTarget {
+                arn: "arn:rustfs:replication::peer-b:bucket".to_string(),
+                endpoint: "10.0.0.2:9000".to_string(),
+                deployment_id: "peer-b".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect_err("a target recording a peer deployment id must not take a connection update");
+
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
+        let message = err.message().unwrap_or_default();
+        assert!(message.contains("arn:rustfs:replication::peer-b:bucket"), "{message}");
+        assert!(message.contains("deployment id peer-b"), "{message}");
+        assert!(message.contains("site-replication edit"), "{message}");
+    }
+
+    #[test]
+    fn peer_connection_update_rejects_target_whose_endpoint_is_a_peer() {
+        let err = reject_site_replication_peer_connection_update(
+            &BucketTarget {
+                arn: "arn:rustfs:replication::peer-c:bucket".to_string(),
+                endpoint: "10.0.0.3:9000".to_string(),
+                ..Default::default()
+            },
+            Some("peer-c"),
+        )
+        .expect_err("a target whose endpoint is a peer must not take a connection update");
+
+        let message = err.message().unwrap_or_default();
+        assert!(message.contains("endpoint 10.0.0.3:9000 is site-replication peer peer-c"), "{message}");
+    }
+
+    #[test]
+    fn peer_connection_update_allows_ordinary_targets() {
+        reject_site_replication_peer_connection_update(
+            &BucketTarget {
+                arn: "arn:rustfs:replication::external:bucket".to_string(),
+                endpoint: "s3.example.com".to_string(),
+                deployment_id: "  ".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("a target outside the site topology accepts connection updates");
     }
 
     #[test]
@@ -3145,28 +3290,23 @@ mod target_repair_tests {
         (temp, env)
     }
 
-    fn request(method: Method, query: &str, body: Vec<u8>) -> S3Request<Body> {
+    fn request(method: Method, query: &str, body: Vec<u8>) -> AdminRequest {
         let operation = match method {
             Method::GET => "list-remote-targets",
             Method::DELETE => "remove-remote-target",
             _ => "set-remote-target",
         };
-        S3Request {
-            input: Body::from(body),
+        crate::admin::operation::test_support::TestRequest::new(
             method,
-            uri: format!("/rustfs/admin/v3/{operation}?bucket={BUCKET}&{query}")
-                .parse()
+            format!("/rustfs/admin/v3/{operation}?bucket={BUCKET}&{query}")
+                .parse::<http::Uri>()
                 .expect("admin URI"),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: Some(s3s::auth::Credentials {
-                access_key: ACCESS_KEY.to_string(),
-                secret_key: s3s::auth::SecretKey::from(SECRET_KEY.to_string()),
-            }),
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+        )
+        .headers(HeaderMap::new())
+        .extensions(Extensions::new())
+        .body(Body::from(body))
+        .credentials(ACCESS_KEY, SECRET_KEY, None)
+        .build()
     }
 
     async fn seed_unreadable(env: &rustfs_test_utils::TestECStoreEnv) {
@@ -3190,8 +3330,9 @@ mod target_repair_tests {
         let response = SetRemoteTargetHandler {}
             .call(request(Method::PUT, query, body), Params::new())
             .await?;
-        assert_eq!(response.output.0, StatusCode::OK);
-        let body = response.output.1.collect().await.expect("collect target ARN").to_bytes();
+        let (status, _, body) = response.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        let body = body.collect().await.expect("collect target ARN").to_bytes();
         Ok(serde_json::from_slice(&body).expect("plain JSON ARN"))
     }
 
@@ -3247,13 +3388,14 @@ mod target_repair_tests {
                         .secret_key,
                     "remote-secret"
                 );
-                let list = ListRemoteTargetHandler {}
+                let (list_status, _, list_body) = ListRemoteTargetHandler {}
                     .call(request(Method::GET, "", Vec::new()), Params::new())
                     .await
-                    .expect("list repaired targets");
-                assert_eq!(list.output.0, StatusCode::OK);
+                    .expect("list repaired targets")
+                    .into_parts();
+                assert_eq!(list_status, StatusCode::OK);
                 let listed: serde_json::Value =
-                    serde_json::from_slice(&list.output.1.collect().await.expect("collect target list").to_bytes())
+                    serde_json::from_slice(&list_body.collect().await.expect("collect target list").to_bytes())
                         .expect("decode list");
                 assert_eq!(listed.as_array().expect("targets list").len(), 1);
                 assert_eq!(listed[0]["arn"], arn);
@@ -3521,7 +3663,8 @@ mod target_repair_tests {
         let response = RemoveRemoteTargetHandler {}
             .call(request(Method::DELETE, &query, Vec::new()), Params::new())
             .await?;
-        assert_eq!(response.output.0, StatusCode::NO_CONTENT);
+        let (status, _, _) = response.into_parts();
+        assert_eq!(status, StatusCode::NO_CONTENT);
         Ok(())
     }
 
@@ -3972,5 +4115,171 @@ mod target_repair_tests {
     #[serial_test::serial]
     async fn ordinary_target_remove_rejects_malformed_persisted_replication_rules() {
         assert_target_remove_checks_persisted_rules(true).await;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_target_handlers_enforce_query_bucket_scope() {
+        crate::app::gating_test_env::run_large_stack_test("remote-target-bucket-scope", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            store
+                .make_bucket("allowed-bucket", &MakeBucketOptions::default())
+                .await
+                .expect("create allowed bucket");
+
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            for (user, secret, doc) in [
+                (
+                    "target-scoped",
+                    "target-secret-1234",
+                    r#"{
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Action": ["admin:GetBucketTarget", "admin:SetBucketTarget"],
+                            "Resource": ["arn:aws:s3:::allowed-bucket"]
+                        }]
+                    }"#,
+                ),
+                (
+                    "target-unscoped",
+                    "target-secret-1234",
+                    r#"{
+                        "Version": "2012-10-17",
+                        "Statement": [{"Effect": "Allow", "Action": ["admin:GetBucketTarget"]}]
+                    }"#,
+                ),
+            ] {
+                iam.create_user(
+                    user,
+                    &AddOrUpdateUserReq {
+                        secret_key: secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create test user");
+                iam.set_policy(user, Policy::parse_config(doc.as_bytes()).expect("parse policy"))
+                    .await
+                    .expect("store policy");
+                iam.policy_db_set(user, UserType::Reg, false, user)
+                    .await
+                    .expect("attach policy");
+            }
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(Credentials {
+                access_key: "repl-scope-root".to_owned(),
+                secret_key: "repl-scope-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            // Bucket-scoped caller is denied for another bucket and for unscoped listing.
+            for uri in [
+                "/rustfs/admin/v3/list-remote-targets?bucket=forbidden-bucket",
+                "/rustfs/admin/v3/list-remote-targets",
+            ] {
+                let err = ListRemoteTargetHandler {}
+                    .call(
+                        TestRequest::new(Method::GET, uri)
+                            .credentials("target-scoped", "target-secret-1234", None)
+                            .build(),
+                        Params::new(),
+                    )
+                    .await
+                    .expect_err("scoped list-remote-targets must reject out-of-scope bucket");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{uri}");
+            }
+
+            // Set and remove target handlers also reject out-of-scope buckets.
+            let set_err = SetRemoteTargetHandler {}
+                .call(
+                    TestRequest::new(Method::PUT, "/rustfs/admin/v3/set-remote-target?bucket=forbidden-bucket")
+                        .credentials("target-scoped", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect_err("set-remote-target must deny forbidden-bucket");
+            assert_eq!(set_err.code(), &S3ErrorCode::AccessDenied);
+
+            let remove_err = RemoveRemoteTargetHandler {}
+                .call(
+                    TestRequest::new(
+                        Method::DELETE,
+                        "/rustfs/admin/v3/remove-remote-target?bucket=forbidden-bucket&arn=arn:rustfs:replication:us-east-1:dep:target",
+                    )
+                    .credentials("target-scoped", "target-secret-1234", None)
+                    .build(),
+                    Params::new(),
+                )
+                .await
+                .expect_err("remove-remote-target must deny forbidden-bucket");
+            assert_eq!(remove_err.code(), &S3ErrorCode::AccessDenied);
+
+            // The granted bucket passes authorization on list-remote-targets.
+            let allowed_res = ListRemoteTargetHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/list-remote-targets?bucket=allowed-bucket")
+                        .credentials("target-scoped", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await;
+            if let Err(err) = allowed_res {
+                assert_ne!(err.code(), &S3ErrorCode::AccessDenied, "allowed-bucket must clear the authorization gate");
+            }
+
+            // Unscoped policy still allows bucket-less list-remote-targets (returns []).
+            let unscoped_resp = ListRemoteTargetHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/list-remote-targets")
+                        .credentials("target-unscoped", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect("unscoped GetBucketTarget must still succeed without bucket query");
+            assert_eq!(unscoped_resp.into_parts().0, StatusCode::OK);
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 }

@@ -17,10 +17,47 @@ use crate::client::{ClientFactory, local::LocalClient};
 use crate::types::LockType;
 use crate::{GlobalLockManager, LockError, LockInfo, LockResponse, LockStats};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
+
+#[tokio::test]
+async fn borrowed_catalog_guard_requires_identical_write_backends() {
+    let manager = Arc::new(GlobalLockManager::new());
+    let local = NamespaceLock::with_local_manager("first".into(), manager.clone());
+    assert!(local.shares_write_backend(&NamespaceLock::with_local_manager("second".into(), manager)));
+    let unrelated = NamespaceLock::with_local_manager("first".into(), Arc::new(GlobalLockManager::new()));
+    assert!(!local.shares_write_backend(&unrelated));
+
+    let clients: Vec<Arc<dyn LockClient>> = vec![Arc::new(FailingClient), Arc::new(FailingClient)];
+    let distributed = NamespaceLock::with_clients_and_quorum("first".into(), clients.clone(), 2);
+    let reordered = vec![clients[1].clone(), clients[0].clone()];
+    assert!(distributed.shares_write_backend(&NamespaceLock::with_clients_and_quorum("second".into(), reordered, 2)));
+    let repeated = NamespaceLock::with_clients_and_quorum("second".into(), vec![clients[0].clone(), clients[0].clone()], 2);
+    assert!(!distributed.shares_write_backend(&repeated));
+    assert!(!repeated.shares_write_backend(&repeated));
+    assert!(!distributed.shares_write_backend(&NamespaceLock::with_clients_and_quorum("first".into(), clients, 1)));
+    assert!(!distributed.shares_write_backend(&local));
+}
+
+#[tokio::test]
+async fn extending_a_local_write_rejects_only_the_held_key_and_manager() {
+    let key = ObjectKey::new("bucket", "object");
+    let manager = || Arc::new(GlobalLockManager::Enabled(Arc::new(crate::FastObjectLockManager::new())));
+    let wrapper = |manager| {
+        NamespaceLockWrapper::new(NamespaceLock::with_local_manager("local".into(), manager), key.clone(), "writer".into())
+    };
+    let original = wrapper(manager());
+    let other = wrapper(manager());
+    let timeout = Duration::from_secs(10);
+    let held = [Arc::new(original.get_write_lock(timeout).await.unwrap())];
+    let result = tokio::time::timeout(Duration::from_millis(200), original.get_write_lock_extending(timeout, &held))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(LockError::AlreadyLocked { .. })));
+    assert!(other.get_write_lock_extending(timeout, &held).await.is_ok());
+}
 
 #[derive(Debug, Default)]
 struct FailingClient;
@@ -224,6 +261,86 @@ impl crate::client::LockClient for FlakyAcquireClient {
 }
 
 #[derive(Debug)]
+struct ReaderBetweenRoundsClient {
+    inner: Arc<LocalClient>,
+    reader_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    writer_timeouts: Mutex<Vec<Duration>>,
+}
+
+impl ReaderBetweenRoundsClient {
+    fn new(manager: Arc<GlobalLockManager>) -> Self {
+        Self {
+            inner: Arc::new(LocalClient::with_manager(manager)),
+            reader_tasks: Mutex::new(Vec::new()),
+            writer_timeouts: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn finish_readers(&self) {
+        let tasks = std::mem::take(&mut *self.reader_tasks.lock().expect("reader task inventory"));
+        for task in tasks {
+            task.await.expect("each real reader must release its exact grant");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::client::LockClient for ReaderBetweenRoundsClient {
+    async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
+        if request.lock_type == LockType::Exclusive {
+            self.writer_timeouts
+                .lock()
+                .expect("writer timeout inventory")
+                .push(request.acquire_timeout);
+            // A new reader arrives while the distributed writer is between
+            // peer rounds. The peer's real writer queue must outlive this reader.
+            let reader = LockRequest::new(request.resource.clone(), LockType::Shared, "reader-between-rounds")
+                .with_ttl(Duration::from_secs(30));
+            assert!(self.inner.acquire_lock(&reader).await.expect("new real reader").success);
+            let inner = Arc::clone(&self.inner);
+            let task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                assert!(inner.release(&reader.lock_id).await.expect("release real reader"));
+            });
+            self.reader_tasks.lock().expect("reader task inventory").push(task);
+        }
+        self.inner.acquire_lock(request).await
+    }
+
+    async fn release(&self, lock_id: &LockId) -> crate::Result<bool> {
+        self.inner.release(lock_id).await
+    }
+
+    async fn refresh(&self, lock_id: &LockId) -> crate::Result<bool> {
+        self.inner.refresh(lock_id).await
+    }
+
+    async fn force_release(&self, lock_id: &LockId) -> crate::Result<bool> {
+        self.inner.force_release(lock_id).await
+    }
+
+    async fn check_status(&self, lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+        self.inner.check_status(lock_id).await
+    }
+
+    async fn get_stats(&self) -> crate::Result<LockStats> {
+        self.inner.get_stats().await
+    }
+
+    async fn close(&self) -> crate::Result<()> {
+        self.inner.close().await
+    }
+
+    async fn is_online(&self) -> bool {
+        true
+    }
+
+    async fn is_local(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
 struct FlakyReleaseClient {
     inner: LocalClient,
     failed_releases_remaining: AtomicUsize,
@@ -298,6 +415,87 @@ fn create_test_object_key(bucket: &str, object: &str) -> ObjectKey {
         object: Arc::from(object),
         version: None,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn distributed_publication_writer_survives_read_arrivals_between_peer_rounds() {
+    let managers = (0..3).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
+    let contended = managers[..2]
+        .iter()
+        .map(|manager| Arc::new(ReaderBetweenRoundsClient::new(Arc::clone(manager))))
+        .collect::<Vec<_>>();
+    let clients: Vec<Arc<dyn LockClient>> = vec![
+        contended[0].clone(),
+        contended[1].clone(),
+        Arc::new(LocalClient::with_manager(Arc::clone(&managers[2]))),
+    ];
+    let lock = NamespaceLock::with_clients("publication-writer-progress".to_string(), clients);
+    let resource = create_test_object_key("bucket", rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH);
+    let started = tokio::time::Instant::now();
+    let writer = lock
+        .get_write_lock(resource.clone(), "publication-writer", Duration::from_secs(5))
+        .await;
+    let elapsed = started.elapsed();
+    let live_writer = writer.as_ref().is_ok_and(|guard| !guard.is_lock_lost());
+    let failure = writer.as_ref().err().map(ToString::to_string);
+    drop(writer);
+    for peer in &contended {
+        peer.finish_readers().await;
+    }
+    wait_until_all_managers_can_write(&managers, resource).await;
+
+    assert!(
+        live_writer,
+        "the distributed writer must retain its queue position long enough for 1.5s readers: elapsed={elapsed:?}, failure={failure:?}"
+    );
+    assert!(elapsed < Duration::from_secs(5), "writer progress must fit the original caller budget");
+    for peer in &contended {
+        let timeouts = peer.writer_timeouts.lock().expect("writer timeout inventory");
+        assert!(timeouts.len() >= 2, "the regression must reach a later contention round");
+        assert_eq!(timeouts[0], Duration::from_secs(1), "the initial peer probe remains bounded");
+        assert_eq!(
+            timeouts[1],
+            Duration::from_secs(2),
+            "a contended writer must retain its queue position longer"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn distributed_namespace_shared_readers_exceed_255() {
+    let managers = (0..3).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
+    let clients = managers
+        .iter()
+        .map(|manager| Arc::new(LocalClient::with_manager(Arc::clone(manager))) as Arc<dyn LockClient>)
+        .collect();
+    let lock = NamespaceLock::with_clients("shared-reader-capacity".to_string(), clients);
+    let resource = create_test_object_key(".rustfs.sys", "bucket-targets/bucket/transaction.lock");
+    let mut guards = Vec::with_capacity(512);
+
+    for reader in 0..512 {
+        let guard = lock
+            .get_read_lock(resource.clone(), &format!("reader-{reader}"), Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|error| panic!("shared reader {reader} must reach quorum: {error}"));
+        guards.push(guard);
+    }
+    assert_eq!(guards.len(), 512);
+    assert!(guards.iter().all(|guard| !guard.is_lock_lost()));
+    let contended_writer = lock
+        .lock_guard(resource.clone(), "blocked-writer", Duration::from_millis(100), Duration::from_secs(30))
+        .await
+        .expect("writer contention must preserve the acquisition result");
+    assert!(
+        contended_writer.is_none(),
+        "a writer must remain excluded while shared readers hold quorum"
+    );
+
+    drop(guards);
+    wait_until_all_managers_can_write(&managers, resource.clone()).await;
+    let _writer = lock
+        .get_write_lock(resource, "writer-after-readers", Duration::from_secs(1))
+        .await
+        .expect("all reader grants must drain before the next writer acquires quorum");
 }
 
 async fn wait_until_all_managers_can_write(managers: &[Arc<GlobalLockManager>], resource: ObjectKey) {
@@ -501,6 +699,39 @@ async fn test_namespace_lock_get_read_lock_local() {
             panic!("Expected Fast guard for local lock");
         }
     }
+}
+
+#[tokio::test]
+async fn cache_fence_read_api_is_opt_in_and_does_not_change_lock_admission() {
+    let clients = (0..3)
+        .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+        .collect();
+    let lock = NamespaceLock::with_clients("cache-fence-proof".to_string(), clients);
+    let resource = create_test_object_key("bucket", "object");
+
+    let mut ordinary = lock
+        .get_read_lock(resource.clone(), "ordinary", Duration::from_secs(1))
+        .await
+        .expect("ordinary read lock");
+    assert!(ordinary.cache_fence_proof().is_none(), "ordinary read locks do not add proof traffic");
+    assert!(ordinary.release());
+
+    let mut requested = lock
+        .get_read_lock_with_cache_fence(resource, "cache-reader", Duration::from_secs(1))
+        .await
+        .expect("proof-carrying read lock uses the same quorum admission");
+    assert_eq!(requested.cache_fence_proof().expect("new voter quorum proof").stamps().len(), 2);
+    assert!(requested.release());
+
+    let local = NamespaceLock::with_local_manager("local-cache-fence".to_string(), Arc::new(GlobalLockManager::new()));
+    let local_guard = local
+        .get_read_lock_with_cache_fence(create_test_object_key("bucket", "local-object"), "local-reader", Duration::from_secs(1))
+        .await
+        .expect("local fast lock remains available");
+    assert!(
+        local_guard.cache_fence_proof().is_none(),
+        "single-process fast locks need no distributed proof"
+    );
 }
 
 #[tokio::test]
@@ -840,6 +1071,42 @@ async fn test_namespace_lock_distributed_reclaims_expired_same_resource_after_fa
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_ingress_nodes_contending_for_one_hot_write_key() {
+    let clients = (0..4)
+        .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+        .collect::<Vec<_>>();
+    let coordinators = (0..4)
+        .map(|_| Arc::new(NamespaceLock::Distributed(DistributedLock::new("hot-key".to_owned(), clients.clone(), 3))))
+        .collect::<Vec<_>>();
+    let ready = Arc::new(tokio::sync::Barrier::new(32));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut writers = tokio::task::JoinSet::new();
+    for i in 0..32 {
+        let coordinator = coordinators[i % coordinators.len()].clone();
+        let ready = ready.clone();
+        let active = active.clone();
+        writers.spawn(async move {
+            ready.wait().await;
+            let guard = coordinator
+                .get_write_lock(ObjectKey::new("bucket", "same-key"), &format!("writer-{i}"), Duration::from_secs(5))
+                .await?;
+            assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+            drop(guard);
+            Ok::<(), crate::LockError>(())
+        });
+    }
+    let mut completed = 0;
+    while let Some(result) = writers.join_next().await {
+        if result.expect("writer task").is_ok() {
+            completed += 1;
+        }
+    }
+    assert_eq!(completed, 32);
+}
+
 #[tokio::test]
 async fn four_node_failed_release_converges_without_replica_repair() {
     let managers = (0..4).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
@@ -979,6 +1246,30 @@ async fn test_namespace_lock_distributed_retries_transient_acquire_timeout() {
     drop(guard);
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_namespace_lock_retries_when_backoff_exceeds_remaining_budget() {
+    let managers = (0..3).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
+    let flaky_clients = managers
+        .iter()
+        .map(|manager| Arc::new(FlakyAcquireClient::new(manager.clone(), 1)))
+        .collect::<Vec<_>>();
+    let clients = flaky_clients
+        .iter()
+        .map(|client| client.clone() as Arc<dyn LockClient>)
+        .collect::<Vec<_>>();
+    let lock = NamespaceLock::with_clients("short-retry-budget".to_string(), clients);
+    let resource = create_test_object_key("bucket", "short-retry-budget");
+
+    // The first jittered backoff is at least 187 ms, but a second attempt can
+    // still succeed within this budget once the transient failure has cleared.
+    let guard = lock
+        .get_write_lock(resource, "owner", Duration::from_millis(180))
+        .await
+        .expect("a backoff longer than the remaining budget must not discard the remaining attempt");
+    assert!(flaky_clients.iter().any(|client| client.acquire_attempts() >= 2));
+    drop(guard);
+}
+
 #[tokio::test]
 async fn test_namespace_lock_distributed_waits_full_timeout_for_late_release() {
     let managers = (0..3).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
@@ -1087,7 +1378,7 @@ async fn test_namespace_lock_distributed_write_lock_fails_with_two_nodes_one_off
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_remote_rpc_failures_retry_before_final_quorum_failure() {
     let manager = Arc::new(GlobalLockManager::new());
     let client_ok: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));
@@ -1136,10 +1427,16 @@ async fn test_namespace_lock_distributed_contention_quorum_miss_times_out() {
     let lock = NamespaceLock::with_clients("contention-timeout".to_string(), clients);
     let resource = create_test_object_key("bucket", "object-contention-timeout");
 
-    let err = lock
-        .get_write_lock(resource, "owner-a", Duration::from_millis(40))
+    let timeout = Duration::from_millis(40);
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(2), lock.get_write_lock(resource, "owner-a", timeout))
         .await
+        .expect("contended acquisition must remain bounded")
         .expect_err("ordinary contention should exhaust acquire timeout");
+    assert!(
+        started.elapsed() >= timeout,
+        "a contended acquisition must not return before its configured deadline"
+    );
 
     let err_str = err.to_string().to_lowercase();
     assert!(err_str.contains("timeout"), "expected timeout after contention retries, got: {err}");
@@ -1188,7 +1485,7 @@ async fn test_namespace_lock_distributed_quorum_failure_rolls_back_successful_no
     drop(guard2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_quorum_rollback_retries_release_false() {
     let managers = (0..2).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
     let flaky_clients = managers
@@ -1255,6 +1552,59 @@ async fn test_namespace_lock_distributed_even_node_read_write_quorum_split() {
         err_str.contains("quorum") || err_str.contains("not reached"),
         "expected quorum error, got: {err}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_namespace_lock_read_quorum_is_independent_of_slow_voter_order() {
+    let fast_positions = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+    for positions in fast_positions {
+        let clients: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|index| {
+                let inner = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+                if positions.contains(&index) {
+                    inner as Arc<dyn LockClient>
+                } else {
+                    Arc::new(DelayedClient {
+                        inner,
+                        delay: Duration::from_secs(3),
+                    }) as Arc<dyn LockClient>
+                }
+            })
+            .collect();
+        let lock = NamespaceLock::with_clients("read-quorum-order".to_string(), clients);
+        let resource = create_test_object_key("bucket", "slow-voters");
+        let result =
+            tokio::time::timeout(Duration::from_millis(900), lock.get_read_lock(resource, "owner", Duration::from_secs(5))).await;
+        let mut guard = result
+            .expect("healthy read quorum must be contacted before the first attempt expires")
+            .expect("two healthy voters must suffice in every ordering");
+        assert!(guard.release(), "the admitted quorum must release");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_namespace_lock_write_quorum_reaches_voters_after_a_silent_prefix() {
+    let clients: Vec<Arc<dyn LockClient>> = (0..8)
+        .map(|index| {
+            let inner = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+            if index >= 3 {
+                inner as Arc<dyn LockClient>
+            } else {
+                Arc::new(DelayedClient {
+                    inner,
+                    delay: Duration::from_secs(3),
+                }) as Arc<dyn LockClient>
+            }
+        })
+        .collect();
+    let lock = NamespaceLock::with_clients("write-quorum-order".to_string(), clients);
+    let resource = create_test_object_key("bucket", "slow-voters");
+    let result =
+        tokio::time::timeout(Duration::from_millis(900), lock.get_write_lock(resource, "owner", Duration::from_secs(5))).await;
+    let mut guard = result
+        .expect("healthy write quorum must be contacted within the first attempt")
+        .expect("five healthy voters must suffice");
+    assert!(guard.release());
 }
 
 #[tokio::test]

@@ -13,11 +13,12 @@
 // limitations under the License.
 
 //! KMS backend implementations
+#![cfg_attr(not(feature = "vault"), allow(dead_code))]
 
 use crate::error::{KmsError, Result};
 use crate::types::*;
 use async_trait::async_trait;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -25,11 +26,14 @@ pub mod aws;
 #[cfg(test)]
 mod contract_tests;
 pub mod local;
-#[cfg(test)]
+#[cfg(all(test, feature = "vault"))]
 pub(crate) mod scripted_vault;
 pub mod static_kms;
+#[cfg(feature = "vault")]
 pub mod vault;
+#[cfg(feature = "vault")]
 pub(crate) mod vault_credentials;
+#[cfg(feature = "vault")]
 pub mod vault_transit;
 
 /// Refuse a key identifier that cannot be used as a single path segment.
@@ -127,6 +131,19 @@ pub(crate) fn ensure_key_status_permits(key_id: &str, status: &KeyStatus, operat
         KeyStatus::Deleted => KeyState::Unavailable,
     };
     ensure_key_state_permits(key_id, &state, operation)
+}
+
+/// Refusal for an expedited destruction of a key that was never scheduled.
+///
+/// Destruction always passes through `PendingDeletion`, the one state a
+/// deletion can still be cancelled from; `force_immediate` only skips the rest
+/// of the waiting window. Every backend that destroys keys refuses with this
+/// error instead of scheduling the key on the caller's behalf, so a success
+/// response always means the key is gone.
+pub(crate) fn destruction_requires_pending_deletion(key_id: &str) -> KmsError {
+    KmsError::invalid_key_state(format!(
+        "Key {key_id} is not pending deletion: schedule the deletion before requesting immediate destruction"
+    ))
 }
 
 /// Tag key that carries the key's identity rather than user metadata.
@@ -275,6 +292,13 @@ pub(crate) fn list_keys_page_size(limit: Option<u32>) -> Option<usize> {
         0 => None,
         size => Some(size.min(MAX_LIST_KEYS_PAGE_SIZE) as usize),
     }
+}
+
+/// Drop directory entries (such as Vault KV2 version sub-paths `"my-key/"` or
+/// Vault Transit BYOK `"import/"`) from a key listing; only real key records
+/// may be listed.
+pub(crate) fn filter_key_directory_entries(keys: Vec<String>) -> Vec<String> {
+    keys.into_iter().filter(|key| !key.ends_with('/')).collect()
 }
 
 /// The response to a request for zero keys.
@@ -571,6 +595,18 @@ pub trait KmsBackend: Send + Sync {
         BackendCapabilities::minimal()
     }
 
+    /// Whether objects on disk may carry this backend's data-key ciphertext
+    /// without a [`crate::encryption::DataKeyEnvelope`] around it.
+    ///
+    /// Every backend wraps the data keys it generates in an envelope, which is
+    /// what lets a reader recognize a KMS-wrapped key from its bytes alone. A
+    /// backend returns `true` only when an earlier release persisted its
+    /// provider-native ciphertext bare, so those bytes still have to be routed
+    /// to [`Self::decrypt`] even though nothing in them identifies the backend.
+    fn reads_bare_data_key_ciphertext(&self) -> bool {
+        false
+    }
+
     /// Remove a key whose scheduled deletion deadline has passed.
     ///
     /// Used by the background deletion worker. Implementations must re-check
@@ -583,7 +619,7 @@ pub trait KmsBackend: Send + Sync {
     ///
     /// The default rejects the operation for backends without deletion
     /// support.
-    async fn remove_expired_key(&self, _key_id: &str, _now: &Zoned) -> Result<ExpiredKeyRemoval> {
+    async fn remove_expired_key(&self, _key_id: &str, _now: &ZonedDateTime) -> Result<ExpiredKeyRemoval> {
         Err(KmsError::unsupported_capability("backend without deletion support", "remove_expired_key"))
     }
 
@@ -909,7 +945,7 @@ mod tests {
     #[tokio::test]
     async fn default_remove_expired_key_is_unsupported() {
         let error = MinimalBackend
-            .remove_expired_key("any-key", &jiff::Zoned::now())
+            .remove_expired_key("any-key", &jiff::ZonedDateTime::now())
             .await
             .expect_err("backends without deletion support must reject expired-key removal");
         assert!(
@@ -975,6 +1011,7 @@ mod tests {
         insta::assert_json_snapshot!("local_backend_capabilities", capabilities_snapshot(backend.capabilities()));
     }
 
+    #[cfg(feature = "vault")]
     #[tokio::test]
     async fn vault_kv2_backend_capabilities_golden() {
         let config = KmsConfig::vault(
@@ -990,6 +1027,7 @@ mod tests {
         insta::assert_json_snapshot!("vault_kv2_backend_capabilities", capabilities_snapshot(backend.capabilities()));
     }
 
+    #[cfg(feature = "vault")]
     #[tokio::test]
     async fn vault_transit_backend_capabilities_golden() {
         let config = KmsConfig::vault_transit(

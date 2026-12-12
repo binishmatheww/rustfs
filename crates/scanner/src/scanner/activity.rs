@@ -32,6 +32,46 @@ pub(super) enum ScannerCycleWakeReason {
     Cancelled,
 }
 
+// Literal labels keep recorder keys bounded and avoid allocating label vectors
+// when telemetry is not installed. Only the outer scheduler records wakeups;
+// activity-poll timer slices are not independent scheduler wakeups.
+fn record_scanner_cycle_trigger(reason: ScannerCycleWakeReason, attempt: bool) {
+    macro_rules! record {
+        ($reason:literal) => {
+            if attempt {
+                metrics::counter!("rustfs_scanner_cycle_attempts_total", "reason" => $reason).increment(1);
+            } else {
+                metrics::counter!("rustfs_scanner_cycle_wakeups_total", "reason" => $reason).increment(1);
+            }
+        };
+    }
+    match reason {
+        ScannerCycleWakeReason::Timer => record!("timer"),
+        ScannerCycleWakeReason::DirtyUsage => record!("dirty_usage"),
+        ScannerCycleWakeReason::MovementGeneration => record!("movement_generation"),
+        ScannerCycleWakeReason::ClusterActivity => record!("cluster_activity"),
+        ScannerCycleWakeReason::ClusterMaintenance => record!("cluster_maintenance"),
+        ScannerCycleWakeReason::ClusterActivityUnavailable => record!("cluster_activity_unavailable"),
+        ScannerCycleWakeReason::RuntimeConfig => record!("runtime_config"),
+        ScannerCycleWakeReason::MaintenanceConfig => record!("maintenance_config"),
+        ScannerCycleWakeReason::Recovery => record!("recovery"),
+        ScannerCycleWakeReason::LeaderLockLost => record!("leader_lock_lost"),
+        ScannerCycleWakeReason::Cancelled => record!("cancelled"),
+    }
+}
+
+pub(super) fn record_scanner_cycle_wakeup(reason: ScannerCycleWakeReason) {
+    record_scanner_cycle_trigger(reason, false);
+}
+
+pub(super) fn record_scanner_cycle_attempt(reason: Option<ScannerCycleWakeReason>) {
+    if let Some(reason) = reason {
+        record_scanner_cycle_trigger(reason, true);
+    } else {
+        metrics::counter!("rustfs_scanner_cycle_attempts_total", "reason" => "initial").increment(1);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScannerCycleOutcome {
     Completed,
@@ -149,21 +189,66 @@ impl ScannerRetryBackoff {
     }
 }
 
+pub(super) fn scanner_deferred_retry_interval(
+    backoff: ScannerRetryBackoff,
+    runtime_config: &ScannerRuntimeConfig,
+) -> Option<Duration> {
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = backoff.retry_interval(cycle_interval)?;
+    if runtime_config.cycle_interval_source != ScannerRuntimeConfigSource::Default {
+        return Some(cycle_interval);
+    }
+    Some(retry_interval)
+}
+
 pub(super) fn scanner_superseded_retry_interval(
     backoff: ScannerRetryBackoff,
     runtime_config: &ScannerRuntimeConfig,
-    maintenance_features: ScannerMaintenanceFeatures,
 ) -> Option<Duration> {
-    let mut retry_interval = backoff.retry_interval(runtime_config.cycle_interval)?;
-    // Preserve an operator-selected duty-cycle floor during convergence.
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = backoff.retry_interval(cycle_interval)?;
+    // Preserve an operator-selected nominal cadence during convergence.
     if runtime_config.cycle_interval_source != ScannerRuntimeConfigSource::Default {
-        retry_interval = retry_interval.max(runtime_config.cycle_interval);
+        return Some(cycle_interval);
     }
-    // A complete but non-authoritative walk must not postpone lifecycle or
-    // replication evaluation beyond its ordinary maintenance cadence.
-    if maintenance_features.needs_regular_cycle() {
-        retry_interval = retry_interval.min(runtime_config.cycle_interval.max(Duration::from_secs(1)));
+    // A complete but non-authoritative walk must not postpone convergence
+    // beyond the ordinary cadence, even without lifecycle or replication.
+    Some(retry_interval.min(cycle_interval))
+}
+
+/// Pacing for the cycle after a full-namespace scope fallback while dirty
+/// buckets remain. The scoped cycle's immediate dirty-usage wake would run
+/// such full walks back to back under sustained writes, so the next attempt
+/// waits on the capped retry schedule instead. The wait never exceeds the
+/// configured cycle interval: a namespace that stays unscopable is walked at
+/// the ordinary cadence rather than starved by the superseded cap. The next
+/// timer wake still requests a scope, so a scoped cycle resumes as soon as
+/// one is admitted and resets this schedule.
+pub(super) fn scanner_scope_fallback_retry_interval(
+    backoff: ScannerRetryBackoff,
+    runtime_config: &ScannerRuntimeConfig,
+) -> Option<Duration> {
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = backoff.retry_interval(runtime_config.cycle_interval)?.min(cycle_interval);
+    // Preserve an operator-selected duty-cycle floor, as superseded retries do.
+    if runtime_config.cycle_interval_source != ScannerRuntimeConfigSource::Default {
+        return Some(cycle_interval);
     }
+    Some(retry_interval)
+}
+
+/// Prompt convergence pacing when a completed cycle still left remote dirty
+/// usage or maintenance work pending acknowledgement. Retries start at 1s and
+/// back off exponentially up to the configured cycle interval so peer dirty
+/// buckets clear quickly after bursts or restarts without spinning indefinitely.
+pub(super) fn scanner_pending_maintenance_retry_interval(
+    backoff: ScannerRetryBackoff,
+    runtime_config: &ScannerRuntimeConfig,
+) -> Option<Duration> {
+    let exponent = backoff.consecutive_cycles.checked_sub(1)?.min(31);
+    let multiplier = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = Duration::from_secs(1).saturating_mul(multiplier).min(cycle_interval);
     Some(retry_interval)
 }
 
@@ -262,8 +347,9 @@ where
                         stage,
                         attempt = consecutive_failures,
                         retry_delay = ?retry_delay,
+                        pending_duration = ?started_at.elapsed(),
                         error = %err,
-                        "Scanner retained a completed scan while publication proof is unavailable"
+                        "Scanner is waiting for publication proof"
                     );
                 } else {
                     debug!(
@@ -468,11 +554,12 @@ pub(super) struct ScannerMovementWaitContext<'a, G, F> {
     pub(super) recovery_wake: Option<&'a Notify>,
 }
 
-pub(super) const LOCAL_SCANNER_ACTIVITY_NODE: &str = "<local>";
+pub(crate) const LOCAL_SCANNER_ACTIVITY_NODE: &str = "<local>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScannerNodeActivity {
     pub(super) instance_id: String,
+    pub(super) checkpoint_instance_id: Option<String>,
     pub(super) namespace_generation: u64,
     pub(super) maintenance_generation: u64,
     pub(super) protocol_version: u32,
@@ -482,6 +569,25 @@ pub(crate) struct ScannerNodeActivity {
     pub(super) dirty_usage_pending: bool,
     pub(super) movement_generation: u64,
     pub(super) publication_blocked: bool,
+}
+
+#[cfg(feature = "e2e-test-hooks")]
+impl ScannerNodeActivity {
+    pub(crate) fn e2e_observation(&self) -> serde_json::Value {
+        serde_json::json!({
+            "instance_id": self.instance_id,
+            "checkpoint_instance_id": self.checkpoint_instance_id,
+            "namespace_generation": self.namespace_generation,
+            "maintenance_generation": self.maintenance_generation,
+            "protocol_version": self.protocol_version,
+            "topology_digest": crate::e2e_barrier::hex(&self.topology_digest),
+            "data_movement_active": self.data_movement_active,
+            "dirty_usage_generation": self.dirty_usage_generation,
+            "dirty_usage_pending": self.dirty_usage_pending,
+            "movement_generation": self.movement_generation,
+            "publication_blocked": self.publication_blocked,
+        })
+    }
 }
 
 pub(crate) type ScannerActivitySnapshot = BTreeMap<String, ScannerNodeActivity>;
@@ -495,6 +601,7 @@ pub(crate) fn scanner_node_activity_for_tests(
 ) -> ScannerNodeActivity {
     ScannerNodeActivity {
         instance_id: instance_id.to_string(),
+        checkpoint_instance_id: None,
         namespace_generation,
         maintenance_generation: 0,
         protocol_version: SCANNER_ACTIVITY_PROTOCOL_VERSION,
@@ -1015,11 +1122,32 @@ where
 }
 
 pub(crate) fn scanner_activity_snapshot_digest(snapshot: &ScannerActivitySnapshot) -> [u8; 32] {
+    hash_scanner_activity_members(snapshot.iter().map(|(host, activity)| (host.as_str(), activity)), false)
+}
+
+/// Completed bucket reuse retains all mutation and maintenance fences while
+/// allowing a verified read-only handoff to replace only the RPC process epoch.
+pub(crate) fn scanner_activity_bucket_reuse_digest(snapshot: &ScannerActivitySnapshot, local_node: &str) -> [u8; 32] {
+    hash_scanner_activity_members(scanner_activity_members(snapshot, local_node).into_iter(), true)
+}
+
+fn hash_scanner_activity_members<'a>(
+    members: impl ExactSizeIterator<Item = (&'a str, &'a ScannerNodeActivity)>,
+    checkpoint_continuity: bool,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(u64::try_from(snapshot.len()).unwrap_or(u64::MAX).to_be_bytes());
-    for (host, activity) in snapshot {
+    if checkpoint_continuity {
+        hasher.update(b"scanner-bucket-reuse-v1");
+    }
+    hasher.update(u64::try_from(members.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for (host, activity) in members {
         let host = host.as_bytes();
-        let instance_id = activity.instance_id.as_bytes();
+        let instance_id = if checkpoint_continuity {
+            activity.checkpoint_instance_id.as_deref().unwrap_or(&activity.instance_id)
+        } else {
+            &activity.instance_id
+        }
+        .as_bytes();
         hasher.update(u64::try_from(host.len()).unwrap_or(u64::MAX).to_be_bytes());
         hasher.update(host);
         hasher.update(u64::try_from(instance_id.len()).unwrap_or(u64::MAX).to_be_bytes());
@@ -1032,21 +1160,36 @@ pub(crate) fn scanner_activity_snapshot_digest(snapshot: &ScannerActivitySnapsho
         hasher.update(activity.dirty_usage_generation.to_be_bytes());
         hasher.update([u8::from(activity.dirty_usage_pending)]);
         hasher.update(activity.movement_generation.to_be_bytes());
-        hasher.update([u8::from(activity.publication_blocked)]);
     }
     hasher.finalize().into()
 }
 
-/// Hash the activity inputs that make an existing scanner cache unsafe to
-/// reuse. Regular namespace writes and dirty-usage generations are omitted:
-/// their affected buckets are tracked separately and may be refreshed from a
-/// complete authoritative cache baseline.
-pub(crate) fn scanner_activity_structural_digest(snapshot: &ScannerActivitySnapshot) -> [u8; 32] {
+/// The reuse identity: hash the activity inputs that make an existing
+/// scanner result unsafe to reuse without walking again. Besides the
+/// coverage identity below it binds each peer's checkpoint continuity and
+/// `maintenance_generation`. A read-only, clean shutdown may preserve that
+/// continuity; a writer or crash starts fresh because its last dirty-journal
+/// window may be missing. A changed lifecycle or replication rule also needs
+/// a maintenance pass. With
+/// the bucket list it is the plan under which set caches and the
+/// scoped-scan baseline are reused (`scanner_bucket_plan_digest`).
+///
+/// Regular namespace writes and dirty-usage generations are omitted: their
+/// buckets are tracked separately and rescanned from a complete baseline.
+/// `publication_blocked` is omitted from every identity: a movement pause
+/// vetoes the cycle it moves in (`scanner_activity_guardrail_veto`) and
+/// describes nothing about the heap.
+pub(crate) fn scanner_activity_structural_digest(snapshot: &ScannerActivitySnapshot, local_node: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
+    hasher.update(b"scanner-reuse-members-v2");
     hasher.update(u64::try_from(snapshot.len()).unwrap_or(u64::MAX).to_be_bytes());
-    for (host, activity) in snapshot {
+    for (host, activity) in scanner_activity_members(snapshot, local_node) {
         let host = host.as_bytes();
-        let instance_id = activity.instance_id.as_bytes();
+        let instance_id = activity
+            .checkpoint_instance_id
+            .as_deref()
+            .unwrap_or(&activity.instance_id)
+            .as_bytes();
         hasher.update(u64::try_from(host.len()).unwrap_or(u64::MAX).to_be_bytes());
         hasher.update(host);
         hasher.update(u64::try_from(instance_id.len()).unwrap_or(u64::MAX).to_be_bytes());
@@ -1056,16 +1199,209 @@ pub(crate) fn scanner_activity_structural_digest(snapshot: &ScannerActivitySnaps
         hasher.update(activity.topology_digest);
         hasher.update([u8::from(activity.data_movement_active)]);
         hasher.update(activity.movement_generation.to_be_bytes());
-        hasher.update([u8::from(activity.publication_blocked)]);
     }
     hasher.finalize().into()
+}
+
+fn scanner_activity_members<'a>(
+    snapshot: &'a ScannerActivitySnapshot,
+    local_node: &'a str,
+) -> Vec<(&'a str, &'a ScannerNodeActivity)> {
+    // The local marker moves to another member when leadership changes.
+    // Hash the actual member identities in canonical order instead.
+    let mut nodes = snapshot
+        .iter()
+        .map(|(host, activity)| {
+            (
+                if host == LOCAL_SCANNER_ACTIVITY_NODE {
+                    local_node
+                } else {
+                    host.as_str()
+                },
+                activity,
+            )
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_unstable_by_key(|(host, _)| *host);
+    nodes
+}
+
+/// The coverage identity: hash the activity inputs under which a bucket
+/// sweep's traversal stays one traversal, so a checkpoint resumed in a later
+/// cycle is not mixed coverage. It binds the peer set, the protocol, the
+/// topology and the data-movement state. A coordinator restart, a
+/// maintenance publication or a publication pause changes none of the
+/// namespace a sweep walks, so the RPC `instance_id`, `maintenance_generation`
+/// and `publication_blocked` are left out. Protocol v8 instead binds the
+/// checkpoint identity inherited only from a durable read-only handoff;
+/// a lost write hint must invalidate partial as well as completed coverage. The
+/// standalone node's namespace and dirty generations are left out too: the
+/// bucket's own dirty generation joins the checkpoint plan in
+/// `scanner_bucket_cache_digest`, which is what certification compares.
+/// Distributed plans retain every member's generations, including the
+/// coordinator's, so a leader rotation cannot remove a mutation witness.
+pub(crate) fn scanner_activity_coverage_digest(snapshot: &ScannerActivitySnapshot, local_node: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"scanner-checkpoint-coverage-v2");
+    hasher.update(u64::try_from(snapshot.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for (host, activity) in scanner_activity_members(snapshot, local_node) {
+        let host_bytes = host.as_bytes();
+        hasher.update(u64::try_from(host_bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(host_bytes);
+        if let Some(instance) = &activity.checkpoint_instance_id {
+            hasher.update(instance.as_bytes());
+        }
+        hasher.update(activity.protocol_version.to_be_bytes());
+        hasher.update(activity.topology_digest);
+        hasher.update([u8::from(activity.data_movement_active)]);
+        hasher.update(activity.movement_generation.to_be_bytes());
+        if host == LOCAL_SCANNER_ACTIVITY_NODE {
+            // Standalone writes are fenced by the bucket's own generation.
+            hasher.update(0_u64.to_be_bytes());
+            hasher.update(0_u64.to_be_bytes());
+            hasher.update([0]);
+        } else {
+            hasher.update(activity.namespace_generation.to_be_bytes());
+            hasher.update(activity.dirty_usage_generation.to_be_bytes());
+            hasher.update([u8::from(activity.dirty_usage_pending)]);
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Structural part of a complete per-owner watch proof. Owner order makes
+/// this independent of which node is the local RPC worker; mutation counters
+/// are supplied by the separately verified, bucket-specific watch revisions.
+pub(crate) fn scanner_activity_usage_watch_structure_digest(
+    snapshot: &ScannerActivitySnapshot,
+    owners: &BTreeMap<uuid::Uuid, Option<String>>,
+) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"scanner-usage-watch-structure-v1");
+    hash.update((owners.len() as u64).to_be_bytes());
+    for (owner, host) in owners {
+        let node = snapshot.get(host.as_deref().unwrap_or(LOCAL_SCANNER_ACTIVITY_NODE))?;
+        hash.update(owner.as_bytes());
+        hash.update(node.protocol_version.to_be_bytes());
+        hash.update(node.topology_digest);
+        hash.update([u8::from(node.data_movement_active)]);
+        hash.update(node.movement_generation.to_be_bytes());
+    }
+    Some(hash.finalize().into())
+}
+
+/// An attributed veto of the cluster activity guardrail: the named field on
+/// the named host moved between the pre-walk and post-walk probes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScannerActivityGuardrailVeto {
+    pub(crate) host: String,
+    pub(crate) field: &'static str,
+}
+
+impl ScannerActivityGuardrailVeto {
+    pub(crate) fn new(host: &str, field: &'static str) -> Self {
+        Self {
+            host: host.to_string(),
+            field,
+        }
+    }
+
+    /// Operator-facing label, `<field>@<host>`.
+    pub(crate) fn reason(&self) -> String {
+        format!("{}@{}", self.field, self.host)
+    }
+}
+
+/// `ScannerNodeActivity` fields whose movement means the heap the probe
+/// describes is not the heap that was walked. Each is a guardrail veto on its
+/// own; `peer_set` covers a host that appeared or disappeared.
+#[cfg(test)]
+pub(crate) const SCANNER_ACTIVITY_GUARDRAIL_VETO_FIELDS: [&str; 8] = [
+    "peer_set",
+    "instance_id",
+    "protocol_version",
+    "topology_digest",
+    "maintenance_generation",
+    "data_movement_active",
+    "movement_generation",
+    "publication_blocked",
+];
+
+/// `ScannerNodeActivity` fields that only shade buckets: they are consumed
+/// per bucket by dirty-usage certification and never veto on their own.
+#[cfg(test)]
+pub(crate) const SCANNER_ACTIVITY_SHADE_FIELDS: [&str; 3] =
+    ["namespace_generation", "dirty_usage_generation", "dirty_usage_pending"];
+
+/// Compare the guardrail fields of two activity probes and name the first
+/// field that moved. `maintenance_generation` is a veto because no cycle today
+/// distinguishes whether it published maintenance results. The veto fields
+/// are compared one by one; which of them also change the reuse or the
+/// coverage identity is decided by `scanner_activity_structural_digest` and
+/// `scanner_activity_coverage_digest`, not here.
+pub(crate) fn scanner_activity_guardrail_veto(
+    before: &ScannerActivitySnapshot,
+    after: &ScannerActivitySnapshot,
+) -> Option<ScannerActivityGuardrailVeto> {
+    for (host, before_activity) in before {
+        let Some(after_activity) = after.get(host) else {
+            return Some(ScannerActivityGuardrailVeto::new(host, "peer_set"));
+        };
+        let moved = if before_activity.instance_id != after_activity.instance_id {
+            "instance_id"
+        } else if before_activity.protocol_version != after_activity.protocol_version {
+            "protocol_version"
+        } else if before_activity.topology_digest != after_activity.topology_digest {
+            "topology_digest"
+        } else if before_activity.maintenance_generation != after_activity.maintenance_generation {
+            "maintenance_generation"
+        } else if before_activity.data_movement_active != after_activity.data_movement_active {
+            "data_movement_active"
+        } else if before_activity.movement_generation != after_activity.movement_generation {
+            "movement_generation"
+        } else if before_activity.publication_blocked != after_activity.publication_blocked {
+            "publication_blocked"
+        } else {
+            continue;
+        };
+        return Some(ScannerActivityGuardrailVeto::new(host, moved));
+    }
+    after
+        .keys()
+        .find(|host| !before.contains_key(*host))
+        .map(|host| ScannerActivityGuardrailVeto::new(host, "peer_set"))
+}
+
+/// Name the first remote peer whose dirty-usage state moved between the two
+/// probes. The local node's dirty state is certified per bucket, but a peer's
+/// moved buckets cannot be named without a post-walk scoped snapshot, so this
+/// phase keeps the whole-cycle fallback for peers; phase 5 lifts it.
+pub(crate) fn scanner_peer_dirty_usage_moved(
+    before: &ScannerActivitySnapshot,
+    after: &ScannerActivitySnapshot,
+) -> Option<ScannerActivityGuardrailVeto> {
+    before
+        .iter()
+        .filter(|(host, _)| host.as_str() != LOCAL_SCANNER_ACTIVITY_NODE)
+        .find_map(|(host, before_activity)| {
+            let after_activity = after.get(host)?;
+            if before_activity.dirty_usage_generation != after_activity.dirty_usage_generation {
+                Some(ScannerActivityGuardrailVeto::new(host, "dirty_usage_generation"))
+            } else if before_activity.dirty_usage_pending != after_activity.dirty_usage_pending {
+                Some(ScannerActivityGuardrailVeto::new(host, "dirty_usage_pending"))
+            } else {
+                None
+            }
+        })
 }
 
 pub(crate) fn scanner_activity_allows_usage_publication(snapshot: &ScannerActivitySnapshot) -> bool {
     !snapshot.is_empty()
         && snapshot.values().all(|activity| {
-            activity.protocol_version == SCANNER_ACTIVITY_PROTOCOL_VERSION
-                && activity.movement_generation != u64::MAX
+            matches!(
+                activity.protocol_version,
+                crate::SCANNER_ACTIVITY_V7_PROTOCOL_VERSION | SCANNER_ACTIVITY_PROTOCOL_VERSION
+            ) && activity.movement_generation != u64::MAX
                 && !activity.data_movement_active
                 && !activity.publication_blocked
         })
@@ -1172,6 +1508,7 @@ where
         LOCAL_SCANNER_ACTIVITY_NODE.to_string(),
         ScannerNodeActivity {
             instance_id: local_instance_id,
+            checkpoint_instance_id: Some(crate::scanner_checkpoint_instance_id().to_owned()),
             namespace_generation,
             maintenance_generation,
             protocol_version: SCANNER_ACTIVITY_PROTOCOL_VERSION,
@@ -1221,7 +1558,7 @@ where
                     SCANNER_ACTIVITY_V6_PROTOCOL_VERSION
                 ));
             }
-            SCANNER_ACTIVITY_PROTOCOL_VERSION => (
+            crate::SCANNER_ACTIVITY_V7_PROTOCOL_VERSION | SCANNER_ACTIVITY_PROTOCOL_VERSION => (
                 activity
                     .topology_digest
                     .ok_or_else(|| format!("scanner activity peer {host} omitted its storage topology"))?,
@@ -1260,6 +1597,7 @@ where
                 host.clone(),
                 ScannerNodeActivity {
                     instance_id: activity.instance_id,
+                    checkpoint_instance_id: activity.checkpoint_instance_id,
                     namespace_generation: activity.namespace_generation,
                     maintenance_generation: activity.maintenance_generation,
                     protocol_version: activity.protocol_version,

@@ -28,15 +28,17 @@ use datafusion::{
         record_batch::RecordBatch,
     },
     datasource::{
-        file_format::{csv::CsvFormat, json::JsonFormat},
-        listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
+        file_format::{DEFAULT_SCHEMA_INFER_MAX_RECORD, csv::CsvFormat},
+        listing::ListingTableUrl,
     },
-    error::Result as DFResult,
+    error::{DataFusionError, Result as DFResult},
     execution::{RecordBatchStream, SendableRecordBatchStream},
+    object_store::ObjectStoreExt as _,
     sql::sqlparser::parser::ParserError,
 };
 use futures::Stream;
 use parking_lot::Mutex;
+use rustfs_s3select_api::request::{FileHeaderInfo, JsonType, SelectObjectContentInput};
 use rustfs_s3select_api::{
     QueryError, QueryResult, SelectError,
     query::{
@@ -53,7 +55,6 @@ use rustfs_s3select_api::{
         },
     },
 };
-use s3s::dto::{FileHeaderInfo, JSONType, SelectObjectContentInput};
 use std::sync::LazyLock;
 use tokio::{
     sync::Semaphore,
@@ -61,18 +62,23 @@ use tokio::{
 };
 
 use crate::{
-    dispatcher::{json_document_table::JsonDocumentTable, parquet_table::ParquetSelectTable},
+    dispatcher::{
+        delimited_table::{DelimitedFormat, DelimitedSelectTable},
+        json_document_table::JsonDocumentTable,
+        json_lines_schema,
+    },
     execution::factory::QueryExecutionFactoryRef,
     instance::{DEFAULT_MAX_CONCURRENT_QUERIES, DEFAULT_QUERY_TIMEOUT_SECS},
-    metadata::{ContextProviderExtension, MetadataProvider, TableHandleProviderRef, base_table::BaseTableProvider},
+    metadata::{MetadataProvider, TableHandleProviderRef, base_table::BaseTableProvider},
     sql::logical::planner::DefaultLogicalPlanner,
-    sql::planner::prepare_s3_select_statement,
+    sql::planner::{prepare_s3_select_statement, validate_expanded_projection_width},
 };
 
-static IGNORE: LazyLock<FileHeaderInfo> = LazyLock::new(|| FileHeaderInfo::from_static(FileHeaderInfo::IGNORE));
-static NONE: LazyLock<FileHeaderInfo> = LazyLock::new(|| FileHeaderInfo::from_static(FileHeaderInfo::NONE));
-static USE: LazyLock<FileHeaderInfo> = LazyLock::new(|| FileHeaderInfo::from_static(FileHeaderInfo::USE));
-const EXACT_OBJECT_FILE_EXTENSION: &str = "";
+use super::schema_inference::{PrefixBoundary, infer_csv_schema, read_schema_prefix};
+
+static IGNORE: LazyLock<FileHeaderInfo> = LazyLock::new(|| FileHeaderInfo::IGNORE);
+static NONE: LazyLock<FileHeaderInfo> = LazyLock::new(|| FileHeaderInfo::NONE);
+static USE: LazyLock<FileHeaderInfo> = LazyLock::new(|| FileHeaderInfo::USE);
 
 #[derive(Clone)]
 pub struct SimpleQueryDispatcher {
@@ -165,20 +171,27 @@ impl QueryDispatcher for SimpleQueryDispatcher {
                 let stmt = match query_state_machine.prepared_statement() {
                     Some(statement) => statement.clone(),
                     None => {
-                        let (statement, source) = self.prepare_query_statement(query.content())?;
+                        let (statement, source) = self
+                            .prepare_query_statement_in_worker(query.content(), &query_tracker)
+                            .await?;
                         if source_path_requires_expansion(source.path()) {
                             return Err(SelectError::DataSourcePathUnsupported.into());
                         }
                         statement
                     }
                 };
-                let scheme_provider = self.build_scheme_provider(session).await?;
-                let logical_planner = DefaultLogicalPlanner::new(&scheme_provider);
-
-                let logical_plan = self
-                    .statement_to_logical_plan(stmt, &logical_planner, Arc::clone(&query_state_machine))
-                    .await?;
-                Ok(logical_plan)
+                let scheme_provider = self.build_scheme_provider(session, &query_tracker).await?;
+                let machine = Arc::clone(&query_state_machine);
+                let runtime = tokio::runtime::Handle::current();
+                run_planning_worker(&query_tracker, "SQL plan", move || {
+                    validate_expanded_projection_width(&stmt, scheme_provider.source_column_count())?;
+                    let planner = DefaultLogicalPlanner::new(&scheme_provider);
+                    machine.begin_analyze();
+                    let plan = runtime.block_on(planner.prepared_statement_to_plan(stmt, &machine.session))?;
+                    machine.end_analyze();
+                    Ok(plan)
+                })
+                .await
             })
             .await?;
         if !is_json_document_input(&self.input) {
@@ -269,7 +282,10 @@ impl SimpleQueryDispatcher {
         // Keep parser and analyzer errors in the planning phase. Successful
         // preparation is cached here because the source path configures the
         // object store before schema inference starts.
-        let (prepared_statement, source) = match self.prepare_query_statement(query.content()) {
+        let (prepared_statement, source) = match self
+            .run_with_query_deadline(&query_tracker, self.prepare_query_statement_in_worker(query.content(), &query_tracker))
+            .await
+        {
             Ok((statement, source)) => (Some(statement), source),
             Err(_) => (None, JsonSource::default()),
         };
@@ -295,6 +311,20 @@ impl SimpleQueryDispatcher {
             None => QueryStateMachine::begin_tracked(query, session, query_tracker)?,
         };
         Ok(Arc::new(state_machine))
+    }
+
+    async fn prepare_query_statement_in_worker(
+        &self,
+        sql: &str,
+        tracker: &QueryExecutionTracker,
+    ) -> QueryResult<(ExtStatement, JsonSource)> {
+        // Reject before cloning the request into an owned blocking job.
+        if sql.len() > crate::sql::parser::MAX_SQL_EXPRESSION_BYTES {
+            return Err(ParserError::ParserError("S3 Select expression exceeds 256 KiB".to_owned()).into());
+        }
+        let dispatcher = self.clone();
+        let sql = sql.to_owned();
+        run_planning_worker(tracker, "SQL parse", move || dispatcher.prepare_query_statement(&sql)).await
     }
 
     fn prepare_query_statement(&self, sql: &str) -> QueryResult<(ExtStatement, JsonSource)> {
@@ -382,22 +412,6 @@ impl SimpleQueryDispatcher {
         }
     }
 
-    async fn statement_to_logical_plan<S: ContextProviderExtension + Send + Sync>(
-        &self,
-        stmt: ExtStatement,
-        logical_planner: &DefaultLogicalPlanner<'_, S>,
-        query_state_machine: Arc<QueryStateMachine>,
-    ) -> QueryResult<Plan> {
-        // begin analyze
-        query_state_machine.begin_analyze();
-        let logical_plan = logical_planner
-            .prepared_statement_to_plan(stmt, &query_state_machine.session)
-            .await?;
-        query_state_machine.end_analyze();
-
-        Ok(logical_plan)
-    }
-
     async fn start_logical_plan(&self, logical_plan: Plan, query_state_machine: Arc<QueryStateMachine>) -> QueryResult<Output> {
         let execution = self
             .query_execution_factory
@@ -407,14 +421,32 @@ impl SimpleQueryDispatcher {
         execution.start().await
     }
 
-    async fn build_scheme_provider(&self, session: &SessionCtx) -> QueryResult<MetadataProvider> {
+    async fn build_scheme_provider(
+        &self,
+        session: &SessionCtx,
+        tracker: &QueryExecutionTracker,
+    ) -> QueryResult<MetadataProvider> {
         if self.input.request.input_serialization.parquet.is_some() {
-            let provider = ParquetSelectTable::try_new(session.inner(), self.input.as_ref()).await?;
-            let current_session_table_provider = self.build_table_handle_provider()?;
-            let metadata_provider =
-                MetadataProvider::new(provider, current_session_table_provider, self.func_manager.clone(), session.clone());
+            #[cfg(feature = "parquet")]
+            {
+                let query_guard = tracker.query_guard().ok_or(QueryError::Cancel)?;
+                let provider = crate::dispatcher::parquet_table::ParquetSelectTable::try_new(
+                    session.inner(),
+                    self.input.as_ref(),
+                    Some(query_guard),
+                )
+                .await?;
+                let current_session_table_provider = self.build_table_handle_provider()?;
+                let metadata_provider =
+                    MetadataProvider::new(provider, current_session_table_provider, self.func_manager.clone(), session.clone());
 
-            return Ok(metadata_provider);
+                return Ok(metadata_provider);
+            }
+            #[cfg(not(feature = "parquet"))]
+            {
+                let _ = tracker;
+                return Err(rustfs_s3select_api::SelectError::InvalidDataSource.into());
+            }
         }
 
         if is_json_document_input(&self.input) {
@@ -430,7 +462,8 @@ impl SimpleQueryDispatcher {
 
         let path = format!("s3://{}/{}", self.input.bucket, self.input.key);
         let table_path = ListingTableUrl::parse(path)?;
-        let (listing_options, need_rename_volume_name, need_ignore_volume_name) =
+        let mut csv_format = None;
+        let (format, need_rename_volume_name, need_ignore_volume_name) =
             if let Some(csv) = self.input.request.input_serialization.csv.as_ref() {
                 let mut need_rename_volume_name = false;
                 let mut need_ignore_volume_name = false;
@@ -492,24 +525,49 @@ impl SimpleQueryDispatcher {
                         .with_comment(None)
                         .with_newlines_in_values(true);
                 }
-                (
-                    ListingOptions::new(Arc::new(file_format)).with_file_extension(EXACT_OBJECT_FILE_EXTENSION),
-                    need_rename_volume_name,
-                    need_ignore_volume_name,
-                )
+                let options = file_format.options().clone();
+                csv_format = Some(CsvFormat::default().with_options(options.clone()));
+                (DelimitedFormat::Csv(Box::new(options)), need_rename_volume_name, need_ignore_volume_name)
             } else if self.input.request.input_serialization.json.is_some() {
-                let file_format = JsonFormat::default();
-                (
-                    ListingOptions::new(Arc::new(file_format)).with_file_extension(EXACT_OBJECT_FILE_EXTENSION),
-                    false,
-                    false,
-                )
+                (DelimitedFormat::JsonLines, false, false)
             } else {
                 return Err(SelectError::InvalidDataSource.into());
             };
 
-        let resolve_schema = listing_options.infer_schema(session.inner(), &table_path).await?;
-        let config = if need_rename_volume_name {
+        let store = session.inner().runtime_env().object_store(table_path.object_store())?;
+        let boundary = csv_format
+            .as_ref()
+            .map(PrefixBoundary::csv)
+            .unwrap_or_else(PrefixBoundary::json_lines);
+        let prefix = read_schema_prefix(
+            store
+                .get(table_path.prefix())
+                .await
+                .map_err(DataFusionError::from)?
+                .into_stream(),
+            &session.inner().runtime_env().memory_pool,
+            boundary,
+        )
+        .await?;
+        // Account for decoded values, temporary field maps and Arrow schema
+        // construction as well as the retained byte prefix.
+        prefix
+            .reservation
+            .try_resize(prefix.bytes.capacity() + prefix.bytes.len().saturating_mul(16))?;
+        let resolve_schema = run_planning_worker(tracker, "schema inference", move || {
+            let schema = if let Some(format) = csv_format {
+                infer_csv_schema(&prefix.bytes, &format)?
+            } else {
+                Arc::new(
+                    json_lines_schema::infer_schema(&prefix.bytes, DEFAULT_SCHEMA_INFER_MAX_RECORD)
+                        .map_err(DataFusionError::from)?,
+                )
+            };
+            drop(prefix);
+            Ok(schema)
+        })
+        .await?;
+        let schema = if need_rename_volume_name {
             let mut new_fields = Vec::new();
             for (i, field) in resolve_schema.fields().iter().enumerate() {
                 let f_name = field.name();
@@ -524,17 +582,12 @@ impl SimpleQueryDispatcher {
                     new_fields.push(mut_field);
                 }
             }
-            let new_schema = Arc::new(Schema::new(new_fields).with_metadata(resolve_schema.metadata().clone()));
-            ListingTableConfig::new(table_path)
-                .with_listing_options(listing_options)
-                .with_schema(new_schema)
+            Arc::new(Schema::new(new_fields).with_metadata(resolve_schema.metadata().clone()))
         } else {
-            ListingTableConfig::new(table_path)
-                .with_listing_options(listing_options)
-                .with_schema(resolve_schema)
+            resolve_schema
         };
-        // rename default
-        let provider = Arc::new(ListingTable::try_new(config)?);
+        let provider =
+            DelimitedSelectTable::try_new(session.inner(), table_path.object_store(), &self.input.key, schema, format).await?;
         let current_session_table_provider = self.build_table_handle_provider()?;
         let metadata_provider =
             MetadataProvider::new(provider, current_session_table_provider, self.func_manager.clone(), session.clone());
@@ -549,14 +602,58 @@ impl SimpleQueryDispatcher {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct PlanningWorkerProbe {
+    phase: &'static str,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static PLANNING_WORKER_PROBE: PlanningWorkerProbe;
+}
+
+/// Admission is acquired before queueing and is owned by the worker, not its
+/// JoinHandle. Request cancellation cannot admit replacement CPU work while a
+/// detached parser, schema inference or planner is still queued/running.
+async fn run_planning_worker<T: Send + 'static>(
+    tracker: &QueryExecutionTracker,
+    phase: &'static str,
+    work: impl FnOnce() -> QueryResult<T> + Send + 'static,
+) -> QueryResult<T> {
+    let guard = tracker.query_guard().ok_or(QueryError::Cancel)?;
+    #[cfg(test)]
+    let probe = PLANNING_WORKER_PROBE
+        .try_with(|probe| probe.clone())
+        .ok()
+        .filter(|probe| probe.phase == phase);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.entered.notify_one();
+            probe
+                .release
+                .lock()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release planning worker");
+        }
+        work()
+    })
+    .await
+    .map_err(|error| DataFusionError::Execution(format!("S3 Select {phase} worker failed: {error}")))?
+}
+
 fn is_json_document_input(input: &SelectObjectContentInput) -> bool {
     input
         .request
         .input_serialization
         .json
         .as_ref()
-        .and_then(|json| json.type_.as_ref())
-        .is_some_and(|json_type| json_type.as_str() == JSONType::DOCUMENT)
+        .and_then(|json| json.r#type.as_ref())
+        .is_some_and(|json_type| *json_type == JsonType::DOCUMENT)
 }
 
 fn validate_json_source_path_input(input: &SelectObjectContentInput, source_path: &[JsonPathSegment]) -> QueryResult<()> {
@@ -856,6 +953,7 @@ mod tests {
             array::{Int32Array, StringArray},
             datatypes::{DataType, Field, Schema, SchemaRef},
             record_batch::RecordBatch,
+            util::display::array_value_to_string,
         },
         common::DataFusionError,
         execution::object_store::ObjectStoreUrl,
@@ -864,6 +962,10 @@ mod tests {
         physical_plan::{RecordBatchStream, stream::RecordBatchStreamAdapter},
     };
     use futures::{StreamExt, TryStreamExt, stream};
+    use rustfs_s3select_api::request::{
+        CsvInput, CsvOutput, ExpressionType, FileHeaderInfo, InputSerialization, JsonInput, JsonOutput, JsonType,
+        OutputSerialization, ParquetInput, SelectObjectContentInput, SelectObjectContentRequest,
+    };
     use rustfs_s3select_api::{
         QueryError, QueryResult, SelectError,
         query::{
@@ -880,11 +982,7 @@ mod tests {
             },
         },
     };
-    use rustfs_test_utils::{PutObjectCommitBarrier, TestECStoreEnv};
-    use s3s::dto::{
-        CSVInput, CSVOutput, ExpressionType, FileHeaderInfo, InputSerialization, JSONInput, JSONOutput, JSONType,
-        OutputSerialization, ParquetInput, SelectObjectContentInput, SelectObjectContentRequest,
-    };
+    use rustfs_test_utils::TestECStoreEnv;
     use std::{
         pin::Pin,
         sync::{
@@ -1078,16 +1176,16 @@ mod tests {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: "SELECT * FROM S3Object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    csv: Some(CSVInput {
-                        file_header_info: Some(FileHeaderInfo::from_static(FileHeaderInfo::USE)),
+                    csv: Some(CsvInput {
+                        file_header_info: Some(FileHeaderInfo::USE),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    csv: Some(CSVOutput::default()),
+                    csv: Some(CsvOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -1154,6 +1252,24 @@ mod tests {
             .expect("production query dispatcher should build")
     }
 
+    fn snapshot_marker_values(batch: &datafusion::arrow::record_batch::RecordBatch) -> Vec<String> {
+        use datafusion::arrow::array::cast::AsArray;
+        let column = batch.column(0);
+        match column.data_type() {
+            DataType::Utf8 => column
+                .as_string::<i32>()
+                .iter()
+                .map(|value| value.expect("marker").to_owned())
+                .collect(),
+            DataType::Utf8View => column
+                .as_string_view()
+                .iter()
+                .map(|value| value.expect("marker").to_owned())
+                .collect(),
+            other => panic!("unexpected marker type {other}"),
+        }
+    }
+
     async fn collect_utf8_output(output: Output) -> Vec<String> {
         let Output::StreamData(stream) = output else {
             panic!("snapshot query should return rows");
@@ -1163,16 +1279,7 @@ mod tests {
             .await
             .expect("collect snapshot query output")
             .iter()
-            .flat_map(|batch| {
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("snapshot marker column should be Utf8")
-                    .iter()
-                    .map(|value| value.expect("snapshot marker should not be null").to_string())
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(snapshot_marker_values)
             .collect()
     }
 
@@ -1205,32 +1312,24 @@ mod tests {
             .expect("infer old-generation schema")
             .expect("SELECT should produce a logical plan");
 
-        let commit_barrier = PutObjectCommitBarrier::before_namespace(&input.bucket, &input.key);
-        let writer_env = env;
-        let writer_bucket = input.bucket.clone();
-        let writer_object = input.key.clone();
-        let writer = tokio::spawn(async move {
-            writer_env
-                .put_object_bytes(&writer_bucket, &writer_object, new_generation)
-                .await;
-        });
-        commit_barrier.wait_until_paused().await;
-        commit_barrier.release_and_wait_until_namespace_pending().await;
-        assert!(!writer.is_finished(), "overwrite must wait for the SelectObjectContent snapshot");
-
-        let output = dispatcher
-            .execute_logical_plan(logical_plan, query_state_machine)
+        tokio::time::timeout(Duration::from_secs(5), env.put_object_bytes(&input.bucket, &input.key, new_generation))
             .await
-            .expect("scan old-generation rows");
-        let values = collect_utf8_output(output).await;
-        assert_eq!(values, expected_old_markers);
-        assert!(!writer.is_finished(), "overwrite must remain blocked while Query owns the snapshot");
+            .expect("overwrite must finish while the planned Query still owns its snapshot");
 
+        // A reader already pinned during planning may finish with old bytes.
+        // Any subsequent range must reject the replacement generation.
+        match dispatcher.execute_logical_plan(logical_plan, query_state_machine).await {
+            Ok(Output::StreamData(stream)) => match stream.try_collect::<Vec<_>>().await {
+                Ok(batches) => {
+                    let values: Vec<String> = batches.iter().flat_map(snapshot_marker_values).collect();
+                    assert_eq!(values, expected_old_markers);
+                }
+                Err(error) => assert!(error.to_string().contains("object read semantics changed"), "{error}"),
+            },
+            Err(error) => assert!(error.to_string().contains("object read semantics changed"), "{error}"),
+            Ok(_) => panic!("snapshot query must return rows or a consistency error"),
+        }
         drop(query);
-        tokio::time::timeout(Duration::from_secs(5), writer)
-            .await
-            .expect("overwrite should finish after snapshot release")
-            .expect("overwrite task should join");
     }
 
     fn json_snapshot_input() -> Arc<SelectObjectContentInput> {
@@ -1243,15 +1342,15 @@ mod tests {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: "SELECT old_marker FROM S3Object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
-                    json: Some(JSONInput {
-                        type_: Some(JSONType::from_static(JSONType::LINES)),
+                    json: Some(JsonInput {
+                        r#type: Some(JsonType::LINES),
                     }),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    json: Some(JSONOutput::default()),
+                    json: Some(JsonOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -1284,7 +1383,7 @@ mod tests {
         }
 
         let mut document_input = (*lines_input).clone();
-        document_input.request.input_serialization.json.as_mut().unwrap().type_ = Some(JSONType::from_static(JSONType::DOCUMENT));
+        document_input.request.input_serialization.json.as_mut().unwrap().r#type = Some(JsonType::DOCUMENT);
         assert!(validate_json_source_path_input(&document_input, &nested_path).is_ok());
     }
 
@@ -1332,13 +1431,13 @@ mod tests {
             sse_customer_key_md5: None,
             request: SelectObjectContentRequest {
                 expression: "SELECT old_marker FROM S3Object".to_string(),
-                expression_type: ExpressionType::from_static(ExpressionType::SQL),
+                expression_type: ExpressionType::SQL,
                 input_serialization: InputSerialization {
                     parquet: Some(ParquetInput {}),
                     ..Default::default()
                 },
                 output_serialization: OutputSerialization {
-                    json: Some(JSONOutput::default()),
+                    json: Some(JsonOutput::default()),
                     ..Default::default()
                 },
                 request_progress: None,
@@ -1374,6 +1473,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_parquet_dictionary_select_keeps_views_and_single_row_filter_casts() {
+        use datafusion::arrow::array::cast::AsArray;
+        let mut input = parquet_snapshot_input();
+        let request = Arc::make_mut(&mut input);
+        request.bucket = "select-dictionary-budget".to_owned();
+        request.request.expression = "SELECT CAST(v AS VARCHAR) FROM S3Object WHERE length(v) > 0 LIMIT 2".to_owned();
+        let env = snapshot_test_env().await;
+        env.make_bucket(&input.bucket, false).await;
+        let bytes = crate::dispatcher::parquet_table::dictionary_parquet_for_test(1024 * 1024, 8192);
+        assert!(bytes.len() < 2 * 1024 * 1024);
+        env.put_object_bytes(&input.bucket, &input.key, bytes).await;
+        let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
+        let query = Query::new_with_snapshot(
+            QueryContext {
+                input: Arc::clone(&input),
+            },
+            input.request.expression.clone(),
+            snapshot,
+        );
+        let dispatcher = production_dispatcher(input);
+        let output = dispatcher.execute_query(&query).await.expect("production dictionary SELECT");
+        let mut stream = output.into_record_batch_stream().expect("record stream");
+        for _ in 0..2 {
+            let batch = stream.try_next().await.expect("budgeted decode").expect("row");
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.column(0).data_type(), &DataType::Utf8View);
+            assert_eq!(batch.column(0).as_string_view().value(0).len(), 1024 * 1024);
+            assert!(
+                batch.get_array_memory_size() < 2 * 1024 * 1024,
+                "dictionary references must not materialize 8 GiB"
+            );
+        }
+        assert!(stream.try_next().await.expect("EOF").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn json_schema_inference_and_scan_use_one_snapshot_generation() {
         run_snapshot_generation_race(
             json_snapshot_input(),
@@ -1396,7 +1531,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn planner_failure_drops_snapshot_and_unblocks_overwrite() {
+    async fn planner_failure_does_not_block_overwrite_while_query_is_alive() {
         let mut input = json_snapshot_input();
         let input_mut = Arc::make_mut(&mut input);
         input_mut.bucket = "s3select-planner-failure-snapshot".to_string();
@@ -1420,34 +1555,19 @@ mod tests {
             .await
             .expect("build production snapshot session");
 
-        let commit_barrier = PutObjectCommitBarrier::before_namespace(&input.bucket, &input.key);
-        let writer_env = env;
-        let writer_bucket = input.bucket.clone();
-        let writer_object = input.key.clone();
-        let writer = tokio::spawn(async move {
-            writer_env
-                .put_object_bytes(&writer_bucket, &writer_object, b"{\"new_schema_poison\":1629}\n".to_vec())
-                .await;
-        });
-        commit_barrier.wait_until_paused().await;
-        commit_barrier.release_and_wait_until_namespace_pending().await;
-        assert!(!writer.is_finished(), "overwrite must wait for the planner's snapshot");
-
         let Err(error) = dispatcher.build_logical_plan(Arc::clone(&query_state_machine)).await else {
             panic!("missing schema binding must fail planning");
         };
         assert!(error.to_string().contains("missing_binding"));
-        assert!(
-            !writer.is_finished(),
-            "planner failure must not release snapshots still owned by Query/qsm"
-        );
 
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            env.put_object_bytes(&input.bucket, &input.key, b"{\"new_schema_poison\":1629}\n".to_vec()),
+        )
+        .await
+        .expect("overwrite must finish even while failed planner and Query retain their snapshots");
         drop(query_state_machine);
         drop(query);
-        tokio::time::timeout(Duration::from_secs(5), writer)
-            .await
-            .expect("overwrite should finish after failed-plan snapshot release")
-            .expect("overwrite task should join");
     }
 
     fn test_query_tracker(
@@ -1493,7 +1613,7 @@ mod tests {
             .csv
             .as_mut()
             .expect("test input should use CSV")
-            .file_header_info = Some(FileHeaderInfo::from_static("INVALID"));
+            .file_header_info = Some(FileHeaderInfo::from("INVALID"));
         let input = Arc::new(input);
         let optimizer = Arc::new(CascadeOptimizerBuilder::default().build());
         let scheduler = Arc::new(LocalScheduler {});
@@ -1546,7 +1666,7 @@ mod tests {
             input.bucket = format!("select-unicode-quotes-{index}");
             input.key = "records".to_owned();
             let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
-            csv.file_header_info = Some(FileHeaderInfo::from_static(FileHeaderInfo::NONE));
+            csv.file_header_info = Some(FileHeaderInfo::NONE);
             csv.quote_character = Some(quote.to_owned());
             csv.quote_escape_character = Some(escape.to_owned());
             csv.field_delimiter = Some(field.to_owned());
@@ -1609,11 +1729,11 @@ mod tests {
         for (index, (quote, escape, field, record, data, expected)) in cases.into_iter().enumerate() {
             for header in [FileHeaderInfo::NONE, FileHeaderInfo::USE, FileHeaderInfo::IGNORE] {
                 let mut input = test_input();
-                input.bucket = format!("select-quoted-records-{index}-{}", header.to_ascii_lowercase());
+                input.bucket = format!("select-quoted-records-{index}-{}", header.as_str().to_ascii_lowercase());
                 input.key = "records".to_owned();
                 let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
                 csv.allow_quoted_record_delimiter = Some(true);
-                csv.file_header_info = Some(FileHeaderInfo::from_static(header));
+                csv.file_header_info = Some(header.clone());
                 if index != 0 {
                     csv.quote_character = Some(quote.to_owned());
                     csv.quote_escape_character = Some(escape.to_owned());
@@ -1674,8 +1794,8 @@ mod tests {
             input.key = key.to_owned();
             let data = if json {
                 input.request.input_serialization.csv = None;
-                input.request.input_serialization.json = Some(s3s::dto::JSONInput {
-                    type_: Some(JSONType::from_static(JSONType::LINES)),
+                input.request.input_serialization.json = Some(rustfs_s3select_api::request::JsonInput {
+                    r#type: Some(JsonType::LINES),
                 });
                 b"{\"value\":\"selected\"}\n".as_slice()
             } else {
@@ -1727,6 +1847,757 @@ mod tests {
         }
     }
 
+    async fn bounded_inference_machine(
+        input: SelectObjectContentInput,
+        data: Vec<u8>,
+    ) -> (Arc<SimpleQueryDispatcher>, Arc<QueryStateMachine>) {
+        let input = Arc::new(input);
+        let optimizer = Arc::new(CascadeOptimizerBuilder::default().build());
+        let dispatcher = test_dispatcher_for_input(
+            Arc::clone(&input),
+            Arc::new(Semaphore::new(1)),
+            Duration::from_secs(30),
+            Arc::new(SqlQueryExecutionFactory::new(optimizer, Arc::new(LocalScheduler {}))),
+        );
+        let query = Query::new(
+            QueryContext {
+                input: Arc::clone(&input),
+            },
+            input.request.expression.clone(),
+        );
+        let machine = dispatcher.build_query_state_machine(query).await.expect("build query");
+        let url = ObjectStoreUrl::parse(format!("s3://{}", input.bucket)).expect("store URL");
+        let store = machine.session.inner().runtime_env().object_store(&url).expect("store");
+        store
+            .put(&Path::from(input.key.as_str()), data.into())
+            .await
+            .expect("put object");
+        (dispatcher, machine)
+    }
+
+    #[tokio::test]
+    async fn bounded_schema_inference_rejects_wide_csv_and_json_before_planning() {
+        for json in [false, true] {
+            let mut input = test_input();
+            input.request.expression = "SELECT * FROM S3Object".to_owned();
+            let data = if json {
+                input.request.input_serialization.csv = None;
+                input.request.input_serialization.json = Some(JsonInput {
+                    r#type: Some(JsonType::LINES),
+                });
+                format!("{{{}}}\n", (0..1025).map(|index| format!("\"c{index}\":1")).collect::<Vec<_>>().join(","))
+            } else {
+                input.request.input_serialization.csv.as_mut().expect("CSV").file_header_info = Some(FileHeaderInfo::USE);
+                format!("{}\n", (0..1025).map(|index| format!("c{index}")).collect::<Vec<_>>().join(","))
+            };
+            let (dispatcher, machine) = bounded_inference_machine(input, data.into_bytes()).await;
+            let error = dispatcher
+                .build_logical_plan(machine)
+                .await
+                .err()
+                .expect("wide schema rejected");
+            assert!(error.to_string().contains("1024"), "{error}");
+            assert_eq!(dispatcher.query_admission.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_json_lines_prefix_accepts_complete_sample_before_byte_limit() {
+        for rows in [1, 1000, 600] {
+            let mut input = test_input();
+            input.request.expression = "SELECT * FROM S3Object LIMIT 1".to_owned();
+            input.request.input_serialization.csv = None;
+            input.request.input_serialization.json = Some(JsonInput {
+                r#type: Some(JsonType::LINES),
+            });
+            let input = Arc::new(input);
+            let optimizer = Arc::new(CascadeOptimizerBuilder::default().build());
+            let dispatcher = SimpleQueryDispatcherBuilder::default()
+                .with_input(Arc::clone(&input))
+                .with_default_table_provider(Arc::new(BaseTableProvider::default()))
+                .with_session_factory(Arc::new(SessionCtxFactory::new(true)))
+                .with_parser(Arc::new(DefaultParser::default()))
+                .with_query_execution_factory(Arc::new(SqlQueryExecutionFactory::new(optimizer, Arc::new(LocalScheduler {}))))
+                .with_func_manager(Arc::new(SimpleFunctionMetadataManager::default()))
+                .with_memory_limit_bytes(128 * 1024 * 1024)
+                .with_query_admission(Arc::new(Semaphore::new(1)))
+                .with_query_timeout(Duration::from_secs(30))
+                .build()
+                .expect("supported 128 MiB query budget");
+            let query = Query::new(
+                QueryContext {
+                    input: Arc::clone(&input),
+                },
+                input.request.expression.clone(),
+            );
+            let machine = dispatcher.build_query_state_machine(query).await.expect("query machine");
+            let url = ObjectStoreUrl::parse(format!("s3://{}", input.bucket)).expect("store URL");
+            let store = machine.session.inner().runtime_env().object_store(&url).expect("store");
+            let payload = "x".repeat(if rows == 1000 { 32 } else { 8192 });
+            let data = format!("{{\"payload\":\"{payload}\"}}\n").repeat(rows);
+            store
+                .put(&Path::from(input.key.as_str()), data.into_bytes().into())
+                .await
+                .expect("write valid JSON Lines object");
+            let plan = dispatcher
+                .build_logical_plan(Arc::clone(&machine))
+                .await
+                .unwrap_or_else(|error| panic!("{rows} valid records must plan from a complete bounded sample: {error}"))
+                .expect("SELECT plan");
+            let output = dispatcher.execute_logical_plan(plan, machine).await.expect("execute query");
+            let mut stream = output.into_record_batch_stream().expect("record batches");
+            let mut returned = 0;
+            while let Some(batch) = stream.next().await {
+                let batch = batch.expect("decode supported records");
+                returned += batch.num_rows();
+            }
+            assert_eq!(returned, 1, "LIMIT 1 yields one supported row for {rows} input records");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_json_lines_prefix_rejects_overflow_without_truncating_records() {
+        let mut input = test_input();
+        input.request.expression = "SELECT * FROM S3Object".to_owned();
+        input.request.input_serialization.csv = None;
+        input.request.input_serialization.json = Some(JsonInput {
+            r#type: Some(JsonType::LINES),
+        });
+        // No complete record fits the inference prefix. Do not manufacture a
+        // partial record for the JSON parser at the byte limit.
+        let data = format!("{{\"payload\":\"{}\"}}\n", "x".repeat(4 * 1024 * 1024));
+        let (dispatcher, machine) = bounded_inference_machine(input, data.into_bytes()).await;
+        let error = dispatcher.build_logical_plan(machine).await.err().expect("prefix limit");
+        assert!(error.to_string().contains("4 MiB prefix"), "{error}");
+        assert_eq!(dispatcher.query_admission.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_csv_decoder_executes_maximum_width_in_small_batches() {
+        let mut input = test_input();
+        input.request.expression = "SELECT * FROM S3Object".to_owned();
+        input.request.input_serialization.csv.as_mut().expect("CSV").file_header_info = Some(FileHeaderInfo::USE);
+        let header = (0..1024).map(|index| format!("c{index}")).collect::<Vec<_>>().join(",");
+        let row = format!("{}\n", vec!["value"; 1024].join(","));
+        let data = format!("{header}\n{}", row.repeat(600));
+        let (dispatcher, machine) = bounded_inference_machine(input, data.into_bytes()).await;
+        assert_eq!(machine.session.inner().config().batch_size(), 256);
+        let plan = dispatcher
+            .build_logical_plan(Arc::clone(&machine))
+            .await
+            .expect("plan")
+            .expect("SELECT plan");
+        let output = dispatcher.execute_logical_plan(plan, machine).await.expect("execute");
+        let mut stream = output.into_record_batch_stream().expect("batches");
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.expect("decode bounded CSV");
+            assert_eq!(batch.num_columns(), 1024);
+            assert!(batch.num_rows() <= 256);
+            assert_eq!(array_value_to_string(batch.column(1023), 0).expect("value"), "value");
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 600);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bounded_json_lines_gzip_inference_does_not_read_the_object_tail() {
+        use std::io::{Read, Write};
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..500_000 {
+            encoder.write_all(b"{\"z\":1,\"a\":\"value\"}\n").expect("gzip input");
+        }
+        let mut compressed = encoder.finish().expect("gzip");
+        // The original whole-object .bytes() path must encounter this invalid
+        // trailer; prefix inference and LIMIT 1 must not reach it.
+        let trailer = compressed.len() - 8;
+        compressed[trailer] ^= 1;
+        assert!(
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+        let env = snapshot_test_env().await;
+        let mut input = (*json_snapshot_input()).clone();
+        input.bucket = "bounded-lines-gzip".to_owned();
+        input.key = "records.gz".to_owned();
+        input.request.expression = "SELECT * FROM S3Object LIMIT 1".to_owned();
+        input.request.input_serialization.compression_type = Some(rustfs_s3select_api::request::CompressionType::GZIP);
+        env.make_bucket(&input.bucket, false).await;
+        env.put_object_bytes(&input.bucket, &input.key, compressed).await;
+        let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
+        let input = Arc::new(input);
+        let dispatcher = production_dispatcher(Arc::clone(&input));
+        let query = Query::new_with_snapshot(
+            QueryContext {
+                input: Arc::clone(&input),
+            },
+            input.request.expression.clone(),
+            snapshot,
+        );
+        let machine = dispatcher.build_query_state_machine(query).await.expect("machine");
+        let plan = dispatcher
+            .build_logical_plan(Arc::clone(&machine))
+            .await
+            .expect("bounded inference succeeds")
+            .expect("plan");
+        let output = dispatcher.execute_logical_plan(plan, machine).await.expect("execute");
+        let batches: Vec<_> = output
+            .into_record_batch_stream()
+            .expect("stream")
+            .try_collect()
+            .await
+            .expect("one row");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(field_names(batches[0].schema().fields()), ["z", "a"]);
+    }
+
+    #[tokio::test]
+    async fn delimited_input_stays_within_tight_memory_budget_and_enforces_record_limit() {
+        const TIGHT_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+        const RECORDS: usize = 64;
+        let line = "x".repeat(256 * 1024);
+        // 64 rows * 128 KiB = 8 MiB CSV payload processed with a WHERE filter under an 8 MiB pool.
+        let csv_records = format!("id,name\n{}", format!("1,{}\n", &line[..line.len() / 2]).repeat(RECORDS));
+        // 64 rows * 128 KiB = 8 MiB JSON Lines payload processed with a WHERE filter under an 8 MiB pool.
+        let json_records = format!("{{\"id\":\"1\",\"name\":\"{}\"}}\n", &line[..line.len() / 2]).repeat(RECORDS);
+        // Oversized single uncompressed records (> 1 MiB) must fail with OverMaxRecordSize.
+        let oversized_csv = format!("id,name\n1,{}\n", "x".repeat(1024 * 1024 + 1));
+        let oversized_json = format!("{{\"id\":\"1\",\"name\":\"{}\"}}\n", "x".repeat(1024 * 1024));
+        // Logical quoted CSV record spanning 64 * 256 KiB = 16 MiB must fail under the 8 MiB pool.
+        let oversized_quoted_csv = format!("id,name\n1,\"{}\"\n", [line.as_str(); RECORDS].join("\n"));
+
+        let cases = [
+            (csv_records, false, TIGHT_MEMORY_LIMIT_BYTES, Ok(RECORDS)),
+            (json_records, true, TIGHT_MEMORY_LIMIT_BYTES, Ok(RECORDS)),
+            (
+                oversized_csv,
+                false,
+                DEFAULT_S3SELECT_MEMORY_LIMIT_BYTES,
+                Err(SelectError::OverMaxRecordSize),
+            ),
+            (
+                oversized_json,
+                true,
+                DEFAULT_S3SELECT_MEMORY_LIMIT_BYTES,
+                Err(SelectError::OverMaxRecordSize),
+            ),
+            (oversized_quoted_csv, false, TIGHT_MEMORY_LIMIT_BYTES, Err(SelectError::ResourceExhausted)),
+            // Valid large JSON Lines object (120 * 70 KiB = ~8.4 MiB) must succeed under the default 64 MiB limit.
+            (
+                format!("{{\"id\":\"1\",\"name\":\"{}\"}}\n", "x".repeat(70_000)).repeat(120),
+                true,
+                DEFAULT_S3SELECT_MEMORY_LIMIT_BYTES,
+                Ok(120),
+            ),
+        ];
+
+        let env = snapshot_test_env().await;
+        for (index, (data, json, memory_limit, expected)) in cases.into_iter().enumerate() {
+            let mut input = test_input();
+            input.bucket = format!("select-delimited-budget-{index}");
+            input.key = "records".to_owned();
+            if json {
+                input.request.input_serialization.csv = None;
+                input.request.input_serialization.json = Some(JsonInput {
+                    r#type: Some(JsonType::LINES),
+                });
+            }
+            env.make_bucket(&input.bucket, false).await;
+            env.put_object_bytes(&input.bucket, &input.key, data.into_bytes()).await;
+            let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
+            let input = Arc::new(input);
+            let optimizer = Arc::new(CascadeOptimizerBuilder::default().build());
+            let dispatcher = SimpleQueryDispatcherBuilder::default()
+                .with_input(Arc::clone(&input))
+                .with_default_table_provider(Arc::new(BaseTableProvider::default()))
+                .with_session_factory(Arc::new(SessionCtxFactory::new(false)))
+                .with_parser(Arc::new(DefaultParser::default()))
+                .with_query_execution_factory(Arc::new(SqlQueryExecutionFactory::new(optimizer, Arc::new(LocalScheduler {}))))
+                .with_func_manager(Arc::new(SimpleFunctionMetadataManager::default()))
+                .with_memory_limit_bytes(memory_limit)
+                .build()
+                .expect("query dispatcher should build");
+            // Keep every row through a FilterExec to confirm filtered batches stream without coalescing.
+            let sql = "SELECT s.id FROM S3Object s WHERE s.name <> ''".to_owned();
+            let query = Query::new_with_snapshot(QueryContext { input }, sql, snapshot);
+            let rows = match dispatcher.execute_query(&query).await {
+                Ok(output) => output
+                    .into_record_batch_stream()
+                    .expect("record stream")
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map(|batches| batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+                    .map_err(|error| QueryError::from(error).select_error()),
+                Err(error) => Err(error.select_error()),
+            };
+            assert_eq!(rows, expected, "fixture={index}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_select_planning_keeps_runtime_responsive_and_admission_after_cancel() {
+        for phase in ["SQL parse", "schema inference", "SQL plan"] {
+            let (release, receiver) = std::sync::mpsc::channel();
+            let probe = super::PlanningWorkerProbe {
+                phase,
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(parking_lot::Mutex::new(receiver)),
+            };
+            let entered = Arc::clone(&probe.entered);
+            let mut input = test_input();
+            input.request.expression = "SELECT * FROM S3Object".to_owned();
+            let (dispatcher, machine) = bounded_inference_machine(input, b"name\nvalue\n".to_vec()).await;
+            let admission = Arc::clone(&dispatcher.query_admission);
+            let task = if phase == "SQL parse" {
+                let query = machine.query.clone();
+                machine
+                    .query_tracker()
+                    .expect("tracker")
+                    .finish(&dispatcher.query_execution_owner);
+                tokio::spawn(super::PLANNING_WORKER_PROBE.scope(probe, async move {
+                    dispatcher.build_query_state_machine(query).await?;
+                    Ok::<_, QueryError>(())
+                }))
+            } else {
+                tokio::spawn(super::PLANNING_WORKER_PROBE.scope(probe, async move {
+                    dispatcher.build_logical_plan(machine).await?;
+                    Ok::<_, QueryError>(())
+                }))
+            };
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("worker entered without blocking Tokio");
+            // The single-thread executor stays responsive while the worker is held.
+            tokio::time::timeout(Duration::from_secs(1), tokio::task::yield_now())
+                .await
+                .expect("runtime heartbeat");
+            assert_eq!(admission.available_permits(), 0, "{phase}");
+            task.abort();
+            assert!(task.await.expect_err("canceled request").is_cancelled());
+            assert_eq!(
+                admission.available_permits(),
+                0,
+                "cancellation must retain the {phase} worker's admission"
+            );
+            release.send(()).expect("release worker");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while admission.available_permits() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker completion releases admission");
+        }
+    }
+
+    #[test]
+    fn blocking_select_parser_retains_admission_while_queued_after_cancel() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (release, receiver) = std::sync::mpsc::channel();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let signal = Arc::clone(&entered);
+            let blocker = tokio::task::spawn_blocking(move || {
+                signal.notify_one();
+                receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release occupied worker");
+            });
+            entered.notified().await;
+            let admission = Arc::new(Semaphore::new(1));
+            let (dispatcher, input) = test_dispatcher(Arc::clone(&admission), Duration::from_secs(30));
+            let query = Query::new(QueryContext { input }, "SELECT * FROM S3Object".to_owned());
+            let request = tokio::spawn(async move { dispatcher.build_query_state_machine(query).await.map(|_| ()) });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while admission.available_permits() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("admission before worker queue");
+            request.abort();
+            assert!(request.await.expect_err("canceled request").is_cancelled());
+            assert_eq!(admission.available_permits(), 0, "queued worker must retain admission");
+            release.send(()).expect("unblock worker pool");
+            blocker.await.expect("blocking slot released");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while admission.available_permits() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("queued parser finished");
+        });
+    }
+
+    #[tokio::test]
+    async fn bounded_select_projection_checks_wildcard_expansion_before_planner() {
+        let mut input = test_input();
+        input.request.expression = "SELECT *, * FROM S3Object".to_owned();
+        input.request.input_serialization.csv.as_mut().expect("CSV").file_header_info = Some(FileHeaderInfo::USE);
+        let data = format!("{}\n", (0..600).map(|index| format!("c{index}")).collect::<Vec<_>>().join(","));
+        let (dispatcher, machine) = bounded_inference_machine(input, data.into_bytes()).await;
+        let error = dispatcher
+            .build_logical_plan(machine)
+            .await
+            .err()
+            .expect("expanded projection rejected");
+        assert!(error.to_string().contains("expanded projection exceeds 1024"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bounded_select_projection_is_rejected_before_object_schema_access() {
+        let (dispatcher, input) = test_dispatcher(Arc::new(Semaphore::new(1)), Duration::from_secs(30));
+        let sql = format!(
+            "SELECT {} FROM S3Object",
+            (0..30_000).map(|index| format!("{index}")).collect::<Vec<_>>().join(",")
+        );
+        let machine = dispatcher
+            .build_query_state_machine(Query::new(QueryContext { input }, sql))
+            .await
+            .expect("deferred parser error");
+        // No object is present: a storage lookup would produce the wrong error.
+        let error = dispatcher
+            .build_logical_plan(machine)
+            .await
+            .err()
+            .expect("wide projection rejected");
+        assert!(error.to_string().contains("1024 columns"), "{error}");
+    }
+
+    async fn json_lines_plan_schema(data: &'static [u8], sql: &str) -> SchemaRef {
+        let mut input = test_input();
+        input.key = "records.json".to_owned();
+        input.request.input_serialization.csv = None;
+        input.request.input_serialization.json = Some(JsonInput {
+            r#type: Some(JsonType::LINES),
+        });
+        let input = Arc::new(input);
+        let optimizer = Arc::new(CascadeOptimizerBuilder::default().build());
+        let dispatcher = test_dispatcher_for_input(
+            Arc::clone(&input),
+            Arc::new(Semaphore::new(1)),
+            Duration::from_secs(30),
+            Arc::new(SqlQueryExecutionFactory::new(optimizer, Arc::new(LocalScheduler {}))),
+        );
+        let query = Query::new(QueryContext { input }, sql.to_owned());
+        let machine = dispatcher.build_query_state_machine(query).await.expect("build query state");
+        let store_url = ObjectStoreUrl::parse("s3://test-bucket").expect("test store URL");
+        let store = machine
+            .session
+            .inner()
+            .runtime_env()
+            .object_store(&store_url)
+            .expect("test store");
+        store
+            .put(&Path::from("records.json"), data.into())
+            .await
+            .expect("write JSON LINES object");
+        let Plan::Query(plan) = dispatcher
+            .build_logical_plan(machine)
+            .await
+            .expect("plan JSON LINES query")
+            .expect("select plan");
+        Arc::new(plan.df_plan.schema().as_arrow().clone())
+    }
+
+    fn field_names(fields: &datafusion::arrow::datatypes::Fields) -> Vec<&str> {
+        fields.iter().map(|field| field.name().as_str()).collect()
+    }
+
+    fn struct_fields(data_type: &DataType) -> &datafusion::arrow::datatypes::Fields {
+        match data_type {
+            DataType::Struct(fields) => fields,
+            DataType::List(item) => struct_fields(item.data_type()),
+            other => panic!("expected a struct or list of structs, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn json_lines_select_star_keeps_source_field_order() {
+        let schema = json_lines_plan_schema(
+            b"{\"z\":1,\"a b\":{\"y\":true,\"B\":[{\"k2\":1,\"k1\":2}]},\"A\":\"x\"}\n\n  \r\n{\"A\":\"y\",\"$c\":2,\"a b\":{\"x\":1}}\r\n",
+            "SELECT * FROM S3Object",
+        )
+        .await;
+
+        assert_eq!(field_names(schema.fields()), ["z", "a b", "A", "$c"]);
+        let nested = struct_fields(schema.field_with_name("a b").expect("nested field").data_type());
+        assert_eq!(field_names(nested), ["y", "B", "x"]);
+        let listed = struct_fields(nested.find("B").expect("list field").1.data_type());
+        assert_eq!(field_names(listed), ["k2", "k1"]);
+    }
+
+    #[tokio::test]
+    async fn path_projections_are_named_after_their_last_key() {
+        const DATA: &[u8] = b"{\"obj0\":{\"id\":\"id0\",\"inner\":{\"Key\":1}}}\n";
+        for (sql, expected) in [
+            ("SELECT s.obj0.id, s.obj0.inner.\"Key\" FROM S3Object s", ["id", "Key"].as_slice()),
+            ("SELECT obj0.id FROM S3Object", &["id"]),
+            ("SELECT s.obj0.id FROM S3Object s ORDER BY s.obj0.id", &["id"]),
+            ("SELECT s.obj0.id, COUNT(*) FROM S3Object s GROUP BY s.obj0.id", &["id", "count(*)"]),
+        ] {
+            let schema = json_lines_plan_schema(DATA, sql).await;
+            assert_eq!(field_names(schema.fields()), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn path_projection_names_do_not_clash_with_other_columns() {
+        const DATA: &[u8] = b"{\"id\":\"top\",\"obj0\":{\"id\":\"id0\"}}\n";
+        for sql in ["SELECT *, s.obj0.id FROM S3Object s", "SELECT s.*, s.obj0.id FROM S3Object s"] {
+            let schema = json_lines_plan_schema(DATA, sql).await;
+            assert_eq!(field_names(schema.fields()), ["id", "obj0", "s.obj0[id]"], "{sql}");
+        }
+        for sql in [
+            "SELECT s.obj0.id FROM S3Object s ORDER BY s.id",
+            "SELECT s.obj0.id FROM S3Object s ORDER BY id",
+            "SELECT s.obj0.id FROM S3Object s ORDER BY upper(s.id)",
+        ] {
+            let schema = json_lines_plan_schema(DATA, sql).await;
+            assert_eq!(field_names(schema.fields()), ["s.obj0[id]"], "{sql}");
+        }
+        let schema = json_lines_plan_schema(DATA, "SELECT s.obj0.id, (s.id) FROM S3Object s").await;
+        assert_eq!(field_names(schema.fields()), ["s.obj0[id]", "id"]);
+    }
+
+    #[tokio::test]
+    async fn path_aliases_do_not_collide_with_retained_path_names() {
+        const DATA: &[u8] = br#"{"id":"top","obj0":{"id":"a"},"obj1":{"id":"b"},"obj2":{"s.obj0[id]":"c","obj0":"d"}}"#;
+        for (sql, expected) in [
+            (
+                "SELECT s.obj0.id, s.obj1.id, s.obj2.\"s.obj0[id]\" FROM S3Object s",
+                vec!["s.obj0[id]", "s.obj1[id]", "s.obj2[s.obj0[id]]"],
+            ),
+            (
+                "SELECT s.obj2.\"s.obj0[id]\", s.obj1.id, s.obj0.id FROM S3Object s",
+                vec!["s.obj2[s.obj0[id]]", "s.obj1[id]", "s.obj0[id]"],
+            ),
+            ("SELECT (s.obj0.id), s.obj2.\"s.obj0[id]\" FROM S3Object s", vec!["id", "s.obj0[id]"]),
+            (
+                "SELECT s.obj0.id, s.obj2.\"s.obj0[id]\" FROM S3Object s ORDER BY s.id",
+                vec!["s.obj0[id]", "s.obj2[s.obj0[id]]"],
+            ),
+            ("SELECT s.obj2.obj0 FROM S3Object s ORDER BY s.obj0.id", vec!["s.obj2[obj0]"]),
+            ("SELECT s.obj2.obj0 FROM S3Object s ORDER BY (s.obj0.id)", vec!["s.obj2[obj0]"]),
+        ] {
+            let schema = json_lines_plan_schema(DATA, sql).await;
+            assert_eq!(field_names(schema.fields()), expected, "{sql}");
+        }
+    }
+
+    const PATH_NAMES_DATA: &[u8] = br#"{"id":"A","x":"B","n":1,"obj":{"lower(s.id)":7,"count(*)":3,"id":"x","ID":"X","s.n":2,"s.n + Int64(1)":3},"obj0":{"id":"a"},"obj1":{"id":"b"},"obj2":{"s.obj0[id]":"c","obj0":"d"},"a":{"id":1},"b":{"id":2}}
+"#;
+
+    /// Plans and runs `sql` over a stored JSON LINES object through the
+    /// production dispatcher. Returns the planned output names and the rows.
+    async fn production_json_lines_query(bucket: &str, key: &str, sql: &str) -> QueryResult<(Vec<String>, Vec<Vec<String>>)> {
+        let mut input = (*json_snapshot_input()).clone();
+        input.bucket = bucket.to_owned();
+        input.key = key.to_owned();
+        input.request.expression = sql.to_owned();
+        let input = Arc::new(input);
+        let snapshot = snapshot_test_env().await.prepare_select_object_snapshot(bucket, key).await;
+        let dispatcher = production_dispatcher(Arc::clone(&input));
+        let query = Query::new_with_snapshot(QueryContext { input }, sql.to_owned(), snapshot);
+        let machine = dispatcher.build_query_state_machine(query).await?;
+        let plan = dispatcher
+            .build_logical_plan(Arc::clone(&machine))
+            .await?
+            .expect("SELECT should produce a logical plan");
+        let Plan::Query(query_plan) = &plan;
+        let names = query_plan
+            .df_plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let Output::StreamData(stream) = dispatcher.execute_logical_plan(plan, machine).await? else {
+            panic!("SELECT should return rows");
+        };
+        let batches: Vec<_> = stream.try_collect().await?;
+        let rows = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| array_value_to_string(column, row).expect("display a result value"))
+                        .collect()
+                })
+            })
+            .collect();
+        Ok((names, rows))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_alias_does_not_duplicate_a_retained_path_name() {
+        const BUCKET: &str = "s3select-retained-path-name";
+        const KEY: &str = "retained.jsonl";
+        let env = snapshot_test_env().await;
+        env.make_bucket(BUCKET, false).await;
+        env.put_object_bytes(
+            BUCKET,
+            KEY,
+            br#"{"obj0":{"id":"a"},"obj1":{"id":"b"},"obj2":{"s.obj0[id]":"c"}}
+"#
+            .to_vec(),
+        )
+        .await;
+        let (names, rows) =
+            production_json_lines_query(BUCKET, KEY, "SELECT s.obj0.id, s.obj1.id, s.obj2.\"s.obj0[id]\" FROM S3Object s")
+                .await
+                .expect("the query plans and runs");
+        assert_eq!(names, ["s.obj0[id]", "s.obj1[id]", "s.obj2[s.obj0[id]]"]);
+        assert_eq!(rows, [["a", "b", "c"]]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_projections_take_their_key_only_when_it_is_a_unique_output_name() {
+        const BUCKET: &str = "s3select-path-projection-names";
+        const KEY: &str = "names.jsonl";
+        let env = snapshot_test_env().await;
+        env.make_bucket(BUCKET, false).await;
+        env.put_object_bytes(BUCKET, KEY, PATH_NAMES_DATA.to_vec()).await;
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "SELECT s.obj.\"lower(s.id)\", LOWER(s.id) FROM S3Object s",
+                &["s.obj[lower(s.id)]", "lower(s.id)"],
+            ),
+            (
+                "SELECT LOWER(s.id), s.obj.\"lower(s.id)\" FROM S3Object s",
+                &["lower(s.id)", "s.obj[lower(s.id)]"],
+            ),
+            (
+                "SELECT s.obj.\"count(*)\", COUNT(*) FROM S3Object s GROUP BY s.obj.\"count(*)\"",
+                &["s.obj[count(*)]", "count(*)"],
+            ),
+            ("SELECT s.obj0.id, COUNT(*) FROM S3Object s GROUP BY s.obj0.id", &["id", "count(*)"]),
+            ("SELECT s.obj0.id, LOWER(s.id) FROM S3Object s", &["id", "lower(s.id)"]),
+            ("SELECT s.obj0.id, s.x AS id FROM S3Object s", &["s.obj0[id]", "id"]),
+            ("SELECT s.x AS id, s.obj0.id FROM S3Object s", &["id", "s.obj0[id]"]),
+            (
+                "SELECT *, s.obj0.id FROM S3Object s",
+                &["id", "x", "n", "obj", "obj0", "obj1", "obj2", "a", "b", "s.obj0[id]"],
+            ),
+            ("SELECT s.obj.ID, s.id FROM S3Object s", &["s.obj[id]", "id"]),
+            ("SELECT s.obj.\"ID\", s.id FROM S3Object s", &["ID", "id"]),
+            ("SELECT s.obj.\"s.n\", CAST(s.n AS INT) FROM S3Object s", &["s.obj[s.n]", "s.n"]),
+            (
+                "SELECT s.n + 1, s.obj.\"s.n + Int64(1)\" FROM S3Object s",
+                &["s.n + Int64(1)", "s.obj[s.n + Int64(1)]"],
+            ),
+            ("SELECT s.obj0.id FROM S3Object s ORDER BY s.id", &["s.obj0[id]"]),
+            ("SELECT s.obj0.id FROM S3Object s ORDER BY s.obj0.id", &["id"]),
+            ("SELECT (s.obj0.id) FROM S3Object s", &["id"]),
+            ("SELECT s.obj0.id, (s.id) FROM S3Object s", &["s.obj0[id]", "id"]),
+            ("SELECT s.a.id, s.b.id FROM S3Object s", &["s.a[id]", "s.b[id]"]),
+            ("SELECT s.a.id, s.b.id, s.obj2.obj0 FROM S3Object s", &["s.a[id]", "s.b[id]", "obj0"]),
+            ("SELECT s.obj2.\"s.obj0[id]\", s.obj0.id FROM S3Object s", &["s.obj0[id]", "id"]),
+            (
+                "SELECT s.obj2.\"s.obj0[id]\", s.obj1.id, s.obj0.id FROM S3Object s",
+                &["s.obj2[s.obj0[id]]", "s.obj1[id]", "s.obj0[id]"],
+            ),
+            (
+                "SELECT s.obj2.\"s.obj0[id]\", s.obj0.id, LOWER(s.id) FROM S3Object s",
+                &["s.obj0[id]", "id", "lower(s.id)"],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let (names, _) = production_json_lines_query(BUCKET, KEY, sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(names, *expected, "{sql}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_projection_naming_keeps_queries_planning() {
+        const BUCKET: &str = "s3select-path-projection-planning";
+        const KEY: &str = "planning.jsonl";
+        let env = snapshot_test_env().await;
+        env.make_bucket(BUCKET, false).await;
+        env.put_object_bytes(BUCKET, KEY, PATH_NAMES_DATA.to_vec()).await;
+        env.put_object_bytes(BUCKET, "no-top-level-id.jsonl", br#"{"obj0":{"id":"a"},"obj1":{"id":"b"}}"#.to_vec())
+            .await;
+        let mut failures = Vec::new();
+        // GROUP BY resolves a SELECT alias when no input column has its name.
+        for sql in [
+            "SELECT s.obj0.id FROM S3Object s GROUP BY id",
+            "SELECT s.obj0.id, s.obj1.id AS k FROM S3Object s GROUP BY id, k",
+        ] {
+            if let Err(error) = production_json_lines_query(BUCKET, "no-top-level-id.jsonl", sql).await {
+                failures.push(format!("{sql}: {error}"));
+            }
+        }
+        // Each query also plans when every path projection keeps DataFusion's name.
+        for sql in [
+            "SELECT s.obj0.id FROM S3Object s",
+            "SELECT obj0.id FROM S3Object",
+            "SELECT s.obj0.id FROM S3Object s WHERE s.obj0.id = 'a'",
+            "SELECT s.obj0.id FROM S3Object s WHERE s.obj0.id IN ('a', 'b') LIMIT 1",
+            "SELECT s.obj0.id FROM S3Object s LIMIT 0",
+            "SELECT s.obj0.id FROM S3Object s ORDER BY s.obj0.id DESC LIMIT 1",
+            "SELECT s.obj0.id FROM S3Object s ORDER BY id",
+            "SELECT s.obj0.id FROM S3Object s ORDER BY s.id",
+            "SELECT s.obj0.id FROM S3Object s ORDER BY upper(s.id)",
+            "SELECT s.obj0.id AS k FROM S3Object s ORDER BY k",
+            "SELECT s.obj0.id, s.obj2.obj0 FROM S3Object s ORDER BY s.obj0.id",
+            "SELECT s.obj2.obj0 FROM S3Object s ORDER BY (s.obj0.id)",
+            "SELECT s.obj0.id, s.id FROM S3Object s ORDER BY 2",
+            "SELECT s.obj0.id FROM S3Object s GROUP BY s.obj0.id",
+            "SELECT s.obj0.id, COUNT(*) FROM S3Object s GROUP BY s.obj0.id",
+            "SELECT s.obj0.id, COUNT(*) AS id FROM S3Object s GROUP BY s.obj0.id",
+            "SELECT COUNT(*), s.obj0.id FROM S3Object s GROUP BY s.obj0.id ORDER BY COUNT(*)",
+            "SELECT COUNT(s.obj0.id) FROM S3Object s",
+            "SELECT MAX(s.obj0.id) FROM S3Object s",
+            "SELECT UPPER(s.obj0.id), s.obj0.id FROM S3Object s",
+            "SELECT s.obj0.id, s.obj0.id = 'a' FROM S3Object s",
+            "SELECT s.obj0.id, s.obj0.id AS x FROM S3Object s",
+            "SELECT s.obj0.id, s.id FROM S3Object s",
+            "SELECT s.obj0.id, (s.id) FROM S3Object s",
+            "SELECT (s.obj0.id), s.obj2.\"s.obj0[id]\" FROM S3Object s",
+            "SELECT s.obj0.id AS id, s.a.id FROM S3Object s",
+            "SELECT s.obj0.id, s.x AS id FROM S3Object s",
+            "SELECT s.obj0.id AS \"s.a[id]\", s.b.id FROM S3Object s",
+            "SELECT s.obj.ID, s.id FROM S3Object s",
+            "SELECT s.obj.\"ID\", LOWER(s.id) FROM S3Object s",
+            "SELECT s.obj.id, s.obj0.id FROM S3Object s",
+            "SELECT s.a.id, s.b.id FROM S3Object s",
+            "SELECT s.a.id, s.b.id, s.obj2.obj0 FROM S3Object s",
+            "SELECT *, s.obj0.id FROM S3Object s",
+            "SELECT s.*, s.obj0.id FROM S3Object s",
+            "SELECT s.obj.\"lower(s.id)\", LOWER(s.id) FROM S3Object s",
+            "SELECT LOWER(s.id), s.obj.\"lower(s.id)\" FROM S3Object s",
+            "SELECT s.obj.\"count(*)\", COUNT(*) FROM S3Object s GROUP BY s.obj.\"count(*)\"",
+            "SELECT s.obj.\"s.n\", CAST(s.n AS INT) FROM S3Object s",
+            "SELECT s.obj.\"s.n + Int64(1)\", s.n + 1 FROM S3Object s",
+            "SELECT s.obj0.id, CAST(s.n AS INT) FROM S3Object s",
+            "SELECT s.obj0.id, s.obj1.id, s.obj2.\"s.obj0[id]\" FROM S3Object s",
+            "SELECT s.obj2.\"s.obj0[id]\", s.obj1.id, s.obj0.id FROM S3Object s",
+            "SELECT s.obj2.\"s.obj0[id]\", s.obj0.id FROM S3Object s",
+            "SELECT s.obj2.\"s.obj0[id]\", s.obj0.id, LOWER(s.id) FROM S3Object s",
+            "SELECT (s.obj0.id), (s.obj1.id) FROM S3Object s",
+            "SELECT s.obj.\"ID\", s.obj0.id FROM S3Object s",
+        ] {
+            match production_json_lines_query(BUCKET, KEY, sql).await {
+                Ok((names, _)) if names.iter().collect::<std::collections::HashSet<_>>().len() != names.len() => {
+                    failures.push(format!("{sql}: duplicate names {names:?}"));
+                }
+                Ok(_) => {}
+                Err(error) => failures.push(format!("{sql}: {error}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[tokio::test]
     async fn csv_query_uses_custom_record_delimiter_across_file_partitions() {
         const ROW_COUNT: usize = 200_000;
@@ -1738,7 +2609,7 @@ mod tests {
             .csv
             .as_mut()
             .expect("test input should use CSV serialization");
-        csv.file_header_info = Some(FileHeaderInfo::from_static(FileHeaderInfo::NONE));
+        csv.file_header_info = Some(FileHeaderInfo::NONE);
         csv.record_delimiter = Some("^".to_string());
         let input = Arc::new(input);
         let admission = Arc::new(Semaphore::new(1));
@@ -1889,13 +2760,13 @@ mod tests {
         input.key = "test.json".to_string();
         input.request.expression = "SELECT * FROM S3Object.employees".to_string();
         input.request.input_serialization = InputSerialization {
-            json: Some(JSONInput {
-                type_: Some(JSONType::from_static(JSONType::DOCUMENT)),
+            json: Some(JsonInput {
+                r#type: Some(JsonType::DOCUMENT),
             }),
             ..Default::default()
         };
         input.request.output_serialization = OutputSerialization {
-            json: Some(JSONOutput::default()),
+            json: Some(JsonOutput::default()),
             ..Default::default()
         };
         let input = Arc::new(input);
@@ -1953,13 +2824,13 @@ mod tests {
             input.key = "input.json".to_string();
             input.request.expression = expression.to_string();
             input.request.input_serialization = InputSerialization {
-                json: Some(JSONInput {
-                    type_: Some(JSONType::from_static(JSONType::DOCUMENT)),
+                json: Some(JsonInput {
+                    r#type: Some(JsonType::DOCUMENT),
                 }),
                 ..Default::default()
             };
             input.request.output_serialization = OutputSerialization {
-                json: Some(JSONOutput::default()),
+                json: Some(JsonOutput::default()),
                 ..Default::default()
             };
             let input = Arc::new(input);
@@ -2025,13 +2896,13 @@ mod tests {
         input.key = "input.json".to_string();
         input.request.expression = "SELECT _1 FROM S3Object[*]".to_string();
         input.request.input_serialization = InputSerialization {
-            json: Some(JSONInput {
-                type_: Some(JSONType::from_static(JSONType::DOCUMENT)),
+            json: Some(JsonInput {
+                r#type: Some(JsonType::DOCUMENT),
             }),
             ..Default::default()
         };
         input.request.output_serialization = OutputSerialization {
-            json: Some(JSONOutput::default()),
+            json: Some(JsonOutput::default()),
             ..Default::default()
         };
         let input = Arc::new(input);
@@ -2506,7 +3377,7 @@ mod tests {
         input_mut.bucket = "s3select-invalid-sql-precedence".to_string();
         input_mut.key = "malformed.json".to_string();
         input_mut.request.expression = "SELECT * FROM".to_string();
-        input_mut.request.input_serialization.json.as_mut().unwrap().type_ = Some(JSONType::from_static(JSONType::DOCUMENT));
+        input_mut.request.input_serialization.json.as_mut().unwrap().r#type = Some(JsonType::DOCUMENT);
 
         let env = snapshot_test_env().await;
         env.make_bucket(&input.bucket, false).await;
@@ -2840,5 +3711,111 @@ mod tests {
         ));
         assert_eq!(admission.available_permits(), 1);
         assert!(output.next().await.is_none());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn path_alias_does_not_collide_with_computed_output_name() {
+        let mut input = (*json_snapshot_input()).clone();
+        input.bucket = "s3select-review-name-collision".to_string();
+        input.key = "collision.jsonl".to_string();
+        input.request.expression = "SELECT s.obj.\"lower(s.id)\", LOWER(s.id) FROM S3Object s".to_string();
+        let input = Arc::new(input);
+        let env = snapshot_test_env().await;
+        env.make_bucket(&input.bucket, false).await;
+        env.put_object_bytes(&input.bucket, &input.key, b"{\"id\":\"A\",\"obj\":{\"lower(s.id)\":7}}\n".to_vec())
+            .await;
+        let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
+        let dispatcher = production_dispatcher(Arc::clone(&input));
+        let query = Query::new_with_snapshot(
+            QueryContext {
+                input: Arc::clone(&input),
+            },
+            input.request.expression.clone(),
+            snapshot,
+        );
+        let machine = dispatcher.build_query_state_machine(query).await.expect("production session");
+        let result = dispatcher.build_logical_plan(Arc::clone(&machine)).await;
+        if let Err(error) = &result {
+            panic!(
+                "real production planner rejected a previously valid query: {error}; S3 classification={:?}",
+                error.s3_select_policy_error()
+            );
+        }
+        let plan = result.expect("valid production query").expect("query plan");
+        let Plan::Query(query_plan) = &plan;
+        let schema = query_plan.df_plan.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_ne!(schema.field(0).name(), schema.field(1).name());
+        let output = dispatcher
+            .execute_logical_plan(plan, machine)
+            .await
+            .expect("execute production query");
+        let Output::StreamData(stream) = output else {
+            panic!("query must return rows");
+        };
+        let batches: Vec<_> = stream.try_collect().await.expect("read production result");
+        assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 1);
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).expect("one result row");
+        let key = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .expect("integer key");
+        let lower = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("lowercase string");
+        assert_eq!(key.value(0), 7);
+        assert_eq!(lower.value(0), "a");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn path_alias_does_not_collide_with_computed_sort_name() {
+        let mut input = (*json_snapshot_input()).clone();
+        input.bucket = "s3select-sort-name-collision".to_string();
+        input.key = "collision.jsonl".to_string();
+        input.request.expression = "SELECT s.obj.\"lower(s.id)\" FROM S3Object s ORDER BY LOWER(s.id)".to_string();
+        let input = Arc::new(input);
+        let env = snapshot_test_env().await;
+        env.make_bucket(&input.bucket, false).await;
+        env.put_object_bytes(&input.bucket, &input.key, b"{\"id\":\"A\",\"obj\":{\"lower(s.id)\":7}}\n".to_vec())
+            .await;
+        let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
+        let dispatcher = production_dispatcher(Arc::clone(&input));
+        let query = Query::new_with_snapshot(
+            QueryContext {
+                input: Arc::clone(&input),
+            },
+            input.request.expression.clone(),
+            snapshot,
+        );
+        let machine = dispatcher.build_query_state_machine(query).await.expect("production session");
+        let result = dispatcher.build_logical_plan(Arc::clone(&machine)).await;
+        if let Err(error) = &result {
+            panic!(
+                "real production planner rejected a previously valid query: {error}; S3 classification={:?}",
+                error.s3_select_policy_error()
+            );
+        }
+        let plan = result.expect("valid production query").expect("query plan");
+        let Plan::Query(query_plan) = &plan;
+        let schema = query_plan.df_plan.schema();
+        assert_eq!(schema.fields().len(), 1);
+        let output = dispatcher
+            .execute_logical_plan(plan, machine)
+            .await
+            .expect("execute production query");
+        let Output::StreamData(stream) = output else {
+            panic!("query must return rows");
+        };
+        let batches: Vec<_> = stream.try_collect().await.expect("read production result");
+        assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 1);
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).expect("one result row");
+        let key = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .expect("integer key");
+        assert_eq!(key.value(0), 7);
     }
 }

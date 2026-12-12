@@ -29,27 +29,28 @@
 //! the `redacted()` config, probe failures name only the error class, and no
 //! log line carries the config.
 
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::handlers::admin_json_response;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::handlers::owned_admin_json_response;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    AppContext, app_context_from_req, current_deployment_id, current_endpoints_handle, current_notification_system_for_context,
-    object_store_from_req,
+    AppContext, app_context_from_envelope, current_deployment_id, current_endpoints_handle,
+    current_notification_system_for_context, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
 use crate::admin::storage_api::bucket::metadata_sys;
-use crate::admin::storage_api::bucket::remote_s3_client::{
-    PathStyle as RemotePathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
-};
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
-use crate::admin::storage_api::s3::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, error as admin_s3_error};
+use crate::admin::storage_api::s3::{S3Error, S3ErrorCode, S3Result, error as admin_s3_error};
 use crate::admin::utils::{extract_query_params, read_compatible_admin_body};
 use crate::error::ApiError;
 use crate::license::license_check;
 use crate::module_switches::{ENV_ON_DEMAND_MIGRATION_ENABLED, on_demand_migration_enabled_from_env};
 use crate::on_demand_migration::backfill::{
     BackfillCheckpoint, BackfillError, BackfillRequest, BackfillState, SkipExisting, global_backfill_runner,
+};
+use crate::on_demand_migration::remote_client::{
+    PathStyle as RemotePathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
 };
 use crate::on_demand_migration::source_client::{
     SourceClient, SourceClientSpec, SourceError, SourceProbe, SourceProvider, SourceTimeouts,
@@ -59,11 +60,13 @@ use crate::on_demand_migration::{
     source_backend_spec,
 };
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_credentials::Credentials;
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::Body;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -389,18 +392,20 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
 }
 
 /// Authorize with `action` and confirm the bucket exists (404 otherwise).
-async fn authorize_for_bucket(req: &S3Request<Body>, action: AdminAction, bucket: &str) -> S3Result<Credentials> {
-    let cred = authorize_admin_request(req, vec![Action::AdminAction(action)]).await?;
+fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
+    Box::pin(async move {
+        let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
 
-    let Some(store) = object_store_from_req(req) else {
-        return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
-    };
-    store
-        .get_bucket_info(bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?;
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
+            return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
+        };
+        store
+            .get_bucket_info(bucket, &BucketOptions::default())
+            .await
+            .map_err(ApiError::from)?;
 
-    Ok(cred)
+        Ok(cred)
+    })
 }
 
 /// Same mapping as the object zip download: a denied entitlement is
@@ -437,8 +442,8 @@ fn parse_config(body: &[u8]) -> S3Result<OnDemandMigrationConfig> {
     })
 }
 
-fn is_dry_run(req: &S3Request<Body>) -> bool {
-    extract_query_params(&req.uri)
+fn is_dry_run(req: &AdminRequest) -> bool {
+    extract_query_params(req.uri())
         .get(DRY_RUN_QUERY)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
@@ -450,8 +455,8 @@ enum BackfillOp {
     Cancel,
 }
 
-fn backfill_op(req: &S3Request<Body>) -> S3Result<BackfillOp> {
-    match extract_query_params(&req.uri).get(BACKFILL_OP_QUERY).map(String::as_str) {
+fn backfill_op(req: &AdminRequest) -> S3Result<BackfillOp> {
+    match extract_query_params(req.uri()).get(BACKFILL_OP_QUERY).map(String::as_str) {
         Some(BACKFILL_OP_START) => Ok(BackfillOp::Start),
         Some(BACKFILL_OP_CANCEL) => Ok(BackfillOp::Cancel),
         _ => Err(admin_s3_error(
@@ -547,36 +552,41 @@ fn local_endpoints() -> Vec<String> {
 
 /// `(endpoint URL, target bucket)` of every replication target of `bucket`;
 /// a bucket that never had targets configured has none.
-async fn replication_target_endpoints(bucket: &str) -> S3Result<Vec<(String, String)>> {
-    let targets = match metadata_sys::list_bucket_targets(bucket).await {
-        Ok(targets) => targets,
-        Err(StorageError::ConfigNotFound) => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(admin_s3_error(
-                S3ErrorCode::InternalError,
-                format!("failed to read replication targets: {err}"),
-            ));
-        }
-    };
-    Ok(targets
-        .targets
-        .iter()
-        .filter_map(|target| target.url().ok().map(|url| (url.to_string(), target.target_bucket.clone())))
-        .collect())
+fn replication_target_endpoints(bucket: &str) -> BoxFuture<'_, S3Result<Vec<(String, String)>>> {
+    Box::pin(async move {
+        let targets = match metadata_sys::list_bucket_targets(bucket).await {
+            Ok(targets) => targets,
+            Err(StorageError::ConfigNotFound) => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(admin_s3_error(
+                    S3ErrorCode::InternalError,
+                    format!("failed to read replication targets: {err}"),
+                ));
+            }
+        };
+        Ok(targets
+            .targets
+            .iter()
+            .filter_map(|target| target.url().ok().map(|url| (url.to_string(), target.target_bucket.clone())))
+            .collect())
+    })
 }
 
-async fn validate_config(bucket: &str, config: &OnDemandMigrationConfig) -> S3Result<()> {
-    let deployment_id = current_deployment_id().unwrap_or_default();
-    let local_endpoints = local_endpoints();
-    let replication_targets = replication_target_endpoints(bucket).await?;
-    config
-        .validate(ValidationContext {
-            local_bucket: bucket,
-            local_deployment_id: &deployment_id,
-            local_endpoints: &local_endpoints,
-            replication_target_endpoints: &replication_targets,
-        })
-        .map_err(|err| admin_s3_error(S3ErrorCode::InvalidArgument, format!("{err}")))
+fn validate_config<'a>(bucket: &'a str, config: &'a OnDemandMigrationConfig) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        crate::on_demand_migration::ensure_host_installed();
+        let deployment_id = current_deployment_id().unwrap_or_default();
+        let local_endpoints = local_endpoints();
+        let replication_targets = replication_target_endpoints(bucket).await?;
+        config
+            .validate(ValidationContext {
+                local_bucket: bucket,
+                local_deployment_id: &deployment_id,
+                local_endpoints: &local_endpoints,
+                replication_target_endpoints: &replication_targets,
+            })
+            .map_err(|err| admin_s3_error(S3ErrorCode::InvalidArgument, format!("{err}")))
+    })
 }
 
 fn source_provider(config: &OnDemandMigrationConfig) -> SourceProvider {
@@ -661,23 +671,26 @@ pub(crate) fn probe_error(err: &SourceError) -> S3Error {
     )
 }
 
-async fn probe_source(bucket: &str, config: &OnDemandMigrationConfig) -> S3Result<ProbeSummary> {
-    let spec = source_client_spec(config);
-    let client = SourceClient::new(&spec).await.map_err(client_build_error)?;
-    match client.probe().await {
-        Ok(probe) => Ok(ProbeSummary::from(probe)),
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_ON_DEMAND_MIGRATION_CONFIG,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                bucket = %bucket,
-                probe_error_class = err.class_label(),
-                "on-demand migration source probe failed"
-            );
-            Err(probe_error(&err))
+fn probe_source<'a>(bucket: &'a str, config: &'a OnDemandMigrationConfig) -> BoxFuture<'a, S3Result<ProbeSummary>> {
+    Box::pin(async move {
+        crate::on_demand_migration::ensure_host_installed();
+        let spec = source_client_spec(config);
+        let client = SourceClient::new(&spec).await.map_err(client_build_error)?;
+        match client.probe().await {
+            Ok(probe) => Ok(ProbeSummary::from(probe)),
+            Err(err) => {
+                warn!(
+                    event = EVENT_ADMIN_ON_DEMAND_MIGRATION_CONFIG,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                    bucket = %bucket,
+                    probe_error_class = err.class_label(),
+                    "on-demand migration source probe failed"
+                );
+                Err(probe_error(&err))
+            }
         }
-    }
+    })
 }
 
 fn format_updated_at(updated_at: OffsetDateTime) -> S3Result<String> {
@@ -689,14 +702,16 @@ fn format_updated_at(updated_at: OffsetDateTime) -> S3Result<String> {
 /// Ask every peer to reload the bucket metadata so the new source takes
 /// effect cluster-wide before the periodic refresh. A peer that does not
 /// answer is a warning: the refresh loop converges it.
-pub(crate) async fn reload_peers(context: Option<&AppContext>, bucket: &str) -> Result<(), String> {
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Ok(());
-    };
-    notification_sys
-        .load_bucket_metadata(bucket)
-        .await
-        .map_err(|err| err.to_string())
+pub(crate) fn reload_peers<'a>(context: Option<&'a AppContext>, bucket: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    Box::pin(async move {
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Ok(());
+        };
+        notification_sys
+            .load_bucket_metadata(bucket)
+            .await
+            .map_err(|err| err.to_string())
+    })
 }
 
 fn notify_peers_reload(context: Option<Arc<AppContext>>, bucket: String, operation: &'static str) {
@@ -717,7 +732,7 @@ fn notify_peers_reload(context: Option<Arc<AppContext>>, bucket: String, operati
 #[async_trait::async_trait]
 impl Operation for SetBucketOnDemandMigrationHandler {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = bucket_from_params(&params)?;
         let cred = authorize_for_bucket(&req, AdminAction::SetBucketOnDemandMigrationAction, &bucket).await?;
 
@@ -731,8 +746,8 @@ impl Operation for SetBucketOnDemandMigrationHandler {
         license_gate()?;
 
         let dry_run = is_dry_run(&req);
-        let path = req.uri.path().to_string();
-        let context = app_context_from_req(&req);
+        let path = req.uri().path().to_string();
+        let context = app_context_from_envelope(req.envelope());
 
         // Taken before the (possibly slow) probe: a bucket recreated meanwhile
         // must not receive this config.
@@ -740,7 +755,7 @@ impl Operation for SetBucketOnDemandMigrationHandler {
             .await
             .map_err(|err| admin_s3_error(S3ErrorCode::InternalError, format!("failed to capture bucket incarnation: {err}")))?;
 
-        let body = read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, &path, &cred.secret_key).await?;
+        let body = read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &cred.secret_key).await?;
         let config = parse_config(&body)?;
         validate_config(&bucket, &config).await?;
         let probe = probe_source(&bucket, &config).await?;
@@ -776,14 +791,14 @@ impl Operation for SetBucketOnDemandMigrationHandler {
             updated_at,
             probe,
         };
-        admin_json_response(&path, &cred.secret_key, StatusCode::OK, &response)
+        owned_admin_json_response(&path, &cred.secret_key, StatusCode::OK, &response)
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for GetBucketOnDemandMigrationHandler {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = bucket_from_params(&params)?;
         let cred = authorize_for_bucket(&req, AdminAction::GetBucketOnDemandMigrationAction, &bucket).await?;
 
@@ -803,14 +818,14 @@ impl Operation for GetBucketOnDemandMigrationHandler {
             config: config.redacted(),
             updated_at: format_updated_at(updated_at)?,
         };
-        admin_json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &response)
+        owned_admin_json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &response)
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for DeleteBucketOnDemandMigrationHandler {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = bucket_from_params(&params)?;
         authorize_for_bucket(&req, AdminAction::SetBucketOnDemandMigrationAction, &bucket).await?;
 
@@ -833,16 +848,16 @@ impl Operation for DeleteBucketOnDemandMigrationHandler {
             bucket = %bucket,
             "on-demand migration config cleared"
         );
-        notify_peers_reload(app_context_from_req(&req), bucket, "clear on-demand migration config");
+        notify_peers_reload(app_context_from_envelope(req.envelope()), bucket, "clear on-demand migration config");
 
-        Ok(S3Response::new((StatusCode::NO_CONTENT, Body::empty())))
+        Ok(AdminResponse::new(StatusCode::NO_CONTENT, Body::empty()))
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for GetBucketOnDemandMigrationStatusHandler {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = bucket_from_params(&params)?;
         let cred = authorize_for_bucket(&req, AdminAction::GetBucketOnDemandMigrationAction, &bucket).await?;
 
@@ -867,18 +882,18 @@ impl Operation for GetBucketOnDemandMigrationStatusHandler {
             module_enabled(),
         )?;
         status.backfill = backfill;
-        admin_json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &status)
+        owned_admin_json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &status)
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for ControlBucketOnDemandMigrationBackfillHandler {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = bucket_from_params(&params)?;
         let cred = authorize_for_bucket(&req, AdminAction::SetBucketOnDemandMigrationAction, &bucket).await?;
         let op = backfill_op(&req)?;
-        let path = req.uri.path().to_string();
+        let path = req.uri().path().to_string();
         let runner = global_backfill_runner().ok_or_else(|| backfill_error(&bucket, BackfillError::RunnerNotInstalled))?;
 
         let job = match op {
@@ -891,7 +906,8 @@ impl Operation for ControlBucketOnDemandMigrationBackfillHandler {
                     ));
                 }
                 license_gate()?;
-                let body = read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, &path, &cred.secret_key).await?;
+                let body =
+                    read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &cred.secret_key).await?;
                 let request = parse_backfill_request(&body)?;
                 let job = runner
                     .start(&bucket, request)
@@ -924,14 +940,14 @@ impl Operation for ControlBucketOnDemandMigrationBackfillHandler {
             }
         };
         let response = BackfillJobResponse { bucket, job };
-        admin_json_response(&path, &cred.secret_key, StatusCode::OK, &response)
+        owned_admin_json_response(&path, &cred.secret_key, StatusCode::OK, &response)
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for GetBucketOnDemandMigrationBackfillHandler {
     #[tracing::instrument(skip_all)]
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = bucket_from_params(&params)?;
         let cred = authorize_for_bucket(&req, AdminAction::GetBucketOnDemandMigrationAction, &bucket).await?;
         let runner = global_backfill_runner().ok_or_else(|| backfill_error(&bucket, BackfillError::RunnerNotInstalled))?;
@@ -941,7 +957,7 @@ impl Operation for GetBucketOnDemandMigrationBackfillHandler {
             .map_err(|err| backfill_error(&bucket, err))?
             .ok_or_else(|| backfill_error(&bucket, BackfillError::NotFound(bucket.clone())))?;
         let response = BackfillJobResponse { bucket, job };
-        admin_json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &response)
+        owned_admin_json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &response)
     }
 }
 
@@ -1175,16 +1191,12 @@ mod tests {
 
     #[test]
     fn backfill_op_requires_start_or_cancel() {
-        let request = |uri: &'static str| S3Request {
-            input: Body::empty(),
-            method: Method::POST,
-            uri: Uri::from_static(uri),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
+        let request = |uri: &'static str| {
+            crate::admin::operation::test_support::TestRequest::new(Method::POST, Uri::from_static(uri))
+                .headers(http::HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(Body::empty())
+                .build()
         };
         assert_eq!(
             backfill_op(&request("/rustfs/admin/v3/on-demand-migration/b/backfill?op=start")).expect("start"),
@@ -1312,16 +1324,12 @@ mod tests {
 
     #[test]
     fn dry_run_query_requires_a_literal_true() {
-        let request = |uri: &'static str| S3Request {
-            input: Body::empty(),
-            method: Method::PUT,
-            uri: Uri::from_static(uri),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
+        let request = |uri: &'static str| {
+            crate::admin::operation::test_support::TestRequest::new(Method::PUT, Uri::from_static(uri))
+                .headers(http::HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(Body::empty())
+                .build()
         };
         assert!(is_dry_run(&request("/rustfs/admin/v3/on-demand-migration/b?dry-run=true")));
         assert!(is_dry_run(&request("/rustfs/admin/v3/on-demand-migration/b?dry-run=TRUE")));
@@ -1347,16 +1355,12 @@ mod tests {
 
     #[tokio::test]
     async fn handlers_reject_requests_without_credentials_before_touching_storage() {
-        let request = |method: Method, uri: &'static str| S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
+        let request = |method: Method, uri: &'static str| {
+            crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+                .headers(http::HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(Body::empty())
+                .build()
         };
         let router = bucket_router();
         let params = router.at("/photos").expect("route matches").params;
@@ -1394,17 +1398,12 @@ mod tests {
 
     #[tokio::test]
     async fn handlers_reject_an_empty_bucket_path_param() {
-        let request = S3Request {
-            input: Body::empty(),
-            method: Method::GET,
-            uri: Uri::from_static("/rustfs/admin/v3/on-demand-migration/"),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let request =
+            crate::admin::operation::test_support::TestRequest::new(Method::GET, "/rustfs/admin/v3/on-demand-migration/")
+                .headers(http::HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(Body::empty())
+                .build();
         let err = GetBucketOnDemandMigrationHandler {}
             .call(request, Params::new())
             .await
@@ -1422,7 +1421,6 @@ mod store_tests {
     use crate::admin::runtime_sources::{NotificationSystemInterface, publish_test_app_context};
     use crate::admin::storage_api::NotificationSys;
     use crate::admin::storage_api::runtime_sources::ECStore;
-    use crate::admin::storage_api::s3::auth as s3_auth;
     use http::{Extensions, HeaderMap, Uri};
     use http_body_util::BodyExt as _;
     use rustfs_iam::store::{Store as _, UserType};
@@ -1440,24 +1438,16 @@ mod store_tests {
     const BUCKET: &str = "photos";
     const SOURCE_BUCKET: &str = "legacy-photos";
 
-    fn admin_request(method: Method, uri: String, body: Vec<u8>, access_key: &str, secret_key: &str) -> S3Request<Body> {
-        S3Request {
-            input: Body::from(body),
-            method,
-            uri: Uri::try_from(uri).expect("valid uri"),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: Some(s3_auth::Credentials {
-                access_key: access_key.to_string(),
-                secret_key: s3_auth::SecretKey::from(secret_key.to_string()),
-            }),
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn admin_request(method: Method, uri: String, body: Vec<u8>, access_key: &str, secret_key: &str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::try_from(uri).expect("valid uri"))
+            .headers(HeaderMap::new())
+            .extensions(Extensions::new())
+            .body(Body::from(body))
+            .credentials(access_key, secret_key, None)
+            .build()
     }
 
-    fn root_request(method: Method, uri: String, body: Vec<u8>) -> S3Request<Body> {
+    fn root_request(method: Method, uri: String, body: Vec<u8>) -> AdminRequest {
         admin_request(method, uri, body, ROOT_ACCESS_KEY, ROOT_SECRET_KEY)
     }
 
@@ -1488,8 +1478,8 @@ mod store_tests {
         .into_bytes()
     }
 
-    async fn response_json(response: S3Response<(StatusCode, Body)>) -> (StatusCode, Value) {
-        let (status, body) = response.output;
+    async fn response_json(response: AdminResponse) -> (StatusCode, Value) {
+        let (status, _, body) = response.into_parts();
         let bytes = body.collect().await.expect("collect body").to_bytes();
         let value = serde_json::from_slice(&bytes).expect("json body");
         (status, value)
@@ -1801,7 +1791,7 @@ mod store_tests {
                     )
                     .await
                     .expect("reader may GET");
-                assert_eq!(reader_get.output.0, StatusCode::OK);
+                assert_eq!(reader_get.into_parts().0, StatusCode::OK);
                 let reader_status = GetBucketOnDemandMigrationStatusHandler {}
                     .call(
                         admin_request(Method::GET, config_uri("/status"), Vec::new(), READER_ACCESS_KEY, READER_SECRET_KEY),
@@ -1809,7 +1799,7 @@ mod store_tests {
                     )
                     .await
                     .expect("reader may read status");
-                assert_eq!(reader_status.output.0, StatusCode::OK);
+                assert_eq!(reader_status.into_parts().0, StatusCode::OK);
                 let err = SetBucketOnDemandMigrationHandler {}
                     .call(
                         admin_request(Method::PUT, config_uri(""), config_json(&source), READER_ACCESS_KEY, READER_SECRET_KEY),
@@ -1833,7 +1823,7 @@ mod store_tests {
                     .call(root_request(Method::DELETE, config_uri(""), Vec::new()), bucket_params(&router))
                     .await
                     .expect("DELETE succeeds");
-                assert_eq!(response.output.0, StatusCode::NO_CONTENT);
+                assert_eq!(response.into_parts().0, StatusCode::NO_CONTENT);
                 let err = get_config().await.expect_err("config is gone after DELETE");
                 assert_eq!(err.code(), &S3ErrorCode::Custom(ERR_CODE_NO_SUCH_CONFIGURATION.into()));
                 let metadata = metadata_sys::get(BUCKET).await.expect("bucket metadata");
@@ -1849,7 +1839,7 @@ mod store_tests {
                     .call(root_request(Method::DELETE, config_uri(""), Vec::new()), bucket_params(&router))
                     .await
                     .expect("a second DELETE is idempotent");
-                assert_eq!(response.output.0, StatusCode::NO_CONTENT);
+                assert_eq!(response.into_parts().0, StatusCode::NO_CONTENT);
             },
         )
         .await;

@@ -14,9 +14,9 @@
 
 use crate::backend::ObjectDataCacheBackendKind;
 use crate::config::ObjectDataCacheConfig;
-use crate::entry::projected_weight;
+use crate::entry::projected_weight_from_lengths;
 use crate::error::ObjectDataCacheConfigError;
-use crate::key::{ObjectDataCacheBodyVariant, ObjectDataCacheIdentity, ObjectDataCacheKey};
+use crate::key::{NULL_VERSION_ID, ObjectDataCacheBodyVariant, ObjectDataCacheIdentity, ObjectDataCacheKey};
 use crate::memory::ObjectDataCacheMemoryReservation;
 use crate::metrics::{
     describe_metrics_once, publish_cache_state, record_fill_result, record_hit_bytes, record_invalidation, record_lookup_result,
@@ -164,6 +164,22 @@ impl ObjectDataCache {
         self
     }
 
+    /// Largest body a fill can accept (`max_entry_bytes` clamped by the fill
+    /// ceiling); lets a producer avoid buffering a body that could never fit.
+    pub fn fill_size_ceiling_bytes(&self) -> u64 {
+        self.effective_size_ceiling()
+    }
+
+    /// Conservative upper bound on concurrent cached entries derived from weighted
+    /// byte capacity and the 64-byte minimum per-entry overhead (`0` when disabled).
+    pub fn max_entries(&self) -> u64 {
+        if self.config.is_disabled() || self.max_capacity == 0 {
+            0
+        } else {
+            (self.max_capacity / 64).max(1)
+        }
+    }
+
     /// Effective size above which a body is planned `SkipTooLarge`:
     /// `max_entry_bytes` clamped by the fill ceiling when one is set.
     fn effective_size_ceiling(&self) -> u64 {
@@ -210,6 +226,21 @@ impl ObjectDataCache {
             return ObjectDataCacheGetPlan::SkipTooLarge;
         }
 
+        let version_id_len = request.version_id.as_deref().unwrap_or(NULL_VERSION_ID).len();
+        if projected_weight_from_lengths(
+            request.bucket.len(),
+            request.object.len(),
+            version_id_len,
+            request.etag.len(),
+            request.size,
+        ) > self.max_capacity
+        {
+            if record_metric {
+                record_plan_decision(self.backend.as_metric_label(), self.config.mode, "skip", "too_large", request.size);
+            }
+            return ObjectDataCacheGetPlan::SkipTooLarge;
+        }
+
         let key = ObjectDataCacheKey::with_write_anchors(
             request.bucket,
             request.object,
@@ -220,12 +251,6 @@ impl ObjectDataCache {
             request.mod_time_unix_nanos,
             request.body_variant,
         );
-        if projected_weight(&key, request.size) > self.max_capacity {
-            if record_metric {
-                record_plan_decision(self.backend.as_metric_label(), self.config.mode, "skip", "too_large", request.size);
-            }
-            return ObjectDataCacheGetPlan::SkipTooLarge;
-        }
 
         if record_metric {
             record_plan_decision(self.backend.as_metric_label(), self.config.mode, "cacheable", "eligible", request.size);
@@ -486,6 +511,11 @@ impl ObjectDataCache {
     /// Returns true when the cache mode allows materialize fill.
     pub fn materialize_fill_enabled(&self) -> bool {
         matches!(self.config.mode, crate::config::ObjectDataCacheMode::FillMaterializeEnabled)
+    }
+
+    /// Whether the configured mode accepts any fill (buffered or materialized).
+    pub fn fill_enabled(&self) -> bool {
+        self.config.fill_enabled()
     }
 
     /// Publishes the cache-state gauge (and mirrors it into stats), debounced so

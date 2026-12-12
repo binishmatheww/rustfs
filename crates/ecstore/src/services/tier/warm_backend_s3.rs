@@ -24,10 +24,12 @@ use crate::services::tier::{
     tier_config::TierS3,
     warm_backend::{
         TransitionCandidateIdentity, TransitionCandidateProbe, TransitionCandidateReconciler, WarmBackend, WarmBackendGetOpts,
-        build_transition_put_options, endpoint_authority, transition_client_timeouts_from_env,
+        build_transition_put_options, endpoint_authority, transition_client_timeouts_from_env, validate_tier_bucket,
     },
 };
 use http::HeaderMap;
+use rustfs_gateway_types::dto::Status as BucketVersioningStatus;
+use rustfs_s3_client::remote_error_code::RemoteErrorCode;
 use rustfs_s3_client::{
     api_error_response::to_error_response,
     api_get_options::GetObjectOptions,
@@ -40,13 +42,12 @@ use rustfs_s3_client::{
     transition_api::{BucketLookupType, ObjectInfo, Options, TransitionClient, TransitionCore},
     transition_api::{ReadCloser, ReaderImpl},
 };
-use rustfs_utils::egress::validate_outbound_url;
+use rustfs_utils::egress::OutboundPolicy;
 use rustfs_utils::path::SLASH_SEPARATOR;
-use s3s::{S3ErrorCode, dto::BucketVersioningStatus};
 
 pub struct WarmBackendS3 {
-    pub client: Arc<TransitionClient>,
-    pub core: TransitionCore,
+    pub client: Arc<TransitionClient<rustfs_s3_client::transition_api::TierConnector>>,
+    pub core: TransitionCore<rustfs_s3_client::transition_api::TierConnector>,
     pub bucket: String,
     pub prefix: String,
     pub storage_class: String,
@@ -61,8 +62,8 @@ enum RemoteBucketVersioning {
 
 fn remote_bucket_versioning_from_status(status: Option<&str>) -> Result<RemoteBucketVersioning, std::io::Error> {
     Ok(match status {
-        Some(BucketVersioningStatus::ENABLED) => RemoteBucketVersioning::Enabled,
-        Some(BucketVersioningStatus::SUSPENDED) => RemoteBucketVersioning::Suspended,
+        Some(status) if status == BucketVersioningStatus::ENABLED.as_str() => RemoteBucketVersioning::Enabled,
+        Some(status) if status == BucketVersioningStatus::SUSPENDED.as_str() => RemoteBucketVersioning::Suspended,
         Some(status) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -102,7 +103,10 @@ impl WarmBackendS3 {
                 return Err(std::io::Error::other(err.to_string()));
             }
         };
-        validate_outbound_url(&u).map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
+        let allow_peer_loopback = crate::bucket::remote_s3_client::url_matches_configured_cluster_peer(&u);
+        let dns_resolver = OutboundPolicy::default()
+            .resolver_for_storage_endpoint(&u, true, allow_peer_loopback)
+            .map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
 
         let has_web_identity_token_file = !conf.aws_role_web_identity_token_file.is_empty();
         let has_role_arn = !conf.aws_role_arn.is_empty();
@@ -117,9 +121,8 @@ impl WarmBackendS3 {
             return Err(std::io::Error::other(
                 "AWS Role cannot be activated with static credentials or the web identity token file",
             ));
-        } else if conf.bucket.is_empty() {
-            return Err(std::io::Error::other("no bucket name was provided"));
         }
+        validate_tier_bucket(&conf.bucket)?;
 
         let creds = if has_access_key && has_secret_key {
             //creds = Credentials::new_static_v4(conf.access_key, conf.secret_key, "");
@@ -142,7 +145,7 @@ impl WarmBackendS3 {
             ..Default::default()
         };
         let endpoint = endpoint_authority(&u)?;
-        let client = TransitionClient::new_with_timeouts(&endpoint, opts, tier_type, timeouts).await?;
+        let client = TransitionClient::new_with_dns_resolver(&endpoint, opts, tier_type, timeouts, dns_resolver).await?;
 
         let client = Arc::new(client);
         let core = TransitionCore(Arc::clone(&client));
@@ -236,7 +239,7 @@ impl WarmBackendS3 {
             }
             Err(err) => {
                 let response = to_error_response(&err);
-                if response.code == S3ErrorCode::NoSuchKey {
+                if response.code == RemoteErrorCode::NO_SUCH_KEY {
                     Ok(TransitionCandidateProbe::Missing)
                 } else {
                     Err(err)
@@ -323,7 +326,7 @@ impl WarmBackendS3 {
             }
             Err(err) => {
                 let response = to_error_response(&err);
-                if response.code == S3ErrorCode::NoSuchKey {
+                if response.code == RemoteErrorCode::NO_SUCH_KEY {
                     Ok(TransitionCandidateProbe::Missing)
                 } else {
                     Err(err)
@@ -350,7 +353,7 @@ fn transition_candidate_metadata(info: ObjectInfo) -> HashMap<String, String> {
     metadata
 }
 
-fn transition_candidate_metadata_matches(
+pub(super) fn transition_candidate_metadata_matches(
     metadata: &HashMap<String, String>,
     identity: TransitionCandidateIdentity,
 ) -> Result<bool, std::io::Error> {
@@ -487,6 +490,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_8717_private_endpoint_constructs_without_network_setup() {
+        for endpoint in ["http://192.168.10.200:9000", "https://[fd12:3456::1]:9443"] {
+            let conf = TierS3 {
+                endpoint: endpoint.to_string(),
+                bucket: "tier-bucket".to_string(),
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                region: "us-east-1".to_string(),
+                ..Default::default()
+            };
+            let backend = WarmBackendS3::new(&conf, "tier")
+                .await
+                .expect("private S3 tier should initialize offline");
+            assert_eq!(backend.client.endpoint_url.as_str().trim_end_matches('/'), endpoint);
+            assert_eq!(backend.bucket, "tier-bucket");
+        }
+    }
+
+    #[tokio::test]
     async fn overflowing_get_range_is_rejected_before_network_io() {
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
@@ -498,7 +520,7 @@ mod tests {
             .expect("listener local address should be available")
             .to_string();
         let client = Arc::new(
-            TransitionClient::new(
+            super::super::warm_backend::fixture_transition_client(
                 &endpoint,
                 Options {
                     creds: Credentials::new(Static(Value {
@@ -599,7 +621,7 @@ mod tests {
             requests
         });
         let client = Arc::new(
-            TransitionClient::new(
+            super::super::warm_backend::fixture_transition_client(
                 &endpoint,
                 Options {
                     creds: Credentials::new(Static(Value {
@@ -668,7 +690,7 @@ mod tests {
             .probe_transition_candidate("forbidden-probe")
             .await
             .expect_err("an authorization failure must not be mistaken for a missing key");
-        assert_eq!(to_error_response(&err).code, S3ErrorCode::AccessDenied);
+        assert_eq!(to_error_response(&err).code, RemoteErrorCode::ACCESS_DENIED);
         assert_eq!(
             backend
                 .probe_transition_candidate("delete-marker-hidden")
@@ -1046,11 +1068,13 @@ mod tests {
             RemoteBucketVersioning::Disabled
         );
         assert_eq!(
-            remote_bucket_versioning_from_status(Some(BucketVersioningStatus::ENABLED)).expect("enabled status should parse"),
+            remote_bucket_versioning_from_status(Some(BucketVersioningStatus::ENABLED.as_str()))
+                .expect("enabled status should parse"),
             RemoteBucketVersioning::Enabled
         );
         assert_eq!(
-            remote_bucket_versioning_from_status(Some(BucketVersioningStatus::SUSPENDED)).expect("suspended status should parse"),
+            remote_bucket_versioning_from_status(Some(BucketVersioningStatus::SUSPENDED.as_str()))
+                .expect("suspended status should parse"),
             RemoteBucketVersioning::Suspended
         );
         let err = remote_bucket_versioning_from_status(Some("UnexpectedStatus"))

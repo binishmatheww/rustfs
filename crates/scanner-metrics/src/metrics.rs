@@ -13,7 +13,12 @@
 // limitations under the License.
 
 use crate::last_minute::{AccElem, LastMinuteLatency};
-use chrono::{DateTime, Utc};
+use crate::scan_observation::{
+    ScannerMetadataReadGuard, ScannerMetadataReadOutcome, ScannerScanObservation, ScannerScanObservationSnapshot,
+};
+use crate::usage_candidate::{
+    ScannerUsageCandidateCount, ScannerUsageCandidateKind, ScannerUsageCandidateOutcome, USAGE_CANDIDATE_COUNTER_SLOTS,
+};
 use jiff::Timestamp;
 use rustfs_heal_contracts::heal_channel::HealScanMode;
 use serde::{Deserialize, Serialize};
@@ -277,19 +282,6 @@ impl ScannerWorkSource {
             Self::Heal => 5,
             Self::Bitrot => 6,
             Self::Alerts => 7,
-        }
-    }
-
-    fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::Usage),
-            2 => Some(Self::Lifecycle),
-            3 => Some(Self::BucketReplication),
-            4 => Some(Self::SiteReplication),
-            5 => Some(Self::Heal),
-            6 => Some(Self::Bitrot),
-            7 => Some(Self::Alerts),
-            _ => None,
         }
     }
 
@@ -596,10 +588,7 @@ impl ScannerSourceWorkValues {
 
 /// Thread-safe wrapper for LastMinuteLatency backed by a std blocking mutex.
 pub struct LockedLastMinuteLatency {
-    // Arc so Clone is cheap *and* each cloned value stays independent (its own
-    // allocation).  We never hand out the Arc to two Metrics at once; the Arc
-    // is purely a convenience for the Clone impl below.
-    latency: Arc<Mutex<LastMinuteLatency>>,
+    latency: Mutex<LastMinuteLatency>,
 }
 
 impl Default for LockedLastMinuteLatency {
@@ -617,7 +606,7 @@ impl Clone for LockedLastMinuteLatency {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         Self {
-            latency: Arc::new(Mutex::new(inner)),
+            latency: Mutex::new(inner),
         }
     }
 }
@@ -625,7 +614,7 @@ impl Clone for LockedLastMinuteLatency {
 impl LockedLastMinuteLatency {
     pub fn new() -> Self {
         Self {
-            latency: Arc::new(Mutex::new(LastMinuteLatency::default())),
+            latency: Mutex::new(LastMinuteLatency::default()),
         }
     }
 
@@ -699,27 +688,6 @@ impl CurrentPathTracker {
 
     async fn get_state(&self) -> CurrentPathState {
         self.state.read().await.clone()
-    }
-}
-
-fn chrono_to_jiff_timestamp(dt: DateTime<Utc>) -> Timestamp {
-    let seconds = dt.timestamp();
-    let nanoseconds = match i32::try_from(dt.timestamp_subsec_nanos()) {
-        Ok(nanoseconds) => nanoseconds,
-        Err(_) => {
-            return if seconds < 0 { Timestamp::MIN } else { Timestamp::MAX };
-        }
-    };
-
-    match Timestamp::new(seconds, nanoseconds) {
-        Ok(timestamp) => timestamp,
-        Err(_) => {
-            if seconds < 0 {
-                Timestamp::MIN
-            } else {
-                Timestamp::MAX
-            }
-        }
     }
 }
 
@@ -898,13 +866,142 @@ impl RemoteScanProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScannerUsagePublicationClass {
+    #[default]
+    Unknown,
+    ProgressOnly,
+    Observational,
+    CompletePending,
+    CompleteConverged,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScannerUsagePublicationOutcome {
+    #[default]
+    Unknown,
+    Running,
+    NoUpdate,
+    Saved,
+    AlreadyDurable,
+    PriorCycleDurable,
+    Current,
+    Deferred,
+    Failed,
+    Interrupted,
+}
+
+/// One node-local publication attempt, independent of cycle completion and heal integrity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannerUsagePublicationStatus {
+    pub scanner_epoch: Option<u64>,
+    pub cycle: Option<u64>,
+    pub class: ScannerUsagePublicationClass,
+    pub outcome: ScannerUsagePublicationOutcome,
+    /// Count from the confirmed authoritative snapshot, never the live dirty map.
+    pub pending_bucket_count: Option<u64>,
+    pub snapshot_updated_at_unix_secs: Option<u64>,
+    pub observed_at_unix_secs: Option<u64>,
+}
+
+/// Replacing this handle fences late updates from an earlier attempt, including retries of the same cycle.
+#[derive(Default)]
+pub struct ScannerUsagePublicationObservation {
+    status: Mutex<ScannerUsagePublicationStatus>,
+}
+
+impl ScannerUsagePublicationObservation {
+    pub fn new(scanner_epoch: u64, cycle: u64) -> Self {
+        Self {
+            status: Mutex::new(ScannerUsagePublicationStatus {
+                scanner_epoch: Some(scanner_epoch),
+                cycle: Some(cycle),
+                outcome: ScannerUsagePublicationOutcome::Running,
+                observed_at_unix_secs: Some(unix_now_secs()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn record(&self, mut status: ScannerUsagePublicationStatus) {
+        let mut current = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.scanner_epoch != current.scanner_epoch || status.cycle != current.cycle {
+            status = ScannerUsagePublicationStatus {
+                scanner_epoch: current.scanner_epoch,
+                cycle: current.cycle,
+                ..Default::default()
+            };
+        }
+        status.observed_at_unix_secs = Some(unix_now_secs());
+        *current = status;
+    }
+
+    pub fn finish(&self) {
+        let mut status = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.outcome == ScannerUsagePublicationOutcome::Running {
+            status.outcome = ScannerUsagePublicationOutcome::Unknown;
+            status.observed_at_unix_secs = Some(unix_now_secs());
+        }
+    }
+
+    pub fn interrupt(&self) {
+        let mut status = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *status = ScannerUsagePublicationStatus {
+            scanner_epoch: status.scanner_epoch,
+            cycle: status.cycle,
+            outcome: ScannerUsagePublicationOutcome::Interrupted,
+            observed_at_unix_secs: Some(unix_now_secs()),
+            ..Default::default()
+        };
+    }
+
+    fn snapshot(&self) -> ScannerUsagePublicationStatus {
+        self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LastScanCycle {
+    sequence: u64,
+    result: u8,
+    partial_reason: ScanCyclePartialReason,
+    partial_source: Option<ScannerWorkSource>,
+    partial_stage: Option<&'static str>,
+    duration_millis: u64,
+}
+
+/// Updates only this observation if a later state write fails. A supervisor
+/// cancellation leaves the already recorded partial result and budget visible.
+pub struct PartialCycleObservation<'a> {
+    latest: &'a Mutex<LastScanCycle>,
+    sequence: u64,
+}
+
+impl PartialCycleObservation<'_> {
+    pub fn observe_state_write(self, persisted: bool) {
+        if !persisted {
+            let mut last = self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.sequence == self.sequence {
+                last.partial_stage = Some("cycle_state_not_durable");
+            }
+        }
+    }
+}
+
 pub struct Metrics {
+    startup: crate::startup::ScannerStartupObservation,
+    scan_observation: ScannerScanObservation,
     operations: Vec<AtomicU64>,
     latency: Vec<LockedLastMinuteLatency>,
     actions: Vec<AtomicU64>,
     actions_latency: Vec<LockedLastMinuteLatency>,
     current_paths: Arc<RwLock<HashMap<String, Arc<CurrentPathTracker>>>>,
     cycle_info: Arc<RwLock<Option<CurrentCycle>>>,
+    last_cluster_attempt: Mutex<Option<ScannerAttemptRecord>>,
+    // Lock order: cycle_info, usage_publication, then the observation's status. No awaits under either mutex.
+    usage_publication: Mutex<Arc<ScannerUsagePublicationObservation>>,
     current_scan_mode: AtomicU8,
     current_scan_cycle_work_active: AtomicBool,
     // Cycle transitions and reports lock cycle_info before remote_scan_progress.
@@ -919,6 +1016,8 @@ pub struct Metrics {
     current_scan_cycle_yield_duration_millis_start: AtomicU64,
     current_scan_cycle_throttle_sleep_events_start: AtomicU64,
     current_scan_cycle_throttle_sleep_duration_millis_start: AtomicU64,
+    current_scan_cycle_disk_io_budget_wait_events_start: AtomicU64,
+    current_scan_cycle_disk_io_budget_wait_duration_millis_start: AtomicU64,
     current_scan_cycle_ilm_actions_start: AtomicU64,
     current_scan_cycle_lifecycle_expiry_actions_start: AtomicU64,
     current_scan_cycle_lifecycle_transition_actions_start: AtomicU64,
@@ -926,6 +1025,7 @@ pub struct Metrics {
     current_scan_cycle_replication_checks_start: AtomicU64,
     current_scan_cycle_usage_saves_start: AtomicU64,
     scanner_set_scan_concurrency_limit: AtomicU64,
+    last_scan_cycle_set_scan_concurrency_limit: AtomicU64,
     scanner_set_scans_queued: AtomicU64,
     scanner_set_scans_active: AtomicU64,
     scanner_disk_bucket_scan_states: Mutex<HashMap<ScannerDiskBucketScanKey, ScannerDiskBucketScanState>>,
@@ -938,11 +1038,8 @@ pub struct Metrics {
     scanner_leader_lock_held: AtomicBool,
     scanner_leader_lock_last_error: RwLock<String>,
     scanner_leader_lock_last_update_unix_secs: AtomicU64,
-    last_scan_cycle_result: AtomicU8,
-    last_scan_cycle_partial_reason: AtomicU8,
-    last_scan_cycle_partial_source: AtomicU8,
+    last_scan_cycle: Mutex<LastScanCycle>,
     last_scan_cycle_end_unix_secs: AtomicU64,
-    last_scan_cycle_duration_millis: AtomicU64,
     last_scan_cycle_objects_scanned: AtomicU64,
     last_scan_cycle_directories_scanned: AtomicU64,
     /// Lifetime count of object versions walked by the data scanner, counted
@@ -956,21 +1053,31 @@ pub struct Metrics {
     last_scan_cycle_yield_duration_millis: AtomicU64,
     last_scan_cycle_throttle_sleep_events: AtomicU64,
     last_scan_cycle_throttle_sleep_duration_millis: AtomicU64,
+    last_scan_cycle_disk_io_budget_wait_events: AtomicU64,
+    last_scan_cycle_disk_io_budget_wait_duration_millis: AtomicU64,
     last_scan_cycle_ilm_actions: AtomicU64,
     last_scan_cycle_lifecycle_expiry_actions: AtomicU64,
     last_scan_cycle_lifecycle_transition_actions: AtomicU64,
     last_scan_cycle_heal_objects: AtomicU64,
     last_scan_cycle_replication_checks: AtomicU64,
     last_scan_cycle_usage_saves: AtomicU64,
+    completed_scan_cycles: AtomicU64,
     failed_scan_cycles: AtomicU64,
     superseded_scan_cycles: AtomicU64,
     partial_scan_cycles_unknown: AtomicU64,
     partial_scan_cycles_runtime: AtomicU64,
     partial_scan_cycles_objects: AtomicU64,
     partial_scan_cycles_directories: AtomicU64,
+    partial_scan_cycles_cache_cycle_ahead: AtomicU64,
+    partial_scan_cycles_activity_unverified: AtomicU64,
+    partial_scan_cycles_incomplete_coverage: AtomicU64,
+    partial_scan_cycles_cancelled: AtomicU64,
     partial_scan_cycles_by_source: Vec<AtomicU64>,
     scanner_yield_duration_millis: AtomicU64,
     scanner_throttle_sleep_duration_millis: AtomicU64,
+    scanner_disk_io_budget_wait_events: AtomicU64,
+    scanner_disk_io_budget_wait_duration_millis: AtomicU64,
+    scanner_disk_io_budget_last_wait_unix_secs: AtomicU64,
     scanner_ilm_actions: AtomicU64,
     scanner_lifecycle_expiry_actions: AtomicU64,
     scanner_lifecycle_transition_actions: AtomicU64,
@@ -1018,6 +1125,9 @@ pub struct Metrics {
     scanner_checkpoint: Mutex<Option<ScannerCheckpointReport>>,
     scanner_checkpoints_persisted: Mutex<BTreeMap<(usize, usize), ScannerPersistedCheckpointReport>>,
     scanner_checkpoint_save_failures: AtomicU64,
+    scanner_progress_prepare_timeouts: AtomicU64,
+    scanner_progress_writes: AtomicU64,
+    scanner_progress_write_failures: AtomicU64,
     scanner_checkpoint_used: AtomicU64,
     scanner_checkpoint_cleared: AtomicU64,
     scanner_checkpoint_ignored: AtomicU64,
@@ -1027,11 +1137,18 @@ pub struct Metrics {
     scanner_dirty_usage_last_clear_unix_secs: AtomicU64,
     scanner_dirty_usage_last_cycle_dirty_buckets: AtomicU64,
     scanner_dirty_usage_last_cycle_cleared_buckets: AtomicU64,
+    usage_candidates: [AtomicU64; USAGE_CANDIDATE_COUNTER_SLOTS],
     scanner_usage_last_save_unix_secs: AtomicU64,
     scanner_usage_last_durable_success_unix_secs: AtomicU64,
     scanner_usage_last_publication_unix_secs: AtomicU64,
     scanner_usage_last_publication_state: Mutex<String>,
     scanner_usage_last_publication_reason: Mutex<String>,
+    scanner_guardrail_veto_total: AtomicU64,
+    scanner_guardrail_last_veto_unix_secs: AtomicU64,
+    scanner_guardrail_last_veto_reason: Mutex<String>,
+    scanner_scope_fallback_total: AtomicU64,
+    scanner_scope_fallback_last_unix_secs: AtomicU64,
+    scanner_scope_fallback_last_reason: Mutex<String>,
     scanner_usage_last_save_result: AtomicU8,
     scanner_usage_deferred_pending: AtomicBool,
     scanner_usage_deferred_total: AtomicU64,
@@ -1046,7 +1163,6 @@ pub struct Metrics {
     partial_scan_cycles: AtomicU64,
 }
 
-const SCAN_CYCLE_RESULT_UNKNOWN: u8 = 0;
 const SCAN_CYCLE_RESULT_SUCCESS: u8 = 1;
 const SCAN_CYCLE_RESULT_ERROR: u8 = 2;
 const SCAN_CYCLE_RESULT_PARTIAL: u8 = 3;
@@ -1066,6 +1182,10 @@ pub enum ScanCyclePartialReason {
     Runtime = 1,
     Objects = 2,
     Directories = 3,
+    CacheCycleAhead = 4,
+    ActivityUnverified = 5,
+    IncompleteCoverage = 6,
+    Cancelled = 7,
 }
 
 impl ScanCyclePartialReason {
@@ -1075,15 +1195,23 @@ impl ScanCyclePartialReason {
             Self::Runtime => "runtime",
             Self::Objects => "objects",
             Self::Directories => "directories",
+            Self::CacheCycleAhead => "cache_cycle_ahead",
+            Self::ActivityUnverified => "activity_unverified",
+            Self::IncompleteCoverage => "incomplete_coverage",
+            Self::Cancelled => "cancelled",
         }
     }
 
-    fn from_code(code: u8) -> Self {
-        match code {
-            1 => Self::Runtime,
-            2 => Self::Objects,
-            3 => Self::Directories,
-            _ => Self::Unknown,
+    fn budget_stage(self) -> Option<&'static str> {
+        match self {
+            Self::Runtime => Some("runtime_budget"),
+            Self::Objects => Some("object_budget"),
+            Self::Directories => Some("directory_budget"),
+            Self::CacheCycleAhead => Some("cache_cycle_ahead"),
+            Self::ActivityUnverified => Some("activity_baseline_unverified"),
+            Self::IncompleteCoverage => Some("root_coverage_incomplete"),
+            Self::Cancelled => Some("owner_cancelled"),
+            Self::Unknown => None,
         }
     }
 }
@@ -1120,12 +1248,33 @@ impl ScannerUsageSaveResult {
     }
 }
 
+/// Completed coordinator attempt, retained with the generation of its originating worker.
+#[derive(Clone, Copy, Debug)]
+pub struct ScannerAttemptRecord {
+    pub epoch: u64,
+    pub cycle: u64,
+    pub result: &'static str,
+    pub partial_reason: Option<&'static str>,
+    pub duration: Duration,
+}
+
+/// Compact process-local state for a cluster status probe.
+pub struct ScannerNodeObservation {
+    pub active: bool,
+    pub leader: bool,
+    pub epoch: Option<u64>,
+    pub cycle: u64,
+    pub started_at: Option<Timestamp>,
+    pub objects_scanned: u64,
+    pub last_attempt: Option<ScannerAttemptRecord>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CurrentCycle {
     pub current: u64,
     pub next: u64,
-    pub cycle_completed: Vec<DateTime<Utc>>,
-    pub started: DateTime<Utc>,
+    pub cycle_completed: Vec<Timestamp>,
+    pub started: Timestamp,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1138,6 +1287,8 @@ pub struct ScanCycleWorkSnapshot {
     yield_duration_millis: u64,
     throttle_sleep_events: u64,
     throttle_sleep_duration_millis: u64,
+    disk_io_budget_wait_events: u64,
+    disk_io_budget_wait_duration_millis: u64,
     ilm_actions: u64,
     lifecycle_expiry_actions: u64,
     lifecycle_transition_actions: u64,
@@ -1258,6 +1409,8 @@ pub struct ScannerPacingPressureSnapshot {
     pub last_cycle_budget_limited: bool,
     pub last_cycle_pause_observed: bool,
     pub last_cycle_throttle_sleep_ratio: f64,
+    #[serde(default)]
+    pub last_cycle_disk_io_budget_wait_ratio: f64,
     pub last_cycle_yield_ratio: f64,
     pub last_cycle_total_pause_ratio: f64,
 }
@@ -1271,6 +1424,7 @@ impl Default for ScannerPacingPressureSnapshot {
             last_cycle_budget_limited: false,
             last_cycle_pause_observed: false,
             last_cycle_throttle_sleep_ratio: 0.0,
+            last_cycle_disk_io_budget_wait_ratio: 0.0,
             last_cycle_yield_ratio: 0.0,
             last_cycle_total_pause_ratio: 0.0,
         }
@@ -1359,6 +1513,30 @@ pub struct ScannerUsageFreshnessSnapshot {
     pub last_deferred_unix_secs: u64,
     #[serde(default)]
     pub last_deferred_reason: String,
+    /// Guardrail vetoes attributed as `<field>@<host>`; a phase-2 peer
+    /// dirty-usage fallback is reported through the same fields.
+    #[serde(default)]
+    pub guardrail_veto_total: u64,
+    #[serde(default)]
+    pub last_guardrail_veto_unix_secs: u64,
+    #[serde(default)]
+    pub last_guardrail_veto_reason: String,
+    /// Cycles eligible for a dirty-bucket scope that walked the whole
+    /// namespace instead, with the reason of the last one.
+    #[serde(default)]
+    pub scope_fallback_total: u64,
+    #[serde(default)]
+    pub last_scope_fallback_unix_secs: u64,
+    #[serde(default)]
+    pub last_scope_fallback_reason: String,
+    /// Waits imposed by the per-disk background I/O budget; sustained waits
+    /// explain slow usage freshness on a budgeted disk.
+    #[serde(default)]
+    pub disk_io_budget_wait_events: u64,
+    #[serde(default)]
+    pub disk_io_budget_wait_millis: u64,
+    #[serde(default)]
+    pub last_disk_io_budget_wait_unix_secs: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1372,9 +1550,13 @@ pub struct ScannerMetricsReport {
     pub collected_at: Timestamp,
     pub current_cycle: u64,
     #[serde(default)]
+    pub usage_publication: ScannerUsagePublicationStatus,
+    #[serde(default)]
     pub current_cycle_active: bool,
     pub current_started: Timestamp,
     pub cycles_completed_at: Vec<Timestamp>,
+    #[serde(default)]
+    pub cycles_completed: u64,
     pub ongoing_buckets: usize,
     #[serde(default)]
     pub active_scan_paths: usize,
@@ -1400,6 +1582,8 @@ pub struct ScannerMetricsReport {
     pub last_cycle_end_unix_secs: u64,
     #[serde(default)]
     pub current_set_scan_concurrency_limit: u64,
+    #[serde(default)]
+    pub last_cycle_set_scan_concurrency_limit: u64,
     #[serde(default)]
     pub current_set_scans_queued: u64,
     #[serde(default)]
@@ -1427,6 +1611,10 @@ pub struct ScannerMetricsReport {
     #[serde(default)]
     pub current_cycle_throttle_sleep_duration_seconds: f64,
     #[serde(default)]
+    pub current_cycle_disk_io_budget_wait_events: u64,
+    #[serde(default)]
+    pub current_cycle_disk_io_budget_wait_duration_seconds: f64,
+    #[serde(default)]
     pub current_cycle_ilm_actions: u64,
     #[serde(default)]
     pub current_cycle_lifecycle_expiry_actions: u64,
@@ -1448,6 +1636,9 @@ pub struct ScannerMetricsReport {
     pub last_cycle_partial_source: String,
     #[serde(default)]
     pub last_cycle_partial_source_code: u64,
+    /// First observed blocker for this partial cycle, including the exact budget when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cycle_partial_stage: Option<String>,
     pub last_cycle_duration_seconds: f64,
     #[serde(default)]
     pub last_cycle_objects_scanned: u64,
@@ -1465,6 +1656,10 @@ pub struct ScannerMetricsReport {
     pub last_cycle_throttle_sleep_events: u64,
     #[serde(default)]
     pub last_cycle_throttle_sleep_duration_seconds: f64,
+    #[serde(default)]
+    pub last_cycle_disk_io_budget_wait_events: u64,
+    #[serde(default)]
+    pub last_cycle_disk_io_budget_wait_duration_seconds: f64,
     #[serde(default)]
     pub last_cycle_ilm_actions: u64,
     #[serde(default)]
@@ -1489,6 +1684,14 @@ pub struct ScannerMetricsReport {
     #[serde(default)]
     pub partial_cycles_directories: u64,
     #[serde(default)]
+    pub partial_cycles_cache_cycle_ahead: u64,
+    #[serde(default)]
+    pub partial_cycles_activity_unverified: u64,
+    #[serde(default)]
+    pub partial_cycles_incomplete_coverage: u64,
+    #[serde(default)]
+    pub partial_cycles_cancelled: u64,
+    #[serde(default)]
     pub partial_cycles_by_source: Vec<ScannerSourceCycleSnapshot>,
     #[serde(default)]
     pub pacing_pressure: ScannerPacingPressureSnapshot,
@@ -1498,6 +1701,13 @@ pub struct ScannerMetricsReport {
     pub lifecycle_transition: ScannerLifecycleTransitionSnapshot,
     #[serde(default)]
     pub usage_freshness: ScannerUsageFreshnessSnapshot,
+    /// Node-local, process-lifetime work observations. Older nodes have no evidence.
+    #[serde(default)]
+    pub scan_observation: ScannerScanObservationSnapshot,
+    /// Process-lifetime candidate-construction results. Missing on older reports
+    /// means unobserved, not accepted or healthy. Publication is tracked separately.
+    #[serde(default)]
+    pub usage_candidates: Vec<ScannerUsageCandidateCount>,
     #[serde(default)]
     pub maintenance_control: ScannerMaintenanceControlSnapshot,
     #[serde(default)]
@@ -1537,6 +1747,13 @@ pub struct ScannerMetricsReport {
     pub scan_checkpoint_save_failures: u64,
     #[serde(default)]
     pub scan_checkpoint_used: u64,
+    /// Initial/display progress failures do not invalidate a saved checkpoint.
+    #[serde(default)]
+    pub scan_progress_prepare_timeouts: u64,
+    #[serde(default)]
+    pub scan_progress_writes: u64,
+    #[serde(default)]
+    pub scan_progress_write_failures: u64,
     #[serde(default)]
     pub scan_checkpoint_cleared: u64,
     #[serde(default)]
@@ -1557,6 +1774,8 @@ pub struct ScannerMetricsReport {
     pub last_cycle_replication_repair: Vec<ScannerReplicationRepairSnapshot>,
     #[serde(default)]
     pub partial_cycles: u64,
+    #[serde(default)]
+    pub startup: crate::startup::ScannerStartupStatus,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1574,6 +1793,11 @@ pub struct ScannerRuntimeDetailsReport {
 }
 
 impl CurrentCycle {
+    /// Last successful completion recorded in the persisted cycle history.
+    pub fn last_success_at(&self) -> Option<Timestamp> {
+        self.cycle_completed.last().copied()
+    }
+
     pub fn unmarshal(&mut self, buf: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         *self = rmp_serde::from_slice(buf)?;
         Ok(())
@@ -1612,7 +1836,7 @@ fn scanner_ratio(numerator: f64, denominator: f64) -> f64 {
     }
 }
 
-fn unix_now_secs() -> u64 {
+pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1627,6 +1851,7 @@ fn scanner_primary_pressure(
     current_queued_scans: u64,
     current_active_scans: u64,
     last_cycle_budget_limited: bool,
+    last_cycle_disk_io_budget_wait_events: u64,
     last_cycle_throttle_sleep_events: u64,
     last_cycle_yield_events: u64,
 ) -> &'static str {
@@ -1634,6 +1859,8 @@ fn scanner_primary_pressure(
         "queued_scans"
     } else if last_cycle_budget_limited {
         "cycle_budget"
+    } else if last_cycle_disk_io_budget_wait_events > 0 {
+        "disk_io_budget"
     } else if last_cycle_throttle_sleep_events > 0 || last_cycle_yield_events > 0 {
         "throttle_pause"
     } else if current_active_scans > 0 {
@@ -1653,12 +1880,20 @@ fn scanner_pacing_pressure(metrics: &ScannerMetricsReport) -> ScannerPacingPress
         .max(usize_to_u64_saturated(metrics.active_scan_paths));
     let last_cycle_budget_limited =
         scanner_last_cycle_budget_limited(metrics.last_cycle_result_code, metrics.last_cycle_partial_reason.as_str());
-    let last_cycle_pause_observed = metrics.last_cycle_throttle_sleep_events > 0 || metrics.last_cycle_yield_events > 0;
+    let last_cycle_pause_observed = metrics.last_cycle_throttle_sleep_events > 0
+        || metrics.last_cycle_disk_io_budget_wait_events > 0
+        || metrics.last_cycle_yield_events > 0;
     let last_cycle_throttle_sleep_ratio =
         scanner_ratio(metrics.last_cycle_throttle_sleep_duration_seconds, metrics.last_cycle_duration_seconds);
+    let last_cycle_disk_io_budget_wait_ratio = scanner_ratio(
+        metrics.last_cycle_disk_io_budget_wait_duration_seconds,
+        metrics.last_cycle_duration_seconds,
+    );
     let last_cycle_yield_ratio = scanner_ratio(metrics.last_cycle_yield_duration_seconds, metrics.last_cycle_duration_seconds);
     let last_cycle_total_pause_ratio = scanner_ratio(
-        metrics.last_cycle_throttle_sleep_duration_seconds.max(0.0) + metrics.last_cycle_yield_duration_seconds.max(0.0),
+        metrics.last_cycle_throttle_sleep_duration_seconds.max(0.0)
+            + metrics.last_cycle_disk_io_budget_wait_duration_seconds.max(0.0)
+            + metrics.last_cycle_yield_duration_seconds.max(0.0),
         metrics.last_cycle_duration_seconds,
     );
 
@@ -1667,6 +1902,7 @@ fn scanner_pacing_pressure(metrics: &ScannerMetricsReport) -> ScannerPacingPress
             current_queued_scans,
             current_active_scans,
             last_cycle_budget_limited,
+            metrics.last_cycle_disk_io_budget_wait_events,
             metrics.last_cycle_throttle_sleep_events,
             metrics.last_cycle_yield_events,
         )
@@ -1676,6 +1912,7 @@ fn scanner_pacing_pressure(metrics: &ScannerMetricsReport) -> ScannerPacingPress
         last_cycle_budget_limited,
         last_cycle_pause_observed,
         last_cycle_throttle_sleep_ratio,
+        last_cycle_disk_io_budget_wait_ratio,
         last_cycle_yield_ratio,
         last_cycle_total_pause_ratio,
     }
@@ -1919,8 +2156,18 @@ pub fn emit_scan_cycle_partial_with_source(
     reason: ScanCyclePartialReason,
     source: Option<ScannerWorkSource>,
 ) {
-    global_metrics().record_scan_cycle_partial_with_source(duration, reason, source);
+    emit_scan_cycle_partial_with_stage(duration, reason, source, reason.budget_stage());
+}
+
+pub fn emit_scan_cycle_partial_with_stage(
+    duration: Duration,
+    reason: ScanCyclePartialReason,
+    source: Option<ScannerWorkSource>,
+    stage: Option<&'static str>,
+) -> PartialCycleObservation<'static> {
+    let observation = global_metrics().record_scan_cycle_partial_with_stage(duration, reason, source, stage);
     metrics::counter!(OTEL_SCANNER_CYCLES, "result" => SCAN_CYCLE_RESULT_PARTIAL_LABEL).increment(1);
+    observation
 }
 
 pub fn emit_scan_cycle_superseded(duration: Duration) {
@@ -1969,8 +2216,42 @@ pub fn emit_scan_bucket_drive_partial(_source: ScannerWorkSource, bucket: &str, 
 }
 
 impl Metrics {
+    pub fn startup(&self) -> &crate::startup::ScannerStartupObservation {
+        &self.startup
+    }
+
+    pub fn scan_observation(&self) -> &ScannerScanObservation {
+        &self.scan_observation
+    }
+
+    /// Start after scanner node admission, before polling the disk read future.
+    /// Disk-permit and RPC waits remain included; decoding is excluded. Dropping
+    /// an unfinished guard observes cancellation, not physical I/O completion.
+    pub fn start_scanner_metadata_read(&self) -> ScannerMetadataReadGuard<'_> {
+        self.scan_observation.start_metadata_read();
+        ScannerMetadataReadGuard {
+            metrics: self,
+            started: std::time::Instant::now(),
+            outcome: ScannerMetadataReadOutcome::Cancelled,
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn finish_scanner_metadata_read(&self, outcome: ScannerMetadataReadOutcome, bytes: u64, elapsed: Duration) {
+        let bytes = if outcome == ScannerMetadataReadOutcome::Success {
+            bytes
+        } else {
+            0
+        };
+        self.scan_observation.finish_metadata_read(outcome, bytes, elapsed);
+        self.operations[Metric::ReadMetadata as usize].fetch_add(1, Ordering::Relaxed);
+        self.latency[Metric::ReadMetadata as usize].add_size(elapsed, bytes);
+    }
+
     pub fn new() -> Self {
         Self {
+            startup: crate::startup::ScannerStartupObservation::default(),
+            scan_observation: ScannerScanObservation::default(),
             operations: (0..Metric::Last as usize).map(|_| AtomicU64::new(0)).collect(),
             // Each slot gets its own fresh LockedLastMinuteLatency so that
             // different metrics never accidentally share state.
@@ -1983,6 +2264,8 @@ impl Metrics {
                 .collect(),
             current_paths: Arc::new(RwLock::new(HashMap::new())),
             cycle_info: Arc::new(RwLock::new(None)),
+            last_cluster_attempt: Mutex::new(None),
+            usage_publication: Mutex::new(Arc::new(ScannerUsagePublicationObservation::default())),
             current_scan_mode: AtomicU8::new(HealScanMode::Unknown as u8),
             current_scan_cycle_work_active: AtomicBool::new(false),
             remote_scan_progress: Mutex::new(Arc::new(RemoteScanProgress::default())),
@@ -1994,6 +2277,8 @@ impl Metrics {
             current_scan_cycle_yield_duration_millis_start: AtomicU64::new(0),
             current_scan_cycle_throttle_sleep_events_start: AtomicU64::new(0),
             current_scan_cycle_throttle_sleep_duration_millis_start: AtomicU64::new(0),
+            current_scan_cycle_disk_io_budget_wait_events_start: AtomicU64::new(0),
+            current_scan_cycle_disk_io_budget_wait_duration_millis_start: AtomicU64::new(0),
             current_scan_cycle_ilm_actions_start: AtomicU64::new(0),
             current_scan_cycle_lifecycle_expiry_actions_start: AtomicU64::new(0),
             current_scan_cycle_lifecycle_transition_actions_start: AtomicU64::new(0),
@@ -2001,6 +2286,7 @@ impl Metrics {
             current_scan_cycle_replication_checks_start: AtomicU64::new(0),
             current_scan_cycle_usage_saves_start: AtomicU64::new(0),
             scanner_set_scan_concurrency_limit: AtomicU64::new(0),
+            last_scan_cycle_set_scan_concurrency_limit: AtomicU64::new(0),
             scanner_set_scans_queued: AtomicU64::new(0),
             scanner_set_scans_active: AtomicU64::new(0),
             scanner_disk_bucket_scan_states: Mutex::new(HashMap::new()),
@@ -2013,11 +2299,8 @@ impl Metrics {
             scanner_leader_lock_held: AtomicBool::new(false),
             scanner_leader_lock_last_error: RwLock::new(String::new()),
             scanner_leader_lock_last_update_unix_secs: AtomicU64::new(0),
-            last_scan_cycle_result: AtomicU8::new(SCAN_CYCLE_RESULT_UNKNOWN),
-            last_scan_cycle_partial_reason: AtomicU8::new(ScanCyclePartialReason::Unknown as u8),
-            last_scan_cycle_partial_source: AtomicU8::new(0),
+            last_scan_cycle: Mutex::new(LastScanCycle::default()),
             last_scan_cycle_end_unix_secs: AtomicU64::new(0),
-            last_scan_cycle_duration_millis: AtomicU64::new(0),
             last_scan_cycle_objects_scanned: AtomicU64::new(0),
             last_scan_cycle_directories_scanned: AtomicU64::new(0),
             lifetime_versions_scanned: AtomicU64::new(0),
@@ -2027,21 +2310,31 @@ impl Metrics {
             last_scan_cycle_yield_duration_millis: AtomicU64::new(0),
             last_scan_cycle_throttle_sleep_events: AtomicU64::new(0),
             last_scan_cycle_throttle_sleep_duration_millis: AtomicU64::new(0),
+            last_scan_cycle_disk_io_budget_wait_events: AtomicU64::new(0),
+            last_scan_cycle_disk_io_budget_wait_duration_millis: AtomicU64::new(0),
             last_scan_cycle_ilm_actions: AtomicU64::new(0),
             last_scan_cycle_lifecycle_expiry_actions: AtomicU64::new(0),
             last_scan_cycle_lifecycle_transition_actions: AtomicU64::new(0),
             last_scan_cycle_heal_objects: AtomicU64::new(0),
             last_scan_cycle_replication_checks: AtomicU64::new(0),
             last_scan_cycle_usage_saves: AtomicU64::new(0),
+            completed_scan_cycles: AtomicU64::new(0),
             failed_scan_cycles: AtomicU64::new(0),
             superseded_scan_cycles: AtomicU64::new(0),
             partial_scan_cycles_unknown: AtomicU64::new(0),
             partial_scan_cycles_runtime: AtomicU64::new(0),
             partial_scan_cycles_objects: AtomicU64::new(0),
             partial_scan_cycles_directories: AtomicU64::new(0),
+            partial_scan_cycles_cache_cycle_ahead: AtomicU64::new(0),
+            partial_scan_cycles_activity_unverified: AtomicU64::new(0),
+            partial_scan_cycles_incomplete_coverage: AtomicU64::new(0),
+            partial_scan_cycles_cancelled: AtomicU64::new(0),
             partial_scan_cycles_by_source: ScannerWorkSource::all().iter().map(|_| AtomicU64::new(0)).collect(),
             scanner_yield_duration_millis: AtomicU64::new(0),
             scanner_throttle_sleep_duration_millis: AtomicU64::new(0),
+            scanner_disk_io_budget_wait_events: AtomicU64::new(0),
+            scanner_disk_io_budget_wait_duration_millis: AtomicU64::new(0),
+            scanner_disk_io_budget_last_wait_unix_secs: AtomicU64::new(0),
             scanner_ilm_actions: AtomicU64::new(0),
             scanner_lifecycle_expiry_actions: AtomicU64::new(0),
             scanner_lifecycle_transition_actions: AtomicU64::new(0),
@@ -2086,6 +2379,9 @@ impl Metrics {
             scanner_checkpoint: Mutex::new(None),
             scanner_checkpoints_persisted: Mutex::new(BTreeMap::new()),
             scanner_checkpoint_save_failures: AtomicU64::new(0),
+            scanner_progress_prepare_timeouts: AtomicU64::new(0),
+            scanner_progress_writes: AtomicU64::new(0),
+            scanner_progress_write_failures: AtomicU64::new(0),
             scanner_checkpoint_used: AtomicU64::new(0),
             scanner_checkpoint_cleared: AtomicU64::new(0),
             scanner_checkpoint_ignored: AtomicU64::new(0),
@@ -2095,11 +2391,18 @@ impl Metrics {
             scanner_dirty_usage_last_clear_unix_secs: AtomicU64::new(0),
             scanner_dirty_usage_last_cycle_dirty_buckets: AtomicU64::new(0),
             scanner_dirty_usage_last_cycle_cleared_buckets: AtomicU64::new(0),
+            usage_candidates: std::array::from_fn(|_| AtomicU64::new(0)),
             scanner_usage_last_save_unix_secs: AtomicU64::new(0),
             scanner_usage_last_durable_success_unix_secs: AtomicU64::new(0),
             scanner_usage_last_publication_unix_secs: AtomicU64::new(0),
             scanner_usage_last_publication_state: Mutex::new(String::new()),
             scanner_usage_last_publication_reason: Mutex::new(String::new()),
+            scanner_guardrail_veto_total: AtomicU64::new(0),
+            scanner_guardrail_last_veto_unix_secs: AtomicU64::new(0),
+            scanner_guardrail_last_veto_reason: Mutex::new(String::new()),
+            scanner_scope_fallback_total: AtomicU64::new(0),
+            scanner_scope_fallback_last_unix_secs: AtomicU64::new(0),
+            scanner_scope_fallback_last_reason: Mutex::new(String::new()),
             scanner_usage_last_save_result: AtomicU8::new(ScannerUsageSaveResult::Unknown as u8),
             scanner_usage_deferred_pending: AtomicBool::new(false),
             scanner_usage_deferred_total: AtomicU64::new(0),
@@ -2148,10 +2451,11 @@ impl Metrics {
         let start = SystemTime::now();
         move |_custom: &HashMap<String, String>| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add(duration);
+                m.latency[metric_idx].add(duration);
             }
         }
     }
@@ -2163,10 +2467,11 @@ impl Metrics {
         let start = SystemTime::now();
         move |size: u64| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add_size(duration, size);
+                m.latency[metric_idx].add_size(duration, size);
             }
         }
     }
@@ -2178,10 +2483,11 @@ impl Metrics {
         let start = SystemTime::now();
         move || {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add(duration);
+                m.latency[metric_idx].add(duration);
             }
         }
     }
@@ -2195,10 +2501,11 @@ impl Metrics {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
                 let count = usize_to_u64_saturated(count);
-                global_metrics().operations[metric_idx].fetch_add(count, Ordering::Relaxed);
-                global_metrics().record_source_work_for_metric(metric, count);
+                let m = global_metrics();
+                m.operations[metric_idx].fetch_add(count, Ordering::Relaxed);
+                m.record_source_work_for_metric(metric, count);
                 if metric_idx < Metric::LastRealtime as usize {
-                    global_metrics().latency[metric_idx].add(duration);
+                    m.latency[metric_idx].add(duration);
                 }
             })
         })
@@ -2216,9 +2523,10 @@ impl Metrics {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
                 let metric_idx = Metric::Ilm as usize;
-                global_metrics().operations[metric_idx].fetch_add(versions, Ordering::Relaxed);
-                global_metrics().actions[a_idx].fetch_add(versions, Ordering::Relaxed);
-                global_metrics().actions_latency[a_idx].add(duration);
+                let m = global_metrics();
+                m.operations[metric_idx].fetch_add(versions, Ordering::Relaxed);
+                m.actions[a_idx].fetch_add(versions, Ordering::Relaxed);
+                m.actions_latency[a_idx].add(duration);
             })
         })
     }
@@ -2227,10 +2535,11 @@ impl Metrics {
     /// No longer async — nothing inside requires it.
     pub fn inc_time(metric: Metric, duration: Duration) {
         let metric_idx = metric as usize;
-        global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-        global_metrics().record_source_work_for_metric(metric, 1);
+        let m = global_metrics();
+        m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+        m.record_source_work_for_metric(metric, 1);
         if metric_idx < Metric::LastRealtime as usize {
-            global_metrics().latency[metric_idx].add(duration);
+            m.latency[metric_idx].add(duration);
         }
     }
 
@@ -2260,6 +2569,19 @@ impl Metrics {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(duration_millis))
             });
+    }
+
+    /// Record one wait imposed by a per-disk background I/O budget.
+    pub fn record_scanner_disk_io_budget_wait(&self, duration: Duration) {
+        self.scanner_disk_io_budget_wait_events.fetch_add(1, Ordering::Relaxed);
+        let duration_millis = duration_millis_saturated(duration);
+        let _ = self
+            .scanner_disk_io_budget_wait_duration_millis
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(duration_millis))
+            });
+        self.scanner_disk_io_budget_last_wait_unix_secs
+            .store(unix_now_secs(), Ordering::Relaxed);
     }
 
     pub fn record_scanner_ilm_action(&self, count: u64) {
@@ -2426,6 +2748,18 @@ impl Metrics {
         self.update_scanner_checkpoint_event(SCANNER_CHECKPOINT_EVENT_USED);
     }
 
+    pub fn record_scanner_progress_prepare_timeout(&self) {
+        self.scanner_progress_prepare_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_scanner_progress_write(&self, success: bool) {
+        if success {
+            self.scanner_progress_writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.scanner_progress_write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn record_scanner_checkpoint_cleared(&self) {
         self.scanner_checkpoint_cleared.fetch_add(1, Ordering::Relaxed);
         match self.scanner_checkpoint.lock() {
@@ -2478,6 +2812,37 @@ impl Metrics {
         }
     }
 
+    /// Record exactly one normal return from a candidate builder. Accepted does
+    /// not mean published or durable. Like other scanner metrics, the local
+    /// report remains available when no OTEL recorder is installed.
+    pub fn record_usage_candidate(&self, kind: ScannerUsageCandidateKind, outcome: ScannerUsageCandidateOutcome) {
+        let slot = kind.index() * ScannerUsageCandidateOutcome::ALL.len() + outcome.index();
+        self.usage_candidates[slot].fetch_add(1, Ordering::Relaxed);
+        metrics::counter!(
+            "rustfs_scanner_usage_candidates_total",
+            "kind" => kind.as_label(),
+            "outcome" => outcome.as_label()
+        )
+        .increment(1);
+    }
+
+    /// Read the bounded counters without resetting them. Cells are loaded
+    /// independently and do not form a transactional snapshot.
+    pub fn usage_candidate_counts(&self) -> Vec<ScannerUsageCandidateCount> {
+        let mut counts = Vec::with_capacity(USAGE_CANDIDATE_COUNTER_SLOTS);
+        for kind in ScannerUsageCandidateKind::ALL {
+            for outcome in ScannerUsageCandidateOutcome::ALL {
+                let slot = kind.index() * ScannerUsageCandidateOutcome::ALL.len() + outcome.index();
+                counts.push(ScannerUsageCandidateCount {
+                    kind,
+                    outcome,
+                    count: self.usage_candidates[slot].load(Ordering::Relaxed),
+                });
+            }
+        }
+        counts
+    }
+
     pub fn record_scanner_usage_save_result(&self, result: ScannerUsageSaveResult) {
         self.scanner_usage_last_save_result.store(result as u8, Ordering::Relaxed);
         self.scanner_usage_last_save_unix_secs
@@ -2494,6 +2859,35 @@ impl Metrics {
         self.scanner_usage_last_deferred_unix_secs
             .store(unix_now_secs(), Ordering::Relaxed);
         let mut last_reason = match self.scanner_usage_last_deferred_reason.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *last_reason = reason;
+    }
+
+    /// Record an attributed cluster-activity guardrail veto (`<field>@<host>`)
+    /// so an operator can tell a rebalance or a PUT tail from a broken probe.
+    pub fn record_scanner_guardrail_veto(&self, reason: impl Into<String>) {
+        self.scanner_guardrail_veto_total.fetch_add(1, Ordering::Relaxed);
+        self.scanner_guardrail_last_veto_unix_secs
+            .store(unix_now_secs(), Ordering::Relaxed);
+        let mut last_reason = match self.scanner_guardrail_last_veto_reason.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *last_reason = reason.into();
+    }
+
+    /// Record a cycle that could have been scoped to its dirty buckets but
+    /// walked the whole namespace, so an operator can tell why scoped
+    /// convergence is not happening.
+    pub fn record_scanner_scope_fallback(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.scan_observation.record_scope_fallback(&reason);
+        self.scanner_scope_fallback_total.fetch_add(1, Ordering::Relaxed);
+        self.scanner_scope_fallback_last_unix_secs
+            .store(unix_now_secs(), Ordering::Relaxed);
+        let mut last_reason = match self.scanner_scope_fallback_last_reason.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -2532,6 +2926,19 @@ impl Metrics {
         if let Some(counters) = self.scanner_replication_repair_work.get(kind.index()) {
             counters.add(work);
         }
+    }
+
+    /// Record the site runtime's durable admission decision. Replaying an existing operation does not queue a new run.
+    pub fn record_site_resync_admission<E>(&self, result: &Result<bool, E>) {
+        let work = ScannerSourceWorkUpdate {
+            checked: 1,
+            queued: u64::from(matches!(result, Ok(true))),
+            skipped: u64::from(matches!(result, Ok(false))),
+            missed: u64::from(result.is_err()),
+            ..Default::default()
+        };
+        self.record_scanner_source_work(ScannerWorkSource::SiteReplication, work);
+        self.record_scanner_replication_repair_work(ScannerReplicationRepairKind::SiteActiveResync, work);
     }
 
     fn record_last_cycle_scanner_source_work(&self, source: ScannerWorkSource, work: ScannerSourceWorkUpdate) {
@@ -2683,10 +3090,6 @@ impl Metrics {
             .store(cycle_max_objects.unwrap_or_default(), Ordering::Relaxed);
         self.scanner_cycle_max_directories
             .store(cycle_max_directories.unwrap_or_default(), Ordering::Relaxed);
-        self.scanner_leader_lease_without_progress.store(false, Ordering::Relaxed);
-        self.scanner_cycle_last_progress_age_seconds.store(0, Ordering::Relaxed);
-        metrics::gauge!(OTEL_SCANNER_LEADER_LEASE_WITHOUT_PROGRESS).set(0.0);
-        metrics::gauge!(OTEL_SCANNER_CYCLE_LAST_PROGRESS_AGE).set(0.0);
         self.scanner_bitrot_cycle_enabled
             .store(bitrot_cycle.is_some(), Ordering::Relaxed);
         self.scanner_bitrot_cycle_millis
@@ -2710,6 +3113,10 @@ impl Metrics {
         if let Some(concurrency_limit) = concurrency_limit {
             self.scanner_set_scan_concurrency_limit
                 .store(concurrency_limit as u64, Ordering::Relaxed);
+            if concurrency_limit > 0 {
+                self.last_scan_cycle_set_scan_concurrency_limit
+                    .store(concurrency_limit as u64, Ordering::Relaxed);
+            }
         }
         if let Some(queued) = queued {
             self.scanner_set_scans_queued.store(queued as u64, Ordering::Relaxed);
@@ -2768,8 +3175,10 @@ impl Metrics {
             value.last_seen = last_seen;
             previous_last_seen
         }) {
-            results.eviction_index.remove(&(previous_last_seen, key.clone()));
-            results.eviction_index.insert((last_seen, key));
+            let mut probe = (previous_last_seen, key);
+            results.eviction_index.remove(&probe);
+            probe.0 = last_seen;
+            results.eviction_index.insert(probe);
             return;
         }
 
@@ -2812,7 +3221,18 @@ impl Metrics {
 
     /// Replace the current cycle record.
     pub async fn set_cycle(&self, cycle: Option<CurrentCycle>) {
-        *self.cycle_info.write().await = cycle;
+        let mut current_cycle = self.cycle_info.write().await;
+        if cycle.is_none() {
+            self.invalidate_usage_publication();
+        }
+        *current_cycle = cycle;
+    }
+
+    /// Reset/recovery changed the persisted baseline; an old attempt cannot restore its observation.
+    /// This takes only the observation pointer lock, so storage ownership checks need no intervening await.
+    pub fn invalidate_usage_publication(&self) {
+        *self.usage_publication.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Arc::new(ScannerUsagePublicationObservation::default());
     }
 
     /// Publish a scanner cycle and its work-accounting baseline as one state transition.
@@ -2827,8 +3247,24 @@ impl Metrics {
         cycle: CurrentCycle,
         remote_progress: Arc<RemoteScanProgress>,
     ) -> ScanCycleWorkSnapshot {
+        self.start_scan_cycle_work_with_publication(
+            cycle,
+            remote_progress,
+            Arc::new(ScannerUsagePublicationObservation::default()),
+        )
+        .await
+    }
+
+    /// Install publication and work observations under the same cycle transition.
+    pub async fn start_scan_cycle_work_with_publication(
+        &self,
+        cycle: CurrentCycle,
+        remote_progress: Arc<RemoteScanProgress>,
+        publication: Arc<ScannerUsagePublicationObservation>,
+    ) -> ScanCycleWorkSnapshot {
         let mut current_cycle = self.cycle_info.write().await;
         let snapshot = self.begin_scan_cycle_work(remote_progress);
+        *self.usage_publication.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = publication;
         *current_cycle = Some(cycle);
         snapshot
     }
@@ -2838,6 +3274,45 @@ impl Metrics {
         let mut current_cycle = self.cycle_info.write().await;
         self.finish_scan_cycle_work(start);
         *current_cycle = Some(cycle);
+    }
+
+    /// Keep delayed results from an older coordinator from replacing a newer attempt.
+    pub fn record_cluster_attempt(&self, attempt: ScannerAttemptRecord) {
+        let mut latest = self.last_cluster_attempt.lock().unwrap_or_else(|err| err.into_inner());
+        if latest.is_none_or(|old| (old.epoch, old.cycle) <= (attempt.epoch, attempt.cycle)) {
+            *latest = Some(attempt);
+        }
+    }
+
+    /// Sample only the fields required by the admin cluster status API. The cycle read
+    /// lock also protects installation of the publication and per-cycle work baseline.
+    pub async fn scanner_node_observation(&self) -> ScannerNodeObservation {
+        let cycle = self.cycle_info.read().await;
+        let active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
+        let generation = self
+            .usage_publication
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .snapshot();
+        let cycle_id = cycle.as_ref().map_or(0, |c| c.current);
+        let epoch = generation
+            .scanner_epoch
+            .filter(|_| !active || generation.cycle == Some(cycle_id));
+        let last_attempt = *self.last_cluster_attempt.lock().unwrap_or_else(|err| err.into_inner());
+        ScannerNodeObservation {
+            active,
+            leader: self.scanner_leader_lock_held.load(Ordering::Acquire),
+            cycle: cycle_id,
+            epoch,
+            started_at: cycle.as_ref().filter(|_| active).map(|c| c.started),
+            objects_scanned: if active {
+                self.scan_cycle_work_since(self.current_scan_cycle_work_start())
+                    .objects_scanned
+            } else {
+                0
+            },
+            last_attempt,
+        }
     }
 
     /// Read the current cycle record.
@@ -2862,51 +3337,59 @@ impl Metrics {
         *self.scanner_leader_lock_last_error.write().await = error.into();
         self.scanner_leader_lock_held.store(held, Ordering::Relaxed);
         self.scanner_leader_lock_last_update_unix_secs
-            .store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
+            .store(Timestamp::now().as_second().max(0) as u64, Ordering::Relaxed);
     }
 
     pub fn record_scanner_cycle_end_time(&self) {
         self.last_scan_cycle_end_unix_secs
-            .store(Utc::now().timestamp().max(0) as u64, Ordering::Relaxed);
+            .store(Timestamp::now().as_second().max(0) as u64, Ordering::Relaxed);
     }
 
     pub fn record_scan_cycle_complete(&self, success: bool, duration: Duration) {
         let result = if success {
+            self.completed_scan_cycles.fetch_add(1, Ordering::Relaxed);
             SCAN_CYCLE_RESULT_SUCCESS
         } else {
             self.failed_scan_cycles.fetch_add(1, Ordering::Relaxed);
             SCAN_CYCLE_RESULT_ERROR
         };
-        self.record_scanner_cycle_end_time();
-        self.last_scan_cycle_result.store(result, Ordering::Relaxed);
-        self.last_scan_cycle_partial_reason
-            .store(ScanCyclePartialReason::Unknown as u8, Ordering::Relaxed);
-        self.last_scan_cycle_partial_source.store(0, Ordering::Relaxed);
-        self.last_scan_cycle_duration_millis
-            .store(duration_millis_saturated(duration), Ordering::Relaxed);
+        self.record_last_cycle(
+            duration,
+            LastScanCycle {
+                result,
+                ..Default::default()
+            },
+        );
     }
 
     pub fn record_scan_cycle_superseded(&self, duration: Duration) {
-        self.record_scanner_cycle_end_time();
         self.superseded_scan_cycles.fetch_add(1, Ordering::Relaxed);
-        self.last_scan_cycle_result
-            .store(SCAN_CYCLE_RESULT_SUPERSEDED, Ordering::Relaxed);
-        self.last_scan_cycle_partial_reason
-            .store(ScanCyclePartialReason::Unknown as u8, Ordering::Relaxed);
-        self.last_scan_cycle_partial_source.store(0, Ordering::Relaxed);
-        self.last_scan_cycle_duration_millis
-            .store(duration_millis_saturated(duration), Ordering::Relaxed);
+        self.record_last_cycle(
+            duration,
+            LastScanCycle {
+                result: SCAN_CYCLE_RESULT_SUPERSEDED,
+                ..Default::default()
+            },
+        );
     }
 
     pub fn record_scan_cycle_deferred(&self, duration: Duration) {
+        self.record_last_cycle(
+            duration,
+            LastScanCycle {
+                result: SCAN_CYCLE_RESULT_DEFERRED,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn record_last_cycle(&self, duration: Duration, mut cycle: LastScanCycle) -> u64 {
         self.record_scanner_cycle_end_time();
-        self.last_scan_cycle_result
-            .store(SCAN_CYCLE_RESULT_DEFERRED, Ordering::Relaxed);
-        self.last_scan_cycle_partial_reason
-            .store(ScanCyclePartialReason::Unknown as u8, Ordering::Relaxed);
-        self.last_scan_cycle_partial_source.store(0, Ordering::Relaxed);
-        self.last_scan_cycle_duration_millis
-            .store(duration_millis_saturated(duration), Ordering::Relaxed);
+        cycle.duration_millis = duration_millis_saturated(duration);
+        let mut latest = self.last_scan_cycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cycle.sequence = latest.sequence.wrapping_add(1);
+        *latest = cycle;
+        cycle.sequence
     }
 
     pub fn record_scan_cycle_partial(&self, duration: Duration, reason: ScanCyclePartialReason) {
@@ -2919,27 +3402,59 @@ impl Metrics {
         reason: ScanCyclePartialReason,
         source: Option<ScannerWorkSource>,
     ) {
-        self.record_scanner_cycle_end_time();
+        self.record_scan_cycle_partial_with_stage(duration, reason, source, reason.budget_stage());
+    }
+
+    fn record_scan_cycle_partial_with_stage(
+        &self,
+        duration: Duration,
+        reason: ScanCyclePartialReason,
+        source: Option<ScannerWorkSource>,
+        stage: Option<&'static str>,
+    ) -> PartialCycleObservation<'_> {
         self.partial_scan_cycles.fetch_add(1, Ordering::Relaxed);
         match reason {
             ScanCyclePartialReason::Unknown => &self.partial_scan_cycles_unknown,
             ScanCyclePartialReason::Runtime => &self.partial_scan_cycles_runtime,
             ScanCyclePartialReason::Objects => &self.partial_scan_cycles_objects,
             ScanCyclePartialReason::Directories => &self.partial_scan_cycles_directories,
+            ScanCyclePartialReason::CacheCycleAhead => &self.partial_scan_cycles_cache_cycle_ahead,
+            ScanCyclePartialReason::ActivityUnverified => &self.partial_scan_cycles_activity_unverified,
+            ScanCyclePartialReason::IncompleteCoverage => &self.partial_scan_cycles_incomplete_coverage,
+            ScanCyclePartialReason::Cancelled => &self.partial_scan_cycles_cancelled,
         }
         .fetch_add(1, Ordering::Relaxed);
-        self.last_scan_cycle_result
-            .store(SCAN_CYCLE_RESULT_PARTIAL, Ordering::Relaxed);
-        self.last_scan_cycle_partial_reason.store(reason as u8, Ordering::Relaxed);
-        self.last_scan_cycle_partial_source
-            .store(source.map(ScannerWorkSource::code).unwrap_or_default(), Ordering::Relaxed);
         if let Some(source) = source
             && let Some(cycles) = self.partial_scan_cycles_by_source.get(source.index())
         {
             cycles.fetch_add(1, Ordering::Relaxed);
         }
-        self.last_scan_cycle_duration_millis
-            .store(duration_millis_saturated(duration), Ordering::Relaxed);
+        let sequence = self.record_last_cycle(
+            duration,
+            LastScanCycle {
+                result: SCAN_CYCLE_RESULT_PARTIAL,
+                partial_reason: reason,
+                partial_source: source,
+                partial_stage: stage,
+                ..Default::default()
+            },
+        );
+        PartialCycleObservation {
+            latest: &self.last_scan_cycle,
+            sequence,
+        }
+    }
+
+    /// Return the classified partial-reason label of the latest cycle when it
+    /// ended partial with a known reason. Used by cluster attempt summaries so
+    /// non-budget partial cycles surface their concrete reason rather than `None`.
+    pub fn last_cycle_partial_reason_if_partial(&self) -> Option<&'static str> {
+        let last = *self.last_scan_cycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.result == SCAN_CYCLE_RESULT_PARTIAL && last.partial_reason != ScanCyclePartialReason::Unknown {
+            Some(last.partial_reason.as_str())
+        } else {
+            None
+        }
     }
 
     pub fn start_scan_cycle_work(&self) -> ScanCycleWorkSnapshot {
@@ -2947,6 +3462,10 @@ impl Metrics {
     }
 
     fn begin_scan_cycle_work(&self, remote_progress: Arc<RemoteScanProgress>) -> ScanCycleWorkSnapshot {
+        self.scanner_leader_lease_without_progress.store(false, Ordering::Relaxed);
+        self.scanner_cycle_last_progress_age_seconds.store(0, Ordering::Relaxed);
+        metrics::gauge!(OTEL_SCANNER_LEADER_LEASE_WITHOUT_PROGRESS).set(0.0);
+        metrics::gauge!(OTEL_SCANNER_CYCLE_LAST_PROGRESS_AGE).set(0.0);
         // The cycle transition serializes replacement; workers keep their own Arc.
         *self
             .remote_scan_progress
@@ -2971,6 +3490,10 @@ impl Metrics {
             .store(snapshot.throttle_sleep_events, Ordering::Relaxed);
         self.current_scan_cycle_throttle_sleep_duration_millis_start
             .store(snapshot.throttle_sleep_duration_millis, Ordering::Relaxed);
+        self.current_scan_cycle_disk_io_budget_wait_events_start
+            .store(snapshot.disk_io_budget_wait_events, Ordering::Relaxed);
+        self.current_scan_cycle_disk_io_budget_wait_duration_millis_start
+            .store(snapshot.disk_io_budget_wait_duration_millis, Ordering::Relaxed);
         self.current_scan_cycle_ilm_actions_start
             .store(snapshot.ilm_actions, Ordering::Relaxed);
         self.current_scan_cycle_lifecycle_expiry_actions_start
@@ -3035,6 +3558,8 @@ impl Metrics {
             yield_duration_millis: self.scanner_yield_duration_millis.load(Ordering::Relaxed),
             throttle_sleep_events: self.lifetime(Metric::ThrottleSleep),
             throttle_sleep_duration_millis: self.scanner_throttle_sleep_duration_millis.load(Ordering::Relaxed),
+            disk_io_budget_wait_events: self.scanner_disk_io_budget_wait_events.load(Ordering::Relaxed),
+            disk_io_budget_wait_duration_millis: self.scanner_disk_io_budget_wait_duration_millis.load(Ordering::Relaxed),
             ilm_actions: self.scanner_ilm_actions.load(Ordering::Relaxed),
             lifecycle_expiry_actions: self.scanner_lifecycle_expiry_actions.load(Ordering::Relaxed),
             lifecycle_transition_actions: self.scanner_lifecycle_transition_actions.load(Ordering::Relaxed),
@@ -3055,6 +3580,12 @@ impl Metrics {
             throttle_sleep_events: self.current_scan_cycle_throttle_sleep_events_start.load(Ordering::Relaxed),
             throttle_sleep_duration_millis: self
                 .current_scan_cycle_throttle_sleep_duration_millis_start
+                .load(Ordering::Relaxed),
+            disk_io_budget_wait_events: self
+                .current_scan_cycle_disk_io_budget_wait_events_start
+                .load(Ordering::Relaxed),
+            disk_io_budget_wait_duration_millis: self
+                .current_scan_cycle_disk_io_budget_wait_duration_millis_start
                 .load(Ordering::Relaxed),
             ilm_actions: self.current_scan_cycle_ilm_actions_start.load(Ordering::Relaxed),
             lifecycle_expiry_actions: self.current_scan_cycle_lifecycle_expiry_actions_start.load(Ordering::Relaxed),
@@ -3093,6 +3624,12 @@ impl Metrics {
             throttle_sleep_duration_millis: current
                 .throttle_sleep_duration_millis
                 .saturating_sub(start.throttle_sleep_duration_millis),
+            disk_io_budget_wait_events: current
+                .disk_io_budget_wait_events
+                .saturating_sub(start.disk_io_budget_wait_events),
+            disk_io_budget_wait_duration_millis: current
+                .disk_io_budget_wait_duration_millis
+                .saturating_sub(start.disk_io_budget_wait_duration_millis),
             ilm_actions: current.ilm_actions.saturating_sub(start.ilm_actions),
             lifecycle_expiry_actions: current
                 .lifecycle_expiry_actions
@@ -3366,6 +3903,10 @@ impl Metrics {
             .store(work.throttle_sleep_events, Ordering::Relaxed);
         self.last_scan_cycle_throttle_sleep_duration_millis
             .store(work.throttle_sleep_duration_millis, Ordering::Relaxed);
+        self.last_scan_cycle_disk_io_budget_wait_events
+            .store(work.disk_io_budget_wait_events, Ordering::Relaxed);
+        self.last_scan_cycle_disk_io_budget_wait_duration_millis
+            .store(work.disk_io_budget_wait_duration_millis, Ordering::Relaxed);
         self.last_scan_cycle_ilm_actions.store(work.ilm_actions, Ordering::Relaxed);
         self.last_scan_cycle_lifecycle_expiry_actions
             .store(work.lifecycle_expiry_actions, Ordering::Relaxed);
@@ -3415,19 +3956,34 @@ impl Metrics {
     }
 
     pub async fn report_with_runtime_details(&self) -> (ScannerMetricsReport, ScannerRuntimeDetailsReport) {
-        let mut m = ScannerMetricsReport::default();
+        let mut m = ScannerMetricsReport {
+            startup: self.startup.snapshot(),
+            ..Default::default()
+        };
         let runtime_details;
 
         let has_cycle = {
             let cycle = self.cycle_info.read().await;
+            m.usage_publication = self
+                .usage_publication
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot();
             let has_cycle = if let Some(cycle) = cycle.as_ref() {
                 m.current_cycle = cycle.current;
-                m.cycles_completed_at = cycle.cycle_completed.iter().copied().map(chrono_to_jiff_timestamp).collect();
-                m.current_started = chrono_to_jiff_timestamp(cycle.started);
+                m.cycles_completed_at = cycle.cycle_completed.clone();
+                if !cycle.cycle_completed.is_empty() {
+                    m.cycles_completed = cycle.next.max(cycle.cycle_completed.len() as u64);
+                }
+                m.current_started = cycle.started;
                 true
             } else {
                 false
             };
+            m.cycles_completed = m
+                .cycles_completed
+                .max(self.completed_scan_cycles.load(Ordering::Relaxed))
+                .max(m.cycles_completed_at.len() as u64);
             m.current_cycle_active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
             if m.current_cycle_active {
                 // Keep cycle_info before cycle-baseline locks so active scrapes cannot mix two cycle identities.
@@ -3443,6 +3999,9 @@ impl Metrics {
                 m.current_cycle_yield_duration_seconds = current_work.yield_duration_millis as f64 / 1000.0;
                 m.current_cycle_throttle_sleep_events = current_work.throttle_sleep_events;
                 m.current_cycle_throttle_sleep_duration_seconds = current_work.throttle_sleep_duration_millis as f64 / 1000.0;
+                m.current_cycle_disk_io_budget_wait_events = current_work.disk_io_budget_wait_events;
+                m.current_cycle_disk_io_budget_wait_duration_seconds =
+                    current_work.disk_io_budget_wait_duration_millis as f64 / 1000.0;
                 m.current_cycle_ilm_actions = current_work.ilm_actions;
                 m.current_cycle_lifecycle_expiry_actions = current_work.lifecycle_expiry_actions;
                 m.current_cycle_lifecycle_transition_actions = current_work.lifecycle_transition_actions;
@@ -3458,7 +4017,7 @@ impl Metrics {
         };
 
         if !has_cycle && let Some(init_time) = crate::init_time::get_global_init_time().await {
-            m.current_started = chrono_to_jiff_timestamp(init_time);
+            m.current_started = init_time;
         }
 
         m.collected_at = Timestamp::now();
@@ -3481,6 +4040,7 @@ impl Metrics {
         m.leader_lock_last_update_unix_secs = self.scanner_leader_lock_last_update_unix_secs.load(Ordering::Relaxed);
         m.last_cycle_end_unix_secs = self.last_scan_cycle_end_unix_secs.load(Ordering::Relaxed);
         m.current_set_scan_concurrency_limit = self.scanner_set_scan_concurrency_limit.load(Ordering::Relaxed);
+        m.last_cycle_set_scan_concurrency_limit = self.last_scan_cycle_set_scan_concurrency_limit.load(Ordering::Relaxed);
         m.current_set_scans_queued = self.scanner_set_scans_queued.load(Ordering::Relaxed);
         m.current_set_scans_active = self.scanner_set_scans_active.load(Ordering::Relaxed);
         let disk_bucket_scan_states = self.scanner_disk_bucket_scan_state_snapshots();
@@ -3491,19 +4051,19 @@ impl Metrics {
         m.current_disk_scan_concurrency_limit = disk_scan_concurrency_limit;
         m.current_disk_bucket_scans_queued = disk_bucket_scans_queued;
         m.current_disk_bucket_scans_active = disk_bucket_scans_active;
-        let last_cycle_result = self.last_scan_cycle_result.load(Ordering::Relaxed);
-        m.last_cycle_result = scan_cycle_result_label(last_cycle_result).to_string();
-        m.last_cycle_result_code = last_cycle_result as u64;
-        let partial_reason = ScanCyclePartialReason::from_code(self.last_scan_cycle_partial_reason.load(Ordering::Relaxed));
-        m.last_cycle_partial_reason = partial_reason.as_str().to_string();
-        m.last_cycle_partial_reason_code = partial_reason as u8 as u64;
-        let partial_source = ScannerWorkSource::from_code(self.last_scan_cycle_partial_source.load(Ordering::Relaxed));
-        m.last_cycle_partial_source = partial_source
+        let last = *self.last_scan_cycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        m.last_cycle_result = scan_cycle_result_label(last.result).to_string();
+        m.last_cycle_result_code = last.result.into();
+        m.last_cycle_partial_reason = last.partial_reason.as_str().to_string();
+        m.last_cycle_partial_reason_code = last.partial_reason as u64;
+        m.last_cycle_partial_source = last
+            .partial_source
             .map(ScannerWorkSource::as_str)
             .unwrap_or(SCAN_CYCLE_RESULT_UNKNOWN_LABEL)
             .to_string();
-        m.last_cycle_partial_source_code = partial_source.map(|source| source.code().into()).unwrap_or_default();
-        m.last_cycle_duration_seconds = self.last_scan_cycle_duration_millis.load(Ordering::Relaxed) as f64 / 1000.0;
+        m.last_cycle_partial_source_code = last.partial_source.map(|source| source.code().into()).unwrap_or_default();
+        m.last_cycle_partial_stage = last.partial_stage.map(str::to_owned);
+        m.last_cycle_duration_seconds = last.duration_millis as f64 / 1000.0;
         m.last_cycle_objects_scanned = self.last_scan_cycle_objects_scanned.load(Ordering::Relaxed);
         m.last_cycle_directories_scanned = self.last_scan_cycle_directories_scanned.load(Ordering::Relaxed);
         m.last_cycle_bucket_drive_scans = self.last_scan_cycle_bucket_drive_scans.load(Ordering::Relaxed);
@@ -3513,6 +4073,11 @@ impl Metrics {
         m.last_cycle_throttle_sleep_events = self.last_scan_cycle_throttle_sleep_events.load(Ordering::Relaxed);
         m.last_cycle_throttle_sleep_duration_seconds =
             self.last_scan_cycle_throttle_sleep_duration_millis.load(Ordering::Relaxed) as f64 / 1000.0;
+        m.last_cycle_disk_io_budget_wait_events = self.last_scan_cycle_disk_io_budget_wait_events.load(Ordering::Relaxed);
+        m.last_cycle_disk_io_budget_wait_duration_seconds = self
+            .last_scan_cycle_disk_io_budget_wait_duration_millis
+            .load(Ordering::Relaxed) as f64
+            / 1000.0;
         m.last_cycle_ilm_actions = self.last_scan_cycle_ilm_actions.load(Ordering::Relaxed);
         m.last_cycle_lifecycle_expiry_actions = self.last_scan_cycle_lifecycle_expiry_actions.load(Ordering::Relaxed);
         m.last_cycle_lifecycle_transition_actions = self.last_scan_cycle_lifecycle_transition_actions.load(Ordering::Relaxed);
@@ -3528,6 +4093,10 @@ impl Metrics {
         m.partial_cycles_runtime = self.partial_scan_cycles_runtime.load(Ordering::Relaxed);
         m.partial_cycles_objects = self.partial_scan_cycles_objects.load(Ordering::Relaxed);
         m.partial_cycles_directories = self.partial_scan_cycles_directories.load(Ordering::Relaxed);
+        m.partial_cycles_cache_cycle_ahead = self.partial_scan_cycles_cache_cycle_ahead.load(Ordering::Relaxed);
+        m.partial_cycles_activity_unverified = self.partial_scan_cycles_activity_unverified.load(Ordering::Relaxed);
+        m.partial_cycles_incomplete_coverage = self.partial_scan_cycles_incomplete_coverage.load(Ordering::Relaxed);
+        m.partial_cycles_cancelled = self.partial_scan_cycles_cancelled.load(Ordering::Relaxed);
         m.partial_cycles_by_source = ScannerWorkSource::all()
             .iter()
             .filter_map(|source| {
@@ -3566,6 +4135,8 @@ impl Metrics {
             completed: self.scanner_transition_completed.load(Ordering::Relaxed),
             failed: self.scanner_transition_failed.load(Ordering::Relaxed),
         };
+        m.usage_candidates = self.usage_candidate_counts();
+        m.scan_observation = self.scan_observation.snapshot();
         let usage_save_result = ScannerUsageSaveResult::from_code(self.scanner_usage_last_save_result.load(Ordering::Relaxed));
         m.usage_freshness = ScannerUsageFreshnessSnapshot {
             dirty_pending_buckets: self.scanner_dirty_usage_pending_buckets.load(Ordering::Relaxed),
@@ -3590,6 +4161,21 @@ impl Metrics {
             deferred_total: self.scanner_usage_deferred_total.load(Ordering::Relaxed),
             last_deferred_unix_secs: self.scanner_usage_last_deferred_unix_secs.load(Ordering::Relaxed),
             last_deferred_reason: match self.scanner_usage_last_deferred_reason.lock() {
+                Ok(reason) => reason.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            },
+            guardrail_veto_total: self.scanner_guardrail_veto_total.load(Ordering::Relaxed),
+            disk_io_budget_wait_events: self.scanner_disk_io_budget_wait_events.load(Ordering::Relaxed),
+            disk_io_budget_wait_millis: self.scanner_disk_io_budget_wait_duration_millis.load(Ordering::Relaxed),
+            last_disk_io_budget_wait_unix_secs: self.scanner_disk_io_budget_last_wait_unix_secs.load(Ordering::Relaxed),
+            last_guardrail_veto_unix_secs: self.scanner_guardrail_last_veto_unix_secs.load(Ordering::Relaxed),
+            last_guardrail_veto_reason: match self.scanner_guardrail_last_veto_reason.lock() {
+                Ok(reason) => reason.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            },
+            scope_fallback_total: self.scanner_scope_fallback_total.load(Ordering::Relaxed),
+            last_scope_fallback_unix_secs: self.scanner_scope_fallback_last_unix_secs.load(Ordering::Relaxed),
+            last_scope_fallback_reason: match self.scanner_scope_fallback_last_reason.lock() {
                 Ok(reason) => reason.clone(),
                 Err(poisoned) => poisoned.into_inner().clone(),
             },
@@ -3621,6 +4207,9 @@ impl Metrics {
             .collect();
         m.scan_checkpoint_save_failures = self.scanner_checkpoint_save_failures.load(Ordering::Relaxed);
         m.scan_checkpoint_used = self.scanner_checkpoint_used.load(Ordering::Relaxed);
+        m.scan_progress_prepare_timeouts = self.scanner_progress_prepare_timeouts.load(Ordering::Relaxed);
+        m.scan_progress_writes = self.scanner_progress_writes.load(Ordering::Relaxed);
+        m.scan_progress_write_failures = self.scanner_progress_write_failures.load(Ordering::Relaxed);
         m.scan_checkpoint_cleared = self.scanner_checkpoint_cleared.load(Ordering::Relaxed);
         m.scan_checkpoint_ignored = self.scanner_checkpoint_ignored.load(Ordering::Relaxed);
         m.scan_checkpoint_stale = self.scanner_checkpoint_stale.load(Ordering::Relaxed);
@@ -3629,8 +4218,8 @@ impl Metrics {
         m.partial_cycles = self.partial_scan_cycles.load(Ordering::Relaxed);
 
         // Lifetime operation counts
-        for i in 0..Metric::Last as usize {
-            let count = self.operations[i].load(Ordering::Relaxed);
+        for (i, operation) in self.operations.iter().enumerate().take(Metric::Last as usize) {
+            let count = operation.load(Ordering::Relaxed);
             if count > 0
                 && let Some(metric) = Metric::from_index(i)
             {
@@ -3639,8 +4228,8 @@ impl Metrics {
         }
 
         // Last-minute stats for realtime metrics — now plain sync calls
-        for i in 0..Metric::LastRealtime as usize {
-            let last_min = self.latency[i].total();
+        for (i, latency) in self.latency.iter().enumerate().take(Metric::LastRealtime as usize) {
+            let last_min = latency.total();
             if last_min.n > 0
                 && let Some(metric) = Metric::from_index(i)
             {
@@ -3656,8 +4245,8 @@ impl Metrics {
         }
 
         // Lifetime ILM counts
-        for i in 0..IlmAction::ActionCount as usize {
-            let count = self.actions[i].load(Ordering::Relaxed);
+        for (i, action_count) in self.actions.iter().enumerate().take(IlmAction::ActionCount as usize) {
+            let count = action_count.load(Ordering::Relaxed);
             if count > 0
                 && let Some(action) = IlmAction::from_index(i)
             {
@@ -3666,8 +4255,8 @@ impl Metrics {
         }
 
         // Last-minute ILM latency — plain sync calls
-        for i in 0..IlmAction::ActionCount as usize {
-            let last_min = self.actions_latency[i].total();
+        for (i, action_latency) in self.actions_latency.iter().enumerate().take(IlmAction::ActionCount as usize) {
+            let last_min = action_latency.total();
             if last_min.n > 0
                 && let Some(action) = IlmAction::from_index(i)
             {
@@ -3869,6 +4458,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn site_resync_admission_distinguishes_new_work_replays_and_rejections() {
+        let metrics = Metrics::new();
+        for admission in [Ok(true), Ok(false), Err(())] {
+            metrics.record_site_resync_admission(&admission);
+        }
+        let report = metrics.report().await;
+        let site = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "site_replication")
+            .unwrap();
+        let active = report
+            .replication_repair
+            .iter()
+            .find(|work| work.kind == "active_resync")
+            .unwrap();
+        assert_eq!((site.checked, site.queued, site.skipped, site.missed, site.executed), (3, 1, 1, 1, 0));
+        assert_eq!(
+            (active.checked, active.queued, active.skipped, active.missed, active.executed),
+            (3, 1, 1, 1, 0)
+        );
+        let bucket = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "bucket_replication")
+            .unwrap();
+        assert_eq!((bucket.checked, bucket.queued), (0, 0));
+    }
+
+    #[tokio::test]
     async fn close_disk_guard_runs_cleanup_when_an_early_return_drops_it() {
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let closed_tx = Arc::new(std::sync::Mutex::new(Some(closed_tx)));
@@ -4004,6 +4623,7 @@ mod tests {
         let report = metrics.report().await;
 
         assert_eq!(report.current_set_scan_concurrency_limit, 3);
+        assert_eq!(report.last_cycle_set_scan_concurrency_limit, 3);
         assert_eq!(report.current_set_scans_queued, 5);
         assert_eq!(report.current_set_scans_active, 2);
         assert_eq!(report.current_disk_scan_concurrency_limit, 6);
@@ -4014,6 +4634,7 @@ mod tests {
         let report = metrics.report().await;
 
         assert_eq!(report.current_set_scan_concurrency_limit, 0);
+        assert_eq!(report.last_cycle_set_scan_concurrency_limit, 3);
         assert_eq!(report.current_set_scans_queued, 0);
         assert_eq!(report.current_set_scans_active, 0);
         assert_eq!(report.current_disk_scan_concurrency_limit, 0);
@@ -4063,6 +4684,32 @@ mod tests {
             .map(|s| s.checked)
             .unwrap_or_default();
         assert_eq!(lifecycle_checked, 4, "ILM-checked versions tracked on the Lifecycle source");
+    }
+
+    #[tokio::test]
+    async fn report_includes_disk_io_budget_waits_in_pacing_and_freshness() {
+        let metrics = Metrics::new();
+        metrics.record_scanner_disk_io_budget_wait(Duration::from_millis(250));
+        metrics.record_scanner_disk_io_budget_wait(Duration::from_millis(750));
+        metrics.record_scan_cycle_complete(true, Duration::from_secs(10));
+        metrics.record_scan_cycle_work(ScanCycleWorkSnapshot {
+            disk_io_budget_wait_events: 2,
+            disk_io_budget_wait_duration_millis: 1_000,
+            ..Default::default()
+        });
+
+        let report = metrics.report().await;
+
+        assert_eq!(report.usage_freshness.disk_io_budget_wait_events, 2);
+        assert_eq!(report.usage_freshness.disk_io_budget_wait_millis, 1_000);
+        assert!(report.usage_freshness.last_disk_io_budget_wait_unix_secs > 0);
+        assert_eq!(report.last_cycle_disk_io_budget_wait_events, 2);
+        assert_eq!(report.last_cycle_disk_io_budget_wait_duration_seconds, 1.0);
+        assert_eq!(report.pacing_pressure.primary_pressure, "disk_io_budget");
+        assert!(report.pacing_pressure.last_cycle_pause_observed);
+        assert_eq!(report.pacing_pressure.last_cycle_disk_io_budget_wait_ratio, 0.1);
+        assert_eq!(report.pacing_pressure.last_cycle_total_pause_ratio, 0.1);
+        assert_eq!(report.pacing_pressure.last_cycle_throttle_sleep_ratio, 0.0);
     }
 
     #[tokio::test]
@@ -4763,8 +5410,8 @@ mod tests {
     #[tokio::test]
     async fn report_preserves_current_cycle_started_time() {
         let previous_init_time = *crate::init_time::GLOBAL_INIT_TIME.read().await;
-        let init_time = Utc::now() - chrono::Duration::hours(1);
-        let cycle_started = Utc::now();
+        let init_time = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+        let cycle_started = Timestamp::now();
         *crate::init_time::GLOBAL_INIT_TIME.write().await = Some(init_time);
 
         let metrics = Metrics::new();
@@ -4779,7 +5426,7 @@ mod tests {
         let report = metrics.report().await;
         *crate::init_time::GLOBAL_INIT_TIME.write().await = previous_init_time;
 
-        assert_eq!(report.current_started, chrono_to_jiff_timestamp(cycle_started));
+        assert_eq!(report.current_started, cycle_started);
     }
 
     #[tokio::test]
@@ -4874,6 +5521,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_partial_state_write_can_only_update_its_own_observation() {
+        let metrics = Metrics::new();
+        let record = || {
+            metrics.record_scan_cycle_partial_with_stage(
+                Duration::from_secs(1),
+                ScanCyclePartialReason::Runtime,
+                None,
+                Some("runtime_budget"),
+            )
+        };
+        let old = record();
+        let current = record();
+        assert_eq!(
+            metrics.report().await.partial_cycles,
+            2,
+            "both stops are visible before either state write finishes"
+        );
+        old.observe_state_write(false);
+        assert_eq!(metrics.report().await.last_cycle_partial_stage.as_deref(), Some("runtime_budget"));
+        current.observe_state_write(false);
+        let failed = metrics.report().await;
+        assert_eq!(failed.last_cycle_partial_stage.as_deref(), Some("cycle_state_not_durable"));
+        assert_eq!(failed.partial_cycles, 2);
+        assert_eq!(failed.last_cycle_partial_reason, "runtime");
+        let superseded = record();
+        metrics.record_scan_cycle_complete(true, Duration::ZERO);
+        superseded.observe_state_write(false);
+        assert!(metrics.report().await.last_cycle_partial_stage.is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_stage_is_reported_with_the_last_result_and_cleared_on_completion() {
+        let metrics = Metrics::new();
+        metrics.record_scan_cycle_partial(Duration::from_secs(1), ScanCyclePartialReason::Directories);
+        let partial = serde_json::to_value(metrics.report().await).unwrap();
+        assert_eq!(partial["last_cycle_partial_reason"], "directories");
+        assert_eq!(partial["last_cycle_partial_stage"], "directory_budget");
+        metrics.record_scan_cycle_complete(true, Duration::from_secs(1));
+        let finished = serde_json::to_value(metrics.report().await).unwrap();
+        assert!(
+            !finished
+                .as_object()
+                .expect("serialized report")
+                .contains_key("last_cycle_partial_stage")
+        );
+        let legacy: ScannerMetricsReport = serde_json::from_value(finished).expect("older reports omit the stage");
+        assert_eq!(legacy.last_cycle_partial_stage, None);
+    }
+
+    #[tokio::test]
     async fn report_tracks_partial_scan_cycle_without_failed_increment() {
         let metrics = Metrics::new();
         metrics.record_scan_cycle_partial_with_source(
@@ -4903,6 +5600,60 @@ mod tests {
             .find(|source| source.source == ScannerWorkSource::Usage.as_str())
             .expect("usage partial source count should be visible");
         assert_eq!(usage.cycles, 1);
+    }
+
+    #[tokio::test]
+    async fn issue_9629_non_budget_partial_reasons_report_specific_labels_without_budget_pressure() {
+        let metrics = Metrics::new();
+        for (reason, expected_label, expected_code, expected_source) in [
+            (
+                ScanCyclePartialReason::CacheCycleAhead,
+                "cache_cycle_ahead",
+                4u64,
+                Some(ScannerWorkSource::Usage),
+            ),
+            (
+                ScanCyclePartialReason::ActivityUnverified,
+                "activity_unverified",
+                5u64,
+                Some(ScannerWorkSource::Usage),
+            ),
+            (
+                ScanCyclePartialReason::IncompleteCoverage,
+                "incomplete_coverage",
+                6u64,
+                Some(ScannerWorkSource::Usage),
+            ),
+            (ScanCyclePartialReason::Cancelled, "cancelled", 7u64, None),
+        ] {
+            metrics.record_scan_cycle_partial_with_source(Duration::from_secs(1), reason, expected_source);
+            assert_eq!(metrics.last_cycle_partial_reason_if_partial(), Some(expected_label));
+            let report = metrics.report().await;
+            assert_eq!(report.last_cycle_result, SCAN_CYCLE_RESULT_PARTIAL_LABEL);
+            assert_eq!(report.last_cycle_partial_reason, expected_label);
+            assert_eq!(report.last_cycle_partial_reason_code, expected_code);
+            assert_eq!(
+                report.last_cycle_partial_source,
+                expected_source
+                    .map(ScannerWorkSource::as_str)
+                    .unwrap_or(SCAN_CYCLE_RESULT_UNKNOWN_LABEL)
+            );
+            assert!(
+                !report.pacing_pressure.last_cycle_budget_limited,
+                "non-budget partial reason {expected_label} must not trigger cycle_budget pacing pressure"
+            );
+        }
+
+        let report = metrics.report().await;
+        assert_eq!(report.partial_cycles, 4);
+        assert_eq!(report.partial_cycles_unknown, 0);
+        assert_eq!(report.partial_cycles_cache_cycle_ahead, 1);
+        assert_eq!(report.partial_cycles_activity_unverified, 1);
+        assert_eq!(report.partial_cycles_incomplete_coverage, 1);
+        assert_eq!(report.partial_cycles_cancelled, 1);
+
+        metrics.record_scan_cycle_complete(true, Duration::from_secs(1));
+        assert_eq!(metrics.last_cycle_partial_reason_if_partial(), None);
     }
 
     #[tokio::test]
@@ -4950,6 +5701,37 @@ mod tests {
 
         assert_eq!(report.life_time_ops.get("scan_bucket_drive_start"), Some(&1));
         assert_eq!(report.life_time_ops.get("scan_bucket_drive_failure"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn report_includes_the_last_slot_of_each_realtime_and_ilm_table() {
+        assert_eq!(Metric::HealAbandonedObject as usize + 1, Metric::LastRealtime as usize);
+        assert_eq!(IlmAction::DelMarkerDeleteAllVersionsAction as usize + 1, IlmAction::ActionCount as usize);
+        let metrics = Metrics::new();
+        let last_ilm = IlmAction::DelMarkerDeleteAllVersionsAction as usize;
+        metrics.latency[Metric::HealAbandonedObject as usize].add(Duration::from_millis(1));
+        metrics.actions[last_ilm].fetch_add(1, Ordering::Relaxed);
+        metrics.actions_latency[last_ilm].add(Duration::from_millis(1));
+
+        let report = metrics.report().await;
+
+        assert_eq!(
+            report
+                .last_minute
+                .actions
+                .get("heal_abandoned_object")
+                .map(|action| action.count),
+            Some(1)
+        );
+        assert_eq!(report.life_time_ilm.get("del_marker_delete_all_versions"), Some(&1));
+        assert_eq!(
+            report
+                .last_minute
+                .ilm
+                .get("del_marker_delete_all_versions")
+                .map(|action| action.count),
+            Some(1)
+        );
     }
 
     #[tokio::test]
@@ -5313,9 +6095,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cluster_scanner_keeps_last_attempt_when_leadership_moves() {
+        let metrics = Metrics::new();
+        let previous = ScannerAttemptRecord {
+            epoch: 7,
+            cycle: 40,
+            result: "partial",
+            partial_reason: Some("runtime"),
+            duration: Duration::from_secs(1801),
+        };
+        metrics.record_cluster_attempt(previous);
+        metrics.record_cluster_attempt(ScannerAttemptRecord {
+            epoch: 6,
+            cycle: 100,
+            ..previous
+        });
+        metrics.set_cycle(None).await;
+        let follower = metrics.scanner_node_observation().await;
+        assert!(!follower.active);
+        let history = follower.last_attempt.expect("previous leader's terminal record");
+        assert_eq!(
+            (history.epoch, history.cycle, history.result, history.partial_reason),
+            (7, 40, "partial", Some("runtime"))
+        );
+        let cycle = CurrentCycle {
+            current: 41,
+            ..Default::default()
+        };
+        let remote = Arc::new(RemoteScanProgress::default());
+        metrics
+            .start_scan_cycle_work_with_publication(
+                cycle,
+                remote.clone(),
+                Arc::new(ScannerUsagePublicationObservation::new(8, 41)),
+            )
+            .await;
+        metrics.record_scanner_leader_liveness("acquired", true, "").await;
+        remote.record(814, 1);
+        let active = metrics.scanner_node_observation().await;
+        assert!(active.active && active.leader);
+        assert_eq!((active.epoch, active.cycle, active.objects_scanned), (Some(8), 41, 814));
+        assert_eq!(active.last_attempt.expect("prior cycle").cycle, 40);
+    }
+
+    #[tokio::test]
     async fn scan_cycle_activity_and_cycle_state_publish_together() {
         let metrics = Metrics::new();
-        let cycle_started = Utc::now() - chrono::Duration::seconds(5);
+        let cycle_started = Timestamp::now() - jiff::SignedDuration::from_secs(5);
         let active_cycle = CurrentCycle {
             current: 12,
             next: 13,
@@ -5335,7 +6161,7 @@ mod tests {
         let active = metrics.report().await;
         assert!(active.current_cycle_active);
         assert_eq!(active.current_cycle, 12);
-        assert_eq!(active.current_started, chrono_to_jiff_timestamp(cycle_started));
+        assert_eq!(active.current_started, cycle_started);
 
         let idle_cycle = CurrentCycle {
             current: 0,
@@ -5361,7 +6187,7 @@ mod tests {
         let cycle_ten = CurrentCycle {
             current: 10,
             next: 11,
-            started: Utc::now() - chrono::Duration::seconds(10),
+            started: Timestamp::now() - jiff::SignedDuration::from_secs(10),
             ..Default::default()
         };
         let cycle_ten_start = metrics.start_scan_cycle_work_with_cycle(cycle_ten.clone()).await;
@@ -5381,7 +6207,7 @@ mod tests {
             .start_scan_cycle_work_with_cycle(CurrentCycle {
                 current: 11,
                 next: 12,
-                started: Utc::now(),
+                started: Timestamp::now(),
                 ..Default::default()
             })
             .await;
@@ -5522,9 +6348,217 @@ mod tests {
         assert!(timed_out.leader_lease_without_progress);
 
         metrics.record_scanner_cycle_config(Duration::from_secs(60), None, Some(Duration::from_secs(1)), None, None);
+        let configured = metrics.report().await;
+        assert_eq!(configured.cycle_last_progress_age, 17);
+        assert!(configured.leader_lease_without_progress);
+
+        metrics.start_scan_cycle_work_with_cycle(CurrentCycle::default()).await;
         let current = metrics.report().await;
         assert_eq!(current.cycle_timeout_total, 1);
         assert_eq!(current.cycle_last_progress_age, 0);
         assert!(!current.leader_lease_without_progress);
+    }
+    #[tokio::test]
+    async fn usage_candidate_report_survives_disabled_export_and_preserves_legacy_unknown() {
+        let metrics = Metrics::new();
+        assert!(metrics.usage_candidate_counts().iter().all(|row| row.count == 0));
+        metrics::with_local_recorder(&metrics::NoopRecorder, || {
+            for kind in ScannerUsageCandidateKind::ALL {
+                for outcome in ScannerUsageCandidateOutcome::ALL {
+                    metrics.record_usage_candidate(kind, outcome);
+                }
+            }
+            metrics.record_usage_candidate(
+                ScannerUsageCandidateKind::Observational,
+                ScannerUsageCandidateOutcome::NoUsableSnapshots,
+            );
+        });
+        let report = metrics.report().await;
+        assert_eq!(report.usage_candidates.len(), 38);
+        for row in &report.usage_candidates {
+            let expected = if row.kind == ScannerUsageCandidateKind::Observational
+                && row.outcome == ScannerUsageCandidateOutcome::NoUsableSnapshots
+            {
+                2
+            } else {
+                1
+            };
+            assert_eq!(row.count, expected, "{row:?}");
+        }
+        let mut legacy = serde_json::to_value(&report).expect("serialize scanner report");
+        legacy
+            .as_object_mut()
+            .expect("scanner report object")
+            .remove("usage_candidates");
+        let legacy: ScannerMetricsReport = serde_json::from_value(legacy).expect("read a pre-candidate-metrics report");
+        assert!(
+            legacy.usage_candidates.is_empty(),
+            "missing telemetry must remain unknown, not a synthetic accepted bucket"
+        );
+        let roundtrip: ScannerMetricsReport =
+            serde_json::from_slice(&serde_json::to_vec(&report).expect("encode report")).expect("decode report");
+        assert_eq!(roundtrip.usage_candidates, report.usage_candidates);
+    }
+
+    #[tokio::test]
+    async fn usage_publication_keeps_snapshot_pending_and_fences_retried_attempts() {
+        let metrics = Metrics::new();
+        assert_eq!(metrics.report().await.usage_publication, ScannerUsagePublicationStatus::default());
+        let cycle = CurrentCycle {
+            current: 12,
+            next: 13,
+            ..Default::default()
+        };
+        let first = Arc::new(ScannerUsagePublicationObservation::new(8, 12));
+        let start = metrics
+            .start_scan_cycle_work_with_publication(cycle.clone(), Arc::new(RemoteScanProgress::default()), first.clone())
+            .await;
+        let running = metrics.report().await.usage_publication;
+        assert_eq!((running.scanner_epoch, running.cycle), (Some(8), Some(12)));
+        assert_eq!(running.outcome, ScannerUsagePublicationOutcome::Running);
+        assert_eq!(running.pending_bucket_count, None);
+
+        let saved = ScannerUsagePublicationStatus {
+            scanner_epoch: Some(8),
+            cycle: Some(12),
+            class: ScannerUsagePublicationClass::CompletePending,
+            outcome: ScannerUsagePublicationOutcome::Saved,
+            pending_bucket_count: Some(7),
+            snapshot_updated_at_unix_secs: Some(20),
+            ..Default::default()
+        };
+        first.record(saved.clone());
+        for live_pending in [0, 99] {
+            metrics.record_scanner_dirty_usage_pending(live_pending);
+            let report = metrics.report().await;
+            assert_eq!(report.usage_publication.pending_bucket_count, Some(7));
+        }
+        first.finish();
+        metrics
+            .finish_scan_cycle_work_with_cycle(
+                start,
+                CurrentCycle {
+                    current: 0,
+                    ..cycle.clone()
+                },
+            )
+            .await;
+        let idle = metrics.report().await;
+        assert_eq!(idle.current_cycle, 0);
+        assert_eq!(idle.usage_publication.cycle, Some(12));
+
+        let retry = Arc::new(ScannerUsagePublicationObservation::new(8, 12));
+        metrics
+            .start_scan_cycle_work_with_publication(cycle, Arc::new(RemoteScanProgress::default()), retry.clone())
+            .await;
+        first.record(saved.clone());
+        let current = metrics.report().await.usage_publication;
+        assert_eq!(current.outcome, ScannerUsagePublicationOutcome::Running);
+        assert_eq!(current.class, ScannerUsagePublicationClass::Unknown);
+        assert_eq!(current.pending_bucket_count, None);
+
+        metrics.invalidate_usage_publication();
+        retry.record(saved);
+        assert_eq!(metrics.report().await.usage_publication, ScannerUsagePublicationStatus::default());
+    }
+
+    #[tokio::test]
+    async fn usage_publication_loss_restart_and_legacy_reports_remain_unknown() {
+        let metrics = Metrics::new();
+        let observation = Arc::new(ScannerUsagePublicationObservation::new(8, 12));
+        metrics
+            .start_scan_cycle_work_with_publication(
+                CurrentCycle {
+                    current: 12,
+                    ..Default::default()
+                },
+                Arc::new(RemoteScanProgress::default()),
+                observation.clone(),
+            )
+            .await;
+        observation.record(ScannerUsagePublicationStatus {
+            scanner_epoch: Some(8),
+            cycle: Some(12),
+            class: ScannerUsagePublicationClass::CompleteConverged,
+            outcome: ScannerUsagePublicationOutcome::Saved,
+            pending_bucket_count: Some(0),
+            ..Default::default()
+        });
+        observation.interrupt();
+        let interrupted = metrics.report().await.usage_publication;
+        assert_eq!(interrupted.outcome, ScannerUsagePublicationOutcome::Interrupted);
+        assert_eq!(interrupted.class, ScannerUsagePublicationClass::Unknown);
+        assert_eq!(interrupted.pending_bucket_count, None);
+
+        metrics.set_cycle(None).await;
+        observation.finish();
+        assert_eq!(metrics.report().await.usage_publication, ScannerUsagePublicationStatus::default());
+        let report = Metrics::new().report().await;
+        assert_eq!(report.usage_publication.pending_bucket_count, None);
+        let mut legacy = serde_json::to_value(report).expect("serialize scanner report");
+        legacy.as_object_mut().expect("report object").remove("usage_publication");
+        for field in [
+            "scan_progress_prepare_timeouts",
+            "scan_progress_writes",
+            "scan_progress_write_failures",
+        ] {
+            legacy.as_object_mut().expect("report object").remove(field);
+        }
+        let legacy: ScannerMetricsReport = serde_json::from_value(legacy).expect("decode legacy report");
+        assert_eq!(legacy.usage_publication, ScannerUsagePublicationStatus::default());
+        assert_eq!(
+            (
+                legacy.scan_progress_prepare_timeouts,
+                legacy.scan_progress_writes,
+                legacy.scan_progress_write_failures
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn usage_publication_rejects_snapshot_from_another_cycle() {
+        let observation = ScannerUsagePublicationObservation::new(8, 12);
+        observation.record(ScannerUsagePublicationStatus {
+            scanner_epoch: Some(8),
+            cycle: Some(13),
+            class: ScannerUsagePublicationClass::CompleteConverged,
+            outcome: ScannerUsagePublicationOutcome::Saved,
+            pending_bucket_count: Some(0),
+            ..Default::default()
+        });
+        let status = observation.snapshot();
+        assert_eq!((status.scanner_epoch, status.cycle), (Some(8), Some(12)));
+        assert_eq!(status.class, ScannerUsagePublicationClass::Unknown);
+        assert_eq!(status.pending_bucket_count, None);
+        let unfinished = ScannerUsagePublicationObservation::new(8, 13);
+        unfinished.finish();
+        assert_eq!(unfinished.snapshot().outcome, ScannerUsagePublicationOutcome::Unknown);
+    }
+
+    #[test]
+    fn usage_candidate_buckets_preserve_concurrent_updates() {
+        let metrics = Arc::new(Metrics::new());
+        let threads = (0..4)
+            .map(|_| {
+                let metrics = metrics.clone();
+                std::thread::spawn(move || {
+                    metrics::with_local_recorder(&metrics::NoopRecorder, || {
+                        for _ in 0..1000 {
+                            metrics.record_usage_candidate(
+                                ScannerUsageCandidateKind::Completed,
+                                ScannerUsageCandidateOutcome::Merge,
+                            );
+                        }
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().expect("candidate counter thread");
+        }
+        let rows = metrics.usage_candidate_counts();
+        assert_eq!(rows.iter().map(|row| row.count).sum::<u64>(), 4000);
+        assert_eq!(rows.iter().find(|row| row.kind == ScannerUsageCandidateKind::Completed && row.outcome == ScannerUsageCandidateOutcome::Merge).expect("merge bucket").count, 4000);
     }
 }

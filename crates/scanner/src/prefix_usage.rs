@@ -28,7 +28,7 @@ use crate::storage_api::owner::{
     EcstoreSetDisks, EcstoreStore, ecstore_is_reserved_or_invalid_bucket, ecstore_resolve_object_store_handle,
 };
 use futures::future::join_all;
-use rustfs_data_usage::{PrefixUsageEntry, PrefixUsageSummary};
+use rustfs_data_usage::{PrefixUsageEntry, PrefixUsageQuery, PrefixUsageSummary};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -81,7 +81,17 @@ struct CachedResponse {
 
 /// Cache key: (lowercased bucket, normalized prefix, max entries).
 type PrefixUsageCacheKey = (String, String, usize);
-type PrefixUsageCacheMap = Option<HashMap<PrefixUsageCacheKey, CachedResponse>>;
+enum PrefixUsageCacheEntry {
+    Computing(Arc<()>),
+    Ready(CachedResponse),
+}
+
+enum PrefixUsageLookup {
+    Hit(Arc<BucketPrefixUsageResponse>),
+    Compute(Arc<()>),
+}
+
+type PrefixUsageCacheMap = Option<HashMap<PrefixUsageCacheKey, PrefixUsageCacheEntry>>;
 
 static PREFIX_USAGE_CACHE: Mutex<PrefixUsageCacheMap> = Mutex::new(None);
 
@@ -114,14 +124,15 @@ pub async fn bucket_prefix_usage(
     }
     let normalized_prefix = prefix.trim_matches('/').to_string();
     let cache_key = (bucket.to_ascii_lowercase(), normalized_prefix.clone(), max_entries);
-    if let Some(response) = lookup_cached(&cache_key) {
-        return Ok((*response).clone());
-    }
+    let reservation = match lookup_or_reserve(&cache_key) {
+        PrefixUsageLookup::Hit(response) => return Ok((*response).clone()),
+        PrefixUsageLookup::Compute(reservation) => reservation,
+    };
 
     let store = ecstore_resolve_object_store_handle()
         .ok_or_else(|| ScannerError::Other("object store is not initialized".to_string()))?;
     let response = Arc::new(compute_prefix_usage(store, bucket, &normalized_prefix, max_entries).await);
-    store_cached(cache_key, response.clone());
+    store_cached(&cache_key, &reservation, response.clone());
     Ok((*response).clone())
 }
 
@@ -133,6 +144,7 @@ async fn compute_prefix_usage(
 ) -> BucketPrefixUsageResponse {
     let sets: Vec<Arc<EcstoreSetDisks>> = store.all_set_disks();
     let sets_total = sets.len();
+    let per_set_max_entries = if sets_total <= 1 { max_entries } else { usize::MAX };
     let cache_name = format!("{bucket}/{DATA_USAGE_CACHE_NAME}");
 
     let per_set = join_all(sets.into_iter().map(|set| {
@@ -175,12 +187,25 @@ async fn compute_prefix_usage(
                 return None;
             }
             let last_update = loaded.info.last_update;
-            let query = loaded.prefix_usage(bucket, prefix, max_entries);
+            // Fetch all sub-prefixes per set when sets_total > 1 so cross-set
+            // aggregation merges every set's contribution before truncating
+            // to the caller's max_entries bound.
+            let query = loaded.prefix_usage(bucket, prefix, per_set_max_entries);
             Some((query, last_update))
         }
     }))
     .await;
 
+    aggregate_set_prefix_usage(bucket, prefix, max_entries, sets_total, per_set.into_iter().flatten())
+}
+
+fn aggregate_set_prefix_usage(
+    bucket: &str,
+    prefix: &str,
+    max_entries: usize,
+    sets_total: usize,
+    per_set: impl IntoIterator<Item = (Option<PrefixUsageQuery>, Option<SystemTime>)>,
+) -> BucketPrefixUsageResponse {
     let mut usage = PrefixUsageSummary::default();
     let mut sub_prefix_map: HashMap<String, PrefixUsageSummary> = HashMap::new();
     let mut sets_reporting = 0usize;
@@ -190,7 +215,7 @@ async fn compute_prefix_usage(
     let mut truncated = false;
     let mut last_update: Option<SystemTime> = None;
 
-    for (query, set_last_update) in per_set.into_iter().flatten() {
+    for (query, set_last_update) in per_set {
         // last_update counts every set that has scanned the bucket, even
         // when the prefix itself is absent on that set.
         if let Some(set_last_update) = set_last_update
@@ -229,8 +254,7 @@ async fn compute_prefix_usage(
             .cmp(&left.usage.size)
             .then_with(|| left.prefix.cmp(&right.prefix))
     });
-    // Merged rows can exceed max_entries only when per-set truncation
-    // already flagged; enforce the caller bound on the merged view too.
+    // Enforce the caller bound on the merged cross-set breakdown.
     if sub_prefixes.len() > max_entries {
         truncated = true;
         sub_prefixes.truncate(max_entries);
@@ -253,40 +277,46 @@ async fn compute_prefix_usage(
     }
 }
 
-fn lookup_cached(key: &(String, String, usize)) -> Option<Arc<BucketPrefixUsageResponse>> {
-    let mut guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
-    let map = guard.as_mut()?;
-    let cached = map.get(key)?;
-    if cached.computed_at.elapsed() > CACHE_TTL {
-        map.remove(key);
-        return None;
-    }
-    Some(cached.response.clone())
-}
-
-fn store_cached(key: (String, String, usize), response: Arc<BucketPrefixUsageResponse>) {
+fn lookup_or_reserve(key: &PrefixUsageCacheKey) -> PrefixUsageLookup {
     let mut guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    // Bound the cache: drop expired entries first, and if the cap is still
-    // exceeded clear wholesale — the next queries recompute in milliseconds.
+    match map.get(key) {
+        Some(PrefixUsageCacheEntry::Ready(cached)) if cached.computed_at.elapsed() <= CACHE_TTL => {
+            return PrefixUsageLookup::Hit(cached.response.clone());
+        }
+        Some(PrefixUsageCacheEntry::Computing(reservation)) => return PrefixUsageLookup::Compute(reservation.clone()),
+        _ => {}
+    }
+
     if map.len() >= CACHE_MAX_ENTRIES {
-        map.retain(|_, cached| cached.computed_at.elapsed() <= CACHE_TTL);
+        map.retain(|_, entry| !matches!(entry, PrefixUsageCacheEntry::Ready(cached) if cached.computed_at.elapsed() > CACHE_TTL));
         if map.len() >= CACHE_MAX_ENTRIES {
             map.clear();
         }
     }
-    map.insert(
-        key,
-        CachedResponse {
+    let reservation = Arc::new(());
+    map.insert(key.clone(), PrefixUsageCacheEntry::Computing(reservation.clone()));
+    PrefixUsageLookup::Compute(reservation)
+}
+
+fn store_cached(key: &PrefixUsageCacheKey, reservation: &Arc<()>, response: Arc<BucketPrefixUsageResponse>) {
+    let mut guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(entry) = guard.as_mut().and_then(|map| map.get_mut(key))
+        && matches!(entry, PrefixUsageCacheEntry::Computing(owner) if Arc::ptr_eq(owner, reservation))
+    {
+        // Invalidation or eviction retires the reservation with its entry.
+        *entry = PrefixUsageCacheEntry::Ready(CachedResponse {
             computed_at: std::time::Instant::now(),
             response,
-        },
-    );
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CACHE_MAX_ENTRIES, PREFIX_USAGE_CACHE, invalidate_prefix_usage_cache, store_cached};
+    use super::{
+        CACHE_MAX_ENTRIES, PREFIX_USAGE_CACHE, PrefixUsageLookup, invalidate_prefix_usage_cache, lookup_or_reserve, store_cached,
+    };
     use rustfs_data_usage::PrefixUsageSummary;
 
     fn response(bucket: &str) -> super::BucketPrefixUsageResponse {
@@ -305,10 +335,10 @@ mod tests {
     }
 
     fn seed(bucket: &str, prefix: &str) {
-        store_cached(
-            (bucket.to_ascii_lowercase(), prefix.to_string(), 10),
-            std::sync::Arc::new(response(bucket)),
-        );
+        let key = (bucket.to_ascii_lowercase(), prefix.to_string(), 10);
+        if let PrefixUsageLookup::Compute(reservation) = lookup_or_reserve(&key) {
+            store_cached(&key, &reservation, std::sync::Arc::new(response(bucket)));
+        }
     }
 
     fn contains(bucket: &str, prefix: &str) -> bool {
@@ -336,6 +366,28 @@ mod tests {
         invalidate_prefix_usage_cache("");
         assert!(!contains("beta", "y"));
 
+        // A query on the previous generation may finish after its replacement.
+        let key = ("alpha".to_owned(), "x".to_owned(), 10);
+        for invalidate in ["alpha", ""] {
+            let PrefixUsageLookup::Compute(old) = lookup_or_reserve(&key) else {
+                panic!("expected cold lookup")
+            };
+            invalidate_prefix_usage_cache(invalidate);
+            let PrefixUsageLookup::Compute(new) = lookup_or_reserve(&key) else {
+                panic!("expected replacement")
+            };
+            // A late old result must not claim the replacement's still-computing slot.
+            store_cached(&key, &old, std::sync::Arc::new(response("alpha")));
+            let expected = std::sync::Arc::new(response("alpha"));
+            store_cached(&key, &new, expected.clone());
+            store_cached(&key, &old, std::sync::Arc::new(response("alpha")));
+            let PrefixUsageLookup::Hit(actual) = lookup_or_reserve(&key) else {
+                panic!("expected cached result")
+            };
+            assert!(std::sync::Arc::ptr_eq(&actual, &expected));
+            invalidate_prefix_usage_cache("alpha");
+        }
+
         // Hard cap: overflow clears rather than grows.
         for index in 0..=(CACHE_MAX_ENTRIES / 2) {
             let bucket = format!("cap-bucket-{index}");
@@ -345,5 +397,85 @@ mod tests {
         let guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
         let map = guard.as_ref().expect("seeded");
         assert!(map.len() <= CACHE_MAX_ENTRIES, "cache must stay bounded, got {}", map.len());
+    }
+
+    #[test]
+    fn multi_set_aggregation_merges_untruncated_set_breakdowns_before_applying_max_entries() {
+        use crate::data_usage_define::{DataUsageCache, DataUsageEntry};
+
+        let mut set0 = DataUsageCache::default();
+        set0.info.name = "bucket".to_string();
+        set0.replace(
+            "bucket",
+            "",
+            DataUsageEntry {
+                size: 190,
+                objects: 2,
+                versions: 2,
+                ..Default::default()
+            },
+        );
+        set0.replace(
+            "bucket/a",
+            "bucket",
+            DataUsageEntry {
+                size: 100,
+                objects: 1,
+                versions: 1,
+                ..Default::default()
+            },
+        );
+        set0.replace(
+            "bucket/b",
+            "bucket",
+            DataUsageEntry {
+                size: 90,
+                objects: 1,
+                versions: 1,
+                ..Default::default()
+            },
+        );
+
+        let mut set1 = DataUsageCache::default();
+        set1.info.name = "bucket".to_string();
+        set1.replace(
+            "bucket",
+            "",
+            DataUsageEntry {
+                size: 190,
+                objects: 2,
+                versions: 2,
+                ..Default::default()
+            },
+        );
+        set1.replace(
+            "bucket/c",
+            "bucket",
+            DataUsageEntry {
+                size: 100,
+                objects: 1,
+                versions: 1,
+                ..Default::default()
+            },
+        );
+        set1.replace(
+            "bucket/b",
+            "bucket",
+            DataUsageEntry {
+                size: 90,
+                objects: 1,
+                versions: 1,
+                ..Default::default()
+            },
+        );
+
+        let q0 = set0.prefix_usage("bucket", "", usize::MAX);
+        let q1 = set1.prefix_usage("bucket", "", usize::MAX);
+        let merged = super::aggregate_set_prefix_usage("bucket", "", 1, 2, vec![(q0, None), (q1, None)]);
+        assert!(merged.truncated);
+        assert_eq!(merged.sub_prefixes.len(), 1);
+        assert_eq!(merged.sub_prefixes[0].prefix, "b");
+        assert_eq!(merged.sub_prefixes[0].usage.size, 180);
+        assert_eq!(merged.sub_prefixes[0].usage.objects, 2);
     }
 }

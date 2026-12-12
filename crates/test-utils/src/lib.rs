@@ -154,7 +154,9 @@ pub struct TestECStoreEnvBuilder {
     disk_count: usize,
     prefix: String,
     base_dir: Option<PathBuf>,
+    use_volume_pool_identity: bool,
     init_bucket_metadata: bool,
+    shutdown: CancellationToken,
 }
 
 impl Default for TestECStoreEnvBuilder {
@@ -163,7 +165,9 @@ impl Default for TestECStoreEnvBuilder {
             disk_count: 4,
             prefix: "rustfs_test_utils".to_string(),
             base_dir: None,
+            use_volume_pool_identity: false,
             init_bucket_metadata: true,
+            shutdown: CancellationToken::new(),
         }
     }
 }
@@ -189,10 +193,23 @@ impl TestECStoreEnvBuilder {
         self
     }
 
+    /// Use the local drive arguments as the persisted pool identity so this
+    /// fixture can be reopened through the server's normal volume parser.
+    pub fn use_volume_pool_identity(mut self) -> Self {
+        self.use_volume_pool_identity = true;
+        self
+    }
+
     /// Whether to run `init_bucket_metadata_sys` after the store comes up
     /// (default `true`, as the heal bootstraps did).
     pub fn init_bucket_metadata(mut self, yes: bool) -> Self {
         self.init_bucket_metadata = yes;
+        self
+    }
+
+    /// Supply the shutdown token passed to the store's background workers.
+    pub fn shutdown_token(mut self, token: CancellationToken) -> Self {
+        self.shutdown = token;
         self
     }
 
@@ -232,7 +249,15 @@ impl TestECStoreEnvBuilder {
             set_count: 1,
             drives_per_set: self.disk_count,
             endpoints: Endpoints::from(endpoints),
-            cmd_line: "test".to_string(),
+            cmd_line: if self.use_volume_pool_identity {
+                disk_paths
+                    .iter()
+                    .map(|path| path.to_str().expect("utf-8 disk path"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                "test".to_string()
+            },
             platform: format!("OS: {} | Arch: {}", std::env::consts::OS, std::env::consts::ARCH),
         };
         let endpoint_pools = EndpointServerPools::from(vec![pool_endpoints]);
@@ -242,7 +267,7 @@ impl TestECStoreEnvBuilder {
         // Port 0 keeps ECStore-backed integration binaries parallel-safe under
         // nextest: no fixed peer port is ever shared between test processes.
         let server_addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("parse test addr");
-        let ecstore = ECStore::new(server_addr, endpoint_pools.clone(), CancellationToken::new())
+        let ecstore = ECStore::new(server_addr, endpoint_pools.clone(), self.shutdown)
             .await
             .expect("build test ECStore");
 

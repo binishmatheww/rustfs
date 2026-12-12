@@ -50,11 +50,44 @@ impl ScannerPauseBacklogRetirementError {
     }
 }
 
+/// The same native planner runs before repair and after each durable phase.
+/// Keep this context bounded without exposing replica payloads or revisions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScannerPauseBacklogRetirementPhase {
+    InitialRead,
+    SeedReadback,
+    CommitReadback,
+    StabilizeReadback,
+    FinalCheck,
+}
+
+impl ScannerPauseBacklogRetirementPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InitialRead => "initial_read",
+            Self::SeedReadback => "seed_readback",
+            Self::CommitReadback => "commit_readback",
+            Self::StabilizeReadback => "stabilize_readback",
+            Self::FinalCheck => "final_check",
+        }
+    }
+
+    pub(crate) fn planner_error(self, err: ScannerPauseBacklogRetirementError) -> Error {
+        data_movement_context_error(
+            format!("scanner pause backlog retirement planner failed during {}: {err}", self.as_str()),
+            err,
+        )
+    }
+}
+
 /// A bounded, storage-fenced native replica. Only a confirmed missing object
 /// has no payload; read failures never enter the Scanner verifier.
 pub struct ScannerPauseBacklogRetirementReplica {
     pub pool_index: usize,
     pub set_index: usize,
+    pub set_id: Option<uuid::Uuid>,
+    /// False for retiring members retained only to verify the old commit proof.
+    pub writable: bool,
     pub data: Option<Vec<u8>>,
 }
 
@@ -104,10 +137,12 @@ impl ScannerPauseBacklogRetirementRead {
     }
 }
 
-async fn read_replica(set: Arc<SetDisks>) -> Result<ScannerPauseBacklogRetirementRead> {
+async fn read_replica((set, writable): (Arc<SetDisks>, bool)) -> Result<ScannerPauseBacklogRetirementRead> {
     let mut replica = ScannerPauseBacklogRetirementReplica {
         pool_index: set.pool_index,
         set_index: set.set_index,
+        set_id: Some(set.persistent_set_id()?),
+        writable,
         data: None,
     };
     let opts = ObjectOptions {
@@ -156,7 +191,7 @@ async fn read_replica(set: Arc<SetDisks>) -> Result<ScannerPauseBacklogRetiremen
 pub(crate) async fn read_scanner_pause_backlog_retirement_replicas(
     source_pool_index: usize,
     source_set_index: usize,
-    sets: Vec<Arc<SetDisks>>,
+    sets: Vec<(Arc<SetDisks>, bool)>,
 ) -> Result<Vec<ScannerPauseBacklogRetirementRead>> {
     let replicas = join_all(sets.into_iter().map(read_replica))
         .await
@@ -170,23 +205,65 @@ pub(crate) async fn read_scanner_pause_backlog_retirement_replicas(
     Ok(replicas)
 }
 
+/// Inspect cohort retirement reads to determine whether any replica references
+/// legacy full-pool commit membership outside the bounded cohort.
+pub(crate) fn scanner_pause_backlog_retirement_needs_full_membership(replicas: &[ScannerPauseBacklogRetirementRead]) -> bool {
+    replicas.iter().any(|read| {
+        let Some(data) = read.replica.data.as_deref() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+            return true;
+        };
+        match value
+            .get("committed")
+            .and_then(|c| c.get("replicas"))
+            .and_then(|r| r.as_array())
+        {
+            Some(members) => members.iter().any(|member| {
+                let member_set_id = member
+                    .get("set_id")
+                    .and_then(|id| id.as_str())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                let member_pool = member.get("pool_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let member_set = member.get("set_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                !replicas.iter().any(|candidate| {
+                    member_set_id.is_some_and(|id| candidate.replica.set_id == Some(id))
+                        || (member_set_id.is_none()
+                            && member_pool == Some(candidate.replica.pool_index)
+                            && member_set == Some(candidate.replica.set_index))
+                })
+            }),
+            None => value.get("stable").is_some_and(|s| !s.is_null()),
+        }
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("scanner pause backlog native retirement planner is unavailable during {phase}")]
+struct ScannerPauseBacklogPlannerUnavailable {
+    phase: &'static str,
+}
+
 pub(crate) fn plan_scanner_pause_backlog_retirement(
     source_pool_index: usize,
     replicas: &[ScannerPauseBacklogRetirementRead],
+    phase: ScannerPauseBacklogRetirementPhase,
 ) -> Result<Option<ScannerPauseBacklogRetirementPlan>> {
     let planner = RETIREMENT_PLANNER
         .get()
-        .ok_or_else(|| Error::other("scanner pause backlog native retirement planner is unavailable"))?;
+        .ok_or_else(|| Error::other(ScannerPauseBacklogPlannerUnavailable { phase: phase.as_str() }))?;
     let snapshots = replicas
         .iter()
         .map(|read| ScannerPauseBacklogRetirementReplica {
             pool_index: read.replica.pool_index,
             set_index: read.replica.set_index,
+            set_id: read.replica.set_id,
+            writable: read.replica.writable,
             data: read.replica.data.clone(),
         })
         .collect::<Vec<_>>();
-    planner(source_pool_index, &snapshots)
-        .map_err(|err| data_movement_context_error(format!("scanner pause backlog retirement planner failed: {err}"), err))
+    planner(source_pool_index, &snapshots).map_err(|err| phase.planner_error(err))
 }
 
 /// The native writer and retirement handoff use the same conditional, full-tail
@@ -313,5 +390,199 @@ pub mod test_util {
             return Err(Error::other(InjectedWriteFailure { phase }));
         }
         Ok(Some(fault))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_movement::data_movement_stage_source_as;
+    use proptest::prelude::*;
+
+    fn cohort_probe_read(
+        data: Vec<u8>,
+        pool_index: usize,
+        set_index: usize,
+        set_id: uuid::Uuid,
+    ) -> ScannerPauseBacklogRetirementRead {
+        ScannerPauseBacklogRetirementRead {
+            replica: ScannerPauseBacklogRetirementReplica {
+                pool_index,
+                set_index,
+                set_id: Some(set_id),
+                writable: true,
+                data: Some(data),
+            },
+            etag: None,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn retirement_cohort_probe_expands_malformed_bytes(data in prop::collection::vec(any::<u8>(), 0..4097)) {
+            prop_assume!(serde_json::from_slice::<serde_json::Value>(&data).is_err());
+            let read = cohort_probe_read(data, 0, 0, uuid::Uuid::from_u128(1));
+            prop_assert!(scanner_pause_backlog_retirement_needs_full_membership(&[read]));
+        }
+
+        #[test]
+        fn retirement_cohort_probe_respects_persistent_membership(
+            pool in any::<usize>(),
+            set in any::<usize>(),
+            identity in 1_u128..u128::MAX,
+            outside in any::<bool>(),
+            legacy in any::<bool>(),
+        ) {
+            let current = uuid::Uuid::from_u128(identity);
+            let member_id = uuid::Uuid::from_u128(identity + u128::from(outside));
+            let mut member = serde_json::json!({"pool_index": pool, "set_index": set});
+            if legacy {
+                member["set_index"] = serde_json::json!(if outside { set ^ 1 } else { set });
+            } else {
+                member["set_id"] = serde_json::json!(member_id);
+            }
+            let data = serde_json::to_vec(&serde_json::json!({"committed": {"replicas": [member]}}))
+                .expect("encode cohort discovery fixture");
+            let read = cohort_probe_read(data, pool, set, current);
+            prop_assert_eq!(scanner_pause_backlog_retirement_needs_full_membership(&[read]), outside);
+        }
+    }
+
+    #[test]
+    fn retirement_cohort_probe_expands_deep_json_and_legacy_stable_records() {
+        let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+        for data in [deep.into_bytes(), br#"{"stable":{"generation":1}}"#.to_vec()] {
+            let read = cohort_probe_read(data, 0, 0, uuid::Uuid::from_u128(1));
+            assert!(scanner_pause_backlog_retirement_needs_full_membership(&[read]));
+        }
+    }
+
+    fn failing_planner(
+        source_pool_index: usize,
+        replicas: &[ScannerPauseBacklogRetirementReplica],
+    ) -> std::result::Result<Option<ScannerPauseBacklogRetirementPlan>, ScannerPauseBacklogRetirementError> {
+        assert!(replicas.is_empty(), "the callback fixture needs no storage replicas");
+        Err(match source_pool_index {
+            0 => ScannerPauseBacklogRetirementError::HandoffConflict {
+                reason: "original reason".to_owned(),
+            },
+            1 => ScannerPauseBacklogRetirementError::AuthorityConflict {
+                reason: "original reason".to_owned(),
+            },
+            2 => ScannerPauseBacklogRetirementError::InvalidRecord {
+                reason: "original reason".to_owned(),
+            },
+            _ => panic!("unexpected planner fixture source {source_pool_index}"),
+        })
+    }
+
+    #[test]
+    fn retirement_planner_phase_context_preserves_every_typed_error() {
+        const TEST_NAME: &str =
+            "data_movement::scanner_backlog::tests::retirement_planner_phase_context_preserves_every_typed_error";
+        const CHILD: &str = "RUSTFS_TEST_RETIREMENT_PLANNER_PHASE_CHILD";
+        if std::env::var(CHILD).ok().as_deref() != Some(TEST_NAME) {
+            // Registration is process-global and must not replace another test's planner.
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture", "--color", "never"])
+                .env(CHILD, TEST_NAME)
+                .output()
+                .expect("start isolated retirement planner test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let one_passed = stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"));
+            assert!(
+                output.status.success() && one_passed,
+                "isolated planner regression must execute exactly one passing test: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let phases = [
+            (ScannerPauseBacklogRetirementPhase::InitialRead, "initial_read"),
+            (ScannerPauseBacklogRetirementPhase::SeedReadback, "seed_readback"),
+            (ScannerPauseBacklogRetirementPhase::CommitReadback, "commit_readback"),
+            (ScannerPauseBacklogRetirementPhase::StabilizeReadback, "stabilize_readback"),
+            (ScannerPauseBacklogRetirementPhase::FinalCheck, "final_check"),
+        ];
+        for (phase, label) in phases {
+            let unavailable = match plan_scanner_pause_backlog_retirement(0, &[], phase) {
+                Ok(_) => panic!("unregistered planner must fail during {label}"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                unavailable.to_string(),
+                format!("Io error: scanner pause backlog native retirement planner is unavailable during {label}"),
+            );
+            let Error::Io(io_error) = &unavailable else {
+                panic!("unregistered planner must retain its IO error boundary during {label}");
+            };
+            let recovered = io_error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<ScannerPauseBacklogPlannerUnavailable>())
+                .expect("unregistered planner must retain its typed cause");
+            assert_eq!(recovered.phase, label);
+            assert!(data_movement_stage_source_as::<ScannerPauseBacklogRetirementError>(&unavailable).is_none());
+            let same_failure = plan_scanner_pause_backlog_retirement(0, &[], phase)
+                .err()
+                .expect("a second unregistered call must fail in the same phase");
+            let errors = [
+                Some(
+                    unavailable
+                        .narrow_to_disk()
+                        .expect("planner IO error must cross the disk boundary"),
+                ),
+                Some(
+                    same_failure
+                        .narrow_to_disk()
+                        .expect("same-phase planner IO error must cross the disk boundary"),
+                ),
+            ];
+            let (count, _) = crate::disk::error_reduce::reduce_errs(&errors, &[]);
+            assert_eq!(count, 2, "same-phase planner failures must share one quorum bucket");
+        }
+        register_scanner_pause_backlog_retirement_planner(failing_planner);
+        for (phase, label) in phases {
+            for (source_pool_index, source) in [
+                ScannerPauseBacklogRetirementError::HandoffConflict {
+                    reason: "original reason".to_owned(),
+                },
+                ScannerPauseBacklogRetirementError::AuthorityConflict {
+                    reason: "original reason".to_owned(),
+                },
+                ScannerPauseBacklogRetirementError::InvalidRecord {
+                    reason: "original reason".to_owned(),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let discriminant = std::mem::discriminant(&source);
+                let retryable = source.is_retryable_handoff_conflict();
+                let original = source.to_string();
+                let error = match plan_scanner_pause_backlog_retirement(source_pool_index, &[], phase) {
+                    Ok(_) => panic!("the registered planner fixture must fail during {label}"),
+                    Err(error) => error,
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!("Io error: scanner pause backlog retirement planner failed during {label}: {original}")
+                );
+                let recovered = data_movement_stage_source_as::<ScannerPauseBacklogRetirementError>(&error)
+                    .expect("the worker classifier must still reach the original native error");
+                assert_eq!(std::mem::discriminant(recovered), discriminant);
+                assert_eq!(recovered.to_string(), original);
+                assert_eq!(recovered.is_retryable_handoff_conflict(), retryable);
+                let mut source = std::error::Error::source(&error);
+                let mut found_native = false;
+                while let Some(cause) = source {
+                    found_native |= cause.downcast_ref::<ScannerPauseBacklogRetirementError>().is_some();
+                    source = cause.source();
+                }
+                assert!(found_native, "the standard source chain must retain the native error during {label}");
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::rules::TargetIdSet;
 use hashbrown::HashMap;
 use jiff::{Timestamp, tz::TimeZone};
 use rustfs_s3_ops::is_object_removed_event;
@@ -170,6 +171,10 @@ pub struct Event {
     pub glacier_event_data: Option<GlacierEventData>,
     /// Information about the source of the event
     pub source: Source,
+    #[serde(skip)]
+    pub(crate) bucket_incarnation_id: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub(crate) bucket_removed_targets: Option<TargetIdSet>,
 }
 
 impl Event {
@@ -195,6 +200,8 @@ impl Event {
         user_metadata.insert("x-request-time".to_string(), format_timestamp_rfc3339_millis(&Timestamp::now()));
 
         Event {
+            bucket_incarnation_id: None,
+            bucket_removed_targets: None,
             event_version: event_schema_version(event_name).to_string(),
             event_source: "rustfs:s3".to_string(),
             aws_region: "us-east-1".to_string(),
@@ -245,12 +252,12 @@ impl Event {
             None => sequencer_from_timestamp(event_time),
         };
 
-        let mut resp_elements = args.resp_elements.clone();
+        let mut resp_elements = args.resp_elements;
         initialize_response_elements(&mut resp_elements, &["x-amz-request-id", "x-amz-id-2"]);
 
         // URL encoding of object keys
         let key_name = form_urlencoded::byte_serialize(args.object.name.as_bytes()).collect::<String>();
-        let principal_id = args.req_params.get("principalId").unwrap_or(&String::new()).to_string();
+        let principal_id = args.req_params.get("principalId").cloned().unwrap_or_default();
 
         // An unversioned object must omit `versionId` entirely rather than emit it as
         // an empty string. Prefer the object's own version id, fall back to the
@@ -261,20 +268,19 @@ impl Event {
         let version_id = args
             .object
             .version_id
-            .clone()
             .filter(|v| !v.is_empty())
-            .or_else(|| Some(args.version_id.clone()))
+            .or(Some(args.version_id))
             .filter(|v| !v.is_empty());
 
         let mut s3_metadata = Metadata {
             schema_version: "1.0".to_string(),
             configuration_id: "Config".to_string(), // or from args
             bucket: Bucket {
-                name: args.bucket_name.clone(),
+                arn: format!("arn:aws:s3:::{}", args.bucket_name),
+                name: args.bucket_name,
                 owner_identity: Identity {
                     principal_id: principal_id.clone(),
                 },
-                arn: format!("arn:aws:s3:::{}", args.bucket_name),
             },
             object: Object {
                 key: key_name,
@@ -288,8 +294,8 @@ impl Event {
 
         if !is_removed_event {
             s3_metadata.object.size = Some(args.object.size);
-            s3_metadata.object.e_tag = args.object.etag.clone();
-            s3_metadata.object.content_type = args.object.content_type.clone();
+            s3_metadata.object.e_tag = args.object.etag;
+            s3_metadata.object.content_type = args.object.content_type;
             // Filter out internal/reserved metadata so it never leaks to downstream
             // notification targets (webhook/MQ). RustFS stores internal metadata under both
             // `x-rustfs-internal-*` and `x-minio-internal-*` (see rustfs_utils metadata_compat),
@@ -308,11 +314,7 @@ impl Event {
 
         let glacier_event_data = if args.event_name == EventName::ObjectRestoreCompleted {
             args.object.restore_expires.and_then(|expiry_time| {
-                let storage_class = args
-                    .object
-                    .storage_class
-                    .clone()
-                    .or_else(|| args.object.transitioned_tier.clone())?;
+                let storage_class = args.object.storage_class.or(args.object.transitioned_tier)?;
                 Some(GlacierEventData {
                     restore_event_data: RestoreEventData {
                         lifecycle_restoration_expiry_time: format_timestamp_rfc3339_millis(&expiry_time),
@@ -325,6 +327,8 @@ impl Event {
         };
 
         Self {
+            bucket_incarnation_id: args.bucket_incarnation_id,
+            bucket_removed_targets: args.bucket_removed_targets,
             event_version: event_schema_version(args.event_name).to_string(),
             event_source: "rustfs:s3".to_string(),
             aws_region: args.req_params.get("region").cloned().unwrap_or_default(),
@@ -364,7 +368,7 @@ where
 }
 
 fn format_timestamp_rfc3339_millis(value: &Timestamp) -> String {
-    let utc = value.to_zoned(TimeZone::UTC);
+    let utc = value.to_zoned_datetime(TimeZone::UTC);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         utc.year(),
@@ -386,12 +390,16 @@ fn sequencer_from_timestamp(value: Timestamp) -> String {
 
 fn initialize_response_elements(elements: &mut HashMap<String, String>, keys: &[&str]) {
     for key in keys {
-        elements.entry(key.to_string()).or_default();
+        elements.entry_ref(*key).or_default();
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct EventArgs {
+    /// Bucket identity established by the producing operation.
+    pub bucket_incarnation_id: Option<uuid::Uuid>,
+    /// Delivery targets captured before a successful bucket removal withdraws its rules.
+    pub bucket_removed_targets: Option<TargetIdSet>,
     pub event_name: EventName,
     pub bucket_name: String,
     pub object: NotifyObjectInfo,
@@ -441,6 +449,8 @@ impl EventArgs {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct EventArgsBuilder {
+    bucket_incarnation_id: Option<uuid::Uuid>,
+    bucket_removed_targets: Option<TargetIdSet>,
     event_name: EventName,
     bucket_name: String,
     object: NotifyObjectInfo,
@@ -461,6 +471,18 @@ impl EventArgsBuilder {
             object: object.into(),
             ..Default::default()
         }
+    }
+
+    /// Carries the operation's confirmed bucket identity to event dispatch.
+    pub fn bucket_incarnation_id(mut self, incarnation_id: Option<uuid::Uuid>) -> Self {
+        self.bucket_incarnation_id = incarnation_id;
+        self
+    }
+
+    /// Uses the subscription targets captured before deletion.
+    pub fn bucket_removed_targets(mut self, targets: TargetIdSet) -> Self {
+        self.bucket_removed_targets = Some(targets);
+        self
     }
 
     /// Sets the event name.
@@ -534,6 +556,8 @@ impl EventArgsBuilder {
     /// This method consumes the builder and returns the constructed `EventArgs`.
     pub fn build(self) -> EventArgs {
         EventArgs {
+            bucket_incarnation_id: self.bucket_incarnation_id,
+            bucket_removed_targets: self.bucket_removed_targets,
             event_name: self.event_name,
             bucket_name: self.bucket_name,
             object: self.object,
@@ -601,24 +625,87 @@ mod tests {
 
     #[test]
     fn object_restore_completed_includes_glacier_event_data() {
-        let args = EventArgsBuilder::new(
-            EventName::ObjectRestoreCompleted,
-            "bucket",
-            NotifyObjectInfo {
-                bucket: "bucket".to_string(),
-                name: "key".to_string(),
-                restore_expires: Timestamp::new(1_700_000_000, 0).ok(),
-                storage_class: Some("GLACIER".to_string()),
-                ..Default::default()
-            },
-        )
-        .build();
-        let event = Event::new(args);
+        for (storage_class, transitioned_tier, expected) in [
+            (Some("GLACIER"), Some("DEEP_ARCHIVE"), Some("GLACIER")),
+            (None, Some("DEEP_ARCHIVE"), Some("DEEP_ARCHIVE")),
+            (None, None, None),
+        ] {
+            let args = EventArgsBuilder::new(
+                EventName::ObjectRestoreCompleted,
+                "bucket",
+                NotifyObjectInfo {
+                    bucket: "bucket".to_string(),
+                    name: "key".to_string(),
+                    restore_expires: Timestamp::new(1_700_000_000, 0).ok(),
+                    storage_class: storage_class.map(str::to_string),
+                    transitioned_tier: transitioned_tier.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .build();
+            let event = Event::new(args);
 
-        assert_eq!(event.event_version, "2.3");
-        let glacier = event.glacier_event_data.expect("glacier event data should be present");
-        assert_eq!(glacier.restore_event_data.lifecycle_restoration_expiry_time, "2023-11-14T22:13:20.000Z");
-        assert_eq!(glacier.restore_event_data.lifecycle_restore_storage_class, "GLACIER");
+            assert_eq!(event.event_version, "2.3");
+            match expected {
+                Some(expected) => {
+                    let glacier = event
+                        .glacier_event_data
+                        .expect("restore class should produce glacier event data");
+                    assert_eq!(glacier.restore_event_data.lifecycle_restoration_expiry_time, "2023-11-14T22:13:20.000Z");
+                    assert_eq!(glacier.restore_event_data.lifecycle_restore_storage_class, expected);
+                }
+                None => assert!(event.glacier_event_data.is_none()),
+            }
+        }
+    }
+
+    #[test]
+    fn event_new_preserves_owned_request_and_response_context() {
+        for (request_id, host_id) in [(None, None), (Some("request-id"), Some("host-id")), (Some(""), None)] {
+            let req_params = HashMap::from([
+                ("principalId".to_string(), "actor".to_string()),
+                ("region".to_string(), "region-1".to_string()),
+                ("custom".to_string(), "request-value".to_string()),
+            ]);
+            let mut resp_elements = HashMap::from([("custom".to_string(), "response-value".to_string())]);
+            if let Some(id) = request_id {
+                resp_elements.insert("x-amz-request-id".to_string(), id.to_string());
+            }
+            if let Some(id) = host_id {
+                resp_elements.insert("x-amz-id-2".to_string(), id.to_string());
+            }
+            let args = EventArgsBuilder::new(
+                EventName::ObjectRemovedDeleteMarkerCreated,
+                "bucket",
+                NotifyObjectInfo {
+                    name: "folder/a b".to_string(),
+                    ..Default::default()
+                },
+            )
+            .version_id("marker-version")
+            .req_params(req_params.clone())
+            .resp_elements(resp_elements)
+            .host("client.example")
+            .port(1234)
+            .user_agent("test-agent")
+            .build();
+            let event = Event::new(args);
+            assert_eq!(event.s3.bucket.name, "bucket");
+            assert_eq!(event.s3.bucket.arn, "arn:aws:s3:::bucket");
+            assert_eq!(event.s3.bucket.owner_identity.principal_id, "actor");
+            assert_eq!(event.user_identity.principal_id, "actor");
+            assert_eq!(event.aws_region, "region-1");
+            assert_eq!(event.request_parameters, req_params);
+            assert_eq!(event.response_elements["x-amz-request-id"], request_id.unwrap_or_default());
+            assert_eq!(event.response_elements["x-amz-id-2"], host_id.unwrap_or_default());
+            assert_eq!(event.response_elements["custom"], "response-value");
+            assert_eq!(event.s3.object.key, "folder%2Fa+b");
+            assert_eq!(event.s3.object.version_id.as_deref(), Some("marker-version"));
+            assert_eq!(event.source.host, "client.example");
+            assert_eq!(event.source.port, "1234");
+            assert_eq!(event.source.user_agent, "test-agent");
+            assert!(event.glacier_event_data.is_none());
+        }
     }
 
     #[test]
@@ -737,6 +824,7 @@ mod tests {
                 ..Default::default()
             },
         )
+        .version_id("different-request-version")
         .build();
         let event = Event::new(args);
         assert_eq!(event.s3.object.version_id.as_deref(), Some("v-1"));
@@ -764,6 +852,8 @@ mod event_args_tests {
             req_params.insert((*k).to_string(), (*v).to_string());
         }
         EventArgs {
+            bucket_incarnation_id: None,
+            bucket_removed_targets: None,
             event_name: EventName::ObjectRemovedDelete,
             bucket_name: "b".to_string(),
             object: ObjectInfo::default(),

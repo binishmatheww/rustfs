@@ -14,7 +14,8 @@
 
 use std::sync::Arc;
 
-use s3s::dto::{BucketLifecycleConfiguration, ObjectLockConfiguration, ObjectLockEnabled};
+use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration;
+use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use time::OffsetDateTime;
 use tracing::info;
 
@@ -23,7 +24,7 @@ use rustfs_scanner_metrics::metrics::IlmAction;
 
 use crate::object_lock;
 use crate::{
-    Event, LIFECYCLE_CORRUPT_RULE_ERROR_KIND, Lifecycle, ObjectOpts, expiration_action_has_valid_target,
+    Event, LIFECYCLE_CORRUPT_RULE_ERROR_KIND, Lifecycle, ObjectOpts, TRANSITION_COMPLETE, expiration_action_has_valid_target,
     lifecycle_has_corrupt_retention_count,
 };
 
@@ -34,17 +35,25 @@ const EVENT_LIFECYCLE_VERSION_SCAN_SKIPPED: &str = "lifecycle_version_scan_skipp
 /// Evaluator - evaluates lifecycle policy on objects for the given lifecycle
 /// configuration and lock retention configuration.
 pub struct Evaluator {
-    policy: Arc<BucketLifecycleConfiguration>,
+    policy: Arc<PersistedLifecycleConfiguration>,
     lock_retention: Option<Arc<ObjectLockConfiguration>>,
+    hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>,
 }
 
 impl Evaluator {
     /// NewEvaluator - creates a new evaluator with the given lifecycle
-    pub fn new(policy: Arc<BucketLifecycleConfiguration>) -> Self {
+    pub fn new(policy: Arc<PersistedLifecycleConfiguration>) -> Self {
         Self {
             policy,
             lock_retention: None,
+            hourly: None,
         }
+    }
+
+    /// Add the bucket-specific RustFS rules to the same guarded evaluation.
+    pub fn with_hourly(mut self, hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>) -> Self {
+        self.hourly = hourly;
+        self
     }
 
     /// WithLockRetention - sets the lock retention configuration for the evaluator
@@ -75,14 +84,40 @@ impl Evaluator {
         object_lock::is_object_locked(&obj.user_defined, obj.delete_marker, self.lock_retention.as_deref(), obj.mod_time)
     }
 
+    /// Whether every rule this evaluator can run is a transition-only action.
+    fn only_transition_actions(&self) -> bool {
+        self.hourly.is_none() && self.policy.has_only_transition_actions()
+    }
+
+    /// Whether lifecycle evaluation has nothing to do for `obj`.
+    ///
+    /// Only callers that keep walking a bucket every cycle can skip such an
+    /// object: the remote copy is already transitioned, the bucket carries no
+    /// expiration action, and no restore is pending. A rule change (an added
+    /// expiration, for example) or a restore turns this back into `false`, so
+    /// the object is re-evaluated.
+    pub fn skips_already_transitioned(&self, obj: &ObjectOpts) -> bool {
+        self.only_transition_actions() && already_transitioned_without_pending_action(obj)
+    }
+
     /// eval will return a lifecycle event for each object in objs for a given time.
     async fn eval_inner(&self, objs: &[ObjectOpts], now: OffsetDateTime) -> Vec<Event> {
         let mut events = vec![Event::default(); objs.len()];
         let mut newer_noncurrent_versions = 0;
+        let only_transition_actions = self.only_transition_actions();
 
         'top_loop: {
             for (i, obj) in objs.iter().enumerate() {
-                let mut event = self.policy.eval_inner(obj, now, newer_noncurrent_versions).await;
+                // The version still takes part in the newest-noncurrent
+                // bookkeeping below; only the rule walk is skipped.
+                let mut event = if only_transition_actions && already_transitioned_without_pending_action(obj) {
+                    Event::default()
+                } else {
+                    self.policy.eval_inner(obj, now, newer_noncurrent_versions).await
+                };
+                if let Some(hourly) = &self.hourly {
+                    event = hourly.evaluate(obj, event, now, &self.policy);
+                }
                 if !expiration_action_has_valid_target(event.action, obj.version_id, obj.is_latest, obj.delete_marker) {
                     event = Event::default();
                 }
@@ -94,11 +129,11 @@ impl Evaluator {
                         // Skip if bucket has object locking enabled; To prevent the
                         // possibility of violating an object retention on one of the
                         // noncurrent versions of this object.
-                        if self.lock_retention.as_ref().is_some_and(|v| {
-                            v.object_lock_enabled
-                                .as_ref()
-                                .is_some_and(|v| v.as_str() == ObjectLockEnabled::ENABLED)
-                        }) || objs.iter().any(|obj| self.is_object_locked(obj))
+                        if self
+                            .lock_retention
+                            .as_ref()
+                            .is_some_and(|v| v.object_lock_enabled.as_ref().is_some_and(|v| v == "Enabled"))
+                            || objs.iter().any(|obj| self.is_object_locked(obj))
                             || self.any_version_has_pending_replication(objs)
                         {
                             event = Event::default();
@@ -141,6 +176,11 @@ impl Evaluator {
                 events[i] = event;
             }
         }
+        for event in &mut events {
+            if event.requires_expiry_policy() && event.expiry_policy.is_none() {
+                event.expiry_policy = Some(Arc::clone(&self.policy).into());
+            }
+        }
         events
     }
 
@@ -174,6 +214,13 @@ fn has_pending_version_purge(obj: &ObjectOpts) -> bool {
     obj.version_purge_status.is_pending()
 }
 
+/// A completed transition on its own leaves nothing to evaluate: transition
+/// actions refuse an already-transitioned copy. Restore state must keep the
+/// object on the full path so a restored-copy expiry can still be cleaned up.
+fn already_transitioned_without_pending_action(obj: &ObjectOpts) -> bool {
+    obj.transition_status == TRANSITION_COMPLETE && !obj.restore_ongoing && obj.restore_expires.is_none()
+}
+
 fn has_pending_object_replication(obj: &ObjectOpts) -> bool {
     replication_status_blocks_lifecycle(&obj.replication_status)
 }
@@ -205,13 +252,16 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use rustfs_gateway_types::persistence::{
+        PersistedDefaultRetention as DefaultRetention, PersistedObjectLockConfiguration as ObjectLockConfiguration,
+        PersistedObjectLockRule as ObjectLockRule,
+    };
+    use rustfs_gateway_types::persistence::{
+        PersistedLifecycleConfiguration, PersistedLifecycleExpiration, PersistedLifecycleRule,
+        PersistedNoncurrentVersionExpiration, PersistedNoncurrentVersionTransition, PersistedTransition,
+    };
     use rustfs_scanner_metrics::metrics::IlmAction;
     use rustfs_storage_api::metadata_keys;
-    use s3s::dto::{
-        BucketLifecycleConfiguration, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule,
-        NoncurrentVersionExpiration, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule,
-        Transition, TransitionStorageClass,
-    };
     use time::OffsetDateTime;
     use uuid::Uuid;
 
@@ -219,9 +269,33 @@ mod tests {
     use rustfs_replication::{ReplicationStatusType, VersionPurgeStatusType};
 
     #[tokio::test]
+    async fn expiration_events_retain_the_evaluated_policy() {
+        let policy = latest_expiration_lifecycle();
+        let object = current_object_opts(ReplicationStatusType::Completed);
+        let event = Evaluator::new(Arc::clone(&policy))
+            .eval(std::slice::from_ref(&object))
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(event.action, IlmAction::DeleteAction);
+        assert_eq!(Arc::strong_count(&policy), 2, "the event should share the evaluated policy");
+        assert!(event.expiry_policy.as_ref().unwrap().matches_configuration(Some(&policy)));
+        assert!(
+            policy
+                .eval(&object)
+                .await
+                .expiry_policy
+                .as_ref()
+                .unwrap()
+                .matches_configuration(Some(&policy))
+        );
+        assert!(!format!("{event:?}").contains("BucketLifecycleConfiguration"));
+    }
+
+    #[tokio::test]
     async fn adversarial_restore_expiry_survives_legal_hold() {
         let mut policy = (*latest_expiration_lifecycle()).clone();
-        policy.rules[0].status = ExpirationStatus::from_static(ExpirationStatus::DISABLED);
+        policy.rules[0].status = "Disabled".to_owned();
         let policy = Arc::new(policy);
         policy
             .validate(&lock_enabled_without_default_retention())
@@ -247,6 +321,7 @@ mod tests {
             .await
             .expect("unlocked restored versions should evaluate");
         assert_eq!(unlocked.iter().map(|event| event.action).collect::<Vec<_>>(), expected);
+        assert!(unlocked.iter().all(|event| event.expiry_policy.is_none()));
 
         for object in &mut objects {
             object
@@ -264,7 +339,7 @@ mod tests {
         );
 
         let mut expiring_policy = (*latest_expiration_lifecycle()).clone();
-        expiring_policy.rules[0].noncurrent_version_expiration = Some(NoncurrentVersionExpiration {
+        expiring_policy.rules[0].noncurrent_version_expiration = Some(PersistedNoncurrentVersionExpiration {
             noncurrent_days: Some(1),
             newer_noncurrent_versions: None,
         });
@@ -306,12 +381,12 @@ mod tests {
         }
     }
 
-    fn expired_marker_lifecycle() -> Arc<BucketLifecycleConfiguration> {
-        Arc::new(BucketLifecycleConfiguration {
+    fn expired_marker_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     expired_object_delete_marker: Some(true),
                     ..Default::default()
                 }),
@@ -327,12 +402,12 @@ mod tests {
         })
     }
 
-    fn latest_expiration_lifecycle() -> Arc<BucketLifecycleConfiguration> {
-        Arc::new(BucketLifecycleConfiguration {
+    fn latest_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(1),
                     ..Default::default()
                 }),
@@ -348,11 +423,11 @@ mod tests {
         })
     }
 
-    fn latest_transition_lifecycle() -> Arc<BucketLifecycleConfiguration> {
-        Arc::new(BucketLifecycleConfiguration {
+    fn latest_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
                 expiration: None,
                 abort_incomplete_multipart_upload: None,
                 del_marker_expiration: None,
@@ -361,21 +436,43 @@ mod tests {
                 noncurrent_version_expiration: None,
                 noncurrent_version_transitions: None,
                 prefix: None,
-                transitions: Some(vec![Transition {
+                transitions: Some(vec![PersistedTransition {
                     days: Some(1),
                     date: None,
-                    storage_class: Some(TransitionStorageClass::from_static("WARM")),
+                    storage_class: Some("WARM".to_owned()),
                 }]),
             }],
         })
     }
 
-    fn all_versions_expiration_lifecycle() -> Arc<BucketLifecycleConfiguration> {
-        Arc::new(BucketLifecycleConfiguration {
+    fn noncurrent_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: None,
+                abort_incomplete_multipart_upload: None,
+                del_marker_expiration: None,
+                filter: None,
+                id: Some("transition-noncurrent".to_string()),
+                noncurrent_version_expiration: None,
+                noncurrent_version_transitions: Some(vec![PersistedNoncurrentVersionTransition {
+                    newer_noncurrent_versions: Some(1),
+                    noncurrent_days: Some(1),
+                    storage_class: Some("COLD".to_owned()),
+                }]),
+                prefix: None,
+                transitions: None,
+            }],
+        })
+    }
+
+    fn all_versions_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
+            expiry_updated_at: None,
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(1),
                     expired_object_all_versions: Some(true),
                     ..Default::default()
@@ -394,35 +491,35 @@ mod tests {
 
     fn lock_enabled_without_default_retention() -> Arc<ObjectLockConfiguration> {
         Arc::new(ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: None,
         })
     }
 
     fn lock_enabled_with_default_retention(days: i32) -> Arc<ObjectLockConfiguration> {
         Arc::new(ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: Some(ObjectLockRule {
                 default_retention: Some(DefaultRetention {
                     days: Some(days),
-                    mode: Some(ObjectLockRetentionMode::from_static(ObjectLockRetentionMode::GOVERNANCE)),
+                    mode: Some("GOVERNANCE".to_owned()),
                     years: None,
                 }),
             }),
         })
     }
 
-    fn noncurrent_expiration_lifecycle() -> Arc<BucketLifecycleConfiguration> {
-        Arc::new(BucketLifecycleConfiguration {
+    fn noncurrent_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
                 expiration: None,
                 abort_incomplete_multipart_upload: None,
                 del_marker_expiration: None,
                 filter: None,
                 id: Some("expire-noncurrent".to_string()),
-                noncurrent_version_expiration: Some(NoncurrentVersionExpiration {
+                noncurrent_version_expiration: Some(PersistedNoncurrentVersionExpiration {
                     noncurrent_days: Some(1),
                     newer_noncurrent_versions: None,
                 }),
@@ -433,12 +530,12 @@ mod tests {
         })
     }
 
-    fn current_and_noncurrent_expiration_lifecycle() -> Arc<BucketLifecycleConfiguration> {
-        Arc::new(BucketLifecycleConfiguration {
+    fn current_and_noncurrent_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(30),
                     ..Default::default()
                 }),
@@ -446,7 +543,7 @@ mod tests {
                 del_marker_expiration: None,
                 filter: None,
                 id: Some("expire-current-and-noncurrent".to_string()),
-                noncurrent_version_expiration: Some(NoncurrentVersionExpiration {
+                noncurrent_version_expiration: Some(PersistedNoncurrentVersionExpiration {
                     noncurrent_days: Some(1),
                     newer_noncurrent_versions: None,
                 }),
@@ -506,10 +603,7 @@ mod tests {
             .format(&time::format_description::well_known::Rfc3339)
             .expect("future retain-until date should format");
         let mut user_defined = HashMap::new();
-        user_defined.insert(
-            metadata_keys::OBJECT_LOCK_MODE.to_string(),
-            s3s::dto::ObjectLockRetentionMode::COMPLIANCE.to_string(),
-        );
+        user_defined.insert(metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_owned());
         user_defined.insert(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until);
 
         ObjectOpts {
@@ -663,6 +757,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluator_allows_noncurrent_expiration_after_retention_is_cleared() {
+        let evaluator =
+            Evaluator::new(noncurrent_expiration_lifecycle()).with_lock_retention(Some(lock_enabled_without_default_retention()));
+        let successor_time = OffsetDateTime::now_utc() - time::Duration::days(2);
+        // PutObjectRetention persists a cleared retention as empty values.
+        let user_defined = HashMap::from([
+            (metadata_keys::OBJECT_LOCK_MODE.to_string(), String::new()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), String::new()),
+        ]);
+        let noncurrent = ObjectOpts {
+            name: "logs/object".to_string(),
+            mod_time: Some(successor_time - time::Duration::days(1)),
+            successor_mod_time: Some(successor_time),
+            version_id: Some(Uuid::new_v4()),
+            is_latest: false,
+            num_versions: 1,
+            user_defined,
+            ..Default::default()
+        };
+
+        let events = evaluator
+            .eval(&[noncurrent])
+            .await
+            .expect("lifecycle evaluation should succeed");
+
+        assert_eq!(events[0].action, IlmAction::DeleteVersionAction);
+    }
+
+    #[tokio::test]
     async fn evaluator_treats_explicit_null_as_an_exact_noncurrent_identity() {
         let lifecycle = current_and_noncurrent_expiration_lifecycle();
         let now = OffsetDateTime::now_utc();
@@ -746,6 +869,127 @@ mod tests {
             .expect("completed replication should allow transition");
 
         assert_eq!(events[0].action, IlmAction::TransitionAction);
+    }
+
+    #[test]
+    fn evaluator_skips_only_settled_transitioned_objects_for_transition_only_rules() {
+        let transition_only = Evaluator::new(latest_transition_lifecycle());
+        let transitioned = |transition_status: &str| ObjectOpts {
+            transition_status: transition_status.to_string(),
+            ..current_object_opts(ReplicationStatusType::Completed)
+        };
+        assert!(transition_only.skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+
+        assert!(!transition_only.skips_already_transitioned(&transitioned(crate::TRANSITION_PENDING)));
+
+        let restoring = ObjectOpts {
+            restore_ongoing: true,
+            ..transitioned(TRANSITION_COMPLETE)
+        };
+        assert!(!transition_only.skips_already_transitioned(&restoring));
+
+        let restored = ObjectOpts {
+            restore_expires: Some(OffsetDateTime::now_utc() + time::Duration::days(1)),
+            ..transitioned(TRANSITION_COMPLETE)
+        };
+        assert!(!transition_only.skips_already_transitioned(&restored));
+
+        assert!(!Evaluator::new(latest_expiration_lifecycle()).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+        assert!(!Evaluator::new(expired_marker_lifecycle()).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+
+        let hourly =
+            Evaluator::new(latest_transition_lifecycle()).with_hourly(Some(Arc::new(crate::HourlyLifecycleConfiguration {
+                version: 1,
+                revision: Uuid::new_v4(),
+                rules: vec![],
+            })));
+        assert!(!hourly.skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+
+        let mut disabled_expiration = (*latest_expiration_lifecycle()).clone();
+        disabled_expiration.rules[0].status = "Disabled".to_owned();
+        assert!(
+            Evaluator::new(Arc::new(disabled_expiration)).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)),
+            "a disabled expiration rule cannot act on the object"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluator_still_expires_transitioned_objects_under_expiration_rules() {
+        let evaluator = Evaluator::new(latest_expiration_lifecycle());
+        let transitioned = ObjectOpts {
+            transition_status: TRANSITION_COMPLETE.to_string(),
+            ..current_object_opts(ReplicationStatusType::Completed)
+        };
+        assert!(!evaluator.skips_already_transitioned(&transitioned));
+
+        let events = evaluator
+            .eval(std::slice::from_ref(&transitioned))
+            .await
+            .expect("expiration rules must keep evaluating transitioned objects");
+
+        assert_eq!(events[0].action, IlmAction::DeleteAction);
+    }
+
+    #[tokio::test]
+    async fn evaluator_still_cleans_up_expired_restore_for_transitioned_object() {
+        let evaluator = Evaluator::new(latest_transition_lifecycle());
+        let transitioned = ObjectOpts {
+            transition_status: TRANSITION_COMPLETE.to_string(),
+            restore_expires: Some(OffsetDateTime::now_utc() - time::Duration::days(1)),
+            ..current_object_opts(ReplicationStatusType::Completed)
+        };
+        assert!(!evaluator.skips_already_transitioned(&transitioned));
+
+        let events = evaluator
+            .eval(std::slice::from_ref(&transitioned))
+            .await
+            .expect("an expired restored copy must still be cleaned up");
+
+        assert_eq!(events[0].action, IlmAction::DeleteRestoredAction);
+    }
+
+    #[tokio::test]
+    async fn evaluator_counts_a_skipped_transitioned_version_as_a_newer_version() {
+        let evaluator = Evaluator::new(noncurrent_transition_lifecycle());
+        let now = OffsetDateTime::now_utc();
+        let successor_mod_time = now - time::Duration::days(2);
+        let noncurrent = |transition_status: &str| ObjectOpts {
+            name: "logs/object".to_string(),
+            mod_time: Some(successor_mod_time - time::Duration::days(1)),
+            successor_mod_time: Some(successor_mod_time),
+            version_id: Some(Uuid::new_v4()),
+            is_latest: false,
+            num_versions: 3,
+            transition_status: transition_status.to_string(),
+            replication_status: ReplicationStatusType::Completed,
+            ..Default::default()
+        };
+        let latest = ObjectOpts {
+            version_id: Some(Uuid::new_v4()),
+            is_latest: true,
+            num_versions: 3,
+            transition_status: TRANSITION_COMPLETE.to_string(),
+            replication_status: ReplicationStatusType::Completed,
+            ..Default::default()
+        };
+        let skipped_newer = noncurrent(TRANSITION_COMPLETE);
+        let older = noncurrent("");
+        assert!(evaluator.skips_already_transitioned(&latest));
+        assert!(evaluator.skips_already_transitioned(&skipped_newer));
+        assert!(!evaluator.skips_already_transitioned(&older));
+
+        let events = evaluator
+            .eval(&[latest, skipped_newer, older])
+            .await
+            .expect("transition-only rules should still evaluate the older versions");
+
+        assert_eq!(events[0].action, IlmAction::NoneAction);
+        assert_eq!(events[1].action, IlmAction::NoneAction);
+        assert_eq!(
+            events[2].action,
+            IlmAction::TransitionVersionAction,
+            "an already-transitioned newer version still satisfies `NewerNoncurrentVersions`"
+        );
     }
 
     #[tokio::test]

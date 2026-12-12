@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod config;
+pub mod config_cache_serde;
 pub mod delete;
 mod filemeta;
 mod http;
@@ -33,11 +34,11 @@ pub use config::{
     REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS, REPLICATION_CAPABILITY_CONTRACT_VERSION,
     REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS, ReplicationConfigStructureError,
     ReplicationConfigurationExt, ReplicationTargetValidationError, active_replication_rule_destination_arns,
-    assign_site_replication_rule_priorities, invalid_replication_config_status_field, is_reconciler_owned_site_replication_rule,
-    is_site_replication_role, is_site_replication_rule, merge_incoming_replication_config, merge_user_replication_config,
-    replication_target_arn_deployment_id, replication_target_arns, should_remove_replication_target,
-    site_replication_rule_deployment_id, unsupported_replication_config_field, validate_replication_config_structure,
-    validate_replication_config_target_arns,
+    assign_site_replication_rule_priorities, effective_role_target_arn, invalid_replication_config_status_field,
+    is_reconciler_owned_site_replication_rule, is_site_replication_role, is_site_replication_rule, legacy_role_target_arn,
+    merge_incoming_replication_config, merge_user_replication_config, replication_target_arn_deployment_id,
+    replication_target_arns, should_remove_replication_target, site_replication_rule_deployment_id,
+    unsupported_replication_config_field, validate_replication_config_structure, validate_replication_config_target_arns,
 };
 pub use delete::{
     DeletedObjectReplicationInfo, delete_marker_purge_mrf_entry, delete_marker_purge_version_id,
@@ -54,9 +55,10 @@ pub use filemeta::{
     replicate_decision_for_admitted_targets, replication_statuses_map, target_reset_header, version_purge_statuses_map,
 };
 pub use mrf::{
-    MRF_ENVELOPE_FORMAT, MRF_ENVELOPE_VERSION, MRF_V2_FILE, MRF_V2_FORMAT, MRF_V2_NAMESPACE, MRF_V2_VERSION, MrfCapabilities,
-    MrfCapability, MrfEnvelope, MrfEnvelopeError, MrfOpKind, MrfProtocolCapabilities, MrfReplicateEntry, MrfV2Capabilities,
-    MrfV2Envelope, MrfV2Error, MrfV2Reader, MrfV2Readiness, decode_mrf_file, encode_mrf_file,
+    DeleteRetryRecord, DeleteRetryTarget, MRF_ENVELOPE_FORMAT, MRF_ENVELOPE_VERSION, MRF_V2_FILE, MRF_V2_FORMAT,
+    MRF_V2_NAMESPACE, MRF_V2_VERSION, MrfCapabilities, MrfCapability, MrfEnvelope, MrfEnvelopeError, MrfOpKind,
+    MrfProtocolCapabilities, MrfReplicateEntry, MrfV2Capabilities, MrfV2Envelope, MrfV2Error, MrfV2Reader, MrfV2Readiness,
+    decode_mrf_file, encode_mrf_file,
 };
 pub use multipart::{
     REPLICATION_MAX_SINGLE_PUT_SIZE, ReplicationMultipartPartInput, ReplicationMultipartPartPlan, ReplicationMultipartPlanError,
@@ -103,3 +105,5 @@ pub use stats::{
 };
 pub use storage_api::{DeletedObject, ObjectToDelete};
 pub use tagging::{ReplicationTagFilter, decode_tags_to_map};
+
+pub use object::expired_retention_rejection;

@@ -110,6 +110,16 @@ impl ObjectDataCacheAdapter {
         self.cache.materialize_fill_enabled()
     }
 
+    /// Returns true when the adapter accepts any fill.
+    pub(crate) fn fill_enabled(&self) -> bool {
+        self.cache.fill_enabled()
+    }
+
+    /// Largest body a fill can accept.
+    pub(crate) fn fill_size_ceiling_bytes(&self) -> u64 {
+        self.cache.fill_size_ceiling_bytes()
+    }
+
     /// Builds an engine-level GET plan.
     pub(crate) fn plan_get(&self, request: ObjectDataCacheGetRequest<'_>) -> ObjectDataCacheGetPlan {
         self.cache.plan_get(request)
@@ -192,6 +202,11 @@ impl ObjectDataCacheAdapter {
     /// Current cache statistics snapshot (ODC-C2 admin stats).
     pub(crate) fn stats(&self) -> ObjectDataCacheStatsSnapshot {
         self.cache.stats()
+    }
+
+    /// Upper bound on cached entries derived from configured weighted capacity.
+    pub(crate) fn max_entries(&self) -> u64 {
+        self.cache.max_entries()
     }
 
     /// Configured runtime mode (ODC-C2 admin stats).

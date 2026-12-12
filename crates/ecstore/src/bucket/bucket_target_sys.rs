@@ -16,7 +16,8 @@ use crate::bucket::metadata::BucketMetadata;
 use crate::bucket::metadata_sys::get_bucket_targets_config;
 use crate::bucket::metadata_sys::get_replication_config;
 use crate::bucket::remote_s3_client::{
-    PathStyle, REPLICATION_TARGET_RETRY_POLICY, RemoteCredentials, RemoteS3EndpointSpec, build_remote_s3_client,
+    PathStyle, REPLICATION_TARGET_RETRY_POLICY, RemoteCredentials, RemoteS3EndpointSpec, RemoteS3RetryPolicy,
+    UploadResponseDeadline, build_remote_s3_client,
 };
 use crate::bucket::replication::{ObjectLockIntegrity, object_lock_put_integrity, replication_etags_match};
 use crate::bucket::replication::{ReplicationStatusType, ReplicationTargetConfigBridge};
@@ -25,6 +26,8 @@ use crate::bucket::target::BucketTargetType;
 use crate::bucket::target::{self, BucketTarget, BucketTargets, Credentials};
 use crate::bucket::versioning_sys::BucketVersioningSys;
 use crate::runtime::sources as runtime_sources;
+use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef;
+use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput;
@@ -47,13 +50,15 @@ use aws_sdk_s3::types::{
 use aws_sdk_s3::types::{ObjectLockLegalHold, ObjectLockRetention};
 use aws_sdk_s3::{Client as S3Client, operation::head_object::HeadObjectOutput};
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use reqwest::Client as HttpClient;
 use rustfs_utils::http::{
     AMZ_BUCKET_REPLICATION_STATUS, AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE,
-    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_TAGGING_LOWER, AMZ_STORAGE_CLASS, AMZ_WEBSITE_REDIRECT_LOCATION, is_amz_header,
-    is_minio_header, is_rustfs_header, is_standard_header, is_storageclass_header,
+    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_TAGGING, AMZ_OBJECT_TAGGING_LOWER, AMZ_STORAGE_CLASS,
+    AMZ_TAGGING_DIRECTIVE_LOWER, AMZ_WEBSITE_REDIRECT_LOCATION, is_amz_header, is_minio_header, is_rustfs_header,
+    is_standard_header, is_storageclass_header,
 };
 use rustfs_utils::http::{
     SUFFIX_FORCE_DELETE, SUFFIX_SOURCE_DELETEMARKER, SUFFIX_SOURCE_ETAG, SUFFIX_SOURCE_MTIME, SUFFIX_SOURCE_PROXY_REQUEST,
@@ -78,6 +83,10 @@ use tracing::warn;
 use url::Url;
 use uuid::Uuid;
 
+pub type ListObjectVersionsSdkError = Box<SdkError<aws_sdk_s3::operation::list_object_versions::ListObjectVersionsError>>;
+pub type PutObjectRetentionSdkError = Box<SdkError<PutObjectRetentionError>>;
+pub type PutObjectLegalHoldSdkError = Box<SdkError<PutObjectLegalHoldError>>;
+
 const MAX_CONCURRENT_TARGET_HEALTH_CHECKS: usize = 16;
 const REDACTED_CREDENTIAL: &str = "<redacted>";
 
@@ -86,7 +95,9 @@ fn remote_credentials(credentials: &Credentials, account_id: &str) -> RemoteCred
         access_key: credentials.access_key.clone(),
         secret_key: credentials.secret_key.clone(),
         session_token: credentials.effective_session_token().map(str::to_string),
-        expiration: credentials.effective_expiration().map(SystemTime::from),
+        expiration: credentials
+            .effective_expiration()
+            .and_then(|timestamp| SystemTime::try_from(timestamp).ok()),
         account_id: account_id.to_string(),
     }
 }
@@ -106,9 +117,25 @@ fn target_path_style(path: &str) -> PathStyle {
 
 impl From<&BucketTarget> for RemoteS3EndpointSpec {
     fn from(target: &BucketTarget) -> Self {
+        let trimmed = target.endpoint.trim();
+        let (endpoint, secure) = if let Some(rest) = trimmed
+            .get(..8)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            .and_then(|_| trimmed.get(8..))
+        {
+            (rest.to_string(), true)
+        } else if let Some(rest) = trimmed
+            .get(..7)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            .and_then(|_| trimmed.get(7..))
+        {
+            (rest.to_string(), target.secure)
+        } else {
+            (trimmed.to_string(), target.secure)
+        };
         RemoteS3EndpointSpec {
-            endpoint: target.endpoint.clone(),
-            secure: target.secure,
+            endpoint,
+            secure,
             region: target.region.clone(),
             path_style: target_path_style(&target.path),
             credentials: target
@@ -119,6 +146,7 @@ impl From<&BucketTarget> for RemoteS3EndpointSpec {
             ca_cert_pem: (!target.ca_cert_pem.trim().is_empty()).then(|| target.ca_cert_pem.clone()),
             connect_timeout: None,
             read_timeout: None,
+            operation_timeout: Some(TargetRequestTimeouts::from_env().request),
             // Replication has no retry budget of its own on the request path,
             // so it keeps the SDK's standard three attempts; stating it here
             // pins the behaviour to this line instead of an SDK default.
@@ -130,16 +158,48 @@ impl From<&BucketTarget> for RemoteS3EndpointSpec {
 
 pub type HeadObjectSdkError = Box<SdkError<HeadObjectError>>;
 
+/// Captures the `x-amz-tagging` response header of a replication HEAD, which
+/// the SDK drops while deserializing `HeadObjectOutput`.
+#[derive(Clone, Debug, Default)]
+struct HeadObjectTaggingCapture(Arc<std::sync::Mutex<Option<String>>>);
+
+impl HeadObjectTaggingCapture {
+    fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+}
+
+impl Intercept for HeadObjectTaggingCapture {
+    fn name(&self) -> &'static str {
+        "HeadObjectTaggingCapture"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        // Overwrite on every attempt so a retried HEAD reports the tags of the
+        // response that was actually deserialized.
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            context.response().headers().get(AMZ_OBJECT_TAGGING_LOWER).map(str::to_string);
+        Ok(())
+    }
+}
+
 /// Whether an edited bucket target still addresses the same remote service
 /// (endpoint, bucket, path style, TLS and identity), so a verdict learned
 /// about that service stays valid across the edit.
 fn same_replication_service(edited: &BucketTarget, previous: &BucketTarget) -> bool {
-    let access_key = |target: &BucketTarget| target.credentials.as_ref().map(|credentials| credentials.access_key.clone());
     edited.endpoint == previous.endpoint
         && edited.target_bucket == previous.target_bucket
         && edited.secure == previous.secure
         && edited.path == previous.path
-        && access_key(edited) == access_key(previous)
+        && edited.region == previous.region
+        && edited.skip_tls_verify == previous.skip_tls_verify
+        && edited.ca_cert_pem == previous.ca_cert_pem
+        && edited.credentials == previous.credentials
 }
 
 /// Page size and page budget for [`TargetClient::replica_candidates`].
@@ -151,6 +211,13 @@ const FIND_VERSION_BY_ETAG_MAX_MATCHES: usize = 16;
 pub type GetObjectSdkError = Box<SdkError<GetObjectError>>;
 pub type GetObjectTaggingSdkError = Box<SdkError<GetObjectTaggingError>>;
 pub type PutObjectTaggingSdkError = Box<SdkError<PutObjectTaggingError>>;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReplicaTagRepairError {
+    Unsupported,
+    Conflict,
+    Refused,
+}
 pub type DeleteObjectTaggingSdkError = Box<SdkError<DeleteObjectTaggingError>>;
 
 pub static GLOBAL_BUCKET_TARGET_SYS: OnceLock<BucketTargetSys> = OnceLock::new();
@@ -163,6 +230,7 @@ fn replication_target_versioning_enabled(versioning: Option<&BucketVersioningSta
 pub struct ArnTarget {
     pub client: Option<Arc<TargetClient>>,
     pub last_refresh: OffsetDateTime,
+    versions: Arc<VersionCapabilities>,
 }
 
 impl Default for ArnTarget {
@@ -170,13 +238,16 @@ impl Default for ArnTarget {
         Self {
             client: None,
             last_refresh: OffsetDateTime::UNIX_EPOCH,
+            versions: Default::default(),
         }
     }
 }
 
+#[cfg(test)]
 impl ArnTarget {
     pub fn with_client(client: Arc<TargetClient>) -> Self {
         Self {
+            versions: client.capabilities.versions.clone(),
             client: Some(client),
             last_refresh: OffsetDateTime::now_utc(),
         }
@@ -187,7 +258,6 @@ impl ArnTarget {
 pub struct ArnErrs {
     pub count: i64,
     pub update_in_progress: bool,
-    pub bucket: String,
 }
 
 /// A single latency sample tagged with the instant it was recorded.
@@ -363,7 +433,7 @@ struct TargetClientBuildProbe {
 }
 
 /// SSE-C passthrough capability verdicts (see the enum's own docs in
-/// `rustfs-replication`) are cached here per target ARN: entries follow the
+/// `rustfs-replication`) are cached on the selected client: entries follow the
 /// `arn_remotes_map` lifecycle (rebuilding or removing a target resets its
 /// capability to `Unknown`) and additionally expire after
 /// [`SSEC_PASSTHROUGH_CAPABILITY_TTL`], after which the next attempt
@@ -372,7 +442,7 @@ struct TargetClientBuildProbe {
 /// replication decision logic.
 pub use crate::bucket::replication::SsecPassthroughCapability;
 /// Version-identity verdicts (see the enum's own docs in
-/// `rustfs-replication`) are cached here per target ARN and follow the same
+/// `rustfs-replication`) are cached on the selected client and follow the same
 /// `arn_remotes_map` lifecycle. They carry no TTL: the verdict is refreshed
 /// by every replication write's response, so it can only go stale on a
 /// target that receives no writes — and a stale `MintsOwn` costs one extra
@@ -398,22 +468,25 @@ struct SsecPassthroughRecord {
     recorded_at: Instant,
 }
 
+/// The outer key is the bucket owning the configuration, never a field from the target payload.
+type BucketArnMap<V> = HashMap<String, HashMap<String, V>>;
+
+#[derive(Debug, Default)]
+pub(crate) struct TargetCapabilities {
+    versions: Arc<VersionCapabilities>,
+    pub(crate) destination_fingerprint: OnceLock<[u8; 32]>,
+    ssec_passthrough: std::sync::RwLock<Option<SsecPassthroughRecord>>,
+}
+
+#[derive(Debug, Default)]
+struct VersionCapabilities {
+    version_identity: std::sync::RwLock<VersionIdentityCapability>,
+    put_version_id_query_rejected: std::sync::atomic::AtomicBool,
+}
+
 #[derive(Debug, Default)]
 pub struct BucketTargetSys {
-    pub arn_remotes_map: Arc<RwLock<HashMap<String, ArnTarget>>>,
-    /// SSE-C passthrough capability verdicts keyed by target ARN. See
-    /// [`SsecPassthroughCapability`]; reset alongside `arn_remotes_map`.
-    ssec_passthrough_map: Arc<RwLock<HashMap<String, SsecPassthroughRecord>>>,
-    /// Version-identity verdicts keyed by target ARN. See
-    /// [`VersionIdentityCapability`]; reset alongside `arn_remotes_map`. A std
-    /// lock (never held across an await) so the replication worker can record
-    /// a verdict from inside its synchronous PUT-response audit.
-    version_identity_map: Arc<std::sync::RwLock<HashMap<String, VersionIdentityCapability>>>,
-    /// Target ARNs whose remote rejected a PUT / CreateMultipartUpload
-    /// `versionId` query with `InvalidArgument`; later requests to the same
-    /// ARN omit the query instead of failing again. Reset alongside
-    /// `version_identity_map` — same lifetime, same reasoning.
-    put_version_id_query_rejected: Arc<std::sync::RwLock<HashSet<String>>>,
+    arn_remotes_map: Arc<RwLock<BucketArnMap<ArnTarget>>>,
     pub targets_map: Arc<RwLock<HashMap<String, Vec<BucketTarget>>>>,
     /// Buckets whose persisted `bucket-targets.json` exists but cannot be
     /// decoded (rustfs/backlog#2282). Written under the bucket's update mutex
@@ -421,10 +494,9 @@ pub struct BucketTargetSys {
     /// configuration surfaces as a typed error instead of an empty target set.
     unreadable_targets: Arc<RwLock<HashSet<String>>>,
     pub h_mutex: Arc<RwLock<HashMap<String, EpHealth>>>,
-    target_h_mutex: Arc<RwLock<HashMap<String, EpHealth>>>,
+    target_h_mutex: Arc<RwLock<BucketArnMap<EpHealth>>>,
     pub hc_client: Arc<HttpClient>,
-    pub a_mutex: Arc<Mutex<HashMap<String, ArnErrs>>>,
-    pub arn_errs_map: Arc<RwLock<HashMap<String, ArnErrs>>>,
+    arn_errs_map: Arc<RwLock<BucketArnMap<ArnErrs>>>,
     target_update_mutexes: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     target_client_build_probe: Arc<Mutex<Option<TargetClientBuildProbe>>>,
@@ -461,15 +533,11 @@ impl BucketTargetSys {
     fn new() -> Self {
         Self {
             arn_remotes_map: Arc::new(RwLock::new(HashMap::new())),
-            ssec_passthrough_map: Arc::new(RwLock::new(HashMap::new())),
-            version_identity_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            put_version_id_query_rejected: Arc::new(std::sync::RwLock::new(HashSet::new())),
             targets_map: Arc::new(RwLock::new(HashMap::new())),
             unreadable_targets: Arc::new(RwLock::new(HashSet::new())),
             h_mutex: Arc::new(RwLock::new(HashMap::new())),
             target_h_mutex: Arc::new(RwLock::new(HashMap::new())),
             hc_client: Arc::new(build_health_check_client()),
-            a_mutex: Arc::new(Mutex::new(HashMap::new())),
             arn_errs_map: Arc::new(RwLock::new(HashMap::new())),
             target_update_mutexes: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -488,15 +556,17 @@ impl BucketTargetSys {
         });
     }
 
-    async fn target_update_mutex(&self, bucket: &str) -> Arc<Mutex<()>> {
-        let mut mutexes = self.target_update_mutexes.lock().await;
-        mutexes.retain(|_, mutex| mutex.strong_count() > 0);
-        if let Some(mutex) = mutexes.get(bucket).and_then(Weak::upgrade) {
-            return mutex;
-        }
-        let mutex = Arc::new(Mutex::new(()));
-        mutexes.insert(bucket.to_string(), Arc::downgrade(&mutex));
-        mutex
+    fn target_update_mutex<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Arc<Mutex<()>>> {
+        Box::pin(async move {
+            let mut mutexes = self.target_update_mutexes.lock().await;
+            mutexes.retain(|_, mutex| mutex.strong_count() > 0);
+            if let Some(mutex) = mutexes.get(bucket).and_then(Weak::upgrade) {
+                return mutex;
+            }
+            let mutex = Arc::new(Mutex::new(()));
+            mutexes.insert(bucket.to_string(), Arc::downgrade(&mutex));
+            mutex
+        })
     }
 
     /// Snapshot the heartbeat-tracked health of `url`'s endpoint.
@@ -506,173 +576,248 @@ impl BucketTargetSys {
     /// that only reports metrics must not create health entries as a side
     /// effect, or merely rendering a status page would mark an unknown peer
     /// online.
-    pub async fn endpoint_health(&self, url: &Url) -> Option<EpHealth> {
-        let key = endpoint_health_key(url);
-        let health_map = self.h_mutex.read().await;
-        health_map.get(&key).cloned()
-    }
-
-    pub async fn is_offline(&self, url: &Url) -> bool {
-        let key = endpoint_health_key(url);
-        {
+    pub fn endpoint_health<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, Option<EpHealth>> {
+        Box::pin(async move {
+            let key = endpoint_health_key(url);
             let health_map = self.h_mutex.read().await;
-            if let Some(health) = health_map.get(&key) {
-                return !health.online;
-            }
-        }
-        self.init_hc(url).await;
-        false
+            health_map.get(&key).cloned()
+        })
     }
 
-    pub async fn mark_offline(&self, url: &Url) {
-        let key = endpoint_health_key(url);
-        let mut health_map = self.h_mutex.write().await;
-        if let Some(health) = health_map.get_mut(&key) {
+    pub fn is_offline<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let key = endpoint_health_key(url);
+            {
+                let health_map = self.h_mutex.read().await;
+                if let Some(health) = health_map.get(&key) {
+                    return !health.online;
+                }
+            }
+            self.init_hc(url).await;
+            false
+        })
+    }
+
+    pub fn mark_offline<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let key = endpoint_health_key(url);
+            let mut health_map = self.h_mutex.write().await;
+            if let Some(health) = health_map.get_mut(&key) {
+                update_endpoint_health(health, false, Duration::from_secs(0), OffsetDateTime::now_utc());
+            }
+        })
+    }
+
+    pub fn init_hc<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut health_map = self.h_mutex.write().await;
+            let host = endpoint_health_key(url);
+            health_map.insert(
+                host.clone(),
+                EpHealth {
+                    endpoint: host,
+                    scheme: url.scheme().to_string(),
+                    online: true,
+                    ..Default::default()
+                },
+            );
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register_test_client(&self, client: &Arc<TargetClient>) {
+        self.arn_remotes_map
+            .write()
+            .await
+            .entry(client.source_bucket.clone())
+            .or_default()
+            .insert(client.arn.clone(), ArnTarget::with_client(client.clone()));
+    }
+
+    pub(crate) fn is_target_offline<'a>(&'a self, target: &'a Arc<TargetClient>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            // Lock order: arn_remotes_map, then target_h_mutex. A stale client must not
+            // read or initialize the health state of its replacement.
+            let remotes = self.arn_remotes_map.read().await;
+            if !target.is_published_in(&remotes) {
+                return true;
+            }
+            {
+                let health_map = self.target_h_mutex.read().await;
+                if let Some(health) = health_map
+                    .get(&target.source_bucket)
+                    .and_then(|entries| entries.get(&target.arn))
+                {
+                    return !health.online;
+                }
+            }
+            let mut health_map = self.target_h_mutex.write().await;
+            let health = health_map
+                .entry(target.source_bucket.clone())
+                .or_default()
+                .entry(target.arn.clone())
+                .or_insert_with(|| target_health(target));
+            !health.online
+        })
+    }
+
+    pub(crate) fn mark_target_offline<'a>(&'a self, target: &'a Arc<TargetClient>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // Lock order: arn_remotes_map, then target_h_mutex. Ignore failures reported
+            // by a client that has already been replaced.
+            let remotes = self.arn_remotes_map.read().await;
+            if !target.is_published_in(&remotes) {
+                return;
+            }
+            let mut health_map = self.target_h_mutex.write().await;
+            let health = health_map
+                .entry(target.source_bucket.clone())
+                .or_default()
+                .entry(target.arn.clone())
+                .or_insert_with(|| target_health(target));
             update_endpoint_health(health, false, Duration::from_secs(0), OffsetDateTime::now_utc());
-        }
-    }
-
-    pub async fn init_hc(&self, url: &Url) {
-        let mut health_map = self.h_mutex.write().await;
-        let host = endpoint_health_key(url);
-        health_map.insert(
-            host.clone(),
-            EpHealth {
-                endpoint: host,
-                scheme: url.scheme().to_string(),
-                online: true,
-                ..Default::default()
-            },
-        );
-    }
-
-    pub(crate) async fn is_target_offline(&self, target: &Arc<TargetClient>) -> bool {
-        // Lock order: arn_remotes_map, then target_h_mutex. A stale client must not
-        // read or initialize the health state of its replacement.
-        let remotes = self.arn_remotes_map.read().await;
-        let Some(current) = remotes.get(&target.arn).and_then(|remote| remote.client.as_ref()) else {
-            return true;
-        };
-        if !Arc::ptr_eq(current, target) {
-            return true;
-        }
-        {
-            let health_map = self.target_h_mutex.read().await;
-            if let Some(health) = health_map.get(&target.arn) {
-                return !health.online;
-            }
-        }
-        let mut health_map = self.target_h_mutex.write().await;
-        let health = health_map.entry(target.arn.clone()).or_insert_with(|| target_health(target));
-        !health.online
-    }
-
-    pub(crate) async fn mark_target_offline(&self, target: &Arc<TargetClient>) {
-        // Lock order: arn_remotes_map, then target_h_mutex. Ignore failures reported
-        // by a client that has already been replaced.
-        let remotes = self.arn_remotes_map.read().await;
-        let Some(current) = remotes.get(&target.arn).and_then(|remote| remote.client.as_ref()) else {
-            return;
-        };
-        if !Arc::ptr_eq(current, target) {
-            return;
-        }
-        let mut health_map = self.target_h_mutex.write().await;
-        let health = health_map.entry(target.arn.clone()).or_insert_with(|| target_health(target));
-        update_endpoint_health(health, false, Duration::from_secs(0), OffsetDateTime::now_utc());
+        })
     }
 
     #[cfg(test)]
     async fn init_target_health(&self, target: &TargetClient) {
         let mut health_map = self.target_h_mutex.write().await;
-        health_map.insert(target.arn.clone(), target_health(target));
+        health_map
+            .entry(target.source_bucket.clone())
+            .or_default()
+            .insert(target.arn.clone(), target_health(target));
         drop(health_map);
         self.init_hc(&target.to_url()).await;
     }
 
-    pub async fn heartbeat(&self) {
-        // Probe interval: `RUSTFS_REPL_HEALTH_CHECK_INTERVAL_MS` (default 5000ms,
-        // clamped to >=10ms), read once when the heartbeat task starts.
-        let mut interval = tokio::time::interval(crate::bucket::replication::replication_timing::health_check_interval());
-        loop {
-            interval.tick().await;
-            self.heartbeat_once().await;
+    /// Faster probe interval while any replication target is offline so target
+    /// recovery triggers MRF replay and scanner wake within <=2s.
+    const OFFLINE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn next_heartbeat_delay(base_interval: Duration, any_target_offline: bool) -> Duration {
+        if any_target_offline {
+            base_interval.min(Self::OFFLINE_HEARTBEAT_INTERVAL)
+        } else {
+            base_interval
         }
     }
 
-    async fn heartbeat_once(&self) {
-        let targets = {
-            let remotes = self.arn_remotes_map.read().await;
-            remotes
-                .values()
-                .filter_map(|target| target.client.clone())
-                .collect::<Vec<_>>()
-        };
+    pub fn heartbeat(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // Probe interval: `RUSTFS_REPL_HEALTH_CHECK_INTERVAL_MS` (default 5000ms,
+            // clamped to >=10ms), read once when the heartbeat task starts. When any
+            // target is currently offline, cap the sleep at 2s for faster recovery detection.
+            let base_interval = crate::bucket::replication::replication_timing::health_check_interval();
+            loop {
+                let any_target_offline = self.heartbeat_once().await;
+                tokio::time::sleep(Self::next_heartbeat_delay(base_interval, any_target_offline)).await;
+            }
+        })
+    }
 
-        let checks = stream::iter(targets.into_iter().map(|target| async move {
-            let start = Instant::now();
-            let online = Self::check_endpoint_health(&target).await;
-            (target, online, start.elapsed())
-        }));
-        let mut checks = checks.buffer_unordered(MAX_CONCURRENT_TARGET_HEALTH_CHECKS);
-        let mut endpoint_checks = HashMap::<String, (String, bool, Duration)>::new();
-
-        while let Some((target, online, duration)) = checks.next().await {
-            let url = target.to_url();
-
-            {
-                // Lock order: arn_remotes_map, then target_h_mutex. Keeping the remote
-                // read guard prevents a replaced client from receiving stale health.
+    fn heartbeat_once(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let targets = {
                 let remotes = self.arn_remotes_map.read().await;
-                let Some(current) = remotes.get(&target.arn).and_then(|remote| remote.client.as_ref()) else {
-                    continue;
-                };
-                if !Arc::ptr_eq(current, &target) {
-                    continue;
+                remotes
+                    .values()
+                    .flat_map(HashMap::values)
+                    .filter_map(|target| target.client.clone())
+                    .collect::<Vec<_>>()
+            };
+
+            let checks = stream::iter(targets.into_iter().map(|target| async move {
+                let start = Instant::now();
+                let online = Self::check_endpoint_health(&target).await;
+                (target, online, start.elapsed())
+            }));
+            let mut checks = checks.buffer_unordered(MAX_CONCURRENT_TARGET_HEALTH_CHECKS);
+            let mut endpoint_checks = HashMap::<String, (String, bool, Duration)>::new();
+            let mut any_target_recovered = false;
+            let mut any_target_offline = false;
+
+            while let Some((target, online, duration)) = checks.next().await {
+                let url = target.to_url();
+
+                {
+                    // Lock order: arn_remotes_map, then target_h_mutex. Keeping the remote
+                    // read guard prevents a replaced client from receiving stale health.
+                    let remotes = self.arn_remotes_map.read().await;
+                    if !target.is_published_in(&remotes) {
+                        continue;
+                    }
+                    let mut health_map = self.target_h_mutex.write().await;
+                    let health = health_map
+                        .entry(target.source_bucket.clone())
+                        .or_default()
+                        .entry(target.arn.clone())
+                        .or_insert_with(|| target_health(&target));
+                    let was_online = health.online;
+                    update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
+                    if !was_online && online {
+                        any_target_recovered = true;
+                    }
+                    if !online {
+                        any_target_offline = true;
+                    }
                 }
-                let mut health_map = self.target_h_mutex.write().await;
-                let health = health_map.entry(target.arn.clone()).or_insert_with(|| target_health(&target));
-                update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
+
+                let endpoint = endpoint_health_key(&url);
+                endpoint_checks
+                    .entry(endpoint)
+                    .and_modify(|(_, endpoint_online, endpoint_duration)| {
+                        *endpoint_online |= online;
+                        *endpoint_duration = (*endpoint_duration).max(duration);
+                    })
+                    .or_insert_with(|| (url.scheme().to_string(), online, duration));
             }
 
-            let endpoint = endpoint_health_key(&url);
-            endpoint_checks
-                .entry(endpoint)
-                .and_modify(|(_, endpoint_online, endpoint_duration)| {
-                    *endpoint_online |= online;
-                    *endpoint_duration = (*endpoint_duration).max(duration);
-                })
-                .or_insert_with(|| (url.scheme().to_string(), online, duration));
-        }
+            {
+                let mut health_map = self.h_mutex.write().await;
+                for (endpoint, (scheme, online, duration)) in endpoint_checks {
+                    let health = health_map.entry(endpoint.clone()).or_insert_with(|| EpHealth {
+                        endpoint,
+                        scheme,
+                        online: true,
+                        ..Default::default()
+                    });
+                    update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
+                }
+            }
 
-        let mut health_map = self.h_mutex.write().await;
-        for (endpoint, (scheme, online, duration)) in endpoint_checks {
-            let health = health_map.entry(endpoint.clone()).or_insert_with(|| EpHealth {
-                endpoint,
-                scheme,
-                online: true,
-                ..Default::default()
-            });
-            update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
-        }
+            if any_target_recovered {
+                if let Some(pool) = runtime_sources::replication_pool() {
+                    pool.notify_mrf_replay();
+                }
+                runtime_sources::notify_scanner_recovery_wake();
+            }
+
+            any_target_offline
+        })
     }
 
-    async fn check_endpoint_health(target: &TargetClient) -> bool {
-        match tokio::time::timeout(Duration::from_secs(3), target.client.head_bucket().bucket(&target.bucket).send()).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(err)) => err.raw_response().is_some_and(|response| response.status().as_u16() < 500),
-            Err(_) => false,
-        }
+    fn check_endpoint_health(target: &TargetClient) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            match tokio::time::timeout(Duration::from_secs(3), target.client.head_bucket().bucket(&target.bucket).send()).await {
+                Ok(Ok(_)) => true,
+                Ok(Err(err)) => err.raw_response().is_some_and(|response| response.status().as_u16() < 500),
+                Err(_) => false,
+            }
+        })
     }
 
-    pub async fn health_stats(&self) -> HashMap<String, EpHealth> {
-        let health_map = self.h_mutex.read().await;
-        health_map.clone()
+    pub fn health_stats(&self) -> BoxFuture<'_, HashMap<String, EpHealth>> {
+        Box::pin(async move {
+            let health_map = self.h_mutex.read().await;
+            health_map.clone()
+        })
     }
 
-    async fn target_health_stats(&self) -> HashMap<String, EpHealth> {
-        let health_map = self.target_h_mutex.read().await;
-        health_map.clone()
+    fn target_health_stats(&self) -> BoxFuture<'_, BucketArnMap<EpHealth>> {
+        Box::pin(async move {
+            let health_map = self.target_h_mutex.read().await;
+            health_map.clone()
+        })
     }
 
     /// Targets of one bucket, or of every bucket when `bucket` is empty.
@@ -681,76 +826,84 @@ impl BucketTargetSys {
     /// whose persisted configuration cannot be decoded is an error, so an
     /// admin listing reports the fault instead of an empty list that reads as
     /// "replication is not configured" (rustfs/backlog#2282).
-    pub async fn list_targets(&self, bucket: &str, arn_type: &str) -> Result<Vec<BucketTarget>, BucketTargetError> {
-        let health_stats = self.target_health_stats().await;
-        let mut targets = Vec::new();
+    pub fn list_targets<'a>(
+        &'a self,
+        bucket: &'a str,
+        arn_type: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<BucketTarget>, BucketTargetError>> {
+        Box::pin(async move {
+            let health_stats = self.target_health_stats().await;
+            let mut targets = Vec::new();
 
-        if !bucket.is_empty() {
-            match self.list_bucket_targets(bucket).await {
-                Ok(bucket_targets) => {
-                    for mut target in bucket_targets.targets {
-                        if arn_type.is_empty() || target.target_type.to_string() == arn_type {
-                            if let Some(health) = health_stats.get(&target.arn) {
-                                target.total_downtime = health.offline_duration;
-                                target.online = health.online;
-                                target.last_online = health.last_online;
-                                target.latency = target::LatencyStat {
-                                    curr: health.latency.curr,
-                                    avg: health.latency.avg,
-                                    max: health.latency.peak,
-                                };
-                                target.offline_count = health.offline_count;
+            if !bucket.is_empty() {
+                match self.list_bucket_targets(bucket).await {
+                    Ok(bucket_targets) => {
+                        for mut target in bucket_targets.targets {
+                            if arn_type.is_empty() || target.target_type.to_string() == arn_type {
+                                if let Some(health) = health_stats.get(bucket).and_then(|entries| entries.get(&target.arn)) {
+                                    target.total_downtime = health.offline_duration;
+                                    target.online = health.online;
+                                    target.last_online = health.last_online;
+                                    target.latency = target::LatencyStat {
+                                        curr: health.latency.curr,
+                                        avg: health.latency.avg,
+                                        max: health.latency.peak,
+                                    };
+                                    target.offline_count = health.offline_count;
+                                }
+                                targets.push(target);
                             }
-                            targets.push(target);
                         }
                     }
+                    Err(BucketTargetError::BucketRemoteTargetNotFound { .. }) => {}
+                    Err(err) => return Err(err),
                 }
-                Err(BucketTargetError::BucketRemoteTargetNotFound { .. }) => {}
-                Err(err) => return Err(err),
+                return Ok(targets);
             }
-            return Ok(targets);
-        }
 
-        let targets_map = self.targets_map.read().await;
-        for bucket_targets in targets_map.values() {
-            for mut target in bucket_targets.iter().cloned() {
-                if arn_type.is_empty() || target.target_type.to_string() == arn_type {
-                    if let Some(health) = health_stats.get(&target.arn) {
-                        target.total_downtime = health.offline_duration;
-                        target.online = health.online;
-                        target.last_online = health.last_online;
-                        target.latency = target::LatencyStat {
-                            curr: health.latency.curr,
-                            avg: health.latency.avg,
-                            max: health.latency.peak,
-                        };
-                        target.offline_count = health.offline_count;
+            let targets_map = self.targets_map.read().await;
+            for (source_bucket, bucket_targets) in targets_map.iter() {
+                for mut target in bucket_targets.iter().cloned() {
+                    if arn_type.is_empty() || target.target_type.to_string() == arn_type {
+                        if let Some(health) = health_stats.get(source_bucket).and_then(|entries| entries.get(&target.arn)) {
+                            target.total_downtime = health.offline_duration;
+                            target.online = health.online;
+                            target.last_online = health.last_online;
+                            target.latency = target::LatencyStat {
+                                curr: health.latency.curr,
+                                avg: health.latency.avg,
+                                max: health.latency.peak,
+                            };
+                            target.offline_count = health.offline_count;
+                        }
+                        targets.push(target);
                     }
-                    targets.push(target);
                 }
             }
-        }
 
-        Ok(targets)
+            Ok(targets)
+        })
     }
 
-    pub async fn list_bucket_targets(&self, bucket: &str) -> Result<BucketTargets, BucketTargetError> {
-        if self.unreadable_targets.read().await.contains(bucket) {
-            return Err(BucketTargetError::BucketRemoteTargetsUnreadable {
-                bucket: bucket.to_string(),
-            });
-        }
+    pub fn list_bucket_targets<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<BucketTargets, BucketTargetError>> {
+        Box::pin(async move {
+            if self.unreadable_targets.read().await.contains(bucket) {
+                return Err(BucketTargetError::BucketRemoteTargetsUnreadable {
+                    bucket: bucket.to_string(),
+                });
+            }
 
-        let targets_map = self.targets_map.read().await;
-        if let Some(targets) = targets_map.get(bucket) {
-            Ok(BucketTargets {
-                targets: targets.clone(),
-            })
-        } else {
-            Err(BucketTargetError::BucketRemoteTargetNotFound {
-                bucket: bucket.to_string(),
-            })
-        }
+            let targets_map = self.targets_map.read().await;
+            if let Some(targets) = targets_map.get(bucket) {
+                Ok(BucketTargets {
+                    targets: targets.clone(),
+                })
+            } else {
+                Err(BucketTargetError::BucketRemoteTargetNotFound {
+                    bucket: bucket.to_string(),
+                })
+            }
+        })
     }
 
     /// Record that this bucket's persisted targets configuration exists but
@@ -761,210 +914,116 @@ impl BucketTargetSys {
     /// targets configured" state this marker exists to prevent. The marker is
     /// cleared by the next successful publish, which is what makes a repaired
     /// configuration take effect without a restart.
-    pub async fn mark_targets_unreadable(&self, bucket: &str) {
-        let update_mutex = self.target_update_mutex(bucket).await;
-        let _update_guard = update_mutex.lock().await;
+    pub fn mark_targets_unreadable<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let update_mutex = self.target_update_mutex(bucket).await;
+            let _update_guard = update_mutex.lock().await;
 
-        self.unreadable_targets.write().await.insert(bucket.to_string());
+            self.unreadable_targets.write().await.insert(bucket.to_string());
+        })
     }
 
-    pub async fn delete(&self, bucket: &str) {
-        let update_mutex = self.target_update_mutex(bucket).await;
-        let _update_guard = update_mutex.lock().await;
+    pub fn delete<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let update_mutex = self.target_update_mutex(bucket).await;
+            let _update_guard = update_mutex.lock().await;
 
-        // Lock order: unreadable_targets, then targets_map, then
-        // arn_remotes_map, then target_h_mutex, then ssec_passthrough_map
-        // (always last; also taken standalone by the capability accessors).
-        self.unreadable_targets.write().await.remove(bucket);
-
-        let mut targets_map = self.targets_map.write().await;
-        let mut arn_remotes_map = self.arn_remotes_map.write().await;
-        let mut health_map = self.target_h_mutex.write().await;
-
-        if let Some(targets) = targets_map.remove(bucket) {
-            let mut ssec_map = self.ssec_passthrough_map.write().await;
-            for target in targets {
-                arn_remotes_map.remove(&target.arn);
-                health_map.remove(&target.arn);
-                ssec_map.remove(&target.arn);
-                self.forget_version_identity_capability(&target.arn);
-                self.forget_put_version_id_query_rejected(&target.arn);
-            }
-        }
+            self.update_all_targets_locked(bucket, None).await;
+        })
     }
 
-    /// Whether this target ARN is already known to reject a `versionId`
-    /// query on PUT / CreateMultipartUpload.
-    pub fn put_version_id_query_rejected(&self, arn: &str) -> bool {
-        self.put_version_id_query_rejected
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(arn)
-    }
-
-    /// Record that this target ARN rejected a `versionId` query on PUT /
-    /// CreateMultipartUpload, so later requests to it omit the query.
-    pub fn record_put_version_id_query_rejected(&self, arn: &str) {
-        self.put_version_id_query_rejected
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(arn.to_string());
-    }
-
-    fn forget_put_version_id_query_rejected(&self, arn: &str) {
-        self.put_version_id_query_rejected
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(arn);
-    }
-
-    /// Cached version-identity verdict for a target ARN; `Unknown` until a
-    /// replication write or a replication-check VersionFidelity probe judged
-    /// it since the target was built.
-    pub fn version_identity_capability(&self, arn: &str) -> VersionIdentityCapability {
-        self.version_identity_map
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(arn)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Record a version-identity verdict for a target ARN. Written by the
-    /// replication worker after every PutObject / CompleteMultipartUpload
-    /// response and by the replication-check VersionFidelity phase.
-    pub fn record_version_identity_capability(&self, arn: &str, capability: VersionIdentityCapability) {
-        self.version_identity_map
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(arn.to_string(), capability);
-    }
-
-    fn forget_version_identity_capability(&self, arn: &str) {
-        self.version_identity_map
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(arn);
-    }
-
-    /// Cached SSE-C passthrough capability for a target ARN, plus whether the
-    /// verdict is older than [`SSEC_PASSTHROUGH_CAPABILITY_TTL`]. `(Unknown,
-    /// false)` when no verdict has been recorded since the target was built.
-    /// Staleness is computed here so the gate policy stays a pure function.
-    pub async fn ssec_passthrough_capability(&self, arn: &str) -> (SsecPassthroughCapability, bool) {
-        match self.ssec_passthrough_map.read().await.get(arn) {
-            Some(record) => (record.capability, record.recorded_at.elapsed() >= SSEC_PASSTHROUGH_CAPABILITY_TTL),
-            None => (SsecPassthroughCapability::Unknown, false),
-        }
-    }
-
-    /// Record an audited SSE-C passthrough verdict for a target ARN. Written by
-    /// the replication worker's HEAD-back audit and by the replication-check
-    /// SsecPassthrough probe phase.
-    pub async fn record_ssec_passthrough_capability(&self, arn: &str, capability: SsecPassthroughCapability) {
-        self.ssec_passthrough_map.write().await.insert(
-            arn.to_string(),
-            SsecPassthroughRecord {
-                capability,
-                recorded_at: Instant::now(),
-            },
-        );
-    }
-
-    /// Test hook: age an existing verdict so TTL expiry is observable without
-    /// waiting out the real window.
-    #[cfg(test)]
-    pub(crate) async fn backdate_ssec_passthrough_capability(&self, arn: &str, age: Duration) {
-        let backdated = Instant::now()
-            .checked_sub(age)
-            .expect("system uptime must exceed the backdate age");
-        if let Some(record) = self.ssec_passthrough_map.write().await.get_mut(arn) {
-            record.recorded_at = backdated;
-        }
-    }
-
-    pub async fn set_target(
-        &self,
-        bucket: &str,
-        target: &BucketTarget,
+    pub fn set_target<'a>(
+        &'a self,
+        bucket: &'a str,
+        target: &'a BucketTarget,
         update: bool,
-    ) -> Result<BucketTargets, BucketTargetError> {
-        self.validate_target(bucket, target).await?;
+    ) -> BoxFuture<'a, Result<BucketTargets, BucketTargetError>> {
+        Box::pin(async move {
+            self.validate_target(bucket, target).await?;
 
-        let mut bucket_targets = self.targets_base_for_write(bucket).await?;
+            let mut bucket_targets = self.targets_base_for_write(bucket).await?;
 
-        Self::upsert_target_entry(&mut bucket_targets.targets, target, update)?;
+            Self::upsert_target_entry(&mut bucket_targets.targets, target, update)?;
 
-        Ok(bucket_targets)
+            Ok(bucket_targets)
+        })
     }
 
     /// Ordinary writes must not turn an unreadable cached snapshot into an
     /// empty configuration. Explicit repair belongs to the metadata transaction
     /// that can inspect the current persisted state.
-    async fn targets_base_for_write(&self, bucket: &str) -> Result<BucketTargets, BucketTargetError> {
-        match self.list_bucket_targets(bucket).await {
-            Ok(targets) => Ok(targets),
-            Err(BucketTargetError::BucketRemoteTargetNotFound { .. }) => Ok(BucketTargets::default()),
-            Err(err) => Err(err),
-        }
+    fn targets_base_for_write<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<BucketTargets, BucketTargetError>> {
+        Box::pin(async move {
+            match self.list_bucket_targets(bucket).await {
+                Ok(targets) => Ok(targets),
+                Err(BucketTargetError::BucketRemoteTargetNotFound { .. }) => Ok(BucketTargets::default()),
+                Err(err) => Err(err),
+            }
+        })
     }
 
-    pub async fn validate_target(&self, bucket: &str, target: &BucketTarget) -> Result<(), BucketTargetError> {
-        if !target.target_type.is_valid() {
-            return Err(BucketTargetError::BucketRemoteArnTypeInvalid {
-                bucket: bucket.to_string(),
-            });
-        }
-
-        let target_client = self.get_remote_target_client_internal(target).await?;
-
-        // Validate target credentials
-        if !self.validate_target_credentials(target).await? {
-            return Err(BucketTargetError::BucketRemoteTargetNotFound {
-                bucket: target.target_bucket.clone(),
-            });
-        }
-
-        match target_client.bucket_exists(&target.target_bucket).await {
-            Ok(false) => {
-                return Err(BucketTargetError::BucketRemoteTargetNotFound {
-                    bucket: target.target_bucket.clone(),
-                });
-            }
-            Err(e) => {
-                return Err(BucketTargetError::RemoteTargetConnectionErr {
-                    bucket: target.target_bucket.clone(),
-                    access_key: target.credentials.as_ref().map(|c| c.access_key.clone()).unwrap_or_default(),
-                    error: e.to_string(),
-                });
-            }
-            Ok(true) => {}
-        }
-
-        if target.target_type == BucketTargetType::ReplicationService {
-            if !BucketVersioningSys::enabled(bucket).await {
-                return Err(BucketTargetError::BucketReplicationSourceNotVersioned {
+    pub fn validate_target<'a>(
+        &'a self,
+        bucket: &'a str,
+        target: &'a BucketTarget,
+    ) -> BoxFuture<'a, Result<(), BucketTargetError>> {
+        Box::pin(async move {
+            if !target.target_type.is_valid() {
+                return Err(BucketTargetError::BucketRemoteArnTypeInvalid {
                     bucket: bucket.to_string(),
                 });
             }
 
-            let versioning = target_client
-                .get_bucket_versioning(&target.target_bucket)
-                .await
-                .map_err(|e| BucketTargetError::RemoteTargetConnectionErr {
-                    bucket: target.target_bucket.clone(),
-                    access_key: target.credentials.as_ref().map(|c| c.access_key.clone()).unwrap_or_default(),
-                    error: e.to_string(),
-                })?;
+            let target_client = self.get_remote_target_client_internal(target).await?;
 
-            if !replication_target_versioning_enabled(versioning.as_ref()) {
-                return Err(BucketTargetError::BucketRemoteTargetNotVersioned {
-                    bucket: target.target_bucket.to_string(),
+            // Validate target credentials
+            if !self.validate_target_credentials(target).await? {
+                return Err(BucketTargetError::BucketRemoteTargetNotFound {
+                    bucket: target.target_bucket.clone(),
                 });
             }
-        }
 
-        Ok(())
+            match target_client.bucket_exists(&target.target_bucket).await {
+                Ok(false) => {
+                    return Err(BucketTargetError::BucketRemoteTargetNotFound {
+                        bucket: target.target_bucket.clone(),
+                    });
+                }
+                Err(e) => {
+                    return Err(BucketTargetError::RemoteTargetConnectionErr {
+                        bucket: target.target_bucket.clone(),
+                        access_key: target.credentials.as_ref().map(|c| c.access_key.clone()).unwrap_or_default(),
+                        error: e.to_string(),
+                    });
+                }
+                Ok(true) => {}
+            }
+
+            if target.target_type == BucketTargetType::ReplicationService {
+                if !BucketVersioningSys::enabled(bucket).await {
+                    return Err(BucketTargetError::BucketReplicationSourceNotVersioned {
+                        bucket: bucket.to_string(),
+                    });
+                }
+
+                let versioning = target_client
+                    .get_bucket_versioning(&target.target_bucket)
+                    .await
+                    .map_err(|e| BucketTargetError::RemoteTargetConnectionErr {
+                        bucket: target.target_bucket.clone(),
+                        access_key: target.credentials.as_ref().map(|c| c.access_key.clone()).unwrap_or_default(),
+                        error: e.to_string(),
+                    })?;
+
+                if !replication_target_versioning_enabled(versioning.as_ref()) {
+                    return Err(BucketTargetError::BucketRemoteTargetNotVersioned {
+                        bucket: target.target_bucket.to_string(),
+                    });
+                }
+            }
+
+            Ok(())
+        })
     }
 
     /// Merge a validated target into a caller-owned snapshot. The caller must
@@ -974,230 +1033,258 @@ impl BucketTargetSys {
         target: &BucketTarget,
         update: bool,
     ) -> Result<(), BucketTargetError> {
-        let mut found = false;
-
-        for (idx, existing_target) in bucket_targets.iter().enumerate() {
-            if existing_target.target_type.to_string() == target.target_type.to_string() {
-                if existing_target.arn == target.arn {
-                    if !update {
-                        return Err(BucketTargetError::BucketRemoteAlreadyExists {
-                            bucket: existing_target.target_bucket.clone(),
-                        });
-                    }
-                    bucket_targets[idx] = target.clone();
-                    found = true;
-                    break;
-                }
-                if existing_target.endpoint == target.endpoint {
-                    return Err(BucketTargetError::BucketRemoteAlreadyExists {
-                        bucket: existing_target.target_bucket.clone(),
-                    });
-                }
+        let mut replace_index = None;
+        for (index, existing) in bucket_targets.iter().enumerate() {
+            if existing.target_type != target.target_type {
+                continue;
+            }
+            if update && existing.arn == target.arn {
+                replace_index.get_or_insert(index);
+            } else if existing.arn == target.arn
+                || (existing.endpoint == target.endpoint && existing.target_bucket == target.target_bucket)
+            {
+                return Err(BucketTargetError::BucketRemoteAlreadyExists {
+                    bucket: existing.target_bucket.clone(),
+                });
             }
         }
-
-        if !found && !update {
+        if let Some(index) = replace_index {
+            bucket_targets[index] = target.clone();
+        } else if !update {
             bucket_targets.push(target.clone());
         }
 
         Ok(())
     }
 
-    pub async fn remove_target(&self, bucket: &str, arn_str: &str) -> Result<BucketTargets, BucketTargetError> {
-        if arn_str.is_empty() {
-            return Err(BucketTargetError::BucketRemoteArnInvalid {
-                bucket: bucket.to_string(),
-            });
-        }
-
-        let arn = ARN::from_str(arn_str).map_err(|_e| BucketTargetError::BucketRemoteArnInvalid {
-            bucket: bucket.to_string(),
-        })?;
-
-        if arn.arn_type == BucketTargetType::ReplicationService
-            && let Ok((config, _)) = get_replication_config(bucket).await
-            && ReplicationTargetConfigBridge::target_is_used_by_rules(&config, arn_str)
-        {
-            let arn_remotes_map = self.arn_remotes_map.read().await;
-            if arn_remotes_map.get(arn_str).is_some() {
-                return Err(BucketTargetError::BucketRemoteRemoveDisallowed {
+    pub fn remove_target<'a>(
+        &'a self,
+        bucket: &'a str,
+        arn_str: &'a str,
+    ) -> BoxFuture<'a, Result<BucketTargets, BucketTargetError>> {
+        Box::pin(async move {
+            if arn_str.is_empty() {
+                return Err(BucketTargetError::BucketRemoteArnInvalid {
                     bucket: bucket.to_string(),
                 });
             }
-        }
 
-        let targets = self.list_bucket_targets(bucket).await?;
-        let new_targets: Vec<BucketTarget> = targets.targets.iter().filter(|t| t.arn != arn_str).cloned().collect();
-
-        if new_targets.len() == targets.targets.len() {
-            return Err(BucketTargetError::BucketRemoteTargetNotFound {
+            let arn = ARN::from_str(arn_str).map_err(|_e| BucketTargetError::BucketRemoteArnInvalid {
                 bucket: bucket.to_string(),
-            });
-        }
-
-        Ok(BucketTargets { targets: new_targets })
-    }
-
-    async fn mark_refresh_attempt(&self, arn: &str) {
-        // Rate-limit a failed config fetch as well as a failed client build.
-        // A successful rebuild replaces this timestamp during publication.
-        self.arn_remotes_map
-            .write()
-            .await
-            .entry(arn.to_string())
-            .or_default()
-            .last_refresh = OffsetDateTime::now_utc();
-    }
-
-    pub async fn mark_refresh_in_progress(&self, bucket: &str, arn: &str) {
-        let mut arn_errs = self.arn_errs_map.write().await;
-        let err = arn_errs.entry(arn.to_string()).or_insert_with(|| ArnErrs {
-            count: 1,
-            bucket: bucket.to_string(),
-            ..Default::default()
-        });
-        err.update_in_progress = true;
-        err.bucket = bucket.to_string();
-    }
-
-    pub async fn mark_refresh_done(&self, bucket: &str, arn: &str) {
-        let mut arn_errs = self.arn_errs_map.write().await;
-        if let Some(err) = arn_errs.get_mut(arn) {
-            err.update_in_progress = false;
-            err.bucket = bucket.to_string();
-        }
-    }
-
-    pub async fn is_reloading_target(&self, _bucket: &str, arn: &str) -> bool {
-        self.arn_errs_map
-            .read()
-            .await
-            .get(arn)
-            .is_some_and(|err| err.update_in_progress)
-    }
-
-    pub async fn inc_arn_errs(&self, bucket: &str, arn: &str) {
-        let mut arn_errs = self.arn_errs_map.write().await;
-        let err = arn_errs.entry(arn.to_string()).or_insert_with(|| ArnErrs {
-            bucket: bucket.to_string(),
-            ..Default::default()
-        });
-        err.count += 1;
-        err.bucket = bucket.to_string();
-    }
-
-    pub async fn get_remote_target_client(&self, bucket: &str, arn: &str) -> Option<Arc<TargetClient>> {
-        let (cli, last_refresh) = {
-            self.arn_remotes_map
-                .read()
-                .await
-                .get(arn)
-                .map(|target| (target.client.clone(), Some(target.last_refresh)))
-                .unwrap_or((None, None))
-        };
-
-        let credentials_expired = cli
-            .as_ref()
-            .is_some_and(|client| client.credentials_expired_at(jiff::Timestamp::now()));
-        if let Some(cli) = cli
-            && !credentials_expired
-        {
-            return Some(cli);
-        }
-
-        if let Some(last_refresh) = last_refresh {
-            let now = OffsetDateTime::now_utc();
-            if now - last_refresh < Duration::from_secs(60 * 5) {
-                return None;
-            }
-        }
-
-        // The existing per-bucket publication lock is also the reload claim:
-        // try-locking keeps the request path non-blocking, is cancellation-safe,
-        // and prevents a stale reload from publishing after a credential update.
-        let update_mutex = self.target_update_mutex(bucket).await;
-        let Ok(update_guard) = update_mutex.try_lock() else {
-            return None;
-        };
-        self.mark_refresh_attempt(arn).await;
-
-        match get_bucket_targets_config(bucket).await {
-            Ok(bucket_targets) => {
-                self.update_all_targets_locked(bucket, Some(&bucket_targets)).await;
-            }
-            Err(e) => {
-                error!("get bucket targets config error:{}", e);
-            }
-        };
-        drop(update_guard);
-
-        let cli = self
-            .arn_remotes_map
-            .read()
-            .await
-            .get(arn)
-            .and_then(|target| target.client.clone());
-        if let Some(cli) = cli
-            && !cli.credentials_expired_at(jiff::Timestamp::now())
-        {
-            return Some(cli);
-        }
-
-        self.inc_arn_errs(bucket, arn).await;
-        None
-    }
-
-    pub async fn get_remote_target_client_internal(&self, target: &BucketTarget) -> Result<TargetClient, BucketTargetError> {
-        #[cfg(test)]
-        {
-            let probe = self.target_client_build_probe.lock().await.clone();
-            if let Some(probe) = probe
-                && probe.arn == target.arn
-            {
-                probe.started.add_permits(1);
-                probe
-                    .release
-                    .acquire()
-                    .await
-                    .expect("test probe semaphore should remain open")
-                    .forget();
-            }
-        }
-
-        let Some(credentials) = &target.credentials else {
-            return Err(BucketTargetError::BucketRemoteTargetNotFound {
-                bucket: target.target_bucket.clone(),
-            });
-        };
-
-        let spec = RemoteS3EndpointSpec::from(target);
-        let client = build_remote_s3_client(&spec)
-            .await
-            .map_err(|err| BucketTargetError::RemoteTargetConnectionErr {
-                bucket: target.target_bucket.clone(),
-                access_key: credentials.access_key.clone(),
-                error: err.to_string(),
             })?;
 
-        Ok(TargetClient {
-            endpoint: spec.endpoint_url(),
-            credentials: target.credentials.clone(),
-            bucket: target.target_bucket.clone(),
-            storage_class: target.storage_class.clone(),
-            disable_proxy: target.disable_proxy,
-            arn: target.arn.clone(),
-            reset_id: target.reset_id.clone(),
-            secure: target.secure,
-            health_check_duration: target.health_check_duration,
-            replicate_sync: target.replication_sync,
-            client: Arc::new(client),
+            if arn.arn_type == BucketTargetType::ReplicationService
+                && let Ok((config, _)) = get_replication_config(bucket).await
+                && ReplicationTargetConfigBridge::target_is_used_by_rules(&config, arn_str)
+            {
+                let arn_remotes_map = self.arn_remotes_map.read().await;
+                if arn_remotes_map
+                    .get(bucket)
+                    .is_some_and(|entries| entries.contains_key(arn_str))
+                {
+                    return Err(BucketTargetError::BucketRemoteRemoveDisallowed {
+                        bucket: bucket.to_string(),
+                    });
+                }
+            }
+
+            let targets = self.list_bucket_targets(bucket).await?;
+            let new_targets: Vec<BucketTarget> = targets.targets.iter().filter(|t| t.arn != arn_str).cloned().collect();
+
+            if new_targets.len() == targets.targets.len() {
+                return Err(BucketTargetError::BucketRemoteTargetNotFound {
+                    bucket: bucket.to_string(),
+                });
+            }
+
+            Ok(BucketTargets { targets: new_targets })
         })
     }
 
-    async fn validate_target_credentials(&self, _target: &BucketTarget) -> Result<bool, BucketTargetError> {
-        // In a real implementation, you would validate the credentials
-        // by making actual API calls to the target
-        Ok(true)
+    fn mark_refresh_attempt<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // Rate-limit a failed config fetch as well as a failed client build.
+            // A successful rebuild replaces this timestamp during publication.
+            self.arn_remotes_map
+                .write()
+                .await
+                .entry(bucket.to_owned())
+                .or_default()
+                .entry(arn.to_string())
+                .or_default()
+                .last_refresh = OffsetDateTime::now_utc();
+        })
+    }
+
+    pub fn mark_refresh_in_progress<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut arn_errs = self.arn_errs_map.write().await;
+            let err = arn_errs
+                .entry(bucket.to_owned())
+                .or_default()
+                .entry(arn.to_string())
+                .or_insert_with(|| ArnErrs {
+                    count: 1,
+                    ..Default::default()
+                });
+            err.update_in_progress = true;
+        })
+    }
+
+    pub fn mark_refresh_done<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut arn_errs = self.arn_errs_map.write().await;
+            if let Some(err) = arn_errs.get_mut(bucket).and_then(|entries| entries.get_mut(arn)) {
+                err.update_in_progress = false;
+            }
+        })
+    }
+
+    pub fn is_reloading_target<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.arn_errs_map
+                .read()
+                .await
+                .get(bucket)
+                .and_then(|entries| entries.get(arn))
+                .is_some_and(|err| err.update_in_progress)
+        })
+    }
+
+    pub fn inc_arn_errs<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut arn_errs = self.arn_errs_map.write().await;
+            let err = arn_errs
+                .entry(bucket.to_owned())
+                .or_default()
+                .entry(arn.to_string())
+                .or_default();
+            err.count += 1;
+        })
+    }
+
+    pub fn get_remote_target_client<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, Option<Arc<TargetClient>>> {
+        Box::pin(async move {
+            let (cli, last_refresh) = {
+                self.arn_remotes_map
+                    .read()
+                    .await
+                    .get(bucket)
+                    .and_then(|entries| entries.get(arn))
+                    .map(|target| (target.client.clone(), Some(target.last_refresh)))
+                    .unwrap_or((None, None))
+            };
+
+            let credentials_expired = cli
+                .as_ref()
+                .is_some_and(|client| client.credentials_expired_at(jiff::Timestamp::now()));
+            if let Some(cli) = cli
+                && !credentials_expired
+            {
+                return Some(cli);
+            }
+
+            if let Some(last_refresh) = last_refresh {
+                let now = OffsetDateTime::now_utc();
+                if now - last_refresh < Duration::from_secs(60 * 5) {
+                    return None;
+                }
+            }
+
+            // The existing per-bucket publication lock is also the reload claim:
+            // try-locking keeps the request path non-blocking, is cancellation-safe,
+            // and prevents a stale reload from publishing after a credential update.
+            let update_mutex = self.target_update_mutex(bucket).await;
+            let Ok(_update_guard) = update_mutex.try_lock() else {
+                return None;
+            };
+            // A publisher may have filled this entry between the miss and the claim.
+            if let Some(client) = self.get_remote_target_client_by_arn(bucket, arn).await {
+                return Some(client);
+            }
+            self.mark_refresh_attempt(bucket, arn).await;
+
+            match get_bucket_targets_config(bucket).await {
+                Ok(bucket_targets) => {
+                    self.update_all_targets_locked(bucket, Some(&bucket_targets)).await;
+                    if let Some(cli) = self.get_remote_target_client_by_arn(bucket, arn).await {
+                        return Some(cli);
+                    }
+                    // Publishing a fresh snapshot drops placeholders for unconfigured ARNs.
+                    self.mark_refresh_attempt(bucket, arn).await;
+                }
+                Err(e) => {
+                    error!("get bucket targets config error:{}", e);
+                }
+            };
+
+            self.inc_arn_errs(bucket, arn).await;
+            None
+        })
+    }
+
+    pub fn get_remote_target_client_internal<'a>(
+        &'a self,
+        target: &'a BucketTarget,
+    ) -> BoxFuture<'a, Result<TargetClient, BucketTargetError>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            {
+                let probe = self.target_client_build_probe.lock().await.clone();
+                if let Some(probe) = probe
+                    && probe.arn == target.arn
+                {
+                    probe.started.add_permits(1);
+                    probe
+                        .release
+                        .acquire()
+                        .await
+                        .expect("test probe semaphore should remain open")
+                        .forget();
+                }
+            }
+
+            let Some(credentials) = &target.credentials else {
+                return Err(BucketTargetError::BucketRemoteTargetNotFound {
+                    bucket: target.target_bucket.clone(),
+                });
+            };
+
+            let spec = RemoteS3EndpointSpec::from(target);
+            let client = build_remote_s3_client(&spec)
+                .await
+                .map_err(|err| BucketTargetError::RemoteTargetConnectionErr {
+                    bucket: target.target_bucket.clone(),
+                    access_key: credentials.access_key.clone(),
+                    error: err.to_string(),
+                })?;
+
+            Ok(TargetClient {
+                source_bucket: String::new(),
+                capabilities: Default::default(),
+                endpoint: spec.endpoint_url(),
+                credentials: target.credentials.clone(),
+                bucket: target.target_bucket.clone(),
+                storage_class: target.storage_class.clone(),
+                disable_proxy: target.disable_proxy,
+                arn: target.arn.clone(),
+                reset_id: target.reset_id.clone(),
+                site_peer_deployment_id: target.deployment_id.trim().to_string(),
+                secure: target.secure,
+                health_check_duration: target.health_check_duration,
+                replicate_sync: target.replication_sync,
+                client: Arc::new(client),
+                timeouts: TargetRequestTimeouts::from_env(),
+            })
+        })
+    }
+
+    fn validate_target_credentials<'a>(&'a self, _target: &'a BucketTarget) -> BoxFuture<'a, Result<bool, BucketTargetError>> {
+        Box::pin(async move {
+            // In a real implementation, you would validate the credentials
+            // by making actual API calls to the target
+            Ok(true)
+        })
     }
 
     fn update_bandwidth_limit(&self, bucket: &str, arn: &str, limit: i64) {
@@ -1215,148 +1302,169 @@ impl BucketTargetSys {
         }
     }
 
-    pub async fn get_remote_target_client_by_arn(&self, _bucket: &str, arn: &str) -> Option<Arc<TargetClient>> {
-        let arn_remotes_map = self.arn_remotes_map.read().await;
-        arn_remotes_map.get(arn).and_then(|target| target.client.clone())
+    /// Return the source bucket's published, unexpired client without reloading metadata.
+    pub fn get_remote_target_client_by_arn<'a>(
+        &'a self,
+        bucket: &'a str,
+        arn: &'a str,
+    ) -> BoxFuture<'a, Option<Arc<TargetClient>>> {
+        Box::pin(async move {
+            let arn_remotes_map = self.arn_remotes_map.read().await;
+            arn_remotes_map
+                .get(bucket)
+                .and_then(|entries| entries.get(arn))
+                .and_then(|target| target.client.clone())
+                .filter(|client| !client.credentials_expired_at(jiff::Timestamp::now()))
+        })
     }
 
-    pub async fn get_remote_bucket_target_by_arn(&self, bucket: &str, arn: &str) -> Option<BucketTarget> {
-        let targets_map = self.targets_map.read().await;
-        targets_map
-            .get(bucket)
-            .and_then(|targets| targets.iter().find(|t| t.arn == arn).cloned())
+    pub fn get_remote_bucket_target_by_arn<'a>(&'a self, bucket: &'a str, arn: &'a str) -> BoxFuture<'a, Option<BucketTarget>> {
+        Box::pin(async move {
+            let targets_map = self.targets_map.read().await;
+            let mut matches = targets_map.get(bucket)?.iter().filter(|target| target.arn == arn);
+            let target = matches.next()?;
+            matches.next().is_none().then(|| target.clone())
+        })
     }
 
-    pub async fn update_all_targets(&self, bucket: &str, targets: Option<&BucketTargets>) {
-        let update_mutex = self.target_update_mutex(bucket).await;
-        let _update_guard = update_mutex.lock().await;
+    pub fn update_all_targets<'a>(&'a self, bucket: &'a str, targets: Option<&'a BucketTargets>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let update_mutex = self.target_update_mutex(bucket).await;
+            let _update_guard = update_mutex.lock().await;
 
-        self.update_all_targets_locked(bucket, targets).await;
+            self.update_all_targets_locked(bucket, targets).await;
+        })
     }
 
     /// Builds and publishes one bucket snapshot while its update mutex is held.
     /// Keeping persisted-config reads under the same mutex prevents a stale
     /// reload from overwriting a concurrent credential rotation.
-    async fn update_all_targets_locked(&self, bucket: &str, targets: Option<&BucketTargets>) {
-        // Reaching here means the persisted configuration decoded, so the
-        // unreadable marker (if any) is stale. Cleared before the maps below
-        // so `unreadable_targets` stays the outermost of this module's locks.
-        self.unreadable_targets.write().await.remove(bucket);
+    fn update_all_targets_locked<'a>(&'a self, bucket: &'a str, targets: Option<&'a BucketTargets>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // Reaching here means the persisted configuration decoded, so the
+            // unreadable marker (if any) is stale. Cleared before the maps below
+            // so `unreadable_targets` stays the outermost of this module's locks.
+            self.unreadable_targets.write().await.remove(bucket);
 
-        let mut clients = Vec::new();
-        if let Some(new_targets) = targets {
-            for target in &new_targets.targets {
-                clients.push((target, self.get_remote_target_client_internal(target).await.map(Arc::new)));
-            }
-        }
-
-        // Lock order: unreadable_targets (above), then targets_map, then
-        // arn_remotes_map, then target_h_mutex, then ssec_passthrough_map
-        // (always last; also taken standalone by the capability accessors).
-        let mut targets_map = self.targets_map.write().await;
-        let mut arn_remotes_map = self.arn_remotes_map.write().await;
-        let mut health_map = self.target_h_mutex.write().await;
-        // Remove existing targets
-        if let Some(existing_targets) = targets_map.remove(bucket) {
-            let mut ssec_map = self.ssec_passthrough_map.write().await;
-            let unchanged_service: HashMap<&str, &BucketTarget> = targets
-                .map(|new_targets| {
-                    new_targets
-                        .targets
-                        .iter()
-                        .map(|target| (target.arn.as_str(), target))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for target in existing_targets {
-                arn_remotes_map.remove(&target.arn);
-                health_map.remove(&target.arn);
-                // A rebuilt/edited target may point at a different service:
-                // the SSE-C passthrough verdict must be re-audited from Unknown.
-                ssec_map.remove(&target.arn);
-                // The version-identity verdict survives an edit that keeps the
-                // same remote service (a resync start or a bandwidth change
-                // rewrites the entry in place): forgetting it there would make
-                // the very resync that follows re-drive every object as a
-                // duplicate on a target that mints its own version ids.
-                if unchanged_service
-                    .get(target.arn.as_str())
-                    .is_none_or(|edited| !same_replication_service(edited, &target))
-                {
-                    self.forget_version_identity_capability(&target.arn);
-                    self.forget_put_version_id_query_rejected(&target.arn);
+            let mut clients = Vec::new();
+            if let Some(new_targets) = targets {
+                // Equal ARNs in different buckets are valid. Within one snapshot there
+                // is no way to select credentials for a repeated ARN, so fail closed.
+                let mut seen = HashSet::new();
+                let duplicates: HashSet<_> = new_targets
+                    .targets
+                    .iter()
+                    .map(|target| target.arn.as_str())
+                    .filter(|arn| !seen.insert(*arn))
+                    .collect();
+                for target in &new_targets.targets {
+                    let client = if duplicates.contains(target.arn.as_str()) {
+                        Err(BucketTargetError::BucketRemoteArnInvalid {
+                            bucket: bucket.to_owned(),
+                        })
+                    } else {
+                        self.get_remote_target_client_internal(target).await
+                    };
+                    clients.push((target, client));
                 }
+            }
+
+            // Lock order: targets_map, arn_remotes_map, target_h_mutex, arn_errs_map.
+            let mut targets_map = self.targets_map.write().await;
+            let mut remotes = self.arn_remotes_map.write().await;
+            let mut health = self.target_h_mutex.write().await;
+            self.arn_errs_map.write().await.remove(bucket);
+            let old_remotes = remotes.remove(bucket).unwrap_or_default();
+            health.remove(bucket);
+            let old_targets = targets_map.remove(bucket).unwrap_or_default();
+            for target in &old_targets {
                 self.update_bandwidth_limit(bucket, &target.arn, 0);
             }
-        }
 
-        // Add new targets
-        if let Some(new_targets) = targets
-            && !new_targets.is_empty()
-        {
-            for (target, client) in clients {
-                // Keep a timestamped placeholder for configured targets whose
-                // client cannot be built. Replication records these attempts as
-                // failed, while the placeholder prevents every object from
-                // triggering another metadata reload/client build for five minutes.
-                arn_remotes_map.insert(
-                    target.arn.clone(),
-                    ArnTarget {
-                        client: None,
-                        last_refresh: OffsetDateTime::now_utc(),
-                    },
-                );
-                match client {
-                    Ok(client) => {
-                        arn_remotes_map.insert(
-                            target.arn.clone(),
-                            ArnTarget {
-                                client: Some(client.clone()),
-                                last_refresh: OffsetDateTime::now_utc(),
-                            },
-                        );
-                        health_map.insert(client.arn.clone(), target_health(&client));
-                        self.update_bandwidth_limit(bucket, &target.arn, target.bandwidth_limit);
-                    }
-                    Err(err) => warn!(
-                        bucket = %bucket,
-                        arn = %target.arn,
-                        endpoint = %target.endpoint,
-                        error = %err,
-                        "replication target client unavailable; objects for this ARN will not replicate"
-                    ),
+            if let Some(new_targets) = targets
+                && !new_targets.is_empty()
+            {
+                let previous: HashMap<_, _> = old_targets.iter().map(|target| (target.arn.as_str(), target)).collect();
+                let bucket_remotes = remotes.entry(bucket.to_owned()).or_default();
+                let bucket_health = health.entry(bucket.to_owned()).or_default();
+                for (target, result) in clients {
+                    // Resync and bandwidth edits retain version-addressing knowledge for the
+                    // same service and credentials, even through a transient failed build.
+                    let previous_versions = previous
+                        .get(target.arn.as_str())
+                        .filter(|old| {
+                            !matches!(&result, Err(BucketTargetError::BucketRemoteArnInvalid { .. }))
+                                && same_replication_service(target, old)
+                        })
+                        .and_then(|_| old_remotes.get(&target.arn))
+                        .map(|entry| entry.versions.clone());
+                    let client = match result {
+                        Ok(mut client) => {
+                            client.source_bucket = bucket.to_owned();
+                            if let Some(versions) = &previous_versions {
+                                client.capabilities.versions = versions.clone();
+                            }
+                            bucket_health.insert(target.arn.clone(), target_health(&client));
+                            self.update_bandwidth_limit(bucket, &target.arn, target.bandwidth_limit);
+                            Some(Arc::new(client))
+                        }
+                        Err(err) => {
+                            warn!(
+                                bucket = %bucket,
+                                arn = %target.arn,
+                                endpoint = %target.endpoint,
+                                error = %err,
+                                "replication target client unavailable; objects for this ARN will not replicate"
+                            );
+                            None
+                        }
+                    };
+                    // Failed builds retain a timestamped placeholder to rate-limit reloads.
+                    bucket_remotes.insert(
+                        target.arn.clone(),
+                        ArnTarget {
+                            versions: client
+                                .as_ref()
+                                .map(|client| client.capabilities.versions.clone())
+                                .or(previous_versions)
+                                .unwrap_or_default(),
+                            client,
+                            last_refresh: OffsetDateTime::now_utc(),
+                        },
+                    );
                 }
+                targets_map.insert(bucket.to_string(), new_targets.targets.clone());
             }
-            targets_map.insert(bucket.to_string(), new_targets.targets.clone());
-        }
+        })
     }
 
-    pub async fn set(&self, bucket: &str, meta: &BucketMetadata) {
-        if meta.bucket_targets_unreadable() {
-            self.mark_targets_unreadable(bucket).await;
-            return;
-        }
+    pub fn set<'a>(&'a self, bucket: &'a str, meta: &'a BucketMetadata) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if meta.bucket_targets_unreadable() {
+                self.mark_targets_unreadable(bucket).await;
+                return;
+            }
 
-        let Some(config) = &meta.bucket_target_config else {
-            return;
-        };
-
-        if config.is_empty() {
-            return;
-        }
-
-        self.update_all_targets(bucket, Some(config)).await;
+            self.update_all_targets(bucket, meta.bucket_target_config.as_ref()).await;
+        })
     }
 
     // getRemoteARN gets existing ARN for an endpoint or generates a new one.
-    pub async fn get_remote_arn(&self, bucket: &str, target: Option<&BucketTarget>, depl_id: &str) -> (String, bool) {
-        let Some(target) = target else {
-            return (String::new(), false);
-        };
+    pub fn get_remote_arn<'a>(
+        &'a self,
+        bucket: &'a str,
+        target: Option<&'a BucketTarget>,
+        depl_id: &'a str,
+    ) -> BoxFuture<'a, (String, bool)> {
+        Box::pin(async move {
+            let Some(target) = target else {
+                return (String::new(), false);
+            };
 
-        let targets_map = self.targets_map.read().await;
-        let targets = targets_map.get(bucket).map(Vec::as_slice).unwrap_or_default();
-        Self::remote_arn_for_targets(targets, target, depl_id)
+            let targets_map = self.targets_map.read().await;
+            let targets = targets_map.get(bucket).map(Vec::as_slice).unwrap_or_default();
+            Self::remote_arn_for_targets(targets, target, depl_id)
+        })
     }
 
     /// Resolve create idempotency against the snapshot the caller will persist.
@@ -1541,6 +1649,19 @@ fn apply_extra_headers(mut req: HttpRequest, headers: &HeaderMap) -> Result<Http
     Ok(req)
 }
 
+fn replica_metadata_repair_request(mut req: HttpRequest, route: &str, bucket: &str) -> Result<HttpRequest, std::io::Error> {
+    let mut uri = req.uri().parse::<http::Uri>().map_err(std::io::Error::other)?.into_parts();
+    uri.path_and_query = Some(
+        format!("{route}/{}", urlencoding::encode(bucket))
+            .parse()
+            .map_err(std::io::Error::other)?,
+    );
+    let uri = http::Uri::from_parts(uri).map_err(std::io::Error::other)?;
+    req.set_uri(uri.to_string()).map_err(std::io::Error::other)?;
+    req.set_method("POST").map_err(std::io::Error::other)?;
+    Ok(req)
+}
+
 /// Append `versionId=<id>` to an already-built request URI. aws-sdk-s3's
 /// `PutObjectInput` / `CreateMultipartUploadInput` expose no version id
 /// member, so the query is spliced in via `map_request`, which runs at
@@ -1675,7 +1796,7 @@ impl Default for PutObjectOptions {
 }
 
 impl PutObjectOptions {
-    #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "optional If-Match condition for target uploads (backlog#1823)")]
     fn set_match_etag(&mut self, etag: &str) {
         if etag == "*" {
             self.custom_header
@@ -1686,7 +1807,7 @@ impl PutObjectOptions {
         }
     }
 
-    #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "optional If-None-Match condition for target uploads (backlog#1823)")]
     fn set_match_etag_except(&mut self, etag: &str) {
         if etag == "*" {
             self.custom_header
@@ -1838,7 +1959,7 @@ impl PutObjectOptions {
         header
     }
 
-    #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "reserved target upload validation hook (backlog#1823)")]
     fn validate(&self, _c: Arc<TargetClient>) -> Result<(), std::io::Error> {
         //if self.checksum.is_set() {
         /*if !self.trailing_header_support {
@@ -1922,8 +2043,87 @@ impl std::fmt::Display for S3ClientError {
     }
 }
 
+/// Replication request budgets, snapshotted when a target client is built.
+/// Streamed GET bodies are not subject to the upload-response budget.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetRequestTimeouts {
+    request: Duration,
+    complete: Duration,
+    minimum_transfer_rate: u64,
+}
+
+impl Default for TargetRequestTimeouts {
+    fn default() -> Self {
+        Self {
+            request: Duration::from_secs(60),
+            complete: Duration::from_secs(15 * 60),
+            minimum_transfer_rate: 1024 * 1024,
+        }
+    }
+}
+
+impl TargetRequestTimeouts {
+    fn from_env() -> Self {
+        let defaults = Self::default();
+        let seconds = |name: &str, fallback: Duration| {
+            let value = rustfs_utils::get_env_u64(name, fallback.as_secs());
+            Duration::from_secs(if (1..=86400).contains(&value) {
+                value
+            } else {
+                fallback.as_secs()
+            })
+        };
+        let minimum_transfer_rate =
+            rustfs_utils::get_env_u64("RUSTFS_REPLICATION_MIN_TRANSFER_RATE_BYTES_PER_SEC", defaults.minimum_transfer_rate);
+        Self {
+            request: seconds("RUSTFS_REPLICATION_REQUEST_TIMEOUT_SECS", defaults.request),
+            complete: seconds("RUSTFS_REPLICATION_COMPLETE_TIMEOUT_SECS", defaults.complete),
+            minimum_transfer_rate: if minimum_transfer_rate == 0 {
+                defaults.minimum_transfer_rate
+            } else {
+                minimum_transfer_rate
+            },
+        }
+    }
+
+    fn upload_timeout(self, size: i64) -> Result<Duration, S3ClientError> {
+        let size = u64::try_from(size).map_err(|_| S3ClientError::new("replication upload size must be non-negative"))?;
+        // The SDK can make three attempts. Leave transmission headroom for
+        // all three; the separate response deadline still bounds a trickling
+        // target after each upload finishes.
+        let attempts = match REPLICATION_TARGET_RETRY_POLICY {
+            RemoteS3RetryPolicy::Disabled => 1,
+            RemoteS3RetryPolicy::Standard { max_attempts } => u64::from(max_attempts.max(1)),
+        };
+        let seconds = size
+            .div_ceil(self.minimum_transfer_rate)
+            .checked_mul(attempts)
+            .ok_or_else(|| S3ClientError::new("replication upload timeout exceeds supported duration"))?;
+        let timeout = self
+            .request
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or_else(|| S3ClientError::new("replication upload timeout exceeds supported duration"))?;
+        if Instant::now().checked_add(timeout).is_none() {
+            return Err(S3ClientError::new("replication upload timeout exceeds supported duration"));
+        }
+        Ok(timeout)
+    }
+
+    fn upload_override(self, size: i64) -> Result<aws_sdk_s3::config::Builder, S3ClientError> {
+        Ok(aws_sdk_s3::config::Builder::new()
+            .timeout_config(
+                aws_smithy_types::timeout::TimeoutConfig::builder()
+                    .operation_timeout(self.upload_timeout(size)?)
+                    .build(),
+            )
+            .interceptor(UploadResponseDeadline(self.request)))
+    }
+}
+
 #[derive(Debug)]
 pub struct TargetClient {
+    pub(crate) source_bucket: String,
+    pub(crate) capabilities: TargetCapabilities,
     pub endpoint: String,
     pub credentials: Option<Credentials>,
     pub bucket: String,
@@ -1931,13 +2131,162 @@ pub struct TargetClient {
     pub disable_proxy: bool,
     pub arn: String,
     pub reset_id: String,
+    /// Deployment id of the site-replication peer this target was derived
+    /// for; empty for an operator-configured bucket-replication target.
+    pub site_peer_deployment_id: String,
     pub secure: bool,
     pub health_check_duration: Duration,
     pub replicate_sync: bool,
     pub client: Arc<S3Client>,
+    pub timeouts: TargetRequestTimeouts,
 }
 
 impl TargetClient {
+    pub(crate) async fn head_replica_checksum(
+        &self,
+        object: &str,
+        version_id: &str,
+    ) -> Result<HeadObjectOutput, HeadObjectSdkError> {
+        let mut headers = proxy_outbound_headers(HeaderMap::new());
+        insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_CHECK, "true");
+        self.client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(object)
+            .version_id(version_id)
+            .checksum_mode(ChecksumMode::Enabled)
+            .customize()
+            .map_request(move |req| apply_extra_headers(req, &headers))
+            .send()
+            .await
+            .map_err(Box::new)
+    }
+
+    pub(crate) async fn repair_replica_tags(
+        &self,
+        repair: &crate::bucket::replication::ReplicaTagRepairRequest,
+    ) -> Result<Option<String>, ReplicaTagRepairError> {
+        let payload = serde_json::to_vec(repair).map_err(|_| ReplicaTagRepairError::Refused)?;
+        self.send_replica_metadata_repair(crate::bucket::replication::REPLICA_TAG_REPAIR_PATH, &repair.key, payload)
+            .await
+    }
+
+    pub(crate) async fn repair_replica_from_evidence(
+        &self,
+        evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
+    ) -> Result<Option<String>, ReplicaTagRepairError> {
+        let payload = serde_json::to_vec(evidence).map_err(|_| ReplicaTagRepairError::Refused)?;
+        self.send_replica_metadata_repair(crate::bucket::replication::AUDITED_REPLICA_REPAIR_PATH, &evidence.key, payload)
+            .await
+    }
+
+    async fn send_replica_metadata_repair(
+        &self,
+        route: &'static str,
+        key: &str,
+        payload: Vec<u8>,
+    ) -> Result<Option<String>, ReplicaTagRepairError> {
+        use crate::bucket::replication::REPLICA_REPAIR_EVIDENCE_SHA256;
+
+        let digest = rustfs_utils::crypto::hex_sha256(&payload, str::to_owned);
+        let bucket = self.bucket.clone();
+        // The SDK provides signing and the configured transport. The wire request
+        // is always the dedicated POST; a rewrite failure sends no request.
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(payload))
+            .content_type("application/json")
+            .customize()
+            .map_request(move |req| {
+                let mut req = replica_metadata_repair_request(req, route, &bucket)?;
+                req.headers_mut().insert(REPLICA_REPAIR_EVIDENCE_SHA256, digest.clone());
+                Ok::<_, std::io::Error>(req)
+            })
+            .send()
+            .await
+            .map(|output| output.version_id)
+            .map_err(|err| match err.raw_response().map(|response| response.status().as_u16()) {
+                Some(404 | 405 | 501) => ReplicaTagRepairError::Unsupported,
+                Some(409 | 412) => ReplicaTagRepairError::Conflict,
+                _ => ReplicaTagRepairError::Refused,
+            })
+    }
+
+    fn is_published_in(self: &Arc<Self>, remotes: &BucketArnMap<ArnTarget>) -> bool {
+        remotes
+            .get(&self.source_bucket)
+            .and_then(|entries| entries.get(&self.arn))
+            .and_then(|entry| entry.client.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(current, self))
+    }
+
+    /// Version addressing learned by this client from the selected remote.
+    pub fn version_identity_capability(&self) -> VersionIdentityCapability {
+        *self
+            .capabilities
+            .versions
+            .version_identity
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Record the verdict on the client that performed the audit.
+    pub fn record_version_identity_capability(&self, capability: VersionIdentityCapability) {
+        *self
+            .capabilities
+            .versions
+            .version_identity
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = capability;
+    }
+
+    fn put_version_id_query_rejected(&self) -> bool {
+        self.capabilities
+            .versions
+            .put_version_id_query_rejected
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_put_version_id_query_rejected(&self) {
+        self.capabilities
+            .versions
+            .put_version_id_query_rejected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Cached SSE-C audit and whether its TTL has elapsed; a new client needs an audit.
+    pub fn ssec_passthrough_capability(&self) -> (SsecPassthroughCapability, bool) {
+        self.capabilities
+            .ssec_passthrough
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map_or((SsecPassthroughCapability::Unknown, false), |record| {
+                (record.capability, record.recorded_at.elapsed() >= SSEC_PASSTHROUGH_CAPABILITY_TTL)
+            })
+    }
+
+    /// Record SSE-C evidence only for the client whose credentials were used.
+    pub fn record_ssec_passthrough_capability(&self, capability: SsecPassthroughCapability) {
+        *self
+            .capabilities
+            .ssec_passthrough
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = Some(SsecPassthroughRecord {
+            capability,
+            recorded_at: Instant::now(),
+        });
+    }
+
+    /// Whether the target is a site-replication peer. Peers share bucket
+    /// configuration and IAM, and are required to hold KMS keys under the
+    /// same names; an operator-configured target promises neither.
+    pub fn is_site_replication_peer(&self) -> bool {
+        !self.site_peer_deployment_id.is_empty()
+    }
+
     fn credentials_expired_at(&self, now: jiff::Timestamp) -> bool {
         self.credentials
             .as_ref()
@@ -1949,83 +2298,109 @@ impl TargetClient {
         Url::parse(&self.endpoint).unwrap()
     }
 
-    pub async fn bucket_exists(&self, bucket: &str) -> Result<bool, S3ClientError> {
-        match self.client.head_bucket().bucket(bucket).send().await {
-            Ok(_) => Ok(true),
-            Err(e) => match e {
-                SdkError::ServiceError(oe) => match oe.into_err() {
-                    HeadBucketError::NotFound(_) => Ok(false),
-                    other => {
-                        warn!(
-                            "failed to check bucket exists for bucket:{bucket} please check the bucket name and credentials, error:{:?}",
-                            other
-                        );
-                        let message = other.meta().meta();
-                        Err(S3ClientError::with_metadata(
-                            format!(
+    pub fn bucket_exists<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<bool, S3ClientError>> {
+        Box::pin(async move {
+            match self.client.head_bucket().bucket(bucket).send().await {
+                Ok(_) => Ok(true),
+                Err(e) => match e {
+                    SdkError::ServiceError(oe) => match oe.into_err() {
+                        HeadBucketError::NotFound(_) => Ok(false),
+                        other => {
+                            warn!(
                                 "failed to check bucket exists for bucket:{bucket} please check the bucket name and credentials, error:{:?}",
-                                message
-                            ),
-                            None,
-                            message.code().map(ToOwned::to_owned),
-                            message.message().map(ToOwned::to_owned),
-                        ))
-                    }
+                                other
+                            );
+                            let message = other.meta().meta();
+                            Err(S3ClientError::with_metadata(
+                                format!(
+                                    "failed to check bucket exists for bucket:{bucket} please check the bucket name and credentials, error:{:?}",
+                                    message
+                                ),
+                                None,
+                                message.code().map(ToOwned::to_owned),
+                                message.message().map(ToOwned::to_owned),
+                            ))
+                        }
+                    },
+                    SdkError::DispatchFailure(e) => Err(S3ClientError::new(format!(
+                        "failed to dispatch bucket exists for bucket:{bucket} error:{e:?}"
+                    ))),
+
+                    _ => Err(S3ClientError::new(format!(
+                        "failed to check bucket exists for bucket:{bucket} error:{e:?}"
+                    ))),
                 },
-                SdkError::DispatchFailure(e) => Err(S3ClientError::new(format!(
-                    "failed to dispatch bucket exists for bucket:{bucket} error:{e:?}"
-                ))),
-
-                _ => Err(S3ClientError::new(format!(
-                    "failed to check bucket exists for bucket:{bucket} error:{e:?}"
-                ))),
-            },
-        }
+            }
+        })
     }
 
-    pub async fn get_bucket_versioning(&self, bucket: &str) -> Result<Option<BucketVersioningStatus>, S3ClientError> {
-        match self.client.get_bucket_versioning().bucket(bucket).send().await {
-            Ok(res) => Ok(res.status),
-            Err(e) => Err(e.into()),
-        }
+    pub fn get_bucket_versioning<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BucketVersioningStatus>, S3ClientError>> {
+        Box::pin(async move {
+            match self.client.get_bucket_versioning().bucket(bucket).send().await {
+                Ok(res) => Ok(res.status),
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 
-    pub async fn head_object(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn head_object<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
-    ) -> Result<HeadObjectOutput, HeadObjectSdkError> {
-        // Announce the replication check so a RustFS target returns SSE-C
-        // object metadata (etag/size) without the customer key the replication
-        // worker cannot hold; otherwise SSE-C replicas never converge on HEAD.
-        let mut headers = HeaderMap::new();
-        insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_CHECK, "true");
-        // `source-proxy-request: false` (MinIO `ProxyHeaderSet` semantics):
-        // the header's mere presence tells the receiver to answer LOCALLY
-        // instead of proxying the miss back to us. Without it, a not-found on
-        // the target gets read-proxied back to this source, echoes the source
-        // object with an identical ETag, and the worker concludes the object
-        // already converged — so it never actually replicates it.
-        insert_header(&mut headers, SUFFIX_SOURCE_PROXY_REQUEST, "false");
-        self.client
-            .head_object()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(version_id)
-            .customize()
-            .map_request(move |mut req| {
-                for (k, v) in headers.clone().into_iter() {
-                    if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
-                        let value_str = v.to_str().unwrap_or("").to_string();
-                        req.headers_mut().insert(key_str, value_str);
+    ) -> BoxFuture<'a, Result<HeadObjectOutput, HeadObjectSdkError>> {
+        Box::pin(async move {
+            // Announce the replication check so a RustFS target returns SSE-C
+            // object metadata (etag/size) without the customer key the replication
+            // worker cannot hold; otherwise SSE-C replicas never converge on HEAD.
+            let mut headers = HeaderMap::new();
+            insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_CHECK, "true");
+            // `source-proxy-request: false` (MinIO `ProxyHeaderSet` semantics):
+            // the header's mere presence tells the receiver to answer LOCALLY
+            // instead of proxying the miss back to us. Without it, a not-found on
+            // the target gets read-proxied back to this source, echoes the source
+            // object with an identical ETag, and the worker concludes the object
+            // already converged — so it never actually replicates it.
+            insert_header(&mut headers, SUFFIX_SOURCE_PROXY_REQUEST, "false");
+            // Ask for the tag set itself (MinIO `x-amz-tagging-directive: ACCESS`):
+            // a plain HEAD reports only the tag count, which cannot tell the
+            // replica's tags from the source's.
+            headers.insert(HeaderName::from_static(AMZ_TAGGING_DIRECTIVE_LOWER), HeaderValue::from_static("ACCESS"));
+            let target_tagging = HeadObjectTaggingCapture::default();
+            let mut output = self
+                .client
+                .head_object()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .customize()
+                .interceptor(target_tagging.clone())
+                .map_request(move |mut req| {
+                    for (k, v) in headers.clone().into_iter() {
+                        if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
+                            let value_str = v.to_str().unwrap_or("").to_string();
+                            req.headers_mut().insert(key_str, value_str);
+                        }
                     }
-                }
-                Result::<_, std::convert::Infallible>::Ok(req)
-            })
-            .send()
-            .await
-            .map_err(Box::new)
+                    Result::<_, std::convert::Infallible>::Ok(req)
+                })
+                .send()
+                .await
+                .map_err(Box::new)?;
+            // The SDK's typed output has no field for the tag set; carry it where
+            // the replication comparison reads it. A target that ignores the
+            // directive leaves the key absent, which compares as "tags unknown".
+            if let Some(tagging) = target_tagging.take() {
+                output
+                    .metadata
+                    .get_or_insert_default()
+                    .insert(AMZ_OBJECT_TAGGING.to_string(), tagging);
+            }
+            Ok(output)
+        })
     }
 
     /// Candidate replicas by content identity on a target that mints its own
@@ -2043,118 +2418,124 @@ impl TargetClient {
     /// same shape. Callers drop the candidates other source versions already
     /// claim through their ledgers and decide through
     /// [`ReplicaCandidates::locate`].
-    pub async fn replica_candidates(
-        &self,
-        bucket: &str,
-        object: &str,
-        identity: &ReplicaIdentity<'_>,
-    ) -> Result<ReplicaCandidates, Box<SdkError<aws_sdk_s3::operation::list_object_versions::ListObjectVersionsError>>> {
-        let mut key_marker: Option<String> = None;
-        let mut version_id_marker: Option<String> = None;
-        let mut candidates = ReplicaCandidates::default();
-        for _ in 0..FIND_VERSION_BY_ETAG_MAX_PAGES {
-            let page = self
-                .client
-                .list_object_versions()
-                .bucket(bucket)
-                .prefix(object)
-                .max_keys(FIND_VERSION_BY_ETAG_PAGE_SIZE)
-                .set_key_marker(key_marker.take())
-                .set_version_id_marker(version_id_marker.take())
-                .send()
-                .await
-                .map_err(Box::new)?;
-            for version in page.versions() {
-                let Some(version_id) = version.version_id().filter(|id| !id.is_empty()) else {
-                    continue;
-                };
-                if version.key() != Some(object) {
-                    continue;
+    pub fn replica_candidates<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        identity: &'a ReplicaIdentity<'a>,
+    ) -> BoxFuture<'a, Result<ReplicaCandidates, ListObjectVersionsSdkError>> {
+        Box::pin(async move {
+            let mut key_marker: Option<String> = None;
+            let mut version_id_marker: Option<String> = None;
+            let mut candidates = ReplicaCandidates::default();
+            for _ in 0..FIND_VERSION_BY_ETAG_MAX_PAGES {
+                let page = self
+                    .client
+                    .list_object_versions()
+                    .bucket(bucket)
+                    .prefix(object)
+                    .max_keys(FIND_VERSION_BY_ETAG_PAGE_SIZE)
+                    .set_key_marker(key_marker.take())
+                    .set_version_id_marker(version_id_marker.take())
+                    .send()
+                    .await
+                    .map_err(Box::new)?;
+                for version in page.versions() {
+                    let Some(version_id) = version.version_id().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    if version.key() != Some(object) {
+                        continue;
+                    }
+                    match identity.evidence(version.e_tag(), version.size(), version.last_modified()) {
+                        Some(ReplicaEvidence::Etag) => candidates.exact.push(version_id.to_string()),
+                        // An unversioned target overwrites the key in place: its
+                        // `null` version holds whichever generation was written
+                        // last, so a shape match there identifies nothing.
+                        Some(ReplicaEvidence::Shape) if version_id != "null" => candidates.shaped.push(version_id.to_string()),
+                        Some(ReplicaEvidence::Shape) => {}
+                        None => {}
+                    }
                 }
-                match identity.evidence(version.e_tag(), version.size(), version.last_modified()) {
-                    Some(ReplicaEvidence::Etag) => candidates.exact.push(version_id.to_string()),
-                    // An unversioned target overwrites the key in place: its
-                    // `null` version holds whichever generation was written
-                    // last, so a shape match there identifies nothing.
-                    Some(ReplicaEvidence::Shape) if version_id != "null" => candidates.shaped.push(version_id.to_string()),
-                    Some(ReplicaEvidence::Shape) => {}
-                    None => {}
+                // A listing that moved past the exact key (every listed key is >=
+                // the prefix), ended, or already filled a candidate cap decides.
+                if candidates.exact.len() >= FIND_VERSION_BY_ETAG_MAX_MATCHES
+                    || candidates.shaped.len() >= FIND_VERSION_BY_ETAG_MAX_MATCHES
+                    || page
+                        .versions()
+                        .iter()
+                        .any(|version| version.key().is_some_and(|key| key > object))
+                    || !page.is_truncated().unwrap_or(false)
+                {
+                    break;
+                }
+                key_marker = page.next_key_marker().map(str::to_string);
+                version_id_marker = page.next_version_id_marker().map(str::to_string);
+                if key_marker.is_none() {
+                    break;
                 }
             }
-            // A listing that moved past the exact key (every listed key is >=
-            // the prefix), ended, or already filled a candidate cap decides.
-            if candidates.exact.len() >= FIND_VERSION_BY_ETAG_MAX_MATCHES
-                || candidates.shaped.len() >= FIND_VERSION_BY_ETAG_MAX_MATCHES
-                || page
-                    .versions()
-                    .iter()
-                    .any(|version| version.key().is_some_and(|key| key > object))
-                || !page.is_truncated().unwrap_or(false)
-            {
-                break;
-            }
-            key_marker = page.next_key_marker().map(str::to_string);
-            version_id_marker = page.next_version_id_marker().map(str::to_string);
-            if key_marker.is_none() {
-                break;
-            }
-        }
-        candidates.exact.truncate(FIND_VERSION_BY_ETAG_MAX_MATCHES);
-        candidates.shaped.truncate(FIND_VERSION_BY_ETAG_MAX_MATCHES);
-        Ok(candidates)
+            candidates.exact.truncate(FIND_VERSION_BY_ETAG_MAX_MATCHES);
+            candidates.shaped.truncate(FIND_VERSION_BY_ETAG_MAX_MATCHES);
+            Ok(candidates)
+        })
     }
 
     /// PutObjectRetention against a replica version on a target that does not
     /// take retention through the replication PUT's own headers (it mints its
     /// own version ids, so a re-PUT would create another version instead of
     /// updating this one). Anti-loop marker always added.
-    pub async fn put_object_retention(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn put_object_retention<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
         mode: ObjectLockRetentionMode,
         retain_until: aws_sdk_s3::primitives::DateTime,
-    ) -> Result<PutObjectRetentionOutput, Box<SdkError<PutObjectRetentionError>>> {
-        let headers = proxy_outbound_headers(HeaderMap::new());
-        self.client
-            .put_object_retention()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .retention(
-                ObjectLockRetention::builder()
-                    .mode(mode)
-                    .retain_until_date(retain_until)
-                    .build(),
-            )
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<PutObjectRetentionOutput, PutObjectRetentionSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(HeaderMap::new());
+            self.client
+                .put_object_retention()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .retention(
+                    ObjectLockRetention::builder()
+                        .mode(mode)
+                        .retain_until_date(retain_until)
+                        .build(),
+                )
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// PutObjectLegalHold counterpart of [`Self::put_object_retention`].
-    pub async fn put_object_legal_hold(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn put_object_legal_hold<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
         status: ObjectLockLegalHoldStatus,
-    ) -> Result<PutObjectLegalHoldOutput, Box<SdkError<PutObjectLegalHoldError>>> {
-        let headers = proxy_outbound_headers(HeaderMap::new());
-        self.client
-            .put_object_legal_hold()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .legal_hold(ObjectLockLegalHold::builder().status(status).build())
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<PutObjectLegalHoldOutput, PutObjectLegalHoldSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(HeaderMap::new());
+            self.client
+                .put_object_legal_hold()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .legal_hold(ObjectLockLegalHold::builder().status(status).build())
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// HEAD used by the read-proxy path (GET/HEAD of an object not yet
@@ -2167,28 +2548,30 @@ impl TargetClient {
     /// the target performs the real SSE-C validation/decryption. The
     /// `source-proxy-request` marker is always added so the target does not
     /// proxy the request onward (anti-loop).
-    pub async fn head_object_for_proxy(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn head_object_for_proxy<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
         range: Option<String>,
         part_number: Option<i32>,
         extra_headers: HeaderMap,
-    ) -> Result<HeadObjectOutput, HeadObjectSdkError> {
-        let headers = proxy_outbound_headers(extra_headers);
-        self.client
-            .head_object()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .set_range(range)
-            .set_part_number(part_number)
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<HeadObjectOutput, HeadObjectSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(extra_headers);
+            self.client
+                .head_object()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .set_range(range)
+                .set_part_number(part_number)
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// GET used by the read-proxy path (MinIO `proxyGetToReplicationTarget`).
@@ -2196,93 +2579,101 @@ impl TargetClient {
     /// buffering it. Same header contract as [`Self::head_object_for_proxy`]:
     /// anti-loop marker on, replication-check never sent, client SSE-C /
     /// conditional headers forwarded verbatim via `extra_headers`.
-    pub async fn get_object(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn get_object<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
         range: Option<String>,
         part_number: Option<i32>,
         extra_headers: HeaderMap,
-    ) -> Result<GetObjectOutput, GetObjectSdkError> {
-        let headers = proxy_outbound_headers(extra_headers);
-        self.client
-            .get_object()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .set_range(range)
-            .set_part_number(part_number)
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<GetObjectOutput, GetObjectSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(extra_headers);
+            self.client
+                .get_object()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .set_range(range)
+                .set_part_number(part_number)
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// GetObjectTagging for the tagging read-proxy path
     /// (MinIO `proxyGetTaggingToRepTarget`). Anti-loop marker always added.
-    pub async fn get_object_tagging(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn get_object_tagging<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
-    ) -> Result<GetObjectTaggingOutput, GetObjectTaggingSdkError> {
-        let headers = proxy_outbound_headers(HeaderMap::new());
-        self.client
-            .get_object_tagging()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<GetObjectTaggingOutput, GetObjectTaggingSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(HeaderMap::new());
+            self.client
+                .get_object_tagging()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// PutObjectTagging for the tagging proxy path
     /// (MinIO `proxyTaggingToRepTarget`). Anti-loop marker always added.
-    pub async fn put_object_tagging(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn put_object_tagging<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
         tagging: SdkTagging,
-    ) -> Result<PutObjectTaggingOutput, PutObjectTaggingSdkError> {
-        let headers = proxy_outbound_headers(HeaderMap::new());
-        self.client
-            .put_object_tagging()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .tagging(tagging)
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<PutObjectTaggingOutput, PutObjectTaggingSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(HeaderMap::new());
+            self.client
+                .put_object_tagging()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .tagging(tagging)
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// DeleteObjectTagging for the tagging proxy path
     /// (MinIO `proxyTaggingToRepTarget`). Anti-loop marker always added.
-    pub async fn delete_object_tagging(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn delete_object_tagging<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
-    ) -> Result<DeleteObjectTaggingOutput, DeleteObjectTaggingSdkError> {
-        let headers = proxy_outbound_headers(HeaderMap::new());
-        self.client
-            .delete_object_tagging()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(resolve_read_api_version_id(version_id))
-            .customize()
-            .map_request(move |req| apply_extra_headers(req, &headers))
-            .send()
-            .await
-            .map_err(Box::new)
+    ) -> BoxFuture<'a, Result<DeleteObjectTaggingOutput, DeleteObjectTaggingSdkError>> {
+        Box::pin(async move {
+            let headers = proxy_outbound_headers(HeaderMap::new());
+            self.client
+                .delete_object_tagging()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(resolve_read_api_version_id(version_id))
+                .customize()
+                .map_request(move |req| apply_extra_headers(req, &headers))
+                .send()
+                .await
+                .map_err(Box::new)
+        })
     }
 
     /// On success returns the version id the target assigned (from
@@ -2290,336 +2681,366 @@ impl TargetClient {
     /// contract — a target that adopts the source version echoes it back —
     /// together with the ETag of what the target actually stored, so callers
     /// can detect a target that persisted transformed bytes (#6853).
-    pub async fn put_object(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn put_object<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         size: i64,
         body: ByteStream,
-        opts: &PutObjectOptions,
-    ) -> Result<RemotePutObjectResponse, S3ClientError> {
-        let mut headers = opts.header();
+        opts: &'a PutObjectOptions,
+    ) -> BoxFuture<'a, Result<RemotePutObjectResponse, S3ClientError>> {
+        Box::pin(async move {
+            let mut headers = opts.header();
 
-        let mut builder = self.client.put_object();
+            let mut builder = self.client.put_object();
 
-        let version_id = opts.internal.source_version_id.clone();
-        if !version_id.is_empty() {
-            insert_header(&mut headers, SUFFIX_SOURCE_VERSION_ID, &version_id);
-        }
-        let api_version_id =
-            resolve_put_api_version_id(&version_id, BucketTargetSys::get().put_version_id_query_rejected(&self.arn))
-                .map(ToOwned::to_owned);
-
-        // A PUT carrying Object Lock parameters must also carry Content-MD5 or
-        // an x-amz-checksum-* header on AWS-compatible targets (rustfs#7082).
-        // The plain-payload default (rustfs#6853) sends neither, so supply one
-        // here: the source ETag when it is the MD5 of the wire bytes, else an
-        // SDK-computed checksum.
-        match object_lock_put_integrity_for(&headers, opts) {
-            ObjectLockIntegrity::NotRequired => {}
-            ObjectLockIntegrity::ContentMd5Hex(md5_hex) => {
-                let digest = hex_simd::decode_to_vec(md5_hex.as_bytes())
-                    .map_err(|err| S3ClientError::new(format!("source etag is not hex: {err}")))?;
-                let encoded = base64_simd::STANDARD.encode_to_string(digest);
-                headers.insert(
-                    http::header::HeaderName::from_static("content-md5"),
-                    HeaderValue::from_str(&encoded).map_err(|err| S3ClientError::new(format!("invalid Content-MD5: {err}")))?,
-                );
+            let version_id = opts.internal.source_version_id.clone();
+            if !version_id.is_empty() {
+                insert_header(&mut headers, SUFFIX_SOURCE_VERSION_ID, &version_id);
             }
-            ObjectLockIntegrity::SdkChecksum => {
-                builder = builder.checksum_algorithm(ChecksumAlgorithm::Crc32);
-            }
-        }
+            let api_version_id =
+                resolve_put_api_version_id(&version_id, self.put_version_id_query_rejected()).map(ToOwned::to_owned);
 
-        // A forwarded source checksum is this PUT's integrity header. In
-        // streaming-checksum mode (`RUSTFS_REPLICATION_STREAMING_CHECKSUMS`)
-        // the SDK would still add its default CRC32 trailer, and a target that
-        // receives both keeps the trailer's algorithm: a forwarded SHA256
-        // vanished from the replica while the source reported COMPLETED. Pin
-        // this request to WhenRequired so nothing is sent beside the source's
-        // own checksum.
-        let forwards_source_checksum = headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-"));
-        let mut operation = builder
-            .bucket(bucket)
-            .key(object)
-            .content_length(size)
-            .body(body)
-            .customize()
-            .map_request(move |mut req| {
-                for (k, v) in headers.clone().into_iter() {
-                    if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
-                        let value_str = v.to_str().unwrap_or("").to_string();
-                        req.headers_mut().insert(key_str, value_str);
-                    }
-                }
-                if let Some(version_id) = &api_version_id {
-                    let uri = append_version_id_query(req.uri(), version_id);
-                    req.set_uri(uri)
-                        .map_err(aws_smithy_types::error::operation::BuildError::other)?;
-                }
-
-                Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
-            });
-        if forwards_source_checksum {
-            operation = operation.config_override(
-                aws_sdk_s3::config::Builder::new()
-                    .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired),
-            );
-        }
-        match operation.send().await {
-            Ok(output) => {
-                // Under SSE-KMS/DSSE or SSE-C the target's ETag is not the MD5
-                // of the stored plaintext, so it cannot be compared against the
-                // source ETag; withhold it rather than let a caller conclude
-                // corruption from an opaque value.
-                let etag_comparable = output.sse_customer_algorithm().is_none()
-                    && !matches!(
-                        output.server_side_encryption(),
-                        Some(ServerSideEncryption::AwsKms) | Some(ServerSideEncryption::AwsKmsDsse)
+            // A PUT carrying Object Lock parameters must also carry Content-MD5 or
+            // an x-amz-checksum-* header on AWS-compatible targets (rustfs#7082).
+            // The plain-payload default (rustfs#6853) sends neither, so supply one
+            // here: the source ETag when it is the MD5 of the wire bytes, else an
+            // SDK-computed checksum.
+            match object_lock_put_integrity_for(&headers, opts) {
+                ObjectLockIntegrity::NotRequired => {}
+                ObjectLockIntegrity::ContentMd5Hex(md5_hex) => {
+                    let digest = hex_simd::decode_to_vec(md5_hex.as_bytes())
+                        .map_err(|err| S3ClientError::new(format!("source etag is not hex: {err}")))?;
+                    let encoded = base64_simd::STANDARD.encode_to_string(digest);
+                    headers.insert(
+                        http::header::HeaderName::from_static("content-md5"),
+                        HeaderValue::from_str(&encoded)
+                            .map_err(|err| S3ClientError::new(format!("invalid Content-MD5: {err}")))?,
                     );
-                Ok(RemotePutObjectResponse {
-                    version_id: output.version_id().map(ToOwned::to_owned),
-                    etag: if etag_comparable {
-                        output.e_tag().map(ToOwned::to_owned)
-                    } else {
-                        None
-                    },
-                })
-            }
-            Err(e) => match e {
-                SdkError::ServiceError(service_err) => {
-                    let err = service_err.into_err();
-                    let meta = err.meta();
-                    if is_put_version_id_query_rejected(meta.code(), meta.message()) {
-                        BucketTargetSys::get().record_put_version_id_query_rejected(&self.arn);
-                    }
-                    let error = match (meta.code(), meta.message()) {
-                        (Some(code), Some(message)) => format!("put_object failed: {code}: {message}"),
-                        (Some(code), None) => format!("put_object failed: {code}"),
-                        (None, Some(message)) => format!("put_object failed: {message}"),
-                        (None, None) => format!("put_object failed: {err:?}"),
-                    };
-                    Err(S3ClientError::with_metadata(
-                        error,
-                        None,
-                        meta.code().map(ToOwned::to_owned),
-                        meta.message().map(ToOwned::to_owned),
-                    ))
                 }
-                SdkError::DispatchFailure(dispatch_err) => Err(S3ClientError::new(format!(
-                    "put_object dispatch failure for bucket:{bucket} object:{object}: {dispatch_err:?}"
-                ))),
-                other => Err(S3ClientError::new(format!(
-                    "put_object request failed for bucket:{bucket} object:{object}: {other:?}"
-                ))),
-            },
-        }
+                ObjectLockIntegrity::SdkChecksum => {
+                    builder = builder.checksum_algorithm(ChecksumAlgorithm::Crc32);
+                }
+            }
+
+            // A forwarded source checksum is this PUT's integrity header. In
+            // streaming-checksum mode (`RUSTFS_REPLICATION_STREAMING_CHECKSUMS`)
+            // the SDK would still add its default CRC32 trailer, and a target that
+            // receives both keeps the trailer's algorithm: a forwarded SHA256
+            // vanished from the replica while the source reported COMPLETED. Pin
+            // this request to WhenRequired so nothing is sent beside the source's
+            // own checksum.
+            let forwards_source_checksum = headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-"));
+            let mut operation = builder
+                .bucket(bucket)
+                .key(object)
+                .content_length(size)
+                .body(body)
+                .customize()
+                .map_request(move |mut req| {
+                    for (k, v) in headers.clone().into_iter() {
+                        if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
+                            let value_str = v.to_str().unwrap_or("").to_string();
+                            req.headers_mut().insert(key_str, value_str);
+                        }
+                    }
+                    if let Some(version_id) = &api_version_id {
+                        let uri = append_version_id_query(req.uri(), version_id);
+                        req.set_uri(uri)
+                            .map_err(aws_smithy_types::error::operation::BuildError::other)?;
+                    }
+
+                    Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
+                });
+            let mut config = self.timeouts.upload_override(size)?;
+            if forwards_source_checksum {
+                config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
+            }
+            operation = operation.config_override(config);
+            match operation.send().await {
+                Ok(output) => {
+                    // Under SSE-KMS/DSSE or SSE-C the target's ETag is not the MD5
+                    // of the stored plaintext, so it cannot be compared against the
+                    // source ETag; withhold it rather than let a caller conclude
+                    // corruption from an opaque value.
+                    let etag_comparable = output.sse_customer_algorithm().is_none()
+                        && !matches!(
+                            output.server_side_encryption(),
+                            Some(ServerSideEncryption::AwsKms) | Some(ServerSideEncryption::AwsKmsDsse)
+                        );
+                    Ok(RemotePutObjectResponse {
+                        version_id: output.version_id().map(ToOwned::to_owned),
+                        etag: if etag_comparable {
+                            output.e_tag().map(ToOwned::to_owned)
+                        } else {
+                            None
+                        },
+                    })
+                }
+                Err(e) => match e {
+                    SdkError::ServiceError(service_err) => {
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
+                        let err = service_err.into_err();
+                        let meta = err.meta();
+                        if is_put_version_id_query_rejected(meta.code(), meta.message()) {
+                            self.record_put_version_id_query_rejected();
+                        }
+                        let error = match (meta.code(), meta.message()) {
+                            (Some(code), Some(message)) => format!("put_object failed: {code}: {message}"),
+                            (Some(code), None) => format!("put_object failed: {code}"),
+                            (None, Some(message)) => format!("put_object failed: {message}"),
+                            (None, None) => format!("put_object failed: {err:?}"),
+                        };
+                        Err(S3ClientError::with_metadata(
+                            error,
+                            status,
+                            meta.code().map(ToOwned::to_owned),
+                            meta.message().map(ToOwned::to_owned),
+                        ))
+                    }
+                    SdkError::DispatchFailure(dispatch_err) => Err(S3ClientError::new(format!(
+                        "put_object dispatch failure for bucket:{bucket} object:{object}: {dispatch_err:?}"
+                    ))),
+                    other => Err(S3ClientError::new(format!(
+                        "put_object request failed for bucket:{bucket} object:{object}: {other:?}"
+                    ))),
+                },
+            }
+        })
     }
 
-    pub async fn create_multipart_upload(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &PutObjectOptions,
-    ) -> Result<String, S3ClientError> {
-        // Object metadata belongs to CreateMultipartUpload in S3 semantics;
-        // building only the source-version headers here used to drop user
-        // metadata, content-type, and the SSE intent for multipart replicas.
-        let headers = opts.header();
-        let version_id = opts.internal.source_version_id.clone();
-        // The remote version of a multipart replication is decided at initiate
-        // time; CompleteMultipartUpload does not read a versionId.
-        let api_version_id =
-            resolve_put_api_version_id(&version_id, BucketTargetSys::get().put_version_id_query_rejected(&self.arn))
-                .map(ToOwned::to_owned);
+    pub fn create_multipart_upload<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a PutObjectOptions,
+    ) -> BoxFuture<'a, Result<String, S3ClientError>> {
+        Box::pin(async move {
+            // Object metadata belongs to CreateMultipartUpload in S3 semantics;
+            // building only the source-version headers here used to drop user
+            // metadata, content-type, and the SSE intent for multipart replicas.
+            let headers = opts.header();
+            let version_id = opts.internal.source_version_id.clone();
+            // The remote version of a multipart replication is decided at initiate
+            // time; CompleteMultipartUpload does not read a versionId.
+            let api_version_id =
+                resolve_put_api_version_id(&version_id, self.put_version_id_query_rejected()).map(ToOwned::to_owned);
 
-        match self
-            .client
-            .create_multipart_upload()
-            .bucket(bucket)
-            .key(object)
-            .customize()
-            .map_request(move |mut req| {
-                for (k, v) in headers.clone().into_iter() {
-                    if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
-                        let value_str = v.to_str().unwrap_or("").to_string();
-                        req.headers_mut().insert(key_str, value_str);
+            match self
+                .client
+                .create_multipart_upload()
+                .bucket(bucket)
+                .key(object)
+                .customize()
+                .map_request(move |mut req| {
+                    for (k, v) in headers.clone().into_iter() {
+                        if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
+                            let value_str = v.to_str().unwrap_or("").to_string();
+                            req.headers_mut().insert(key_str, value_str);
+                        }
+                    }
+                    if let Some(version_id) = &api_version_id {
+                        let uri = append_version_id_query(req.uri(), version_id);
+                        req.set_uri(uri)
+                            .map_err(aws_smithy_types::error::operation::BuildError::other)?;
+                    }
+                    Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
+                })
+                .send()
+                .await
+            {
+                Ok(res) => Ok(res.upload_id.unwrap_or_default()),
+                Err(e) => {
+                    if let SdkError::ServiceError(service_err) = e {
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
+                        let err = service_err.into_err();
+                        let meta = err.meta();
+                        if is_put_version_id_query_rejected(meta.code(), meta.message()) {
+                            self.record_put_version_id_query_rejected();
+                        }
+                        let mut error = S3ClientError::from(err);
+                        error.status_code = status;
+                        Err(error)
+                    } else {
+                        Err(e.into())
                     }
                 }
-                if let Some(version_id) = &api_version_id {
-                    let uri = append_version_id_query(req.uri(), version_id);
-                    req.set_uri(uri)
-                        .map_err(aws_smithy_types::error::operation::BuildError::other)?;
-                }
-                Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
-            })
-            .send()
-            .await
-        {
-            Ok(res) => Ok(res.upload_id.unwrap_or_default()),
-            Err(e) => {
-                if let SdkError::ServiceError(service_err) = &e {
-                    let meta = service_err.err().meta();
-                    if is_put_version_id_query_rejected(meta.code(), meta.message()) {
-                        BucketTargetSys::get().record_put_version_id_query_rejected(&self.arn);
-                    }
-                }
-                Err(e.into())
             }
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn put_object_part(
-        &self,
-        bucket: &str,
-        object: &str,
-        upload_id: &str,
+    pub fn put_object_part<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        upload_id: &'a str,
         part_id: i32,
         size: i64,
         body: ByteStream,
-        opts: &PutObjectPartOptions,
-    ) -> Result<UploadPartOutput, S3ClientError> {
-        let headers = opts.custom_header.clone();
+        opts: &'a PutObjectPartOptions,
+    ) -> BoxFuture<'a, Result<UploadPartOutput, S3ClientError>> {
+        Box::pin(async move {
+            let headers = opts.custom_header.clone();
 
-        match self
-            .client
-            .upload_part()
-            .bucket(bucket)
-            .key(object)
-            .upload_id(upload_id)
-            .part_number(part_id)
-            .content_length(size)
-            .body(body)
-            .customize()
-            .map_request(move |mut req| {
-                for (k, v) in headers.clone().into_iter() {
-                    if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
-                        let value_str = v.to_str().unwrap_or("").to_string();
-                        req.headers_mut().insert(key_str, value_str);
+            match self
+                .client
+                .upload_part()
+                .bucket(bucket)
+                .key(object)
+                .upload_id(upload_id)
+                .part_number(part_id)
+                .content_length(size)
+                .body(body)
+                .customize()
+                .map_request(move |mut req| {
+                    for (k, v) in headers.clone().into_iter() {
+                        if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
+                            let value_str = v.to_str().unwrap_or("").to_string();
+                            req.headers_mut().insert(key_str, value_str);
+                        }
                     }
-                }
-                Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
-            })
-            .send()
-            .await
-        {
-            Ok(res) => Ok(res),
-            Err(e) => Err(e.into()),
-        }
+                    Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
+                })
+                .config_override(self.timeouts.upload_override(size)?)
+                .send()
+                .await
+            {
+                Ok(res) => Ok(res),
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 
-    pub async fn complete_multipart_upload(
-        &self,
-        bucket: &str,
-        object: &str,
-        upload_id: &str,
+    pub fn complete_multipart_upload<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        upload_id: &'a str,
         parts: Vec<CompletedPart>,
-        opts: &PutObjectOptions,
-    ) -> Result<CompleteMultipartUploadOutput, S3ClientError> {
-        let multipart_upload = CompletedMultipartUpload::builder().set_parts(Some(parts)).build();
+        opts: &'a PutObjectOptions,
+    ) -> BoxFuture<'a, Result<CompleteMultipartUploadOutput, S3ClientError>> {
+        Box::pin(async move {
+            let multipart_upload = CompletedMultipartUpload::builder().set_parts(Some(parts)).build();
 
-        let headers = opts.header();
+            let headers = opts.header();
 
-        match self
-            .client
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(object)
-            .upload_id(upload_id)
-            .multipart_upload(multipart_upload)
-            .customize()
-            .map_request(move |mut req| {
-                for (k, v) in headers.clone().into_iter() {
-                    if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
-                        let value_str = v.to_str().unwrap_or("").to_string();
-                        req.headers_mut().insert(key_str, value_str);
+            match self
+                .client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(object)
+                .upload_id(upload_id)
+                .multipart_upload(multipart_upload)
+                .customize()
+                .map_request(move |mut req| {
+                    for (k, v) in headers.clone().into_iter() {
+                        if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
+                            let value_str = v.to_str().unwrap_or("").to_string();
+                            req.headers_mut().insert(key_str, value_str);
+                        }
                     }
-                }
-                Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
-            })
-            .send()
-            .await
-        {
-            Ok(res) => Ok(res),
-            Err(e) => Err(e.into()),
-        }
+                    Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
+                })
+                .config_override(
+                    aws_sdk_s3::config::Builder::new().timeout_config(
+                        aws_smithy_types::timeout::TimeoutConfig::builder()
+                            .operation_timeout(self.timeouts.complete)
+                            .build(),
+                    ),
+                )
+                .send()
+                .await
+            {
+                Ok(res) => Ok(res),
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 
-    pub async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str) -> Result<(), S3ClientError> {
-        match self
-            .client
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key(object)
-            .upload_id(upload_id)
-            .send()
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+    pub fn abort_multipart_upload<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        upload_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), S3ClientError>> {
+        Box::pin(async move {
+            match self
+                .client
+                .abort_multipart_upload()
+                .bucket(bucket)
+                .key(object)
+                .upload_id(upload_id)
+                .send()
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 
-    pub async fn remove_object(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub fn remove_object<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         version_id: Option<String>,
         opts: RemoveObjectOptions,
-    ) -> Result<Option<String>, S3ClientError> {
-        let headers = build_remove_object_headers(version_id.as_deref(), &opts);
-        let api_version_id = resolve_delete_api_version_id(version_id, &opts);
+    ) -> BoxFuture<'a, Result<Option<String>, S3ClientError>> {
+        Box::pin(async move {
+            let headers = build_remove_object_headers(version_id.as_deref(), &opts);
+            let api_version_id = resolve_delete_api_version_id(version_id, &opts);
 
-        match self
-            .client
-            .delete_object()
-            .bucket(bucket)
-            .key(object)
-            .set_version_id(api_version_id)
-            .customize()
-            .map_request(move |mut req| {
-                for (k, v) in headers.clone().into_iter() {
-                    if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
-                        let value_str = v.to_str().unwrap_or("").to_string();
-                        req.headers_mut().insert(key_str, value_str);
+            match self
+                .client
+                .delete_object()
+                .bucket(bucket)
+                .key(object)
+                .set_version_id(api_version_id)
+                .customize()
+                .map_request(move |mut req| {
+                    for (k, v) in headers.clone().into_iter() {
+                        if let Some(key_str) = k.map(|k| k.as_str().to_string()) {
+                            let value_str = v.to_str().unwrap_or("").to_string();
+                            req.headers_mut().insert(key_str, value_str);
+                        }
                     }
-                }
-                Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
-            })
-            .send()
-            .await
-        {
-            // A DELETE without a version id on a versioned target creates a delete
-            // marker and reports the version it assigned. That id is the only
-            // reliable handle for purging the marker later: a generic S3 target
-            // does not mirror source version ids.
-            Ok(res) => Ok(res.version_id().map(ToOwned::to_owned)),
-            Err(e) => match e {
-                SdkError::ServiceError(service_err) => {
-                    let err = service_err.into_err();
-                    let meta = err.meta();
-                    let error = match (meta.code(), meta.message()) {
-                        (Some(code), Some(message)) => format!("remove_object failed: {code}: {message}"),
-                        (Some(code), None) => format!("remove_object failed: {code}"),
-                        (None, Some(message)) => format!("remove_object failed: {message}"),
-                        (None, None) => format!("remove_object failed: {err:?}"),
-                    };
-                    Err(S3ClientError::with_metadata(
-                        error,
-                        None,
-                        meta.code().map(ToOwned::to_owned),
-                        meta.message().map(ToOwned::to_owned),
-                    ))
-                }
-                SdkError::DispatchFailure(dispatch_err) => Err(S3ClientError::new(format!(
-                    "remove_object dispatch failure for bucket:{bucket} object:{object}: {dispatch_err:?}"
-                ))),
-                other => Err(S3ClientError::new(format!(
-                    "remove_object request failed for bucket:{bucket} object:{object}: {other:?}"
-                ))),
-            },
-        }
+                    Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
+                })
+                .send()
+                .await
+            {
+                // A DELETE without a version id on a versioned target creates a delete
+                // marker and reports the version it assigned. That id is the only
+                // reliable handle for purging the marker later: a generic S3 target
+                // does not mirror source version ids.
+                Ok(res) => Ok(res.version_id().map(ToOwned::to_owned)),
+                Err(e) => match e {
+                    SdkError::ServiceError(service_err) => {
+                        let err = service_err.into_err();
+                        let meta = err.meta();
+                        let error = match (meta.code(), meta.message()) {
+                            (Some(code), Some(message)) => format!("remove_object failed: {code}: {message}"),
+                            (Some(code), None) => format!("remove_object failed: {code}"),
+                            (None, Some(message)) => format!("remove_object failed: {message}"),
+                            (None, None) => format!("remove_object failed: {err:?}"),
+                        };
+                        Err(S3ClientError::with_metadata(
+                            error,
+                            None,
+                            meta.code().map(ToOwned::to_owned),
+                            meta.message().map(ToOwned::to_owned),
+                        ))
+                    }
+                    SdkError::DispatchFailure(dispatch_err) => Err(S3ClientError::new(format!(
+                        "remove_object dispatch failure for bucket:{bucket} object:{object}: {dispatch_err:?}"
+                    ))),
+                    other => Err(S3ClientError::new(format!(
+                        "remove_object request failed for bucket:{bucket} object:{object}: {other:?}"
+                    ))),
+                },
+            }
+        })
     }
 }
 
@@ -2955,6 +3376,8 @@ mod tests {
             s3_client_for_endpoint_test_with_checksums("https://localhost:443".to_string(), Some(http_client), checksums);
         (
             TargetClient {
+                source_bucket: "bucket".to_owned(),
+                capabilities: Default::default(),
                 endpoint: "https://localhost:443".to_string(),
                 credentials: None,
                 bucket: "target-bucket".to_string(),
@@ -2962,13 +3385,244 @@ mod tests {
                 disable_proxy: false,
                 arn: "arn:rustfs:replication:us-east-1:target:bucket".to_string(),
                 reset_id: String::new(),
+                site_peer_deployment_id: String::new(),
                 secure: true,
                 health_check_duration: Duration::from_secs(5),
                 replicate_sync: false,
                 client: Arc::new(client),
+                timeouts: TargetRequestTimeouts::default(),
             },
             request_headers,
         )
+    }
+
+    #[derive(Debug, Clone)]
+    struct TimedResponseConnector {
+        upload_delay: Duration,
+        response_delay: Duration,
+        prefix_bytes: usize,
+        response: bytes::Bytes,
+        frames: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct ResponseDrop(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ResponseDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl SmithyHttpConnector for TimedResponseConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let settings = self.clone();
+            HttpConnectorFuture::new(async move {
+                http_body_util::BodyExt::collect(request.into_body())
+                    .await
+                    .map_err(aws_smithy_runtime_api::client::result::ConnectorError::io)?;
+                tokio::time::sleep(settings.upload_delay).await;
+                let guard = ResponseDrop(Arc::clone(&settings.dropped));
+                let stream = futures::stream::unfold(
+                    (settings.prefix_bytes, Some(settings.response), true, guard),
+                    move |(remaining, mut body, first, guard)| {
+                        let frames = Arc::clone(&settings.frames);
+                        async move {
+                            if remaining == 0 && body.is_none() {
+                                return None;
+                            }
+                            if !first {
+                                tokio::time::sleep(settings.response_delay).await;
+                            }
+                            let bytes = if remaining > 0 {
+                                bytes::Bytes::from_static(b" ")
+                            } else {
+                                body.take()?
+                            };
+                            frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Some((
+                                Ok::<_, std::io::Error>(http_body::Frame::data(bytes)),
+                                (remaining.saturating_sub(1), body, false, guard),
+                            ))
+                        }
+                    },
+                )
+                .fuse();
+                let body = SdkBody::from_body_1_x(http_body_util::StreamBody::new(stream));
+                let mut response =
+                    HttpResponse::new(aws_smithy_runtime_api::http::StatusCode::try_from(200u16).expect("status"), body);
+                response.headers_mut().insert("etag", "\"test-etag\"");
+                Ok(response)
+            })
+        }
+    }
+
+    fn timed_response_target(
+        upload_delay: Duration,
+        response_delay: Duration,
+        prefix_bytes: usize,
+        response: &'static [u8],
+    ) -> (TargetClient, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connector = SharedHttpConnector::new(TimedResponseConnector {
+            upload_delay,
+            response_delay,
+            prefix_bytes,
+            response: bytes::Bytes::from_static(response),
+            frames: Arc::clone(&frames),
+            dropped: Arc::clone(&dropped),
+        });
+        let http_client = http_client_fn(move |_settings, _components| connector.clone());
+        let (mut target, _) = header_recording_target_client(Vec::new());
+        target.timeouts = TargetRequestTimeouts {
+            request: Duration::from_secs(2),
+            complete: Duration::from_secs(10),
+            minimum_transfer_rate: 1024 * 1024,
+        };
+        target.client = Arc::new(S3Client::from_conf(
+            target
+                .client
+                .config()
+                .to_builder()
+                .http_client(http_client)
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .timeout_config(
+                    aws_smithy_types::timeout::TimeoutConfig::builder()
+                        .operation_timeout(target.timeouts.request)
+                        .build(),
+                )
+                .build(),
+        ));
+        (target, frames, dropped)
+    }
+
+    #[test]
+    fn replication_upload_budgets_preserve_large_transfers_and_reject_invalid_sizes() {
+        let policy = TargetRequestTimeouts::default();
+        assert_eq!(policy.upload_timeout(0).expect("empty upload"), Duration::from_secs(60));
+        assert_eq!(
+            policy.upload_timeout(5 * 1024 * 1024 * 1024).expect("maximum single PUT"),
+            Duration::from_secs(15420)
+        );
+        assert!(policy.upload_timeout(-1).is_err());
+        let slow = TargetRequestTimeouts {
+            minimum_transfer_rate: 1,
+            ..policy
+        };
+        assert!(slow.upload_timeout(i64::MAX).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_upload_response_deadline_is_independent_of_size_and_checksum_override() {
+        for operation in ["put", "forwarded-checksum", "part"] {
+            let (target, frames, dropped) = timed_response_target(Duration::from_secs(4), Duration::from_millis(500), 100, b"");
+            let body = vec![b'x'; 2 * 1024 * 1024];
+            let size = i64::try_from(body.len()).expect("size");
+            let started = tokio::time::Instant::now();
+            let error = if operation == "part" {
+                target
+                    .put_object_part(
+                        "bucket",
+                        "key",
+                        "upload",
+                        1,
+                        size,
+                        ByteStream::from(body),
+                        &PutObjectPartOptions::default(),
+                    )
+                    .await
+                    .expect_err("response deadline")
+            } else {
+                let mut opts = PutObjectOptions::default();
+                if operation == "forwarded-checksum" {
+                    opts.user_metadata.insert(
+                        "x-amz-checksum-sha256".to_owned(),
+                        "OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0=".to_owned(),
+                    );
+                }
+                target
+                    .put_object("bucket", "key", size, ByteStream::from(body), &opts)
+                    .await
+                    .expect_err("response deadline")
+            };
+            assert!(
+                started.elapsed() >= Duration::from_secs(6),
+                "upload gets its full independent window: {error}"
+            );
+            assert!(
+                started.elapsed() < target.timeouts.upload_timeout(size).expect("budget"),
+                "response must end before the larger total deadline"
+            );
+            assert!(
+                frames.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+                "trickle delivered progress before failure"
+            );
+            assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1, "transport body released");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_slow_upload_preserves_transfer_window_and_streaming_get_body() {
+        let (target, _, _) = timed_response_target(Duration::from_secs(4), Duration::from_millis(100), 5, b"");
+        let body = vec![b'x'; 2 * 1024 * 1024];
+        let size = i64::try_from(body.len()).expect("size");
+        target
+            .put_object("bucket", "key", size, ByteStream::from(body), &PutObjectOptions::default())
+            .await
+            .expect("slow upload, prompt response");
+        let (target, _, dropped) = timed_response_target(Duration::ZERO, Duration::from_secs(1), 5, b"payload");
+        let response = target
+            .get_object("bucket", "key", None, None, None, HeaderMap::new())
+            .await
+            .expect("GET headers");
+        let started = tokio::time::Instant::now();
+        let body = response
+            .body
+            .collect()
+            .await
+            .expect("streamed GET remains outside upload deadline")
+            .into_bytes();
+        assert!(started.elapsed() > target.timeouts.request);
+        assert_eq!(&body[..], b"     payload");
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_complete_processing_whitespace_has_a_separate_bounded_window() {
+        const RESULT: &[u8] = b"<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"etag\"</ETag></CompleteMultipartUploadResult>";
+        for prefix in [5, 100] {
+            let (target, frames, dropped) = timed_response_target(Duration::ZERO, Duration::from_secs(1), prefix, RESULT);
+            let started = tokio::time::Instant::now();
+            let result = target
+                .complete_multipart_upload(
+                    "bucket",
+                    "key",
+                    "upload",
+                    vec![CompletedPart::builder().part_number(1).e_tag("etag").build()],
+                    &PutObjectOptions::default(),
+                )
+                .await;
+            if prefix == 5 {
+                assert!(result.is_ok(), "legal processing whitespace: {result:?}");
+            } else {
+                assert!(result.is_err());
+                assert!(started.elapsed() <= Duration::from_secs(11));
+            }
+            assert!(started.elapsed() > target.timeouts.request);
+            assert!(frames.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+            assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_control_operation_deadline_covers_response_trickle() {
+        let (target, frames, dropped) =
+            timed_response_target(Duration::ZERO, Duration::from_millis(500), 100, b"<VersioningConfiguration/>");
+        let started = tokio::time::Instant::now();
+        assert!(target.get_bucket_versioning("bucket").await.is_err());
+        assert!(started.elapsed() <= Duration::from_secs(3));
+        assert!(frames.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn streaming_test_body(payload: &'static [u8]) -> ByteStream {
@@ -3268,6 +3922,8 @@ mod tests {
         let client = s3_client_for_test(443, Some(http_client));
         (
             TargetClient {
+                source_bucket: "bucket".to_owned(),
+                capabilities: Default::default(),
                 endpoint: "https://localhost:443".to_string(),
                 credentials: None,
                 bucket: "target-bucket".to_string(),
@@ -3275,10 +3931,12 @@ mod tests {
                 disable_proxy: false,
                 arn: "arn:rustfs:replication:us-east-1:target:bucket".to_string(),
                 reset_id: String::new(),
+                site_peer_deployment_id: String::new(),
                 secure: true,
                 health_check_duration: Duration::from_secs(5),
                 replicate_sync: false,
                 client: Arc::new(client),
+                timeouts: TargetRequestTimeouts::default(),
             },
             request_uris,
         )
@@ -3472,23 +4130,47 @@ mod tests {
         (port, handle)
     }
 
-    fn spawn_http_status_server(status: u16) -> (u16, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
+    fn spawn_http_status_server(status: u16) -> (u16, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<usize>) {
+        use std::io::{ErrorKind, Read, Write};
 
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("test HTTP listener should bind");
+        listener
+            .set_nonblocking(true)
+            .expect("test HTTP listener should be nonblocking");
         let port = listener
             .local_addr()
             .expect("test HTTP listener should have an address")
             .port();
+        let (stop, stopped) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("test HTTP client should connect");
-            let mut request = [0_u8; 8192];
-            let bytes_read = stream.read(&mut request).expect("test HTTP request should be read");
-            assert!(bytes_read > 0, "test HTTP request should not be empty");
-            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .expect("test HTTP response should be written");
+            let mut requests = 0;
+            loop {
+                match stopped.try_recv() {
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(err) => panic!("test HTTP listener failed: {err}"),
+                };
+                stream.set_nonblocking(false).expect("test HTTP stream should be blocking");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("test HTTP read timeout should configure");
+                let mut request = [0_u8; 8192];
+                let bytes_read = stream.read(&mut request).expect("test HTTP request should be read");
+                assert!(bytes_read > 0, "test HTTP request should not be empty");
+                requests += 1;
+                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .expect("test HTTP response should be written");
+            }
+            requests
         });
-        (port, handle)
+        (port, stop, handle)
     }
 
     fn spawn_delayed_http_server() -> (
@@ -3556,6 +4238,8 @@ mod tests {
 
     fn target_client_for_test(arn: &str, endpoint: String, client: S3Client) -> Arc<TargetClient> {
         Arc::new(TargetClient {
+            source_bucket: "bucket".to_owned(),
+            capabilities: Default::default(),
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
@@ -3563,10 +4247,12 @@ mod tests {
             disable_proxy: false,
             arn: arn.to_string(),
             reset_id: String::new(),
+            site_peer_deployment_id: String::new(),
             secure: true,
             health_check_duration: Duration::from_secs(5),
             replicate_sync: false,
             client: Arc::new(client),
+            timeouts: TargetRequestTimeouts::default(),
         })
     }
 
@@ -3754,30 +4440,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn version_identity_verdict_is_per_arn_and_forgotten_with_the_target() {
-        let sys = BucketTargetSys::default();
-        let arn = "arn:rustfs:replication:us-east-1:bucket:identity";
-        assert_eq!(sys.version_identity_capability(arn), VersionIdentityCapability::Unknown);
-        sys.record_version_identity_capability(arn, VersionIdentityCapability::MintsOwn);
-        assert_eq!(sys.version_identity_capability(arn), VersionIdentityCapability::MintsOwn);
-        assert_eq!(sys.version_identity_capability("other"), VersionIdentityCapability::Unknown);
-        // A rebuilt target may point at a different service.
-        sys.forget_version_identity_capability(arn);
-        assert_eq!(sys.version_identity_capability(arn), VersionIdentityCapability::Unknown);
+    fn cache_fixture(arn: &str, identity: &str) -> BucketTarget {
+        BucketTarget {
+            // The owner comes from the metadata lookup, even on older or inconsistent records.
+            source_bucket: "payload-bucket".to_owned(),
+            arn: arn.to_owned(),
+            endpoint: "replica.invalid:9000".to_owned(),
+            target_bucket: "destination".to_owned(),
+            region: "us-east-1".to_owned(),
+            credentials: Some(Credentials {
+                access_key: identity.to_owned(),
+                secret_key: "fixture".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
     }
 
-    #[test]
-    fn put_version_id_query_rejection_is_per_arn_and_forgotten_with_the_target() {
+    #[tokio::test]
+    async fn cached_client_lookup_requires_source_bucket_and_arn() {
         let sys = BucketTargetSys::default();
-        let arn = "arn:rustfs:replication:us-east-1:bucket:versionid";
-        assert!(!sys.put_version_id_query_rejected(arn));
-        sys.record_put_version_id_query_rejected(arn);
-        assert!(sys.put_version_id_query_rejected(arn));
-        assert!(!sys.put_version_id_query_rejected("other"));
-        // A rebuilt target may point at a different service.
-        sys.forget_put_version_id_query_rejected(arn);
-        assert!(!sys.put_version_id_query_rejected(arn));
+        let arn = "arn:fixture";
+        let snapshot = BucketTargets {
+            targets: vec![cache_fixture(arn, "first")],
+        };
+        sys.update_all_targets("source", Some(&snapshot)).await;
+        let client = sys.get_remote_target_client("source", arn).await.expect("normal cache hit");
+        let direct = sys
+            .get_remote_target_client_by_arn("source", arn)
+            .await
+            .expect("normal direct lookup");
+        assert!(Arc::ptr_eq(&client, &direct));
+        assert_eq!(client.credentials.as_ref().expect("fixture credentials").access_key, "first");
+        assert!(sys.get_remote_target_client_by_arn("source", "other-arn").await.is_none());
+        assert!(sys.get_remote_target_client_by_arn("payload-bucket", arn).await.is_none());
+        // Hold the absent bucket's reload claim to exercise the miss without a metadata backend.
+        let lock = sys.target_update_mutex("payload-bucket").await;
+        let _guard = lock.lock().await;
+        assert!(sys.get_remote_target_client("payload-bucket", arn).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_arn_reload_and_removal_preserve_other_source_client_and_state() {
+        let sys = BucketTargetSys::default();
+        let arn = "arn:shared";
+        let first = BucketTargets {
+            targets: vec![cache_fixture(arn, "first")],
+        };
+        let second = BucketTargets {
+            targets: vec![cache_fixture(arn, "second")],
+        };
+        sys.update_all_targets("a", Some(&first)).await;
+        sys.update_all_targets("b", Some(&second)).await;
+        let a = sys.get_remote_target_client("a", arn).await.expect("a's client");
+        let b = sys.get_remote_target_client("b", arn).await.expect("b's client");
+        assert_eq!(a.credentials.as_ref().expect("a's identity").access_key, "first");
+        assert_eq!(b.credentials.as_ref().expect("b's identity").access_key, "second");
+        a.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        a.record_put_version_id_query_rejected();
+        a.record_ssec_passthrough_capability(SsecPassthroughCapability::Supported);
+        sys.mark_target_offline(&a).await;
+        sys.mark_refresh_in_progress("a", arn).await;
+        assert!(!sys.is_reloading_target("b", arn).await);
+        assert!(!sys.is_target_offline(&b).await);
+        assert_eq!(b.ssec_passthrough_capability(), (SsecPassthroughCapability::Unknown, false));
+        assert_eq!(b.version_identity_capability(), VersionIdentityCapability::Unknown);
+        assert!(!b.put_version_id_query_rejected());
+
+        sys.update_all_targets("a", Some(&first)).await;
+        let rebuilt = sys.get_remote_target_client_by_arn("a", arn).await.expect("rebuilt client");
+        assert!(!Arc::ptr_eq(&a, &rebuilt));
+        assert!(rebuilt.put_version_id_query_rejected());
+        assert_eq!(rebuilt.version_identity_capability(), VersionIdentityCapability::MintsOwn);
+        a.record_ssec_passthrough_capability(SsecPassthroughCapability::Supported);
+        assert_eq!(rebuilt.ssec_passthrough_capability(), (SsecPassthroughCapability::Unknown, false));
+        sys.delete("a").await;
+        assert!(sys.get_remote_target_client_by_arn("a", arn).await.is_none());
+        let survivor = sys.get_remote_target_client("b", arn).await.expect("b survives a's removal");
+        assert!(Arc::ptr_eq(&b, &survivor));
+        assert!(!sys.is_target_offline(&survivor).await);
+    }
+
+    #[tokio::test]
+    async fn failed_client_reload_and_empty_snapshot_only_clear_the_owning_bucket() {
+        let sys = BucketTargetSys::default();
+        let arn = "arn:shared";
+        let mut meta = BucketMetadata::new("a");
+        meta.bucket_target_config = Some(BucketTargets {
+            targets: vec![cache_fixture(arn, "first")],
+        });
+        sys.set("a", &meta).await;
+        let second = BucketTargets {
+            targets: vec![cache_fixture(arn, "second")],
+        };
+        sys.update_all_targets("b", Some(&second)).await;
+        let b = sys
+            .get_remote_target_client_by_arn("b", arn)
+            .await
+            .expect("b's initial client");
+        let mut invalid = cache_fixture(arn, "first");
+        invalid.credentials = None;
+        meta.bucket_target_config = Some(BucketTargets { targets: vec![invalid] });
+        sys.set("a", &meta).await;
+        assert!(sys.get_remote_target_client("a", arn).await.is_none());
+        assert!(Arc::ptr_eq(&b, &sys.get_remote_target_client("b", arn).await.expect("b's cached client")));
+        meta.bucket_target_config = None;
+        sys.set("a", &meta).await;
+        assert!(!sys.arn_remotes_map.read().await.contains_key("a"));
+        assert!(Arc::ptr_eq(
+            &b,
+            &sys.get_remote_target_client_by_arn("b", arn)
+                .await
+                .expect("b remains published")
+        ));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_arn_within_one_snapshot_has_no_replication_client() {
+        let sys = BucketTargetSys::default();
+        let arn = "arn:ambiguous";
+        let snapshot = BucketTargets {
+            targets: vec![cache_fixture(arn, "first"), cache_fixture(arn, "second")],
+        };
+        sys.update_all_targets("source", Some(&snapshot)).await;
+        assert!(sys.get_remote_bucket_target_by_arn("source", arn).await.is_none());
+        assert!(sys.get_remote_target_client_by_arn("source", arn).await.is_none());
+        assert!(sys.get_remote_target_client("source", arn).await.is_none());
     }
 
     #[tokio::test]
@@ -3810,8 +4598,12 @@ mod tests {
             }),
         )
         .await;
-        sys.record_put_version_id_query_rejected(arn);
-        assert!(sys.put_version_id_query_rejected(arn));
+        let client = sys
+            .get_remote_target_client_by_arn("bucket", arn)
+            .await
+            .expect("published client");
+        client.record_put_version_id_query_rejected();
+        assert!(client.put_version_id_query_rejected());
 
         // Same ARN, different endpoint: the update path (not `delete`) is the
         // only thing that runs here, so the reset must come from
@@ -3825,7 +4617,10 @@ mod tests {
         .await;
 
         assert!(
-            !sys.put_version_id_query_rejected(arn),
+            !sys.get_remote_target_client_by_arn("bucket", arn)
+                .await
+                .expect("replacement client")
+                .put_version_id_query_rejected(),
             "editing the target to a different endpoint must forget the stale rejection verdict"
         );
     }
@@ -3877,45 +4672,53 @@ mod tests {
     /// `replication_target_boundary`), so together this proves an Unsupported
     /// target recovers to Supported through the audit once its verdict ages
     /// out — and a stale Supported one is re-proven rather than trusted.
-    #[tokio::test]
-    async fn ssec_passthrough_capability_ttl_expires_and_reaudit_flips_verdict() {
-        let sys = BucketTargetSys::default();
-        let arn = "arn:rustfs:replication:us-east-1:bucket:ssec-ttl";
+    #[test]
+    fn ssec_passthrough_capability_ttl_expires_and_reaudit_flips_verdict() {
+        let (client, _) = header_recording_target_client(Vec::new());
         let expired_age = SSEC_PASSTHROUGH_CAPABILITY_TTL + Duration::from_secs(1);
 
         assert_eq!(
-            sys.ssec_passthrough_capability(arn).await,
+            client.ssec_passthrough_capability(),
             (SsecPassthroughCapability::Unknown, false),
             "an unrecorded target must read Unknown and never expired"
         );
 
-        sys.record_ssec_passthrough_capability(arn, SsecPassthroughCapability::Unsupported)
-            .await;
-        assert_eq!(
-            sys.ssec_passthrough_capability(arn).await,
-            (SsecPassthroughCapability::Unsupported, false)
-        );
+        client.record_ssec_passthrough_capability(SsecPassthroughCapability::Unsupported);
+        assert_eq!(client.ssec_passthrough_capability(), (SsecPassthroughCapability::Unsupported, false));
 
-        sys.backdate_ssec_passthrough_capability(arn, expired_age).await;
+        client
+            .capabilities
+            .ssec_passthrough
+            .write()
+            .expect("capabilities lock")
+            .as_mut()
+            .expect("recorded verdict")
+            .recorded_at -= expired_age;
         assert_eq!(
-            sys.ssec_passthrough_capability(arn).await,
+            client.ssec_passthrough_capability(),
             (SsecPassthroughCapability::Unsupported, true),
             "an aged-out Unsupported verdict must read expired so the gate re-audits"
         );
 
         // The re-audit against an upgraded target records Supported afresh.
-        sys.record_ssec_passthrough_capability(arn, SsecPassthroughCapability::Supported)
-            .await;
+        client.record_ssec_passthrough_capability(SsecPassthroughCapability::Supported);
         assert_eq!(
-            sys.ssec_passthrough_capability(arn).await,
+            client.ssec_passthrough_capability(),
             (SsecPassthroughCapability::Supported, false),
             "a fresh Supported verdict replaces the expired Unsupported one"
         );
 
         // And the fail-open twin: Supported also ages out.
-        sys.backdate_ssec_passthrough_capability(arn, expired_age).await;
+        client
+            .capabilities
+            .ssec_passthrough
+            .write()
+            .expect("capabilities lock")
+            .as_mut()
+            .expect("recorded verdict")
+            .recorded_at -= expired_age;
         assert_eq!(
-            sys.ssec_passthrough_capability(arn).await,
+            client.ssec_passthrough_capability(),
             (SsecPassthroughCapability::Supported, true),
             "an aged-out Supported verdict must read expired so the gate re-proves it"
         );
@@ -3936,10 +4739,7 @@ mod tests {
                     .build(),
             ),
         );
-        sys.arn_remotes_map
-            .write()
-            .await
-            .insert(arn.to_string(), ArnTarget::with_client(client.clone()));
+        sys.register_test_client(&client).await;
         sys.init_target_health(&client).await;
         sys.mark_target_offline(&client).await;
 
@@ -3958,7 +4758,7 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert!(!targets[0].online);
         assert_eq!(targets[0].offline_count, 1);
-        assert_eq!(sys.target_health_stats().await[arn].endpoint, "remote.example:9443");
+        assert_eq!(sys.target_health_stats().await["bucket"][arn].endpoint, "remote.example:9443");
     }
 
     #[tokio::test]
@@ -3974,14 +4774,8 @@ mod tests {
         let first = target_client_for_test("arn:first", endpoint.clone(), S3Client::from_conf(config()));
         let second = target_client_for_test("arn:second", endpoint.clone(), S3Client::from_conf(config()));
 
-        sys.arn_remotes_map
-            .write()
-            .await
-            .insert(first.arn.clone(), ArnTarget::with_client(first.clone()));
-        sys.arn_remotes_map
-            .write()
-            .await
-            .insert(second.arn.clone(), ArnTarget::with_client(second.clone()));
+        sys.register_test_client(&first).await;
+        sys.register_test_client(&second).await;
         sys.init_target_health(&first).await;
         sys.init_target_health(&second).await;
         sys.mark_target_offline(&first).await;
@@ -4010,10 +4804,7 @@ mod tests {
             "https://current.example:9443".to_string(),
             S3Client::from_conf(config("https://current.example:9443")),
         );
-        sys.arn_remotes_map
-            .write()
-            .await
-            .insert(arn.to_string(), ArnTarget::with_client(current.clone()));
+        sys.register_test_client(&current).await;
         sys.init_target_health(&current).await;
 
         sys.mark_target_offline(&stale).await;
@@ -4048,7 +4839,7 @@ mod tests {
 
         sys.delete("bucket").await;
 
-        assert!(!sys.target_health_stats().await.contains_key(arn));
+        assert!(!sys.target_health_stats().await.contains_key("bucket"));
     }
 
     #[test]
@@ -4168,6 +4959,90 @@ mod tests {
             "delete marker creation must omit the target versionId query: {}",
             request_uris[1]
         );
+    }
+
+    /// The worker's convergence HEAD addresses a source null version (nil
+    /// UUID) as `versionId=null`, the spelling every S3 target understands,
+    /// like the proxy and audit reads do.
+    #[tokio::test]
+    async fn head_object_addresses_nil_source_version_as_null() {
+        let (client, request_uris) = recording_target_client();
+        let versioned = Uuid::new_v4().to_string();
+        // Only the request URI matters here; the canned empty response may or
+        // may not parse as a HEAD result.
+        let _ = client
+            .head_object("target-bucket", "object", Some(Uuid::nil().to_string()))
+            .await;
+        let _ = client.head_object("target-bucket", "object", Some(versioned.clone())).await;
+
+        let request_uris = request_uris.lock().expect("recorded request lock should not be poisoned");
+        assert_eq!(request_uris.len(), 2);
+        assert!(
+            request_uris[0].contains("versionId=null") && !request_uris[0].contains(&Uuid::nil().to_string()),
+            "a nil source version must be addressed as the null version: {}",
+            request_uris[0]
+        );
+        assert!(
+            request_uris[1].contains(&format!("versionId={versioned}")),
+            "a concrete source version must pass through unchanged: {}",
+            request_uris[1]
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct TaggingHeadConnector {
+        target_tagging: Option<&'static str>,
+        tagging_directives: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl SmithyHttpConnector for TaggingHeadConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            self.tagging_directives
+                .lock()
+                .expect("recorded directive lock should not be poisoned")
+                .push(request.headers().get(AMZ_TAGGING_DIRECTIVE_LOWER).map(str::to_string));
+            let mut response = HttpResponse::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(200_u16).expect("200 should be a valid response status"),
+                SdkBody::empty(),
+            );
+            response.headers_mut().insert("x-amz-meta-owner", "team-a");
+            if let Some(tagging) = self.target_tagging {
+                response.headers_mut().insert(AMZ_OBJECT_TAGGING_LOWER, tagging);
+            }
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    #[tokio::test]
+    async fn head_object_requests_and_reports_the_target_tag_set() {
+        for target_tagging in [Some("env=prod&team=a"), None] {
+            let tagging_directives = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let connector = SharedHttpConnector::new(TaggingHeadConnector {
+                target_tagging,
+                tagging_directives: Arc::clone(&tagging_directives),
+            });
+            let http_client = http_client_fn(move |_settings, _components| connector.clone());
+            let (mut client, _) = recording_target_client();
+            client.client = Arc::new(s3_client_for_test(443, Some(http_client)));
+
+            let head = client
+                .head_object("target-bucket", "object", None)
+                .await
+                .expect("canned HEAD should succeed");
+
+            assert_eq!(
+                *tagging_directives
+                    .lock()
+                    .expect("recorded directive lock should not be poisoned"),
+                vec![Some("ACCESS".to_string())],
+                "the replication HEAD must ask the target for its tag set"
+            );
+            let metadata = head.metadata.expect("user metadata should be parsed");
+            assert_eq!(metadata.get("owner").map(String::as_str), Some("team-a"));
+            // Absent means "tags unknown": the comparison then keeps treating a
+            // tagged replica as different instead of trusting the count alone.
+            assert_eq!(metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), target_tagging);
+        }
     }
 
     #[tokio::test]
@@ -4464,16 +5339,26 @@ mod tests {
     #[tokio::test]
     async fn target_health_check_treats_client_errors_as_online_and_server_errors_as_offline() {
         for (status, expected_online) in [(403, true), (500, false)] {
-            let (port, server) = spawn_http_status_server(status);
+            let (port, stop, server) = spawn_http_status_server(status);
             let endpoint = format!("http://127.0.0.1:{port}");
-            let target = target_client_for_test(
-                &format!("arn:http-{status}"),
-                endpoint.clone(),
-                s3_client_for_endpoint_test(endpoint, None),
-            );
+            let client = s3_client_for_endpoint_test(endpoint.clone(), None);
+            let config = client
+                .config()
+                .to_builder()
+                .retry_config(
+                    aws_sdk_s3::config::retry::RetryConfig::standard()
+                        .with_max_attempts(2)
+                        .with_initial_backoff(Duration::from_millis(1))
+                        .with_max_backoff(Duration::from_millis(1)),
+                )
+                .build();
+            let target = target_client_for_test(&format!("arn:http-{status}"), endpoint, S3Client::from_conf(config));
 
-            assert_eq!(BucketTargetSys::check_endpoint_health(&target).await, expected_online);
-            server.join().expect("test HTTP server should stop");
+            let online = BucketTargetSys::check_endpoint_health(&target).await;
+            stop.send(()).expect("test HTTP server should be running");
+            let requests = server.join().expect("test HTTP server should stop");
+            assert_eq!(requests, if status == 500 { 2 } else { 1 }, "unexpected probe count for HTTP {status}");
+            assert_eq!(online, expected_online, "unexpected health for HTTP {status}");
         }
     }
 
@@ -4483,17 +5368,21 @@ mod tests {
         let cert = generate_simple_self_signed(vec!["localhost".to_string()]).expect("certificate should generate");
         let (port, server) = spawn_https_server(&cert, 2);
         let endpoint = format!("https://localhost:{port}");
-        let strict = target_client_for_test("arn:strict", endpoint.clone(), s3_client_for_test(port, None));
+        let strict_client = s3_client_for_test(port, None);
+        // A failed trust check must consume just one of the two fixture connections.
+        let strict_config = strict_client
+            .config()
+            .to_builder()
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .build();
+        let strict = target_client_for_test("arn:strict", endpoint.clone(), S3Client::from_conf(strict_config));
         let insecure = target_client_for_test(
             "arn:insecure",
             endpoint,
             s3_client_for_test(port, Some(build_insecure_aws_s3_http_client())),
         );
-        {
-            let mut remotes = sys.arn_remotes_map.write().await;
-            remotes.insert(strict.arn.clone(), ArnTarget::with_client(strict.clone()));
-            remotes.insert(insecure.arn.clone(), ArnTarget::with_client(insecure.clone()));
-        }
+        sys.register_test_client(&strict).await;
+        sys.register_test_client(&insecure).await;
 
         sys.heartbeat_once().await;
 
@@ -4508,10 +5397,7 @@ mod tests {
         let (port, accepted, release, server) = spawn_delayed_http_server();
         let endpoint = format!("http://127.0.0.1:{port}");
         let stale = target_client_for_test("arn:replacement", endpoint.clone(), s3_client_for_endpoint_test(endpoint, None));
-        sys.arn_remotes_map
-            .write()
-            .await
-            .insert(stale.arn.clone(), ArnTarget::with_client(stale));
+        sys.register_test_client(&stale).await;
         let heartbeat_sys = sys.clone();
         let heartbeat = tokio::spawn(async move { heartbeat_sys.heartbeat_once().await });
         accepted.await.expect("heartbeat request should reach test server");
@@ -4527,10 +5413,7 @@ mod tests {
                     .build(),
             ),
         );
-        sys.arn_remotes_map
-            .write()
-            .await
-            .insert(replacement.arn.clone(), ArnTarget::with_client(replacement.clone()));
+        sys.register_test_client(&replacement).await;
         sys.init_target_health(&replacement).await;
         release.send(()).expect("stale heartbeat response should be released");
         heartbeat.await.expect("heartbeat should finish");
@@ -4558,19 +5441,21 @@ mod tests {
     async fn target_refresh_attempt_updates_retry_timestamp_and_error_count() {
         let sys = BucketTargetSys::default();
 
-        sys.mark_refresh_attempt("arn:reload").await;
-        let last_refresh = sys.arn_remotes_map.read().await["arn:reload"].last_refresh;
+        sys.mark_refresh_attempt("bucket", "arn:reload").await;
+        let last_refresh = sys.arn_remotes_map.read().await["bucket"]["arn:reload"].last_refresh;
         assert!(OffsetDateTime::now_utc() - last_refresh < Duration::from_secs(5));
 
         sys.inc_arn_errs("bucket", "arn:reload").await;
         sys.inc_arn_errs("bucket", "arn:reload").await;
+        sys.inc_arn_errs("peer-bucket", "arn:reload").await;
         let errors = sys.arn_errs_map.read().await;
-        assert_eq!(errors["arn:reload"].count, 2);
-        assert_eq!(errors["arn:reload"].bucket, "bucket");
+        assert_eq!(errors["bucket"]["arn:reload"].count, 2);
+        assert_eq!(errors["peer-bucket"]["arn:reload"].count, 1);
         drop(errors);
 
         sys.mark_refresh_in_progress("bucket", "arn:reload").await;
         assert!(sys.is_reloading_target("bucket", "arn:reload").await);
+        assert!(!sys.is_reloading_target("peer-bucket", "arn:reload").await);
         sys.mark_refresh_done("bucket", "arn:reload").await;
         assert!(!sys.is_reloading_target("bucket", "arn:reload").await);
         sys.mark_refresh_in_progress("bucket", "arn:reload").await;
@@ -4636,7 +5521,7 @@ mod tests {
         sys.update_all_targets("bucket", Some(&targets)).await;
 
         let remotes = sys.arn_remotes_map.read().await;
-        let placeholder = remotes
+        let placeholder = remotes["bucket"]
             .get("arn:expired")
             .expect("configured target should retain a cache entry");
         assert!(placeholder.client.is_none());
@@ -4673,6 +5558,8 @@ mod tests {
             .get_remote_target_client("bucket", "arn:rotating")
             .await
             .expect("initial client should be published");
+        old_client.record_put_version_id_query_rejected();
+        old_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
 
         sys.update_all_targets(
             "bucket",
@@ -4687,6 +5574,8 @@ mod tests {
             .expect("rotated client should be published");
 
         assert!(!Arc::ptr_eq(&old_client, &new_client));
+        assert!(!new_client.put_version_id_query_rejected());
+        assert_eq!(new_client.version_identity_capability(), VersionIdentityCapability::Unknown);
         assert_eq!(
             old_client.credentials.as_ref().and_then(Credentials::effective_session_token),
             Some("old-session-token")
@@ -4964,6 +5853,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn site_and_bucket_replication_can_register_distinct_destinations_on_one_peer() {
+        let site = BucketTarget {
+            target_bucket: "source".into(),
+            ..repair_target("source", "site")
+        };
+        let operator = repair_target("source", "archive");
+        for (first, second) in [(&site, &operator), (&operator, &site)] {
+            let mut targets = vec![first.clone()];
+            BucketTargetSys::upsert_target_entry(&mut targets, second, false).expect("register the other destination");
+            let mut edited = second.clone();
+            edited.bandwidth_limit = 4096;
+            BucketTargetSys::upsert_target_entry(&mut targets, &edited, true).expect("update only the selected ARN");
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0].arn, first.arn);
+            assert_eq!(targets[0].bandwidth_limit, first.bandwidth_limit);
+            assert_eq!(targets[1].arn, second.arn);
+            assert_eq!(targets[1].target_bucket, second.target_bucket);
+            assert_eq!(targets[1].bandwidth_limit, 4096);
+            let duplicate = BucketTarget {
+                arn: "another-arn".into(),
+                ..second.clone()
+            };
+            assert!(matches!(
+                BucketTargetSys::upsert_target_entry(&mut targets, &duplicate, false),
+                Err(BucketTargetError::BucketRemoteAlreadyExists { .. })
+            ));
+            assert!(BucketTargetSys::upsert_target_entry(&mut targets, first, false).is_err());
+            assert_eq!(targets.len(), 2);
+        }
+    }
+
+    #[test]
+    fn retargeting_to_an_existing_destination_preserves_both_entries_in_either_order() {
+        let first = repair_target("source", "first");
+        let old = BucketTarget {
+            endpoint: "second.example.com".into(),
+            ..repair_target("source", "second")
+        };
+        let edit = BucketTarget {
+            endpoint: first.endpoint.clone(),
+            ..old.clone()
+        };
+        for mut targets in [vec![first.clone(), old.clone()], vec![old, first]] {
+            let before = serde_json::to_vec(&targets).unwrap();
+            assert!(matches!(
+                BucketTargetSys::upsert_target_entry(&mut targets, &edit, true),
+                Err(BucketTargetError::BucketRemoteAlreadyExists { .. })
+            ));
+            assert_eq!(serde_json::to_vec(&targets).unwrap(), before);
+        }
+    }
+
     #[tokio::test]
     async fn an_unreadable_target_set_refuses_cached_writes() {
         let sys = BucketTargetSys::default();
@@ -4987,5 +5929,139 @@ mod tests {
         let base = sys.targets_base_for_write(bucket).await.expect("read targets");
         assert_eq!(base.targets.len(), 1);
         assert_eq!(base.targets[0].arn, existing.arn);
+    }
+
+    #[test]
+    fn upsert_target_entry_allows_distinct_target_buckets_on_same_endpoint() {
+        let bucket = "bkt-bucket-repl";
+        let mut site_target = repair_target(bucket, "site-repl");
+        site_target.target_bucket = bucket.to_string();
+
+        let mut bucket_repl_target = repair_target(bucket, "bucket-repl");
+        bucket_repl_target.target_bucket = "bkt-bucket-repl-replica".to_string();
+
+        let mut targets = vec![site_target];
+        BucketTargetSys::upsert_target_entry(&mut targets, &bucket_repl_target, false)
+            .expect("distinct target bucket on same endpoint should succeed");
+        assert_eq!(targets.len(), 2);
+
+        let mut duplicate_bucket_target = repair_target(bucket, "dup-arn");
+        duplicate_bucket_target.target_bucket = "bkt-bucket-repl-replica".to_string();
+        let err = BucketTargetSys::upsert_target_entry(&mut targets, &duplicate_bucket_target, false)
+            .expect_err("duplicate endpoint + target_bucket should be rejected");
+        assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(scanner_recovery_wake_hook)]
+    async fn heartbeat_wakes_scanner_recovery_only_on_offline_to_online_transition() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RestoreWakeHook(Option<runtime_sources::ScannerRecoveryWakeHook>);
+        impl Drop for RestoreWakeHook {
+            fn drop(&mut self) {
+                runtime_sources::register_scanner_recovery_wake_hook(self.0.take());
+            }
+        }
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let _restore = RestoreWakeHook(runtime_sources::register_scanner_recovery_wake_hook(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }))));
+
+        let sys = BucketTargetSys::default();
+        let (port, stop, server) = spawn_http_status_server(200);
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let client = s3_client_for_endpoint_test(endpoint.clone(), None);
+        let target = target_client_for_test("arn:recovery-wake", endpoint, client);
+        sys.register_test_client(&target).await;
+
+        // Online -> online must not trigger a spurious recovery wake.
+        sys.heartbeat_once().await;
+        assert!(!sys.is_target_offline(&target).await);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // Transition offline -> online must wake scanner recovery immediately.
+        sys.mark_target_offline(&target).await;
+        assert!(sys.is_target_offline(&target).await);
+        sys.heartbeat_once().await;
+        assert!(!sys.is_target_offline(&target).await);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // Subsequent healthy heartbeats stay online -> online without extra wakes.
+        sys.heartbeat_once().await;
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        stop.send(()).expect("test HTTP server should be running");
+        let _ = server.join().expect("test HTTP server should stop");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_shortens_interval_while_any_target_is_offline() {
+        assert_eq!(
+            BucketTargetSys::next_heartbeat_delay(Duration::from_secs(5), false),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            BucketTargetSys::next_heartbeat_delay(Duration::from_secs(5), true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            BucketTargetSys::next_heartbeat_delay(Duration::from_millis(250), true),
+            Duration::from_millis(250)
+        );
+
+        let sys = BucketTargetSys::default();
+        let (ok_port, ok_stop, ok_server) = spawn_http_status_server(200);
+        let ok_endpoint = format!("http://127.0.0.1:{ok_port}");
+        let ok_client = s3_client_for_endpoint_test(ok_endpoint.clone(), None);
+        let ok_target = target_client_for_test("arn:online-target", ok_endpoint, ok_client);
+        sys.register_test_client(&ok_target).await;
+
+        assert!(
+            !sys.heartbeat_once().await,
+            "all-online targets should keep the normal heartbeat interval"
+        );
+
+        let (down_port, down_stop, down_server) = spawn_http_status_server(503);
+        let down_endpoint = format!("http://127.0.0.1:{down_port}");
+        let down_client = S3Client::from_conf(
+            s3_client_for_endpoint_test(down_endpoint.clone(), None)
+                .config()
+                .to_builder()
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .build(),
+        );
+        let down_target = target_client_for_test("arn:offline-target", down_endpoint, down_client);
+        sys.register_test_client(&down_target).await;
+
+        assert!(
+            sys.heartbeat_once().await,
+            "any offline target should switch heartbeat polling to the faster 2s cadence"
+        );
+
+        ok_stop.send(()).expect("online test HTTP server should be running");
+        down_stop.send(()).expect("offline test HTTP server should be running");
+        let _ = ok_server.join().expect("online test HTTP server should stop");
+        let _ = down_server.join().expect("offline test HTTP server should stop");
+    }
+
+    #[test]
+    fn replica_tag_repair_sdk_never_sends_the_underlying_put_route() {
+        let mut original = HttpRequest::new(aws_smithy_types::body::SdkBody::from(r#"{"key":"candidate"}"#));
+        original.set_method("PUT").expect("set initial SDK method");
+        original
+            .set_uri("https://replication.example/destination/candidate")
+            .expect("set initial SDK URI");
+        let request =
+            replica_metadata_repair_request(original, crate::bucket::replication::REPLICA_TAG_REPAIR_PATH, "destination")
+                .expect("rewrite before signing");
+        assert_eq!(request.method(), "POST");
+        assert_eq!(
+            request.uri(),
+            "https://replication.example/rustfs/admin/v3/replication/replica-tags/destination"
+        );
+        assert_eq!(request.body().bytes(), Some(br#"{"key":"candidate"}"#.as_slice()));
     }
 }

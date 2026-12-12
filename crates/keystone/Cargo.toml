@@ -57,7 +57,7 @@ hotpath-cpu = [
 [dependencies]
 hotpath.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
@@ -71,7 +71,6 @@ url = { workspace = true }
 # Middleware dependencies
 tower = { workspace = true, features = ["timeout"] }
 http = { workspace = true }
-hyper = { workspace = true, features = ["server", "http2", "http1"] }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true, features = ["serde"] }
@@ -80,7 +79,6 @@ futures = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "fs", "macros", "rt", "time"] }
 tower = { workspace = true, features = ["util", "timeout"] }
-hyper = { workspace = true, features = ["server", "http2", "http1"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 temp-env = { workspace = true }
 

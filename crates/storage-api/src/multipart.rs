@@ -15,11 +15,52 @@
 use std::collections::HashMap;
 use time::OffsetDateTime;
 
+/// Ownership observed in the selected upload metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartOwner {
+    /// The bucket recorded by the upload.
+    pub bucket: String,
+    /// The recorded object, decoded after checking the encoded storage namespace.
+    pub object: String,
+}
+
+/// Authorizes Abort against the upload selected under its existing write lock.
+/// An implementation must reject missing ownership and must not acquire storage locks or mutate storage.
+pub trait MultipartAbortAuthorization: Send + Sync {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Returns a refusal before storage prepares or deletes any staged data.
+    fn authorize(&self, owner: Option<&MultipartOwner>) -> Result<(), Self::Error>;
+}
+
+/// Request authorization against the source selected under completion locks.
+/// Implementations must not mutate storage or acquire object/upload locks again.
+/// Called before comparing client checksums/parts or acknowledging a replay.
+#[async_trait::async_trait]
+pub trait MultipartCompletionAuthorization: Send + Sync {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    async fn authorize(&self, metadata: &HashMap<String, String>) -> Result<(), Self::Error>;
+}
+
+/// Checks upload absence before removing a bucket's data protections.
+#[async_trait::async_trait]
+pub trait MultipartUploadInspection: Send + Sync {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Unknown or unreadable upload ownership must fail this check.
+    async fn ensure_no_multipart_uploads(&self, bucket: &str) -> Result<(), Self::Error>;
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MultipartUploadResult {
     pub upload_id: String,
     pub checksum_algo: Option<String>,
     pub checksum_type: Option<String>,
+    /// The block size persisted in the multipart session's authoritative
+    /// `FileInfo`.  The application uses this value for the Create-MPU
+    /// response; later parts never re-select the layout.
+    pub effective_ec_block_size: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -29,6 +70,8 @@ pub struct PartInfo {
     pub size: usize,
     pub etag: Option<String>,
     pub actual_size: i64,
+    /// Checksums recorded when the part was uploaded, keyed by algorithm name.
+    pub checksums: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,8 +97,18 @@ pub struct ListMultipartsInfo {
     pub common_prefixes: Vec<String>,
 }
 
+/// The owner found in the upload metadata used to read a ListParts page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPartsOwner {
+    pub bucket: String,
+    /// The recorded object after decoding the storage namespace spelling.
+    pub object: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListPartsInfo {
+    /// Present when the recorded bucket and encoded object agree with the storage namespace.
+    pub recorded_owner: Option<ListPartsOwner>,
     pub bucket: String,
     pub object: String,
     pub upload_id: String,

@@ -15,6 +15,7 @@
 use crate::common::{ClusterTopology, RustFSTestClusterEnvironment};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ const KEY: &str = "thumb/79/concurrent-overwrite.jpg";
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 async fn assert_degraded_cluster_publication_guard_errors_are_retryable() -> TestResult {
+    const PART_BODY: &[u8] = b"multipart publication guard regression";
     let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
     cluster.set_env("RUSTFS_STORAGE_CLASS_STANDARD", "EC:2");
     cluster.set_env("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", "false");
@@ -48,6 +50,7 @@ async fn assert_degraded_cluster_publication_guard_errors_are_retryable() -> Tes
         })
         .collect();
 
+    let mut retained_uploads = Vec::new();
     for alive in (1..=4).rev() {
         if alive < 4 {
             cluster.stop_node(alive)?;
@@ -96,6 +99,19 @@ async fn assert_degraded_cluster_publication_guard_errors_are_retryable() -> Tes
                     .upload_id(upload_id)
                     .send()
                     .await?;
+                if alive == 3 {
+                    let retained_key = format!("publication-multipart-retained-{alive}-{node}");
+                    let retained = client
+                        .create_multipart_upload()
+                        .bucket(BUCKET)
+                        .key(&retained_key)
+                        .send()
+                        .await?;
+                    let retained_id = retained
+                        .upload_id()
+                        .expect("successful multipart initialization must return an upload ID");
+                    retained_uploads.push((retained_key, retained_id.to_owned()));
+                }
             } else {
                 let err = multipart.expect_err("multipart initialization must reject writes without a write quorum");
                 assert_eq!(
@@ -114,7 +130,33 @@ async fn assert_degraded_cluster_publication_guard_errors_are_retryable() -> Tes
 
     cluster.stop();
     cluster.start().await?;
+    for (key, upload_id) in &retained_uploads {
+        let part = clients[0]
+            .upload_part()
+            .bucket(BUCKET)
+            .key(key)
+            .upload_id(upload_id)
+            .part_number(1)
+            .body(Bytes::from_static(PART_BODY).into())
+            .send()
+            .await?;
+        let part = CompletedPart::builder()
+            .part_number(1)
+            .e_tag(part.e_tag().expect("uploaded part must have an ETag"))
+            .build();
+        clients[0]
+            .complete_multipart_upload()
+            .bucket(BUCKET)
+            .key(key)
+            .upload_id(upload_id)
+            .multipart_upload(CompletedMultipartUpload::builder().parts(part).build())
+            .send()
+            .await?;
+    }
     for client in &clients {
+        for (key, _) in &retained_uploads {
+            assert_quorum_object_body(client, BUCKET, key, PART_BODY).await?;
+        }
         for alive in [1, 3, 4] {
             for node in 0..alive {
                 let key = format!("publication-put-{alive}-{node}");
@@ -283,6 +325,7 @@ async fn test_cold_degraded_object_mutations_require_only_storage_quorum() -> Te
 #[tokio::test]
 async fn test_degraded_cluster_read_quorum_follows_erasure_layout() -> TestResult {
     crate::common::init_logging();
+    assert_single_node_cold_start_with_missing_volume().await?;
 
     for (node_count, parity) in [(3, 1), (4, 2), (6, 3), (6, 2), (4, 0)] {
         let read_quorum = node_count - parity;
@@ -427,6 +470,138 @@ async fn test_degraded_cluster_read_quorum_follows_erasure_layout() -> TestResul
         }
     }
 
+    Ok(())
+}
+
+async fn assert_single_node_cold_start_with_missing_volume() -> TestResult {
+    for drive_count in [2, 3, 4] {
+        let mut server = crate::chaos::DiskFaultHarness::new(drive_count).await?;
+        server.set_env("RUSTFS_STORAGE_CLASS_STANDARD", format!("EC:{}", drive_count / 2));
+        server.set_env("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", "false");
+        server.set_env("RUSTFS_OBS_METRICS_EXPORT_ENABLED", "false");
+        server.set_env("RUSTFS_HEALTH_ENDPOINT_ENABLE", "true");
+        server.set_env("RUST_LOG", "warn");
+        server.start_server_at_read_quorum().await?;
+        let client = server.env.create_s3_client();
+        let client = Client::from_conf(
+            client
+                .config()
+                .to_builder()
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
+                .build(),
+        );
+        let bucket = format!("missing-volume-{drive_count}");
+        client.create_bucket().bucket(&bucket).send().await?;
+        let small = vec![17; 4096];
+        let large = vec![73; 8 * 1024 * 1024];
+        for (key, body) in [("small", &small), ("large", &large)] {
+            client
+                .put_object()
+                .bucket(&bucket)
+                .key(key)
+                .body(Bytes::copy_from_slice(body).into())
+                .send()
+                .await?;
+            for disk in 0..drive_count {
+                let census = crate::chaos::census_object_version_on_disk(server.disk_path(disk), &bucket, key, None)?;
+                assert!(census.is_complete(), "seed shard must exist before restart: {census:?}");
+            }
+        }
+        server.kill_server();
+        let missing = drive_count - 1;
+        server.take_disk_offline(missing)?;
+        server.start_server_at_read_quorum().await?;
+
+        for (key, body) in [("small", &small), ("large", &large)] {
+            assert_quorum_object_body(&client, &bucket, key, body).await?;
+            let head = client.head_object().bucket(&bucket).key(key).send().await?;
+            assert_eq!(head.content_length(), Some(i64::try_from(body.len())?));
+        }
+        let listing = client.list_objects_v2().bucket(&bucket).send().await?;
+        let keys: Vec<_> = listing.contents().iter().filter_map(|object| object.key()).collect();
+        assert_eq!(keys, ["large", "small"]);
+
+        let put = client
+            .put_object()
+            .bucket(&bucket)
+            .key("degraded-write")
+            .body(Bytes::from_static(b"degraded write").into())
+            .send()
+            .await;
+        if drive_count == 2 {
+            let error = put.expect_err("one of two drives cannot commit a new object");
+            assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(503));
+            let error = client
+                .delete_object()
+                .bucket(&bucket)
+                .key("large")
+                .send()
+                .await
+                .expect_err("one of two drives cannot commit an object deletion");
+            assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(503));
+            assert_quorum_object_body(&client, &bucket, "large", &large).await?;
+        } else {
+            put?;
+            assert_quorum_object_body(&client, &bucket, "degraded-write", b"degraded write").await?;
+            client.delete_object().bucket(&bucket).key("degraded-write").send().await?;
+        }
+        assert!(
+            !server.disk_path(missing).exists(),
+            "degraded startup and S3 operations must leave the root absent"
+        );
+
+        if drive_count == 2 {
+            server.kill_server();
+            std::fs::create_dir(server.disk_path(missing))?;
+            server.start_server_at_read_quorum().await?;
+            for (key, body) in [("small", &small), ("large", &large)] {
+                assert_quorum_object_body(&client, &bucket, key, body).await?;
+                client.head_object().bucket(&bucket).key(key).send().await?;
+            }
+            assert_eq!(client.list_objects_v2().bucket(&bucket).send().await?.contents().len(), 2);
+            let error = client
+                .put_object()
+                .bucket(&bucket)
+                .key("empty-root-write")
+                .body(Bytes::from_static(b"must remain unavailable").into())
+                .send()
+                .await
+                .expect_err("an empty replacement cannot restore write quorum");
+            assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(503));
+            assert!(
+                !server
+                    .disk_path(missing)
+                    .join(crate::storage_api::RUSTFS_META_BUCKET)
+                    .join("format.json")
+                    .exists(),
+                "read admission must not format the empty replacement"
+            );
+        }
+        server.kill_server();
+        server.bring_disk_online(missing)?;
+        server.start_server_at_read_quorum().await?;
+        for (key, body) in [("small", &small), ("large", &large)] {
+            assert_quorum_object_body(&client, &bucket, key, body).await?;
+        }
+        for key in ["degraded-write", "empty-root-write"] {
+            let error = client
+                .head_object()
+                .bucket(&bucket)
+                .key(key)
+                .send()
+                .await
+                .expect_err("rejected or deleted degraded write must stay absent after recovery");
+            assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(404));
+        }
+        client
+            .put_object()
+            .bucket(&bucket)
+            .key("recovery-write")
+            .body(Bytes::from_static(b"recovered write").into())
+            .send()
+            .await?;
+        assert_quorum_object_body(&client, &bucket, "recovery-write", b"recovered write").await?;
+    }
     Ok(())
 }
 

@@ -20,16 +20,23 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::bucket::lifecycle::bucket_lifecycle_ops::enqueue_recovered_free_version_with_cancel;
+use crate::bucket::lifecycle::bucket_lifecycle_ops::{
+    EVENT_LIFECYCLE_WORKER_STATE, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_LIFECYCLE, enqueue_recovered_free_version_with_cancel,
+};
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::error::Result;
 use crate::object_api::ObjectInfo;
+use crate::services::tier::tier::{ERR_TIER_INVALID_CONFIG, TierConfigMgr};
+use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use crate::storage_api_contracts::{
     bucket::{BucketOperations, BucketOptions},
-    list::{ListOperations as _, StorageObjectInfoOrErr, StorageWalkOptions},
+    list::StorageWalkOptions,
 };
 use crate::store::ECStore;
+use crate::store::list_objects::TierRecoveryEntry;
 use rustfs_filemeta::FileInfo;
+use rustfs_lock::error::LockError;
+use rustfs_s3_client::admin_handler_utils::AdminError;
 
 pub const DEFAULT_FREE_VERSION_RECOVERY_LIMIT: usize = 1_000;
 // These are page-wide repair budgets. Applying them per bucket would still let
@@ -41,7 +48,6 @@ const BACKGROUND_WALK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const BACKGROUND_WALK_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
-type ObjectInfoOrErr = StorageObjectInfoOrErr<ObjectInfo, crate::error::Error>;
 type WalkOptions = StorageWalkOptions<fn(&FileInfo) -> bool>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +136,157 @@ pub(super) fn set_recovery_bucket_list_wait_hook(started: Arc<tokio::sync::Notif
     RecoveryBucketListWaitHookGuard
 }
 
+/// A bounded retry queues existing cleanup ownership; it never deletes a tier.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierCleanupRetryReport {
+    pub tier_name: String,
+    pub status: TierCleanupRetryStatus,
+    pub scanned: usize,
+    pub enqueued: usize,
+    pub failed: usize,
+    /// Unreadable logical objects encountered in this pass, whose tier is unknown.
+    pub unreadable_objects: usize,
+    pub scan_truncated: bool,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TierCleanupRetryStatus {
+    Accepted,
+    Busy,
+}
+
+impl TierCleanupRetryReport {
+    fn new(tier_name: &str, status: TierCleanupRetryStatus) -> Self {
+        Self {
+            tier_name: tier_name.to_string(),
+            status,
+            scanned: 0,
+            enqueued: 0,
+            failed: 0,
+            unreadable_objects: 0,
+            scan_truncated: false,
+        }
+    }
+}
+
+fn tier_cleanup_retry_error() -> AdminError {
+    let mut error = ERR_TIER_INVALID_CONFIG.clone();
+    error.code = "XRustFSAdminTierCleanupRetryFailed".to_string();
+    error.status_code = http::StatusCode::SERVICE_UNAVAILABLE;
+    error.message = "Tier cleanup retry could not finish; existing cleanup records are retained".to_string();
+    error
+}
+
+/// Reuses the recovery reader and expiry queue on whichever node receives the
+/// request. This does not depend on a node-local wakeup reaching the recovery
+/// leader. The identity lease and distributed retry lock are acquired in that
+/// order; no manager lock is held during namespace I/O.
+pub async fn retry_tier_free_version_cleanup(
+    api: Arc<ECStore>,
+    tier_name: &str,
+) -> std::result::Result<TierCleanupRetryReport, AdminError> {
+    let cancel = api.ctx.background_cancel_token().unwrap_or_default().child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline);
+    let retry = retry_tier_free_version_cleanup_with_cancel(api, tier_name, cancel.clone());
+    tokio::pin!(retry);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = retry.await;
+            Err(tier_cleanup_retry_error())
+        }
+        _ = &mut deadline => {
+            cancel.cancel();
+            // Poll cancellation through the recovery reader's walk shutdown.
+            let _ = retry.await;
+            Err(tier_cleanup_retry_error())
+        }
+        result = &mut retry => result,
+    }
+}
+
+pub(super) async fn retry_tier_free_version_cleanup_with_cancel(
+    api: Arc<ECStore>,
+    tier_name: &str,
+    cancel: CancellationToken,
+) -> std::result::Result<TierCleanupRetryReport, AdminError> {
+    let manager = api.tier_config_mgr();
+    let lease = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(tier_cleanup_retry_error()),
+        result = TierConfigMgr::acquire_operation_lease(&manager, tier_name) => result?,
+    };
+    let lock_name = format!(
+        "tier-cleanup-retry/{}",
+        hex_simd::encode_to_string(lease.backend_identity(), hex_simd::AsciiCase::Lower)
+    );
+    let lock = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(tier_cleanup_retry_error()),
+        result = api.new_ns_lock(RUSTFS_META_BUCKET, &lock_name) => result.map_err(|_| tier_cleanup_retry_error())?,
+    };
+    let mut guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(tier_cleanup_retry_error()),
+        result = lock.get_write_lock_quiet(Duration::from_millis(100)) => match result {
+            Ok(guard) => guard,
+            Err(LockError::Timeout { .. }) => return Ok(TierCleanupRetryReport::new(tier_name, TierCleanupRetryStatus::Busy)),
+            Err(_) => return Err(tier_cleanup_retry_error()),
+        },
+    };
+    let recovery = retry_tier_free_version_cleanup_page(api, tier_name, cancel.clone());
+    tokio::pin!(recovery);
+    let result = tokio::select! {
+        biased;
+        _ = guard.lock_lost_notified() => {
+            cancel.cancel();
+            let _ = recovery.await;
+            Err(tier_cleanup_retry_error())
+        }
+        result = &mut recovery => result,
+    };
+    guard.release();
+    drop(lease);
+    result
+}
+
+async fn retry_tier_free_version_cleanup_page(
+    api: Arc<ECStore>,
+    tier_name: &str,
+    cancel: CancellationToken,
+) -> std::result::Result<TierCleanupRetryReport, AdminError> {
+    let page = list_tier_free_versions_for_tier(
+        api.clone(),
+        DEFAULT_FREE_VERSION_RECOVERY_LIMIT,
+        None,
+        None,
+        cancel.clone(),
+        recovery_work_budget(DEFAULT_FREE_VERSION_RECOVERY_LIMIT),
+        Some(tier_name),
+    )
+    .await
+    .map_err(|_| tier_cleanup_retry_error())?;
+    let mut report = TierCleanupRetryReport::new(tier_name, TierCleanupRetryStatus::Accepted);
+    report.scanned = page.scanned_entries;
+    report.unreadable_objects = page.unreadable_objects;
+    report.scan_truncated = page.truncated;
+    for object in page.items {
+        if cancel.is_cancelled() {
+            return Err(tier_cleanup_retry_error());
+        }
+        if enqueue_recovered_free_version_with_cancel(&api, object, &cancel).await {
+            report.enqueued += 1;
+        } else {
+            report.failed += 1;
+        }
+    }
+    Ok(report)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreeVersionRecoveryStats {
     pub scanned: usize,
@@ -139,6 +296,7 @@ pub struct FreeVersionRecoveryStats {
     pub next_object_marker: Option<String>,
     pub scanned_entries: usize,
     pub buckets_scanned: usize,
+    pub unreadable_objects: usize,
     pub truncated: bool,
 }
 
@@ -149,6 +307,7 @@ pub struct FreeVersionRecoveryPage {
     pub next_object_marker: Option<String>,
     pub scanned_entries: usize,
     pub buckets_scanned: usize,
+    pub unreadable_objects: usize,
     pub truncated: bool,
 }
 
@@ -158,10 +317,7 @@ struct RecoveryCursor {
     object: String,
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "recovery entry point for tier free versions (backlog#1823)")]
 pub async fn recover_tier_free_versions(
     api: Arc<ECStore>,
     limit: usize,
@@ -192,6 +348,7 @@ pub(super) async fn recover_tier_free_versions_with_cancel(
         next_object_marker: page.next_object_marker,
         scanned_entries: page.scanned_entries,
         buckets_scanned: page.buckets_scanned,
+        unreadable_objects: page.unreadable_objects,
         truncated: page.truncated,
     };
 
@@ -303,12 +460,25 @@ pub(super) async fn list_tier_free_versions_with_budget(
     cancel_token: CancellationToken,
     work_budget: RecoveryWorkBudget,
 ) -> Result<FreeVersionRecoveryPage> {
+    list_tier_free_versions_for_tier(api, limit, bucket_marker, object_marker, cancel_token, work_budget, None).await
+}
+
+async fn list_tier_free_versions_for_tier(
+    api: Arc<ECStore>,
+    limit: usize,
+    bucket_marker: Option<String>,
+    object_marker: Option<String>,
+    cancel_token: CancellationToken,
+    work_budget: RecoveryWorkBudget,
+    tier_name: Option<&str>,
+) -> Result<FreeVersionRecoveryPage> {
     let mut page = FreeVersionRecoveryPage {
         items: Vec::new(),
         next_bucket_marker: None,
         next_object_marker: None,
         scanned_entries: 0,
         buckets_scanned: 0,
+        unreadable_objects: 0,
         truncated: false,
     };
 
@@ -342,6 +512,7 @@ pub(super) async fn list_tier_free_versions_with_budget(
     let mut bucket_seen = bucket_marker.is_none();
     let mut truncated_after: Option<RecoveryCursor> = None;
     let mut remaining_scan_objects = work_budget.max_objects;
+    let mut first_unreadable = None;
 
     for bucket in buckets {
         if cancel_token.is_cancelled() {
@@ -372,7 +543,7 @@ pub(super) async fn list_tier_free_versions_with_budget(
         };
         let bucket_walk_limit = remaining_scan_objects;
 
-        let (tx, mut rx) = mpsc::channel::<ObjectInfoOrErr>(100);
+        let (tx, mut rx) = mpsc::channel::<Result<TierRecoveryEntry>>(100);
         let cancel = cancel_token.child_token();
         let mut draining_after_truncation = false;
         let mut drain_deadline = None;
@@ -396,14 +567,7 @@ pub(super) async fn list_tier_free_versions_with_budget(
                     match action {
                         RecoveryWalkTestAction::SendItems(items) => {
                             for item in items {
-                                if tx
-                                    .send(ObjectInfoOrErr {
-                                        item: Some(item),
-                                        err: None,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
+                                if tx.send(Ok(TierRecoveryEntry::Version(Box::new(item)))).await.is_err() {
                                     return Ok(());
                                 }
                             }
@@ -411,35 +575,16 @@ pub(super) async fn list_tier_free_versions_with_budget(
                         }
                         RecoveryWalkTestAction::SendItemsThenError(items, err) => {
                             for item in items {
-                                if tx
-                                    .send(ObjectInfoOrErr {
-                                        item: Some(item),
-                                        err: None,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
+                                if tx.send(Ok(TierRecoveryEntry::Version(Box::new(item)))).await.is_err() {
                                     return Ok(());
                                 }
                             }
-                            let _ = tx
-                                .send(ObjectInfoOrErr {
-                                    item: None,
-                                    err: Some(err),
-                                })
-                                .await;
+                            let _ = tx.send(Err(err)).await;
                             return Ok(());
                         }
                         RecoveryWalkTestAction::SendItemsThenHang(items, started) => {
                             for item in items {
-                                if tx
-                                    .send(ObjectInfoOrErr {
-                                        item: Some(item),
-                                        err: None,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
+                                if tx.send(Ok(TierRecoveryEntry::Version(Box::new(item)))).await.is_err() {
                                     return Ok(());
                                 }
                             }
@@ -451,14 +596,11 @@ pub(super) async fn list_tier_free_versions_with_budget(
                             let mut index = 0usize;
                             loop {
                                 if tx
-                                    .send(ObjectInfoOrErr {
-                                        item: Some(ObjectInfo {
-                                            bucket: bucket_name.clone(),
-                                            name: format!("nonrecoverable-{index:08}"),
-                                            ..Default::default()
-                                        }),
-                                        err: None,
-                                    })
+                                    .send(Ok(TierRecoveryEntry::Version(Box::new(ObjectInfo {
+                                        bucket: bucket_name.clone(),
+                                        name: format!("nonrecoverable-{index:08}"),
+                                        ..Default::default()
+                                    }))))
                                     .await
                                     .is_err()
                                 {
@@ -476,7 +618,7 @@ pub(super) async fn list_tier_free_versions_with_budget(
                     }
                 }
 
-                api.walk(cancel, &bucket_name, "", tx, recovery_walk_options(bucket_walk_limit, object_marker))
+                api.walk_for_tier_recovery(cancel, &bucket_name, tx, recovery_walk_options(bucket_walk_limit, object_marker))
                     .await
             }
         });
@@ -506,21 +648,25 @@ pub(super) async fn list_tier_free_versions_with_budget(
                 },
             };
             page.scanned_entries += 1;
-            if let Some(err) = item.err {
-                cancel.cancel();
-                receive_error = Some(err);
-                break;
-            }
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(err) => {
+                    cancel.cancel();
+                    receive_error = Some(err);
+                    break;
+                }
+            };
             if draining_after_truncation {
                 continue;
             }
-            let Some(oi) = item.item else {
-                continue;
+            let name = match &entry {
+                TierRecoveryEntry::Version(oi) => oi.name.as_str(),
+                TierRecoveryEntry::Unreadable { object } => object.as_str(),
             };
-            if last_seen_object.as_deref() != Some(oi.name.as_str()) && scanned_objects >= bucket_walk_limit {
+            if last_seen_object.as_deref() != Some(name) && scanned_objects >= bucket_walk_limit {
                 // The disk listing limit follows S3-visible counting rules and
                 // does not charge metadata containing only hidden/free versions.
-                // Enforce the repair budget again at the decoded-object boundary.
+                // Charge the recovery budget by key, including unreadable metadata.
                 page.truncated = true;
                 page.next_bucket_marker = Some(bucket.name.clone());
                 page.next_object_marker = last_seen_object.clone();
@@ -529,9 +675,9 @@ pub(super) async fn list_tier_free_versions_with_budget(
                 drain_deadline = Some(tokio::time::Instant::now() + BACKGROUND_WALK_SHUTDOWN_TIMEOUT);
                 continue;
             }
-            record_scanned_object(&mut last_seen_object, &mut scanned_objects, &oi.name);
+            record_scanned_object(&mut last_seen_object, &mut scanned_objects, name);
             if let Some(cursor) = &truncated_after
-                && (cursor.bucket.as_str() != bucket.name.as_str() || cursor.object.as_str() != oi.name.as_str())
+                && (cursor.bucket.as_str() != bucket.name.as_str() || cursor.object.as_str() != name)
             {
                 page.truncated = true;
                 cancel.cancel();
@@ -539,7 +685,15 @@ pub(super) async fn list_tier_free_versions_with_budget(
                 drain_deadline = Some(tokio::time::Instant::now() + BACKGROUND_WALK_SHUTDOWN_TIMEOUT);
                 continue;
             }
-            if is_recoverable_tier_free_version(&oi) {
+            let oi = match entry {
+                TierRecoveryEntry::Version(oi) => *oi,
+                TierRecoveryEntry::Unreadable { object } => {
+                    page.unreadable_objects += 1;
+                    first_unreadable.get_or_insert_with(|| (bucket.name.clone(), object));
+                    continue;
+                }
+            };
+            if is_recoverable_tier_free_version_for_tier(&oi, tier_name) {
                 let current_cursor = RecoveryCursor {
                     bucket: bucket.name.clone(),
                     object: oi.name.clone(),
@@ -547,7 +701,15 @@ pub(super) async fn list_tier_free_versions_with_budget(
                 page.items.push(oi);
                 page.next_bucket_marker = Some(current_cursor.bucket.clone());
                 page.next_object_marker = Some(current_cursor.object.clone());
-                if page.items.len() >= limit && truncated_after.is_none() {
+                if page.items.len() >= limit && tier_name.is_some() {
+                    // Manual passes do not expose a continuation cursor, so they can
+                    // stop within one key. Background recovery keeps complete key
+                    // groups to avoid skipping versions when it resumes by key.
+                    page.truncated = true;
+                    cancel.cancel();
+                    draining_after_truncation = true;
+                    drain_deadline = Some(tokio::time::Instant::now() + BACKGROUND_WALK_SHUTDOWN_TIMEOUT);
+                } else if page.items.len() >= limit && truncated_after.is_none() {
                     truncated_after = Some(current_cursor);
                 }
             }
@@ -585,6 +747,18 @@ pub(super) async fn list_tier_free_versions_with_budget(
         page.next_object_marker = None;
     }
 
+    if let Some((bucket, object)) = first_unreadable {
+        tracing::warn!(
+            event = EVENT_LIFECYCLE_WORKER_STATE,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+            state = "free_version_recovery_unreadable_metadata",
+            unreadable_objects = page.unreadable_objects,
+            sample_bucket = ?bucket,
+            sample_object = ?object,
+            "Retained unreadable objects during tier free-version recovery"
+        );
+    }
     Ok(page)
 }
 
@@ -624,9 +798,13 @@ fn mark_scan_truncated_if_needed(
     }
 }
 
+fn is_recoverable_tier_free_version_for_tier(oi: &ObjectInfo, tier_name: Option<&str>) -> bool {
+    is_recoverable_tier_free_version(oi) && tier_name.is_none_or(|tier| oi.transitioned_object.tier == tier)
+}
+
 fn is_recoverable_tier_free_version(oi: &ObjectInfo) -> bool {
     // A free version transitioned to an unversioned remote tier legally carries an
-    // empty `version_id` (see CLAUDE.md: a tier version of `None`/`""` means the
+    // empty `version_id` (see AGENTS.md: a tier version of `None`/`""` means the
     // tier bucket is unversioned). The worker path handles that by issuing a
     // versionless remote delete, so the recovery gate must not treat an empty
     // `version_id` as unrecoverable — the object name and tier are sufficient to
@@ -648,6 +826,7 @@ mod tests {
             next_object_marker: None,
             scanned_entries: 1,
             buckets_scanned: 1,
+            unreadable_objects: 0,
             truncated: false,
         };
 
@@ -668,6 +847,7 @@ mod tests {
             next_object_marker: Some("object".to_string()),
             scanned_entries: 1,
             buckets_scanned: 1,
+            unreadable_objects: 0,
             truncated: false,
         };
 
@@ -688,6 +868,7 @@ mod tests {
             next_object_marker: Some("object-a".to_string()),
             scanned_entries: 1,
             buckets_scanned: 1,
+            unreadable_objects: 0,
             truncated: false,
         };
         let mut cursor = RetryCursor::new(stats.next_bucket_marker.clone(), stats.next_object_marker.clone());
@@ -798,6 +979,7 @@ mod tests {
             next_object_marker: None,
             scanned_entries: DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT,
             buckets_scanned: 1,
+            unreadable_objects: 0,
             truncated: false,
         };
 

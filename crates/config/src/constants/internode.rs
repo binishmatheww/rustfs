@@ -50,10 +50,8 @@ const _: () = assert!(DEFAULT_ADMIN_PEER_PROBE_TIMEOUT_SECS <= MAX_ADMIN_PEER_PR
 
 // ── Client-side internode gRPC channel tuning (P0) ──
 // These mirror the server-side HTTP/2 transport tuning in `rustfs/src/server/http.rs`
-// on the *client* `tonic` `Endpoint` used for internode control-plane RPCs. Prior to
-// this, the client channel only set timeouts/keepalive, leaving Nagle enabled and the
-// default 64KiB HTTP/2 window in place — hurting small lock-RPC latency and large
-// metadata-response throughput respectively.
+// on the *client* `tonic` `Endpoint` used for internode RPCs. Explicit values make
+// the operator's receive-credit policy independent of changes to library defaults.
 
 /// Disable Nagle's algorithm on internode gRPC client sockets.
 ///
@@ -69,19 +67,19 @@ const _: () = assert!(DEFAULT_INTERNODE_RPC_TCP_NODELAY);
 
 /// HTTP/2 initial stream window size (bytes) for internode gRPC client channels.
 ///
-/// The library default (64KiB) throttles larger unary responses (e.g. `ReadMultiple`,
-/// `BatchReadVersion`) by the bandwidth-delay product. Set to 0 to fall back to the
+/// Size this for the bandwidth-delay product and concurrent response budget of
+/// unary responses such as `ReadMultiple` and `BatchReadVersion`. Set to 0 to use the
 /// `tonic`/`hyper` default. Defaults to 1MiB.
 pub const ENV_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE";
-pub const DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
+pub const DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 
 /// HTTP/2 initial connection window size (bytes) for internode gRPC client channels.
 ///
 /// Should be >= the stream window so multiple concurrent streams are not starved by the
 /// connection-level flow-control window. Set to 0 to fall back to the library default.
-/// Defaults to 2MiB.
+/// Defaults to 16MiB.
 pub const ENV_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE";
-pub const DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+pub const DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 
 // Compile-time invariant: the connection-level window must be >= the per-stream window, or
 // concurrent streams would be starved by the connection-level flow-control budget.
@@ -123,9 +121,17 @@ pub const DEFAULT_INTERNODE_RPC_MSGPACK_ONLY: bool = false;
 pub const ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED: &str = "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED";
 pub const DEFAULT_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED: bool = false;
 
+/// Permit current per-peer capability proof to replace fleet-wide confirmation.
+///
+/// This remains ineffective unless [`ENV_INTERNODE_RPC_MSGPACK_ONLY`] is also enabled. Unknown,
+/// unsupported, revoked, or stale connection generations keep dual-writing JSON.
+pub const ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY: &str = "RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY";
+pub const DEFAULT_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY: bool = false;
+
 // Compile-time invariants: dual-write by default so the base build is byte-for-byte legacy behavior.
 const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_ONLY);
 const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED);
+const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY);
 
 /// Require target-bound v2 signatures on every internode gRPC request, rejecting the legacy
 /// constant-target fallback instead of accepting it (<https://github.com/rustfs/backlog/issues/1327>).
@@ -181,18 +187,42 @@ pub const DEFAULT_INTERNODE_RPC_REPLAY_SCOPE_STRICT: bool = false;
 // observed fallback counter an explicit strictness decision.
 const _: () = assert!(!DEFAULT_INTERNODE_RPC_REPLAY_SCOPE_STRICT);
 
+/// Require authenticated response framing (`framed-v1`) on internode HTTP read and walk-dir
+/// streams, rejecting unauthenticated legacy streams during plaintext transport.
+///
+/// Defaults to `false` so mixed-version clusters survive rolling upgrades; once a peer responds
+/// with authenticated framing it is pinned for this process, and enabling this flag enforces
+/// authenticated framing unconditionally on both client and server.
+pub const ENV_INTERNODE_RPC_STREAM_AUTH_STRICT: &str = "RUSTFS_INTERNODE_RPC_STREAM_AUTH_STRICT";
+pub const DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT: bool = false;
+
+// Compile-time invariant: mixed-version clusters must remain available during rolling upgrades.
+const _: () = assert!(!DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT);
+
 /// Capacity (distinct nonces) of the process-local internode RPC replay cache that enforces
 /// one-time consumption of authenticated RPC signatures.
 ///
-/// The cache retains each nonce for the ~10-minute signature freshness envelope. Once peers use
-/// replay-scoped v3 authentication, every authenticated RPC consumes one entry, so the steady
-/// state holds roughly `authenticated RPC RPS x 601s` entries. This default is the minimum floor:
-/// explicit operator values and resource-aware auto sizing both clamp upward to at least this
-/// value. Overflow fails closed — legitimate signed traffic is the only thing that can fill the
-/// cache (replays are rejected before insertion, and an attacker cannot mint valid nonces without
-/// the shared secret) — and increments
-/// `rustfs_system_network_internode_replay_cache_overflow_total`, so a sustained non-zero overflow
-/// counter means this capacity is undersized for the node's peak authenticated RPC rate.
+/// Nonces remain protected until their signed timestamp is outside the observed wall-clock
+/// validity window, including after clock rollback. Current-time signatures live about five
+/// minutes; the maximum accepted forward clock skew can extend that to ten minutes. A body-bound
+/// v3 request consumes both its v3 and compatibility-v2 nonces, so size for receiver nonce intake,
+/// not S3 request rate or CPU count.
+///
+/// Automatic admission budgets 13% of effective process memory for signed-time
+/// hash tables, allocator overhead and simultaneous old/new tables during growth.
+/// The reported count is an absolute UUID payload ceiling, not guaranteed throughput:
+/// actual byte admission can reject earlier depending on timestamp distribution.
+/// Tables grow with demand and are released together when their signed time expires.
+/// CPU count, a historical minimum, and a fixed 32M ceiling do not constrain this budget.
+/// If memory detection fails, the historical default remains a bounded count fallback.
+///
+/// Explicit values remain count ceilings with the historical minimum of 1,048,576
+/// for configuration compatibility, and bypass automatic byte admission. That
+/// compatibility floor does not apply to the automatically detected memory budget.
+/// Zero never disables replay protection.
+/// Overflow rejects the request without evicting a still-valid identity, increments
+/// `rustfs_system_network_internode_replay_cache_overflow_total`, and returns resource
+/// exhaustion rather than invalid credentials. Measure headroom before overriding.
 pub const ENV_INTERNODE_RPC_REPLAY_CACHE_CAPACITY: &str = "RUSTFS_INTERNODE_RPC_REPLAY_CACHE_CAPACITY";
 pub const DEFAULT_INTERNODE_RPC_REPLAY_CACHE_CAPACITY: usize = 1_048_576;
 
@@ -242,7 +272,7 @@ const _: () = assert!(!DEFAULT_INTERNODE_OFFLINE_BYPASS);
 /// read-after-write window can erode the read quorum and surface as a spurious
 /// `InsufficientReadQuorum` (issue #2761). One bounded retry absorbs that transient failure.
 /// **Only** idempotent reads use this; write/lock RPCs (`WriteAll`/`RenameData`/`Delete*`/`Lock`
-/// /`UnLock`) must never auto-retry, to preserve quorum and idempotency semantics (see `CLAUDE.md`).
+/// /`UnLock`) must never auto-retry, to preserve quorum and idempotency semantics (see `AGENTS.md`).
 pub const ENV_INTERNODE_IDEMPOTENT_READ_RETRIES: &str = "RUSTFS_INTERNODE_IDEMPOTENT_READ_RETRIES";
 pub const DEFAULT_INTERNODE_IDEMPOTENT_READ_RETRIES: usize = 1;
 
@@ -254,27 +284,50 @@ pub const DEFAULT_INTERNODE_IDEMPOTENT_READ_RETRIES: usize = 1;
 
 /// Enable control/bulk internode gRPC channel isolation.
 ///
-/// Defaults to `false`: this touches lock-RPC transport routing (consistency-sensitive), so it
-/// is opt-in and validated against a baseline before rollout. When `false`, bulk RPCs reuse the
-/// control channel exactly as before, so the switch is a single-env rollback.
+/// Defaults to `true` so bulk `ReadAll`/`WriteAll`/`ReadMultiple`/`BatchReadVersion` transfers
+/// use dedicated bulk HTTP/2 channels instead of head-of-line blocking latency-sensitive
+/// `Lock`/`UnLock`/`Refresh`/`DiskInfo` control RPCs under high concurrency. Set
+/// `RUSTFS_INTERNODE_CHANNEL_ISOLATION=false` for single-env rollback to legacy shared-channel behavior.
 pub const ENV_INTERNODE_CHANNEL_ISOLATION: &str = "RUSTFS_INTERNODE_CHANNEL_ISOLATION";
-pub const DEFAULT_INTERNODE_CHANNEL_ISOLATION: bool = false;
+pub const DEFAULT_INTERNODE_CHANNEL_ISOLATION: bool = true;
 
-// Compile-time invariant: isolation is opt-in so the default build behaves exactly as before P1.
-const _: () = assert!(!DEFAULT_INTERNODE_CHANNEL_ISOLATION);
+// Compile-time invariant: channel isolation defaults on so bulk data RPCs cannot starve lock/quorum RPCs.
+const _: () = assert!(DEFAULT_INTERNODE_CHANNEL_ISOLATION);
 
 /// Number of bulk channels maintained per peer when channel isolation is enabled.
 ///
 /// A tonic `Channel` is a single TCP/HTTP2 connection; multiple bulk channels are round-robined
-/// to relieve the single-connection throughput ceiling for large transfers. Kept small (default
-/// 2) to avoid a connection storm; clamped to at least 1. Set to 1 to isolate bulk onto a single
-/// dedicated connection (still separate from control).
+/// to relieve the single-connection throughput ceiling for large transfers. Defaults to 4 (matching
+/// typical 4-drive-per-node stripes); clamped to at least 1.
 pub const ENV_INTERNODE_BULK_CHANNELS: &str = "RUSTFS_INTERNODE_BULK_CHANNELS";
-pub const DEFAULT_INTERNODE_BULK_CHANNELS: usize = 2;
+pub const DEFAULT_INTERNODE_BULK_CHANNELS: usize = 4;
+
+/// Optional receive-window overrides for isolated bulk channels. When unset, inherit the
+/// corresponding `RUSTFS_INTERNODE_RPC_HTTP2_*` setting. Zero selects the library default.
+pub const ENV_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE";
+pub const ENV_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE";
+
+/// Transport admission and pending-buffer limits for isolated bulk channels. These limits
+/// apply to the tonic service; complete unary bodies are observed separately by RPC metrics.
+pub const ENV_INTERNODE_BULK_CONCURRENCY_LIMIT: &str = "RUSTFS_INTERNODE_BULK_CONCURRENCY_LIMIT";
+pub const DEFAULT_INTERNODE_BULK_CONCURRENCY_LIMIT: usize = 128;
+pub const ENV_INTERNODE_BULK_BUFFER_SIZE: &str = "RUSTFS_INTERNODE_BULK_BUFFER_SIZE";
+pub const DEFAULT_INTERNODE_BULK_BUFFER_SIZE: usize = 1024;
+
+/// Per-peer limit held through complete bulk-unary response decoding and validation. Zero keeps
+/// the compatibility behavior with no additional admission gate.
+pub const ENV_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT: &str = "RUSTFS_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT";
+pub const DEFAULT_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT: usize = 0;
+pub const ENV_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS: &str = "RUSTFS_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS";
+pub const DEFAULT_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS: u64 = 1_000;
+const _: () = assert!(DEFAULT_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT == 0);
 
 /// Profile selector for conservative internode HTTP data-plane client tuning.
 pub const ENV_INTERNODE_HTTP_TUNING_PROFILE: &str = "RUSTFS_INTERNODE_HTTP_TUNING_PROFILE";
 pub const DEFAULT_INTERNODE_HTTP_TUNING_PROFILE: &str = "legacy";
+
+/// Internode HTTP data-plane protocol: `http1` (default) or `auto` (TLS ALPN).
+pub const ENV_INTERNODE_HTTP_PROTOCOL: &str = "RUSTFS_INTERNODE_HTTP_PROTOCOL";
 
 /// Internode HTTP connection pool maximum idle connections per host.
 pub const ENV_INTERNODE_HTTP_POOL_MAX_IDLE_PER_HOST: &str = "RUSTFS_INTERNODE_HTTP_POOL_MAX_IDLE_PER_HOST";
@@ -287,8 +340,9 @@ pub const ENV_INTERNODE_HTTP_POOL_IDLE_TIMEOUT_SECS: &str = "RUSTFS_INTERNODE_HT
 /// NOTE (backlog#805-C3): all `RUSTFS_INTERNODE_HTTP2_*` tuning (window sizes,
 /// adaptive window, keepalive timeout) only takes effect when the internode
 /// connection actually negotiates HTTP/2, which happens via TLS-ALPN. Over
-/// plaintext internode transport the connection is HTTP/1.1 and these settings
-/// are silently inert — enable internode TLS to use them.
+/// plaintext internode transport or with the default `http1` protocol policy,
+/// these settings are inert. Select `RUSTFS_INTERNODE_HTTP_PROTOCOL=auto` and
+/// enable internode TLS to use them.
 pub const ENV_INTERNODE_HTTP2_INITIAL_STREAM_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_HTTP2_INITIAL_STREAM_WINDOW_SIZE";
 
 /// Internode HTTP/2 initial connection window size in bytes.
@@ -307,8 +361,128 @@ pub const DEFAULT_INTERNODE_DATA_TRANSPORT: &str = "tcp-http";
 /// Legacy alias for "tcp-http". Both values select the TCP/HTTP transport backend.
 pub const INTERNODE_DATA_TRANSPORT_TCP: &str = "tcp";
 
+/// Shard reads and writes use NIXL/UCX and require an active NIXL agent on both peers.
+/// Format metadata, directory walks and scanner requests use the control transport.
+pub const INTERNODE_DATA_TRANSPORT_NIXL: &str = "nixl";
+
 /// Known internode transport backend names accepted by the config parser.
-pub const KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS: &[&str] = &[DEFAULT_INTERNODE_DATA_TRANSPORT, INTERNODE_DATA_TRANSPORT_TCP];
+pub const KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS: &[&str] = &[
+    DEFAULT_INTERNODE_DATA_TRANSPORT,
+    INTERNODE_DATA_TRANSPORT_TCP,
+    INTERNODE_DATA_TRANSPORT_NIXL,
+];
+
+/// Check the configured RDMA devices at startup and leave out any that is down,
+/// slower than its peers, or loses its link during a short watch.
+pub const ENV_RUSTFS_NIXL_DEVICE_CHECK: &str = "RUSTFS_NIXL_DEVICE_CHECK";
+pub const DEFAULT_RUSTFS_NIXL_DEVICE_CHECK: bool = true;
+/// Leave out a device whose link dropped this many times more since boot than
+/// the quietest device of its link layer; 0 skips this test.
+pub const ENV_RUSTFS_NIXL_DEVICE_MAX_LINK_DROPS: &str = "RUSTFS_NIXL_DEVICE_MAX_LINK_DROPS";
+pub const DEFAULT_RUSTFS_NIXL_DEVICE_MAX_LINK_DROPS: u64 = 16;
+/// How long the startup device check watches the link counters; 0 skips the watch.
+pub const ENV_RUSTFS_NIXL_DEVICE_FLAP_WINDOW_MS: &str = "RUSTFS_NIXL_DEVICE_FLAP_WINDOW_MS";
+pub const DEFAULT_RUSTFS_NIXL_DEVICE_FLAP_WINDOW_MS: u64 = 3_000;
+
+/// NIXL internode reads in flight per remote shard stream.
+pub const ENV_RUSTFS_NIXL_INTERNODE_DEPTH: &str = "RUSTFS_NIXL_INTERNODE_DEPTH";
+pub const DEFAULT_RUSTFS_NIXL_INTERNODE_DEPTH: usize = 4;
+
+/// Whether S3 GETs and PUTs carrying the NIXL headers are served over NIXL/UCX
+/// S3-over-RDMA (requires a build with the `nixl` feature and libnixl). The
+/// pipeline settings below (`RUSTFS_CUOBJECT_GET_FANOUT*`, `_INFLIGHT_WRITES`,
+/// `_SHARD_ARENA_BYTES`) apply to this transport as well.
+pub const ENV_RUSTFS_NIXL_ENABLE: &str = "RUSTFS_NIXL_ENABLE";
+pub const DEFAULT_RUSTFS_NIXL_ENABLE: bool = false;
+/// This node's NIXL agent name; defaults to `rustfs-<first local endpoint host>`.
+pub const ENV_RUSTFS_NIXL_AGENT_NAME: &str = "RUSTFS_NIXL_AGENT_NAME";
+/// Comma-separated UCX device names (`mlx5_9,mlx5_10`; NIXL adds the port); empty lets UCX use every device.
+pub const ENV_RUSTFS_NIXL_UCX_DEVICES: &str = "RUSTFS_NIXL_UCX_DEVICES";
+/// UCX progress workers of the agent.
+pub const ENV_RUSTFS_NIXL_NUM_WORKERS: &str = "RUSTFS_NIXL_NUM_WORKERS";
+pub const DEFAULT_RUSTFS_NIXL_NUM_WORKERS: u32 = 1;
+/// Staging chunk size per transfer descriptor to a client.
+pub const ENV_RUSTFS_NIXL_CHUNK_BYTES: &str = "RUSTFS_NIXL_CHUNK_BYTES";
+pub const DEFAULT_RUSTFS_NIXL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Registered staging memory of the agent.
+pub const ENV_RUSTFS_NIXL_POOL_BYTES: &str = "RUSTFS_NIXL_POOL_BYTES";
+pub const DEFAULT_RUSTFS_NIXL_POOL_BYTES: usize = 1024 * 1024 * 1024;
+/// Transfers in flight per node at most.
+pub const ENV_RUSTFS_NIXL_MAX_INFLIGHT: &str = "RUSTFS_NIXL_MAX_INFLIGHT";
+pub const DEFAULT_RUSTFS_NIXL_MAX_INFLIGHT: usize = 256;
+/// A transfer that has not completed after this many seconds fails the request.
+pub const ENV_RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS: &str = "RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS";
+pub const DEFAULT_RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS: u64 = 60;
+
+/// Whether S3 GETs carrying an `x-amz-rdma-token` are served over cuObject S3-over-RDMA
+/// (requires a build with the `cuobject` feature and libcuobjserver).
+pub const ENV_RUSTFS_CUOBJECT_ENABLE: &str = "RUSTFS_CUOBJECT_ENABLE";
+pub const DEFAULT_RUSTFS_CUOBJECT_ENABLE: bool = false;
+
+/// Comma-separated RDMA-capable IP addresses that get a cuObject server each.
+/// Defaults to the hosts of this node's own endpoints.
+pub const ENV_RUSTFS_CUOBJECT_ADDRS: &str = "RUSTFS_CUOBJECT_ADDRS";
+
+/// UDP/RDMA control port of the cuObject servers.
+pub const ENV_RUSTFS_CUOBJECT_PORT: &str = "RUSTFS_CUOBJECT_PORT";
+pub const DEFAULT_RUSTFS_CUOBJECT_PORT: u16 = 18515;
+
+/// Staging chunk size per RDMA write to a client.
+pub const ENV_RUSTFS_CUOBJECT_CHUNK_BYTES: &str = "RUSTFS_CUOBJECT_CHUNK_BYTES";
+pub const DEFAULT_RUSTFS_CUOBJECT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Registered staging memory per cuObject server.
+pub const ENV_RUSTFS_CUOBJECT_POOL_BYTES: &str = "RUSTFS_CUOBJECT_POOL_BYTES";
+pub const DEFAULT_RUSTFS_CUOBJECT_POOL_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Dynamically connected initiators per cuObject server (concurrent client connections).
+/// Staging chunks (RDMA writes) kept in flight per GET, so decoding never waits
+/// for the write of the previous chunk; each costs one chunk of the pool.
+pub const ENV_RUSTFS_CUOBJECT_INFLIGHT_WRITES: &str = "RUSTFS_CUOBJECT_INFLIGHT_WRITES";
+pub const DEFAULT_RUSTFS_CUOBJECT_INFLIGHT_WRITES: usize = 3;
+
+/// Staging chunks (RDMA reads from the client buffer) kept in flight per
+/// RDMA PUT body, so ingest never waits on one chunk's round trip at a time;
+/// each costs one chunk of the pool.
+pub const ENV_RUSTFS_CUOBJECT_PUT_READ_AHEAD: &str = "RUSTFS_CUOBJECT_PUT_READ_AHEAD";
+pub const DEFAULT_RUSTFS_CUOBJECT_PUT_READ_AHEAD: usize = 4;
+
+/// Concurrent erasure-block-aligned segments one cuObject GET is split into
+/// on the server (each segment decodes and RDMA-writes its own stripes), so a
+/// single stream keeps several stripes in flight. 1 disables the fan-out.
+pub const ENV_RUSTFS_CUOBJECT_GET_FANOUT: &str = "RUSTFS_CUOBJECT_GET_FANOUT";
+pub const DEFAULT_RUSTFS_CUOBJECT_GET_FANOUT: usize = 8;
+
+/// Smallest segment worth its own producer (rounded up to whole erasure
+/// blocks): each segment pays a reader setup per part it touches, so short
+/// requests stay sequential.
+pub const ENV_RUSTFS_CUOBJECT_GET_FANOUT_MIN_BYTES: &str = "RUSTFS_CUOBJECT_GET_FANOUT_MIN_BYTES";
+pub const DEFAULT_RUSTFS_CUOBJECT_GET_FANOUT_MIN_BYTES: u64 = 192 * 1024 * 1024;
+
+/// Segment producers a node runs across all its cuObject GETs: each new GET
+/// gets a fair share (budget / open GETs, at least 1, at most the fan-out)
+/// and never waits for one, so many-stream load degrades to sequential GETs
+/// instead of a reader-setup storm.
+pub const ENV_RUSTFS_CUOBJECT_GET_FANOUT_BUDGET: &str = "RUSTFS_CUOBJECT_GET_FANOUT_BUDGET";
+pub const DEFAULT_RUSTFS_CUOBJECT_GET_FANOUT_BUDGET: usize = 16;
+
+/// Registered host memory the erasure decoder reads shards into so a
+/// cuObject GET can RDMA-write data shards straight from those buffers
+/// (zero-copy emit); 0 keeps the staging copy. Blocks are
+/// `RUSTFS_ERASURE_SHARD_BYTES` (4 MiB when unset); objects with larger
+/// shards fall back to heap buffers and the staging copy.
+pub const ENV_RUSTFS_CUOBJECT_SHARD_ARENA_BYTES: &str = "RUSTFS_CUOBJECT_SHARD_ARENA_BYTES";
+pub const DEFAULT_RUSTFS_CUOBJECT_SHARD_ARENA_BYTES: usize = 0;
+
+pub const ENV_RUSTFS_CUOBJECT_NUM_DCIS: &str = "RUSTFS_CUOBJECT_NUM_DCIS";
+pub const DEFAULT_RUSTFS_CUOBJECT_NUM_DCIS: u32 = 128;
+
+/// Complete cuObject transfers through the library's asynchronous mode: the
+/// write is submitted with a handle and the task waits on the channel's
+/// completion descriptor instead of holding a blocking thread for the whole
+/// transfer. `false` keeps one blocking library call per transfer.
+pub const ENV_RUSTFS_CUOBJECT_ASYNC_TRANSFERS: &str = "RUSTFS_CUOBJECT_ASYNC_TRANSFERS";
+pub const DEFAULT_RUSTFS_CUOBJECT_ASYNC_TRANSFERS: bool = true;
 
 #[cfg(test)]
 mod tests {
@@ -327,8 +501,8 @@ mod tests {
 
     #[test]
     fn internode_rpc_channel_tuning_defaults() {
-        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE, 1024 * 1024);
-        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE, 2 * 1024 * 1024);
+        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE, 4 * 1024 * 1024);
+        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE, 16 * 1024 * 1024);
         // The nodelay-on and connection-window >= stream-window invariants are enforced at
         // compile time next to the constant definitions.
     }
@@ -351,10 +525,14 @@ mod tests {
 
     #[test]
     fn internode_channel_isolation_defaults_and_env_names() {
-        // The isolation-off default is asserted at compile time next to the constant definition.
-        assert_eq!(DEFAULT_INTERNODE_BULK_CHANNELS, 2);
+        // The isolation-on default is asserted at compile time next to the constant definition.
+        assert_eq!(DEFAULT_INTERNODE_BULK_CHANNELS, 4);
+        assert_eq!(DEFAULT_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT, 0);
+        assert_eq!(DEFAULT_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS, 1_000);
         assert_eq!(ENV_INTERNODE_CHANNEL_ISOLATION, "RUSTFS_INTERNODE_CHANNEL_ISOLATION");
         assert_eq!(ENV_INTERNODE_BULK_CHANNELS, "RUSTFS_INTERNODE_BULK_CHANNELS");
+        assert_eq!(ENV_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT, "RUSTFS_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT");
+        assert_eq!(ENV_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS, "RUSTFS_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS");
     }
 
     #[test]
@@ -365,6 +543,7 @@ mod tests {
             ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED,
             "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED"
         );
+        assert_eq!(ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY, "RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY");
     }
 
     #[test]
@@ -439,6 +618,6 @@ mod tests {
         assert_eq!(ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, "RUSTFS_INTERNODE_DATA_TRANSPORT");
         assert_eq!(DEFAULT_INTERNODE_DATA_TRANSPORT, "tcp-http");
         assert_eq!(INTERNODE_DATA_TRANSPORT_TCP, "tcp");
-        assert_eq!(KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS, &["tcp-http", "tcp"]);
+        assert_eq!(KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS, &["tcp-http", "tcp", "nixl"]);
     }
 }

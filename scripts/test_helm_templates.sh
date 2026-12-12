@@ -178,6 +178,7 @@ scanner_config_output=$(render_chart \
   --set config.rustfs.scanner.bitrot_cycle_secs=0 \
   --set config.rustfs.scanner.idle_mode=false \
   --set config.rustfs.scanner.cache_save_timeout_secs=30 \
+  --set config.rustfs.scanner.recovery_backoff_cap_secs=1200 \
   --set config.rustfs.scanner.max_concurrent_set_scans=2 \
   --set config.rustfs.scanner.max_concurrent_disk_scans=1 \
   --set config.rustfs.scanner.walkers_per_disk=2 \
@@ -196,6 +197,7 @@ grep -q 'RUSTFS_SCANNER_CYCLE_MAX_DIRECTORIES: "100000"' <<<"$scanner_config_out
 grep -q 'RUSTFS_SCANNER_BITROT_CYCLE_SECS: "0"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_IDLE_MODE: "false"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_CACHE_SAVE_TIMEOUT_SECS: "30"' <<<"$scanner_config_output"
+grep -q 'RUSTFS_SCANNER_RECOVERY_BACKOFF_CAP_SECS: "1200"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_MAX_CONCURRENT_SET_SCANS: "2"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_MAX_CONCURRENT_DISK_SCANS: "1"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_WALKERS_PER_DISK: "2"' <<<"$scanner_config_output"
@@ -203,6 +205,13 @@ grep -q 'RUSTFS_SCANNER_YIELD_EVERY_N_OBJECTS: "128"' <<<"$scanner_config_output
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_VERSIONS: "100"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_VERSION_SIZE: "1099511627776"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_FOLDERS: "65538"' <<<"$scanner_config_output"
+
+target_store_output=$(render_chart --set config.rustfs.target_store_dir=/data/rustfs0/.rustfs)
+grep -q 'RUSTFS_TARGET_STORE_DIR: "/data/rustfs0/.rustfs"' <<<"$target_store_output"
+if grep -q 'RUSTFS_TARGET_STORE_DIR' <<<"$(render_chart)"; then
+  echo "RUSTFS_TARGET_STORE_DIR must not be rendered by default" >&2
+  exit 1
+fi
 
 # Fail-closed credential checks. Rendering must fail when no credentials,
 # existingSecret, or allowInsecureDefaults override is supplied.
@@ -402,6 +411,41 @@ assert_extra_volumes_wired "$distributed_extra_output" "distributed StatefulSet"
 distributed_default_output=$(render_distributed_statefulset)
 assert_extra_volumes_absent "$distributed_default_output" "distributed StatefulSet"
 
+assert_tmp_empty_dir() {
+  local manifest="$1" size_limit="${2:-}"
+  if ! EXPECTED_LIMIT="$size_limit" yq -e '
+    .spec.template.spec as $pod | $pod.containers[0] as $app |
+    [$app.volumeMounts[] | select(.mountPath == "/tmp")] as $mounts |
+    [$pod.volumes[] | select(.name == $mounts[0].name)] as $volumes |
+    (
+      ($app.securityContext.readOnlyRootFilesystem == true) and
+      (($mounts | length) == 1) and (($mounts[0].readOnly // false) == false) and
+      (($volumes | length) == 1) and ($volumes[0] | has("emptyDir")) and
+      (($volumes[0].emptyDir.medium // "") == "") and
+      (($volumes[0].emptyDir.sizeLimit // "") == strenv(EXPECTED_LIMIT))
+    )
+  ' - <<<"$manifest" >/dev/null; then
+    echo "$(yq '.kind' - <<<"$manifest") needs one writable /tmp emptyDir with sizeLimit '$size_limit'" >&2
+    exit 1
+  fi
+}
+
+assert_tmp_empty_dir "$standalone_default_output"
+assert_tmp_empty_dir "$distributed_default_output"
+for render in render_standalone_deployment render_distributed_statefulset; do
+  custom_tmp=$("$render" --set-json 'extraVolumes=[{"name":"tmp","emptyDir":{"sizeLimit":"2Gi"}}]' \
+    --set-json 'extraVolumeMounts=[{"name":"tmp","mountPath":"/tmp"}]')
+  assert_tmp_empty_dir "$custom_tmp" 2Gi
+
+  name_in_use=$("$render" --set 'extraVolumes[0].name=rustfs-tmp,extraVolumes[0].configMap.name=settings' \
+    --set 'extraVolumeMounts[0].name=rustfs-tmp,extraVolumeMounts[0].mountPath=/etc/settings')
+  assert_tmp_empty_dir "$name_in_use"
+
+  logs_at_tmp=$("$render" --set config.rustfs.obs_log_directory=/tmp)
+  yq -e '[.spec.template.spec.containers[0].volumeMounts[] | select(.mountPath == "/tmp") | .name] | join(",") == "logs"' \
+    - <<<"$logs_at_tmp" >/dev/null
+done
+
 # clusterDomain (issue #3857): a custom Kubernetes cluster domain must flow into
 # the RUSTFS_VOLUMES FQDN and mTLS server cert SANs, defaulting to cluster.local.
 volumes_default=$(render_distributed_configmap | grep 'RUSTFS_VOLUMES:' || true)
@@ -500,6 +544,102 @@ for i in 0 1; do
 done
 if grep -q "name: data$" <<<"$generic_eight_by_two"; then
   echo "Generic 8x2 topology must NOT contain a single 'data' PVC" >&2
+  exit 1
+fi
+
+# Issue #8665: an empty storageclass.dataStorageSize means the drives come from
+# extraVolumes/extraVolumeMounts, so no data PVC templates, no data mounts and
+# no empty `storage:` request may be rendered. The logs PVC is unaffected.
+jbod_extra_volumes='[{"name":"disk0","hostPath":{"path":"/mnt/disk0"}},{"name":"disk1","hostPath":{"path":"/mnt/disk1"}}]'
+jbod_extra_mounts='[{"name":"disk0","mountPath":"/data/rustfs0"},{"name":"disk1","mountPath":"/data/rustfs1"}]'
+jbod_statefulset=$(render_distributed_statefulset \
+  --set replicaCount=3 \
+  --set drivesPerNode=2 \
+  --set storageclass.dataStorageSize= \
+  --set-json "extraVolumes=${jbod_extra_volumes}" \
+  --set-json "extraVolumeMounts=${jbod_extra_mounts}")
+if grep -Eq 'name: data(-rustfs-[0-9]+)?$' <<<"$jbod_statefulset"; then
+  echo "Empty dataStorageSize must not render data PVC templates or data volume mounts" >&2
+  exit 1
+fi
+if grep -Eq 'storage:[[:space:]]*$' <<<"$jbod_statefulset"; then
+  echo "Empty dataStorageSize must not render an empty storage request" >&2
+  exit 1
+fi
+if grep -Eq 'DRIVES_PER_NODE|mkdir -p /data' <<<"$jbod_statefulset"; then
+  echo "Empty dataStorageSize must not initialize data directories in the init container" >&2
+  exit 1
+fi
+if ! grep -Fq 'mountPath: /data/rustfs1' <<<"$jbod_statefulset" || ! grep -Fq 'path: /mnt/disk1' <<<"$jbod_statefulset"; then
+  echo "Empty dataStorageSize must keep user-supplied extraVolumes and extraVolumeMounts" >&2
+  exit 1
+fi
+if ! grep -Eq '^[[:space:]]+name: logs$' <<<"$jbod_statefulset"; then
+  echo "Empty dataStorageSize must not affect the logs PVC" >&2
+  exit 1
+fi
+
+# With neither data nor logs PVCs there is nothing to claim or initialize.
+jbod_no_pvc_statefulset=$(render_distributed_statefulset \
+  --set replicaCount=3 \
+  --set drivesPerNode=2 \
+  --set storageclass.dataStorageSize= \
+  --set config.rustfs.obs_log_directory=)
+for absent_key in volumeClaimTemplates initContainers; do
+  if grep -Fq "${absent_key}:" <<<"$jbod_no_pvc_statefulset"; then
+    echo "StatefulSet without data or logs PVCs must not render ${absent_key}" >&2
+    exit 1
+  fi
+done
+
+# A pool may disable its data PVCs independently of the other pools.
+pools_mixed=$(helm template rustfs "$CHART_DIR" \
+  --namespace rustfs \
+  --set secret.rustfs.access_key=test-access-key \
+  --set secret.rustfs.secret_key=test-secret-key \
+  --set pools.enabled=true \
+  --set-json 'pools.list=[{},{"storageclass":{"dataStorageSize":""}}]')
+if grep -Eq 'storage:[[:space:]]*$' <<<"$pools_mixed"; then
+  echo "A pool with empty dataStorageSize must not render an empty storage request" >&2
+  exit 1
+fi
+statefulset_named() {
+  awk -v metadata_name="$1" '
+    function flush() {
+      if (doc ~ /kind: StatefulSet/ && index(doc, "\n  name: " metadata_name "\n") > 0) printf "%s", doc
+      doc = ""
+    }
+    /^---$/ { flush(); next }
+    { doc = doc "\n" $0 }
+    END { flush() }
+  '
+}
+pool0_statefulset=$(statefulset_named rustfs <<<"$pools_mixed")
+pool1_statefulset=$(statefulset_named rustfs-pool1 <<<"$pools_mixed")
+if ! grep -Eq 'name: data-rustfs-0$' <<<"$pool0_statefulset"; then
+  echo "A pool that keeps dataStorageSize must still render its data PVC templates" >&2
+  exit 1
+fi
+if [[ -z "$pool1_statefulset" ]] || grep -Eq 'name: data(-rustfs-[0-9]+)?$' <<<"$pool1_statefulset"; then
+  echo "A pool with empty dataStorageSize must not render data PVC templates or mounts" >&2
+  exit 1
+fi
+
+# Standalone mode: no data PVC and no data volume unless an existing claim is named.
+standalone_jbod=$(render_chart --set storageclass.dataStorageSize=)
+if grep -Eq 'rustfs-data$|storage:[[:space:]]*$' <<<"$standalone_jbod"; then
+  echo "Standalone mode with empty dataStorageSize must not render a data PVC" >&2
+  exit 1
+fi
+if grep -Eq '^[[:space:]]+- name: data$|mountPath: /data$' <<<"$standalone_jbod"; then
+  echo "Standalone mode with empty dataStorageSize must not mount a data volume" >&2
+  exit 1
+fi
+standalone_jbod_claim=$(render_chart \
+  --set storageclass.dataStorageSize= \
+  --set mode.standalone.existingClaim.dataClaim=existing-data)
+if ! grep -Fq 'claimName: existing-data' <<<"$standalone_jbod_claim"; then
+  echo "Standalone existingClaim.dataClaim must still mount when dataStorageSize is empty" >&2
   exit 1
 fi
 

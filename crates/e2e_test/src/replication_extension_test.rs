@@ -14,8 +14,8 @@
 
 use crate::common::{
     AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user,
-    awscurl_post_sts_form_urlencoded, init_logging, local_http_client, replication_fast_env, rustfs_binary_path, signed_request,
-    signed_request_with_client, signed_request_with_session_token,
+    awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, local_http_client, parse_assume_role_credentials,
+    replication_fast_env, rustfs_binary_path, signed_request, signed_request_with_client, signed_request_with_session_token,
 };
 use crate::fake_s3_target::{
     FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation,
@@ -31,8 +31,8 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::list_object_versions::ListObjectVersionsOutput;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, DeleteMarkerEntry, ObjectVersion, ServerSideEncryption,
-    VersioningConfiguration,
+    BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, Delete, DeleteMarkerEntry, ObjectIdentifier, ObjectVersion,
+    ServerSideEncryption, VersioningConfiguration,
 };
 use base64_simd::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
@@ -59,7 +59,6 @@ use rustfs_madmin::{
     AddServiceAccountReq, ListServiceAccountsResp, PeerInfo, PeerSite, ReplicateAddStatus, ReplicateEditStatus,
     ReplicateRemoveStatus, SRRemoveReq, SRResyncOpStatus, SRStatusInfo, SiteReplicationInfo, SyncStatus,
 };
-use s3s::header::{X_AMZ_REPLICATION_STATUS, X_AMZ_TAGGING};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -78,6 +77,8 @@ use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep, timeout};
 
+const X_AMZ_REPLICATION_STATUS: http::HeaderName = http::HeaderName::from_static("x-amz-replication-status");
+const X_AMZ_TAGGING: http::HeaderName = http::HeaderName::from_static("x-amz-tagging");
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 type BacklogMetricPoints = Arc<Mutex<BTreeMap<String, BTreeMap<String, (u64, f64)>>>>;
 
@@ -387,21 +388,6 @@ pub(crate) struct ReplicationResetStatusTarget {
     pub(crate) object: String,
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].to_string())
-}
-
-fn parse_assume_role_credentials(xml: &str) -> Result<(String, String, String), Box<dyn Error + Send + Sync>> {
-    let access_key = extract_xml_tag(xml, "AccessKeyId").ok_or("missing AccessKeyId in AssumeRole response")?;
-    let secret_key = extract_xml_tag(xml, "SecretAccessKey").ok_or("missing SecretAccessKey in AssumeRole response")?;
-    let session_token = extract_xml_tag(xml, "SessionToken").ok_or("missing SessionToken in AssumeRole response")?;
-    Ok((access_key, secret_key, session_token))
-}
-
 pub(crate) struct ReplicationTargetOptions<'a> {
     pub(crate) endpoint: &'a str,
     pub(crate) access_key: &'a str,
@@ -479,7 +465,7 @@ pub(crate) async fn set_replication_target_with_options(
     Ok(arn)
 }
 
-async fn send_set_replication_target_request(
+pub(crate) async fn send_set_replication_target_request(
     source_env: &RustFSTestEnvironment,
     source_bucket: &str,
     update: bool,
@@ -2089,12 +2075,18 @@ fn replication_response_hold() -> (ReplicationResponseHoldRuntime, ReplicationRe
     )
 }
 
+#[derive(Clone)]
+struct ReplicationProxyGate {
+    enabled: watch::Receiver<bool>,
+    blocked_admin_commit_path: Option<&'static str>,
+}
+
 async fn forward_replication_proxy_request(
     request: Request<Incoming>,
     backend_url: &str,
     client: &reqwest::Client,
     request_count: &AtomicU64,
-    mut replication_enabled: watch::Receiver<bool>,
+    mut gate: ReplicationProxyGate,
     mut held_tagging: watch::Receiver<Option<String>>,
     mut response_hold: ReplicationResponseHoldRuntime,
 ) -> Response<Full<bytes::Bytes>> {
@@ -2105,8 +2097,8 @@ async fn forward_replication_proxy_request(
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"REPLICA"));
     if is_replication {
         request_count.fetch_add(1, Ordering::Relaxed);
-        while !*replication_enabled.borrow() {
-            if replication_enabled.changed().await.is_err() {
+        while !*gate.enabled.borrow() {
+            if gate.enabled.changed().await.is_err() {
                 return proxy_error_response("replication gate closed");
             }
         }
@@ -2131,6 +2123,12 @@ async fn forward_replication_proxy_request(
         Ok(body) => body.to_bytes(),
         Err(error) => return proxy_error_response(error),
     };
+    if gate.blocked_admin_commit_path == Some(parts.uri.path())
+        && !*gate.enabled.borrow()
+        && serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|payload| payload["phase"] == "commit")
+    {
+        return proxy_error_response("admin commit blocked by replication gate");
+    }
     let mut forwarded = client.request(parts.method, format!("{backend_url}{path_and_query}"));
     for (name, value) in &parts.headers {
         forwarded = forwarded.header(name, value);
@@ -2167,7 +2165,7 @@ async fn start_replication_counting_proxy(
     tasks: &mut JoinSet<()>,
 ) -> Result<(String, Arc<AtomicU64>, watch::Sender<bool>), Box<dyn Error + Send + Sync>> {
     let (proxy_url, request_count, replication_enabled, _held_tagging, _response_hold) =
-        start_replication_counting_proxy_with_tag_hold(backend_url, tasks).await?;
+        start_replication_counting_proxy_with_tag_hold(backend_url, tasks, None).await?;
     Ok((proxy_url, request_count, replication_enabled))
 }
 
@@ -2175,9 +2173,11 @@ async fn start_replication_counting_proxy(
 /// returned `watch::Sender<Option<String>>` holds `Some(tagging)`, replication
 /// requests whose `x-amz-tagging` equals `tagging` are parked (and still
 /// counted); all other traffic flows. Send `None` to release them.
+/// An optional admin commit path rejects its commit phase while the replication gate is closed.
 async fn start_replication_counting_proxy_with_tag_hold(
     backend_url: &str,
     tasks: &mut JoinSet<()>,
+    blocked_admin_commit_path: Option<&'static str>,
 ) -> Result<
     (
         String,
@@ -2194,6 +2194,10 @@ async fn start_replication_counting_proxy_with_tag_hold(
     let request_count = Arc::new(AtomicU64::new(0));
     let task_request_count = request_count.clone();
     let (replication_enabled, task_replication_enabled) = watch::channel(true);
+    let gate = ReplicationProxyGate {
+        enabled: task_replication_enabled,
+        blocked_admin_commit_path,
+    };
     let (held_tagging, task_held_tagging) = watch::channel(None);
     let (response_hold_runtime, response_hold) = replication_response_hold();
     tasks.spawn(async move {
@@ -2206,7 +2210,7 @@ async fn start_replication_counting_proxy_with_tag_hold(
                     let backend_url = backend_url.clone();
                     let client = client.clone();
                     let request_count = task_request_count.clone();
-                    let replication_enabled = task_replication_enabled.clone();
+                    let gate = gate.clone();
                     let held_tagging = task_held_tagging.clone();
                     let response_hold = response_hold_runtime.clone();
                     connections.spawn(async move {
@@ -2214,7 +2218,7 @@ async fn start_replication_counting_proxy_with_tag_hold(
                             let backend_url = backend_url.clone();
                             let client = client.clone();
                             let request_count = request_count.clone();
-                            let replication_enabled = replication_enabled.clone();
+                            let gate = gate.clone();
                             let held_tagging = held_tagging.clone();
                             let response_hold = response_hold.clone();
                             async move {
@@ -2224,7 +2228,7 @@ async fn start_replication_counting_proxy_with_tag_hold(
                                         &backend_url,
                                         &client,
                                         &request_count,
-                                        replication_enabled,
+                                        gate,
                                         held_tagging,
                                         response_hold,
                                     )
@@ -2264,6 +2268,309 @@ async fn site_replication_remove(
     }
 
     Ok(serde_json::from_slice(&response.bytes().await?)?)
+}
+
+async fn decommission_site_v2(
+    env: &RustFSTestEnvironment,
+    request: &rustfs_madmin::SRRemoveV2Req,
+) -> Result<rustfs_madmin::SRRemoveV2Status, Box<dyn Error + Send + Sync>> {
+    let response = signed_request(
+        http::Method::PUT,
+        &format!("{}/rustfs/admin/v3/site-replication/remove-v2", env.url),
+        &env.access_key,
+        &env.secret_key,
+        Some(serde_json::to_vec(request)?),
+        Some("application/json"),
+    )
+    .await?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("decommission failed: {} {}", response.status(), response.text().await?).into());
+    }
+    Ok(response.json().await?)
+}
+
+#[tokio::test]
+async fn test_site_decommission_dead_peer_recovers_pending_remove_and_bucket_delete() -> Result<(), Box<dyn Error + Send + Sync>>
+{
+    init_logging();
+    let mut source = RustFSTestEnvironment::new().await?;
+    let mut target = RustFSTestEnvironment::new().await?;
+    let mut env = replication_fast_env();
+    env.extend_from_slice(FAST_SCANNER_ENV);
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    source.start_rustfs_server_with_env(vec![], &env).await?;
+    target.start_rustfs_server_without_cleanup_with_env(&env).await?;
+    let added = site_replication_add(
+        &source,
+        &[
+            PeerSite {
+                name: "survivor".to_string(),
+                endpoint: source.url.clone(),
+                access_key: source.access_key.clone(),
+                secret_key: source.secret_key.clone(),
+                ..Default::default()
+            },
+            PeerSite {
+                name: "retired".to_string(),
+                endpoint: target.url.clone(),
+                access_key: target.access_key.clone(),
+                secret_key: target.secret_key.clone(),
+                ..Default::default()
+            },
+        ],
+    )
+    .await?;
+    assert!(added.success, "{added:?}");
+    let source_client = source.create_s3_client();
+    let target_client = target.create_s3_client();
+    let bucket = "decommission-pending-delete";
+    source_client.create_bucket().bucket(bucket).send().await?;
+    wait_for_bucket_on_target(&target_client, bucket).await?;
+    let version = source_client
+        .put_object()
+        .bucket(bucket)
+        .key("data")
+        .body(ByteStream::from_static(b"decommission data survives until purge"))
+        .send()
+        .await?
+        .version_id
+        .ok_or("site bucket must be versioned")?;
+    wait_for_object_on_target(&target_client, bucket, "data").await?;
+    target.stop_server();
+    source_client
+        .delete_object()
+        .bucket(bucket)
+        .key("data")
+        .version_id(&version)
+        .send()
+        .await?;
+    let blocked = source_client
+        .delete_bucket()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect_err("pending version must block delete");
+    assert_eq!(blocked.code(), Some("BucketNotEmpty"));
+    let legacy = site_replication_remove(
+        &source,
+        &SRRemoveReq {
+            site_names: vec!["retired".to_string()],
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(legacy.status, "Partial");
+    assert!(site_replication_info(&source).await?.pending_operation.is_some());
+    let mut request = rustfs_madmin::SRRemoveV2Req {
+        mode: "dry-run".to_string(),
+        sites: vec!["retired".to_string()],
+        ..Default::default()
+    };
+    let preview = decommission_site_v2(&source, &request).await?;
+    assert_eq!(preview.status, "planned");
+    request.mode = "execute".to_string();
+    request.operation_id = Some(preview.operation_id.clone());
+    request.preflight_token = Some(preview.preflight_token);
+    let removed = decommission_site_v2(&source, &request).await?;
+    assert_eq!(removed.status, "success", "{removed:?}");
+    assert_site_replication_bucket_detached(&source, bucket).await?;
+    assert!(site_replication_info(&source).await?.pending_operation.is_none());
+    source.restart_server_preserving_data(vec![], &env).await?;
+    let replay = decommission_site_v2(&source, &request).await?;
+    assert_eq!(replay.status, "success");
+    assert_eq!(replay.operation_id, removed.operation_id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match source_client.delete_bucket().bucket(bucket).send().await {
+            Ok(_) => break,
+            Err(err) if err.code() == Some("BucketNotEmpty") && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    assert!(source_client.head_bucket().bucket(bucket).send().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_replication()
+-> Result<(), Box<dyn Error + Send + Sync>> {
+    init_logging();
+    let mut a = RustFSTestEnvironment::new().await?;
+    let mut b = RustFSTestEnvironment::new().await?;
+    let mut c = RustFSTestEnvironment::new().await?;
+    let mut env = replication_fast_env();
+    env.extend_from_slice(FAST_SCANNER_ENV);
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    a.start_rustfs_server_with_env(vec![], &env).await?;
+    b.start_rustfs_server_without_cleanup_with_env(&env).await?;
+    c.start_rustfs_server_without_cleanup_with_env(&env).await?;
+    let mut proxy_tasks = JoinSet::new();
+    let (c_proxy, _, allow_peer_removal, _, _) = start_replication_counting_proxy_with_tag_hold(
+        &c.url,
+        &mut proxy_tasks,
+        Some("/minio/admin/v3/site-replication/peer/remove-v2"),
+    )
+    .await?;
+    let added = site_replication_add(
+        &a,
+        &[
+            PeerSite {
+                name: "a".to_string(),
+                endpoint: a.url.clone(),
+                access_key: a.access_key.clone(),
+                secret_key: a.secret_key.clone(),
+                ..Default::default()
+            },
+            PeerSite {
+                name: "b".to_string(),
+                endpoint: b.url.clone(),
+                access_key: b.access_key.clone(),
+                secret_key: b.secret_key.clone(),
+                ..Default::default()
+            },
+            PeerSite {
+                name: "c".to_string(),
+                endpoint: c.url.clone(),
+                access_key: c.access_key.clone(),
+                secret_key: c.secret_key.clone(),
+                ..Default::default()
+            },
+        ],
+    )
+    .await?;
+    assert!(added.success, "{added:?}");
+    let info = wait_for_site_replication_enabled(&a, 3).await?;
+    let retired_id = info
+        .sites
+        .iter()
+        .find(|peer| peer.name == "b")
+        .ok_or("site b is missing")?
+        .deployment_id
+        .clone();
+    let mut survivor = info
+        .sites
+        .into_iter()
+        .find(|peer| peer.name == "c")
+        .ok_or("site c is missing")?;
+    let survivor_id = survivor.deployment_id.clone();
+    survivor.endpoint = c_proxy;
+    let edited = site_replication_edit(&a, "", &survivor).await?;
+    assert!(edited.success, "{edited:?}");
+    let ca = a.create_s3_client();
+    let cb = b.create_s3_client();
+    let cc = c.create_s3_client();
+    let bucket = "decommission-preserve-live-peers";
+    let operator_bucket = "decommission-operator-target";
+    cc.create_bucket().bucket(operator_bucket).send().await?;
+    enable_bucket_versioning(&c, operator_bucket).await?;
+    ca.create_bucket().bucket(bucket).send().await?;
+    wait_for_bucket_on_target(&cb, bucket).await?;
+    wait_for_bucket_on_target(&cc, bucket).await?;
+    let operator_arn = set_replication_target(&a, bucket, &c, operator_bucket).await?;
+    put_bucket_replication(&a, bucket, &operator_arn).await?;
+    ca.put_object()
+        .bucket(bucket)
+        .key("baseline")
+        .body(ByteStream::from_static(b"baseline"))
+        .send()
+        .await?;
+    wait_for_object_on_target(&cc, bucket, "baseline").await?;
+    wait_for_object_on_target(&cc, operator_bucket, "baseline").await?;
+    let retired_rule_id = format!("site-repl-{retired_id}");
+    let retired_arn = ca
+        .get_bucket_replication()
+        .bucket(bucket)
+        .send()
+        .await?
+        .replication_configuration
+        .ok_or("source bucket replication is missing")?
+        .rules
+        .into_iter()
+        .find(|rule| rule.id.as_deref() == Some(retired_rule_id.as_str()))
+        .and_then(|rule| rule.destination)
+        .ok_or("site b replication rule is missing")?
+        .bucket;
+    b.stop_server();
+    let preview_request = rustfs_madmin::SRRemoveV2Req {
+        mode: "dry-run".to_string(),
+        sites: vec!["b".to_string()],
+        ..Default::default()
+    };
+    let preview = decommission_site_v2(&a, &preview_request).await?;
+    let request = rustfs_madmin::SRRemoveV2Req {
+        mode: "execute".to_string(),
+        operation_id: Some(preview.operation_id.clone()),
+        preflight_token: Some(preview.preflight_token),
+        ..preview_request.clone()
+    };
+    allow_peer_removal.send(false)?;
+    let partial = decommission_site_v2(&a, &request).await?;
+    assert_eq!(partial.status, "Partial", "{partial:?}");
+    assert!(partial.local_cleanup_complete, "{partial:?}");
+    assert_eq!(partial.pending_peers, [survivor_id]);
+    assert!(partial.errors.iter().any(|error| error.contains("admin commit blocked")), "{partial:?}");
+    let prepared = site_replication_info(&c)
+        .await?
+        .pending_operation
+        .ok_or("site c must have prepared")?;
+    assert_eq!(prepared.id, preview.operation_id);
+    a.restart_server_preserving_data(vec![], &env).await?;
+    let restored = decommission_site_v2(&a, &preview_request).await?;
+    assert_eq!(restored.operation_id, preview.operation_id);
+    assert_eq!(restored.status, "Partial", "{restored:?}");
+    assert!(restored.local_cleanup_complete, "{restored:?}");
+    assert_eq!(restored.pending_peers, partial.pending_peers);
+    allow_peer_removal.send(true)?;
+    let result = decommission_site_v2(&a, &request).await?;
+    assert_eq!(result.status, "success", "{result:?}");
+    let ia = site_replication_info(&a).await?;
+    let ic = site_replication_info(&c).await?;
+    assert!(ia.enabled && ic.enabled);
+    assert!(ia.pending_operation.is_none() && ic.pending_operation.is_none());
+    assert_eq!(
+        ia.sites
+            .iter()
+            .map(|peer| peer.deployment_id.clone())
+            .collect::<std::collections::BTreeSet<_>>(),
+        ic.sites.iter().map(|peer| peer.deployment_id.clone()).collect()
+    );
+    assert!(!ia.sites.iter().any(|peer| peer.name == "b"));
+    let targets: Vec<serde_json::Value> = list_replication_targets_request(&a, Some(bucket))
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        targets
+            .iter()
+            .any(|target| target["arn"] == operator_arn && target["targetbucket"] == operator_bucket),
+        "operator target {operator_arn} must survive decommission"
+    );
+    assert!(
+        !targets.iter().any(|target| target["arn"] == retired_arn),
+        "retired site target {retired_arn} must be removed"
+    );
+    ca.put_object()
+        .bucket(bucket)
+        .key("a-to-c")
+        .body(ByteStream::from_static(b"a to c survives"))
+        .send()
+        .await?;
+    assert_eq!(wait_for_object_on_target(&cc, bucket, "a-to-c").await?, b"a to c survives");
+    assert_eq!(wait_for_object_on_target(&cc, operator_bucket, "a-to-c").await?, b"a to c survives");
+    cc.put_object()
+        .bucket(bucket)
+        .key("c-to-a")
+        .body(ByteStream::from_static(b"c to a survives"))
+        .send()
+        .await?;
+    assert_eq!(wait_for_object_on_target(&ca, bucket, "c-to-a").await?, b"c to a survives");
+    c.restart_server_preserving_data(vec![], &env).await?;
+    assert!(site_replication_info(&c).await?.pending_operation.is_none());
+    assert_eq!(decommission_site_v2(&a, &request).await?.status, "success");
+    Ok(())
 }
 
 async fn site_replication_state_edit(
@@ -2955,7 +3262,7 @@ async fn test_set_remote_target_update_rejects_missing_target() -> Result<(), Bo
     Ok(())
 }
 
-async fn send_set_replication_target_update_request(
+pub(crate) async fn send_set_replication_target_update_request(
     source_env: &RustFSTestEnvironment,
     source_bucket: &str,
     ops: &[&str],
@@ -3744,6 +4051,8 @@ async fn test_bucket_replication_converges_delete_marker_and_version_purge() -> 
     init_logging();
 
     let mut source_env = RustFSTestEnvironment::new().await?;
+    let source_log = format!("{}/source.log", source_env.temp_dir);
+    source_env.capture_log_path = Some(source_log.clone());
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
@@ -3806,18 +4115,65 @@ async fn test_bucket_replication_converges_delete_marker_and_version_purge() -> 
         "target did not preserve the source delete-marker version ID"
     );
 
-    source_client
-        .delete_object()
+    let wait_for_source_writeback = || async {
+        let metrics_url = format!("{}/{source_bucket}?replication-metrics", source_env.url);
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let response = signed_request(
+                    http::Method::GET,
+                    &metrics_url,
+                    &source_env.access_key,
+                    &source_env.secret_key,
+                    None,
+                    None,
+                )
+                .await?;
+                let metrics: serde_json::Value = response.error_for_status()?.json().await?;
+                let queued = metrics["queued"]["curr"]["count"]
+                    .as_f64()
+                    .ok_or("missing replication queue count")?;
+                if metrics["provider_available"] == true && queued == 0.0 {
+                    return Ok::<(), Box<dyn Error + Send + Sync>>(());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?
+    };
+    wait_for_source_writeback().await?;
+
+    let purged = source_client
+        .delete_objects()
         .bucket(source_bucket)
-        .key(object_key)
-        .version_id(&purged_version_id)
+        .delete(
+            Delete::builder()
+                .objects(
+                    ObjectIdentifier::builder()
+                        .key(object_key)
+                        .version_id(&purged_version_id)
+                        .build()?,
+                )
+                .objects(
+                    ObjectIdentifier::builder()
+                        .key(object_key)
+                        .version_id(delete_marker_version_id)
+                        .build()?,
+                )
+                .build()?,
+        )
         .send()
         .await?;
+    assert!(purged.errors().is_empty(), "batch version purge failed: {:?}", purged.errors());
+    assert_eq!(purged.deleted().len(), 2, "both the data version and marker must be purged");
     assert_replication_converged(&source_client, source_bucket, &target_client, target_bucket).await?;
     let target_state = list_replication_state(&target_client, target_bucket).await?;
     assert!(
         target_state.iter().all(|entry| entry.version_id != purged_version_id),
         "target retained the explicitly purged object version"
+    );
+    assert!(
+        target_state.iter().all(|entry| entry.version_id != delete_marker_version_id),
+        "target retained the explicitly purged delete marker"
     );
     assert!(
         target_state
@@ -3833,6 +4189,19 @@ async fn test_bucket_replication_converges_delete_marker_and_version_purge() -> 
         .send()
         .await?;
     assert_eq!(retained.body.collect().await?.into_bytes().as_ref(), b"versioned replication payload v2");
+
+    // Wait for the source workers to finish their final writeback, which runs
+    // after the remote purge has already become visible (rustfs#9121).
+    wait_for_source_writeback().await?;
+    let logs = fs::read_to_string(source_log).await?;
+    let writeback_failures: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("apply_replication_delete_state"))
+        .collect();
+    assert!(
+        writeback_failures.is_empty(),
+        "a completed batch purge must not report a source writeback failure: {writeback_failures:?}"
+    );
 
     Ok(())
 }
@@ -5830,6 +6199,129 @@ async fn test_bucket_replication_replays_failed_entries_after_source_restart() -
 }
 
 #[tokio::test]
+async fn test_bucket_replication_restarts_accepted_deletes_with_scanner_disabled() -> TestResult {
+    init_logging();
+    let mut source = RustFSTestEnvironment::new().await?;
+    let mut target = RustFSTestEnvironment::new().await?;
+    let mut source_env = replication_fast_env();
+    source_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    source_env.push(("RUSTFS_SCANNER_ENABLED", "false"));
+    source.start_rustfs_server_without_cleanup_with_env(&source_env).await?;
+    target.start_rustfs_server_without_cleanup(vec![]).await?;
+    let source_client = source.create_s3_client();
+    let target_client = target.create_s3_client();
+    let source_bucket = "repl-accepted-delete-src";
+    let target_bucket = "repl-accepted-delete-dst";
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    target_client.create_bucket().bucket(target_bucket).send().await?;
+    enable_bucket_versioning(&source, source_bucket).await?;
+    enable_bucket_versioning(&target, target_bucket).await?;
+    let arn = set_replication_target(&source, source_bucket, &target, target_bucket).await?;
+    put_bucket_replication_with_delete_statuses(&source, source_bucket, &arn, "Enabled", Some("Enabled")).await?;
+
+    let marker_key = "hide.dat";
+    let purge_key = "purge-version.dat";
+    let marker_payload = b"retained under a delete marker";
+    let survivor_payload = b"older version must survive an explicit purge";
+    let marker_payload_version = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .body(ByteStream::from_static(marker_payload))
+        .send()
+        .await?
+        .version_id
+        .ok_or("missing marker object's version")?;
+    let survivor_version = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(purge_key)
+        .body(ByteStream::from_static(survivor_payload))
+        .send()
+        .await?
+        .version_id
+        .ok_or("missing older version")?;
+    let purged_version = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(purge_key)
+        .body(ByteStream::from_static(b"this version must be purged"))
+        .send()
+        .await?
+        .version_id
+        .ok_or("missing purge version")?;
+    assert_replication_converged(&source_client, source_bucket, &target_client, target_bucket).await?;
+    let before_delete = list_replication_state(&target_client, target_bucket).await?;
+    assert_eq!(before_delete.len(), 3);
+
+    target.stop_server();
+    let accepted_marker = source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    assert_eq!(accepted_marker.delete_marker(), Some(true));
+    let marker_id = accepted_marker
+        .version_id()
+        .ok_or("accepted delete omitted marker version")?
+        .to_owned();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(purge_key)
+        .version_id(&purged_version)
+        .send()
+        .await?;
+    // Kill the source as soon as the client has the replies. Do not wait for
+    // workers to report either failure or success.
+    source.stop_server();
+
+    let retry_dir = Path::new(&source.temp_dir).join(".rustfs.sys/config/replication/delete-retry-v1");
+    let mut retry_entries = fs::read_dir(&retry_dir).await?;
+    let mut persisted = 0;
+    while let Some(entry) = retry_entries.next_entry().await? {
+        if entry.path().extension().is_some_and(|extension| extension == "bin") {
+            persisted += 1;
+        }
+    }
+    assert_eq!(persisted, 2, "both accepted operations must survive a source process crash");
+    target.restart_server_preserving_data(vec![], &[]).await?;
+    source.restart_server_preserving_data(vec![], &source_env).await?;
+    assert_replication_converged(&source_client, source_bucket, &target_client, target_bucket).await?;
+
+    let after_restart = list_replication_state(&target_client, target_bucket).await?;
+    assert_eq!(after_restart.len(), 3);
+    assert_eq!(after_restart.iter().filter(|entry| entry.delete_marker).count(), 1);
+    assert!(
+        after_restart
+            .iter()
+            .any(|entry| entry.key == marker_key && entry.delete_marker && entry.version_id == marker_id)
+    );
+    assert!(!after_restart.iter().any(|entry| entry.version_id == purged_version));
+    for (client, bucket) in [(&source_client, source_bucket), (&target_client, target_bucket)] {
+        for (key, version, expected) in [
+            (marker_key, &marker_payload_version, marker_payload.as_slice()),
+            (purge_key, &survivor_version, survivor_payload.as_slice()),
+        ] {
+            let body = client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .version_id(version)
+                .send()
+                .await?
+                .body
+                .collect()
+                .await?
+                .into_bytes();
+            assert_eq!(Sha256::digest(&body), Sha256::digest(expected), "{bucket}/{key} version {version}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_bucket_replication_replayed_delete_marker_preserves_source_mtime_without_source_restart() -> TestResult {
     init_logging();
 
@@ -6604,7 +7096,7 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
             break;
         }
         if status.state == "completed" || tokio::time::Instant::now() >= partial_deadline {
-            return Err(format!("resync did not expose a partial durable checkpoint before restart: {status:?}").into());
+            return Err(format!("resync did not expose partial progress before restart: {status:?}").into());
         }
         sleep(Duration::from_millis(10)).await;
     }
@@ -6652,11 +7144,6 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
             _ => return Err(format!("recovered resync did not complete in time: {status:?}").into()),
         }
     };
-    assert_eq!(
-        completed.replicated_objects,
-        u64::try_from(RESYNC_OBJECT_COUNT).expect("test object count should fit u64")
-    );
-
     let replicated = futures::stream::iter(0..RESYNC_OBJECT_COUNT)
         .map(|idx| {
             let target_client = target_client.clone();
@@ -6676,6 +7163,11 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
     for result in replicated {
         result?;
     }
+
+    assert_eq!(
+        completed.replicated_objects,
+        u64::try_from(RESYNC_OBJECT_COUNT).expect("test object count should fit u64")
+    );
 
     Ok(())
 }
@@ -8174,7 +8666,7 @@ async fn test_site_replication_tagging_during_initial_pending_window_converges()
             _site_b_replication_enabled,
             _site_b_held_tagging,
             mut site_b_response_hold,
-        ) = start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks).await?;
+        ) = start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks, None).await?;
 
         let add_status = site_replication_add(
             &site_a_env,
@@ -8431,9 +8923,9 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
 
         let mut proxy_tasks = JoinSet::new();
         let (site_a_proxy, site_a_replication_requests, _site_a_replication_enabled, site_a_held_tagging, _site_a_response_hold) =
-            start_replication_counting_proxy_with_tag_hold(&site_a_env.url, &mut proxy_tasks).await?;
+            start_replication_counting_proxy_with_tag_hold(&site_a_env.url, &mut proxy_tasks, None).await?;
         let (site_b_proxy, site_b_replication_requests, _site_b_replication_enabled, site_b_held_tagging, _site_b_response_hold) =
-            start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks).await?;
+            start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks, None).await?;
 
         let site_a_client = site_a_env.create_s3_client();
         let site_b_client = site_b_env.create_s3_client();
@@ -9124,28 +9616,31 @@ async fn test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpo
     .await?;
     put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
 
+    let mut versions = Vec::with_capacity(OBJECT_COUNT);
     for idx in 0..OBJECT_COUNT {
-        source_client
+        let key = format!("checkpoint-{idx:03}");
+        let payload = format!("checkpoint payload {idx}").into_bytes();
+        let response = source_client
             .put_object()
             .bucket(source_bucket)
-            .key(format!("checkpoint-{idx:03}"))
-            .body(ByteStream::from(format!("checkpoint payload {idx}").into_bytes()))
+            .key(&key)
+            .body(ByteStream::from(payload.clone()))
             .send()
             .await?;
+        versions.push((key, response.version_id().ok_or("source PUT omitted version ID")?.to_owned(), payload));
     }
     wait_for_source_replication_status(&source_client, source_bucket, "checkpoint-127", "COMPLETED", false).await?;
     let initial_replication_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let replicated = target
-            .requests()
-            .into_iter()
-            .filter(|request| request.operation == FakeTargetOperation::PutObject)
+        let replicated = versions
+            .iter()
+            .filter(|(key, _, _)| target.has_object(target_bucket, key))
             .count();
         if replicated >= OBJECT_COUNT {
             break;
         }
         if tokio::time::Instant::now() >= initial_replication_deadline {
-            return Err(format!("initial replication only sent {replicated}/{OBJECT_COUNT} objects").into());
+            return Err(format!("initial replication only stored {replicated}/{OBJECT_COUNT} objects").into());
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -9182,14 +9677,30 @@ async fn test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpo
         status.reset_id == reset_id && status.status == "Completed"
     })
     .await?;
+    assert!(
+        target.has_object(target_bucket, "checkpoint-000"),
+        "restart skipped unfinished object checkpoint-000 before the last reported key {}",
+        partial.object
+    );
+
+    let target_client = Client::from_conf(build_test_s3_config(
+        target.endpoint(),
+        FAKE_ACCESS_KEY,
+        FAKE_SECRET_KEY,
+        None,
+        "resync-checkpoint-test",
+    ));
+    for (key, version_id, expected) in versions {
+        assert_eq!(target.stored_versions(target_bucket, &key), [(version_id.clone(), false)], "{key}");
+        assert_eq!(
+            get_version_body(&target_client, target_bucket, &key, &version_id).await?,
+            expected,
+            "{key}"
+        );
+    }
     assert_eq!(
         completed.replicated_count,
         i64::try_from(OBJECT_COUNT).expect("test object count should fit i64")
-    );
-    assert!(
-        target.has_object(target_bucket, "checkpoint-000"),
-        "restart skipped failed object checkpoint-000 before persisted checkpoint {}",
-        partial.object
     );
 
     target.shutdown().await;
@@ -10100,10 +10611,9 @@ async fn build_scanner_compensation_pair(
 /// P1-20: objects that already exist when a rule with
 /// ExistingObjectReplication=Enabled arrives are compensated by the scanner's
 /// existing-object resync pass, whatever wrote them — plain PUT, CopyObject,
-/// or Snowball auto-extract. The pinned exception is a null-version object
-/// (written before the bucket became versioned): the scanner heal gate skips
-/// nil-version objects entirely (`scanner_folder.rs` heal_replication), so it
-/// must NEVER be compensated.
+/// or Snowball auto-extract. That includes a null-version object written
+/// before the bucket became versioned (rustfs/rustfs#8747): it is compensated
+/// like any other existing object and lands as the target's null version.
 #[tokio::test]
 async fn test_scanner_compensates_existing_objects_across_write_paths() -> TestResult {
     init_logging();
@@ -10113,14 +10623,54 @@ async fn test_scanner_compensates_existing_objects_across_write_paths() -> TestR
     let source_client = source_env.create_s3_client();
     let target_client = target_env.create_s3_client();
 
-    // Null-version cell: PUT before versioning; the object keeps the nil
-    // version id forever.
+    // Null-version cell: PUT before versioning; the object keeps the null
+    // version forever.
     let null_key = "pre-versioning-null.txt";
+    let null_payload = "null version payload";
     source_client
         .put_object()
         .bucket(source_bucket)
         .key(null_key)
-        .body(ByteStream::from_static(b"null version payload"))
+        .body(ByteStream::from_static(null_payload.as_bytes()))
+        .send()
+        .await?;
+
+    // Multipart null-version cell: a one-part upload already carries a
+    // multipart ETag, so its replica travels the target's multipart path,
+    // whose completion must keep the null version too.
+    let multipart_null_key = "pre-versioning-null-multipart.txt";
+    let multipart_null_payload = "multipart null version payload";
+    let upload = source_client
+        .create_multipart_upload()
+        .bucket(source_bucket)
+        .key(multipart_null_key)
+        .send()
+        .await?;
+    let upload_id = upload.upload_id().ok_or("multipart upload id missing")?;
+    let part = source_client
+        .upload_part()
+        .bucket(source_bucket)
+        .key(multipart_null_key)
+        .upload_id(upload_id)
+        .part_number(1)
+        .body(ByteStream::from_static(multipart_null_payload.as_bytes()))
+        .send()
+        .await?;
+    source_client
+        .complete_multipart_upload()
+        .bucket(source_bucket)
+        .key(multipart_null_key)
+        .upload_id(upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .parts(
+                    CompletedPart::builder()
+                        .part_number(1)
+                        .set_e_tag(part.e_tag().map(str::to_string))
+                        .build(),
+                )
+                .build(),
+        )
         .send()
         .await?;
 
@@ -10208,9 +10758,22 @@ async fn test_scanner_compensates_existing_objects_across_write_paths() -> TestR
     wait_for_replicated_object(&target_client, target_bucket, copy_key, plain_payload).await?;
     wait_for_replicated_object(&target_client, target_bucket, member_key, std::str::from_utf8(member_payload)?).await?;
 
-    // Null-version contract: with every sibling compensated (scanner proven
-    // live), the nil-version object must stay absent across further cycles.
-    assert_replication_key_absent(&target_client, target_bucket, null_key, Duration::from_secs(6)).await?;
+    // The null versions converge too, and keep their identity whichever path
+    // carried them: each replica is the target's null version, not a freshly
+    // minted one.
+    for (key, payload) in [(null_key, null_payload), (multipart_null_key, multipart_null_payload)] {
+        wait_for_replicated_object(&target_client, target_bucket, key, payload).await?;
+        let null_replica = target_client
+            .get_object()
+            .bucket(target_bucket)
+            .key(key)
+            .version_id("null")
+            .send()
+            .await?;
+        assert_eq!(null_replica.version_id(), Some("null"), "{key} must replicate as the null version");
+        let null_replica_body = null_replica.body.collect().await?.into_bytes();
+        assert_eq!(null_replica_body.as_ref(), payload.as_bytes());
+    }
 
     Ok(())
 }
@@ -10293,6 +10856,7 @@ async fn test_scanner_never_compensates_when_existing_object_replication_disable
 async fn start_read_proxy_lab(
     source_bucket: &str,
     target_bucket: &str,
+    version_delete_status: Option<&str>,
 ) -> Result<(FakeS3Target, RustFSTestEnvironment, Client, Client), Box<dyn Error + Send + Sync>> {
     let target = FakeS3Target::start().await?;
     target.create_bucket(target_bucket);
@@ -10326,7 +10890,8 @@ async fn start_read_proxy_lab(
         },
     )
     .await?;
-    put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
+    put_bucket_replication_with_delete_statuses(&source_env, source_bucket, &target_arn, "Enabled", version_delete_status)
+        .await?;
 
     let target_client = Client::from_conf(crate::common::build_test_s3_config(
         target.endpoint(),
@@ -10352,7 +10917,7 @@ async fn test_get_and_head_proxy_unreplicated_object_to_replication_target() -> 
 
     let source_bucket = "proxy-read-src";
     let target_bucket = "proxy-read-dst";
-    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket).await?;
+    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
 
     let payload = b"proxy payload".to_vec();
     target_client
@@ -10525,6 +11090,281 @@ async fn test_get_and_head_proxy_unreplicated_object_to_replication_target() -> 
     Ok(())
 }
 
+const READ_PROXY_OLD_BODY: &str = "original replica body";
+
+async fn seed_read_proxy_stale_version(
+    target: &FakeS3Target,
+    source: &Client,
+    replica: &Client,
+    source_bucket: &str,
+    target_bucket: &str,
+    key: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    target.assign_own_version_ids(false);
+    let put = source
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(READ_PROXY_OLD_BODY.as_bytes()))
+        .send()
+        .await?;
+    wait_for_replicated_object(replica, target_bucket, key, READ_PROXY_OLD_BODY).await?;
+    // Keep the target responsive to proxy reads while its delete cannot converge.
+    target.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        100,
+    );
+    put.version_id.ok_or_else(|| "source PUT left no version identity".into())
+}
+
+#[tokio::test]
+async fn test_replication_proxy_keeps_local_delete_marker() -> TestResult {
+    init_logging();
+    let source_bucket = "proxy-marker-src";
+    let target_bucket = "proxy-marker-dst";
+    let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
+    let old_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "marker").await?;
+    let marker = source.delete_object().bucket(source_bucket).key("marker").send().await?;
+    let marker_id = marker.version_id().ok_or("source DELETE left no marker identity")?;
+
+    let current = source.get_object().bucket(source_bucket).key("marker").send().await;
+    let current = current.expect_err("GET must honor the source marker even with a live target copy");
+    assert_eq!(current.as_service_error().and_then(|error| error.code()), Some("NoSuchKey"));
+    let response = current.raw_response().ok_or("missing GET marker response")?;
+    assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+    assert_eq!(response.headers().get("x-amz-version-id"), Some(marker_id));
+    for (selector, status) in [(None, 404), (Some(marker_id), 405)] {
+        let head = source
+            .head_object()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(selector.map(str::to_owned))
+            .send()
+            .await
+            .expect_err("HEAD must honor the source marker");
+        let response = head.raw_response().ok_or("missing HEAD marker response")?;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+        assert_eq!(response.headers().get("x-amz-version-id"), Some(marker_id));
+        if selector.is_some() {
+            assert!(response.headers().get("last-modified").is_some());
+        }
+    }
+
+    let replacement_tags = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("unexpected").build()?)
+        .build()?;
+    for (selector, expected) in [(None, "NoSuchKey"), (Some(marker_id), "MethodNotAllowed")] {
+        let version = selector.map(str::to_owned);
+        let get = source
+            .get_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag read");
+        let put = source
+            .put_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .tagging(replacement_tags.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag update");
+        let delete = source
+            .delete_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version)
+            .send()
+            .await
+            .expect_err("a local marker must block a tag deletion");
+        assert_eq!(get.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(put.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(delete.as_service_error().and_then(|error| error.code()), Some(expected));
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("marker") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
+    let historical = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("marker")
+        .version_id(old_version)
+        .send()
+        .await?;
+    assert_eq!(historical.body.collect().await?.into_bytes().as_ref(), READ_PROXY_OLD_BODY.as_bytes());
+    wait_for_replicated_object(&replica, target_bucket, "marker", READ_PROXY_OLD_BODY).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestResult {
+    init_logging();
+    let source_bucket = "proxy-purged-src";
+    let target_bucket = "proxy-purged-dst";
+    let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, Some("Enabled")).await?;
+    let purged_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "purge").await?;
+    let purged_version = purged_version.as_str();
+    // The fake target only persists tags through its tagging operation.
+    // Set a known tag on exactly the retained replica version before purging.
+    let original_tag = aws_sdk_s3::types::Tag::builder().key("team").value("storage").build()?;
+    replica
+        .put_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(aws_sdk_s3::types::Tagging::builder().tag_set(original_tag.clone()).build()?)
+        .send()
+        .await?;
+    let original_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(original_tags.tag_set(), &[original_tag]);
+    source
+        .put_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .body(ByteStream::from_static(b"keep the newer source version"))
+        .send()
+        .await?;
+    source
+        .delete_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+
+    let get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let conditional_get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .if_match("*")
+        .send()
+        .await;
+    let head = source
+        .head_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let tags = source
+        .get_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let tagging = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("changed").build()?)
+        .build()?;
+    let put_tags = source
+        .put_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(tagging)
+        .send()
+        .await;
+    let delete_tags = source
+        .delete_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+
+    // Verify the target is still stale and no source tagging mutation reached it.
+    let replica_body = replica
+        .get_object()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(replica_body.body.collect().await?.into_bytes().as_ref(), READ_PROXY_OLD_BODY.as_bytes());
+    let stale_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(stale_tags.tag_set(), original_tags.tag_set());
+    for (operation, result) in [("GET", get), ("conditional GET", conditional_get)] {
+        let error = result.expect_err("purged GET must fail");
+        let response = error.raw_response().ok_or("missing purged GET response")?;
+        assert_eq!(response.status().as_u16(), 404, "{operation}");
+        assert_eq!(
+            error.as_service_error().and_then(|error| error.code()),
+            Some("NoSuchVersion"),
+            "{operation}"
+        );
+        assert!(response.headers().get("x-amz-delete-marker").is_none(), "{operation}");
+        assert!(response.headers().get("x-amz-version-id").is_none(), "{operation}");
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("purge") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
+    for (operation, code) in [
+        (
+            "GetObjectTagging",
+            tags.expect_err("purged tag read must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+        (
+            "PutObjectTagging",
+            put_tags
+                .expect_err("purged tag write must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+        (
+            "DeleteObjectTagging",
+            delete_tags
+                .expect_err("purged tag delete must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+    ] {
+        assert_eq!(
+            code.as_deref(),
+            Some("NoSuchVersion"),
+            "{operation} returned the wrong error for an accepted purge"
+        );
+    }
+    let head = head.expect_err("purged HEAD must fail");
+    let response = head.raw_response().ok_or("missing purged HEAD response")?;
+    assert_eq!(response.status().as_u16(), 404);
+    assert!(
+        response.headers().get("x-amz-delete-marker").is_none(),
+        "a purged data version is not a marker"
+    );
+    Ok(())
+}
+
 /// P1-5 (backlog#1675): GetObjectTagging for an object missing locally is
 /// proxied to the replication target with the anti-loop marker, mirroring
 /// MinIO `proxyGetTaggingToRepTarget`.
@@ -10534,7 +11374,7 @@ async fn test_get_object_tagging_proxies_unreplicated_object_to_replication_targ
 
     let source_bucket = "proxy-tag-src";
     let target_bucket = "proxy-tag-dst";
-    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket).await?;
+    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
 
     let tagged = target_client
         .put_object()

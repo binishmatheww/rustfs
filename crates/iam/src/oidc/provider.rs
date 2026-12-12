@@ -12,23 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::{
-    config::{OidcProviderConfig, OidcProviderValidationResult, SourcedOidcProviderConfig},
+    config::{OidcProviderConfig, OidcProviderValidationResult, SourcedOidcProviderConfig, ensure_oidc_url_transport_security},
     transport::{DiscoveryRequest, OidcHttpError, ReqwestHttpClient, oidc_extra_root_certs, oidc_http_error_diagnostics},
 };
 use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
-use openidconnect::core::{CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
+use futures::future::BoxFuture;
+use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
 use openidconnect::{
-    AsyncHttpClient, ClientId, ClientSecret, DiscoveryError, IssuerUrl, JsonWebKeySetUrl, ProviderMetadataWithLogout, TokenUrl,
+    AsyncHttpClient, ClaimsVerificationError, ClientId, DiscoveryError, IssuerUrl, JsonWebKeySetUrl, NonceVerifier,
+    ProviderMetadataWithLogout, SignatureVerificationError, TokenUrl,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration as StdDuration, Instant};
 use tokio::time::sleep;
 use tracing::{debug, warn};
 use url::Url;
 
 pub(super) const OIDC_JWKS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(24 * 60 * 60);
+const OIDC_JWKS_REFRESH_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 pub(super) const OIDC_DISCOVERY_TRANSPORT_RETRIES: usize = 3;
 pub(super) const OIDC_DISCOVERY_TRANSPORT_RETRY_DELAY: StdDuration = StdDuration::from_millis(50);
 pub(super) const OIDC_JWKS_BLOCKED_BY_OUTBOUND_POLICY: &str = "JWKS request blocked by outbound policy";
@@ -96,9 +99,14 @@ pub(super) struct ProviderState {
     pub(super) discovered_at: Instant,
 }
 
+type RefreshAttempt = Option<(Instant, Result<ProviderState, String>)>;
+type ProviderRefreshLock = Arc<tokio::sync::Mutex<RefreshAttempt>>;
+
+#[derive(Clone)]
 pub(super) struct ProviderRuntime {
-    states: RwLock<HashMap<String, ProviderState>>,
-    http_client: ReqwestHttpClient,
+    states: Arc<RwLock<HashMap<String, ProviderState>>>,
+    http_client: Arc<ReqwestHttpClient>,
+    refreshes: Arc<Mutex<HashMap<String, ProviderRefreshLock>>>,
 }
 
 // Workload issuers do not implement the browser authorization flow. Keep their
@@ -197,19 +205,75 @@ impl DiscoveredProviderMetadata {
         }
     }
 
+    pub(super) fn validate_transport_security(&self) -> Result<(), String> {
+        ensure_oidc_url_transport_security(self.issuer().url())?;
+        ensure_oidc_url_transport_security(self.jwks_uri().url())?;
+        if let Some(token_endpoint) = self.token_endpoint() {
+            ensure_oidc_url_transport_security(token_endpoint.url())?;
+        }
+        if let Self::Console(metadata) = self {
+            ensure_oidc_url_transport_security(metadata.authorization_endpoint().url())?;
+            if let Some(userinfo) = metadata.userinfo_endpoint() {
+                ensure_oidc_url_transport_security(userinfo.url())?;
+            }
+            if let Some(end_session) = metadata.additional_metadata().end_session_endpoint.as_ref() {
+                ensure_oidc_url_transport_security(end_session.url())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn verifier(&self, config: &OidcProviderConfig) -> CoreIdTokenVerifier<'static> {
         let client_id = ClientId::new(config.client_id.clone());
-        let secret = config.client_secret.as_ref().map(|secret| ClientSecret::new(secret.clone()));
         let (issuer, jwks, algorithms) = match self {
             Self::Console(metadata) => (metadata.issuer(), metadata.jwks(), metadata.id_token_signing_alg_values_supported()),
             Self::Workload(metadata) => (&metadata.issuer, &metadata.jwks, &metadata.id_token_signing_alg_values_supported),
         };
-        let verifier = match secret {
-            Some(secret) => CoreIdTokenVerifier::new_confidential_client(client_id, secret, issuer.clone(), jwks.clone()),
-            None => CoreIdTokenVerifier::new_public_client(client_id, issuer.clone(), jwks.clone()),
-        };
-        verifier.set_allowed_algs(algorithms.clone())
+        // Caller-supplied tokens must prove possession of the issuer's signing
+        // key. A client secret is shared with clients and cannot provide that proof.
+        let algorithms = algorithms
+            .iter()
+            .filter(|algorithm| {
+                !matches!(
+                    algorithm,
+                    CoreJwsSigningAlgorithm::HmacSha256
+                        | CoreJwsSigningAlgorithm::HmacSha384
+                        | CoreJwsSigningAlgorithm::HmacSha512
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        CoreIdTokenVerifier::new_public_client(client_id, issuer.clone(), jwks.clone()).set_allowed_algs(algorithms)
     }
+}
+
+pub(super) fn verify_id_token_claims<'a, N: NonceVerifier>(
+    token: &'a CoreIdToken,
+    verifier: &CoreIdTokenVerifier<'_>,
+    nonce_verifier: N,
+) -> Result<&'a CoreIdTokenClaims, ClaimsVerificationError> {
+    let expected_length = match token.signing_alg().map_err(ClaimsVerificationError::SignatureVerification)? {
+        CoreJwsSigningAlgorithm::HmacSha256 => 32,
+        CoreJwsSigningAlgorithm::HmacSha384 => 48,
+        CoreJwsSigningAlgorithm::HmacSha512 => 64,
+        _ => return token.claims(verifier, nonce_verifier),
+    };
+    // RUSTFS_COMPAT_TODO(openidconnect-hmac-signature-width): Reject widths that upstream converts to fixed-size arrays. Remove after upstream returns verification errors for arbitrary HMAC signature lengths.
+    // openidconnect 4.1.0 converts HMAC signatures to fixed-size arrays before verifying them.
+    let invalid_length = || {
+        ClaimsVerificationError::SignatureVerification(SignatureVerificationError::CryptoError(
+            "invalid HMAC signature length".to_owned(),
+        ))
+    };
+    let compact = token.to_string();
+    let (_, signature) = compact.rsplit_once('.').ok_or_else(invalid_length)?;
+    let signature = base64_simd::URL_SAFE_NO_PAD
+        .decode_to_vec(signature)
+        .map_err(|_| invalid_length())?;
+    if signature.len() != expected_length {
+        return Err(invalid_length());
+    }
+    token.claims(verifier, nonce_verifier)
 }
 
 // This adapter is used only for discovery/JWKS fetches, never token exchange.
@@ -243,8 +307,9 @@ impl ProviderState {
 impl ProviderRuntime {
     pub(super) fn new(http_client: ReqwestHttpClient, states: HashMap<String, ProviderState>) -> Self {
         Self {
-            states: RwLock::new(states),
-            http_client,
+            states: Arc::new(RwLock::new(states)),
+            http_client: Arc::new(http_client),
+            refreshes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -296,9 +361,38 @@ impl ProviderRuntime {
         provider_id: &str,
         config: &OidcProviderConfig,
     ) -> Result<ProviderState, String> {
-        self.recover_provider_state(provider_id, config)
+        let refresh = self
+            .refreshes
+            .lock()
+            .map_err(|_| "provider refresh registry is unavailable".to_string())?
+            .entry(provider_id.to_string())
+            .or_default()
+            .clone();
+        let mut attempt = refresh.lock_owned().await;
+        if let Some((completed, result)) = attempt.as_ref()
+            && completed.elapsed() < OIDC_JWKS_REFRESH_COOLDOWN
+        {
+            return result.clone();
+        }
+
+        // The admitted fetch owns the per-provider lock. A disconnected request
+        // cannot abandon discovery while consuming the provider's cooldown.
+        // Waiting callers share its completed result, including genuine failures.
+        let runtime = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
+        let provider_runtime = self.clone();
+        let provider_id = provider_id.to_string();
+        let config = config.clone();
+        runtime
+            .spawn(async move {
+                let result = provider_runtime
+                    .recover_provider_state(&provider_id, &config)
+                    .await
+                    .map_err(|err| err.to_string());
+                *attempt = Some((Instant::now(), result.clone()));
+                result
+            })
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?
     }
 
     pub(super) async fn recover_provider_state(
@@ -399,11 +493,17 @@ pub(super) async fn discover_provider_for_recovery(
                 };
                 ProviderMetadataWithLogout::discover_async(issuer_url.clone(), &client)
                     .await
-                    .map(|metadata| ProviderState {
-                        metadata: DiscoveredProviderMetadata::Console(Box::new(metadata)),
-                        discovered_at: Instant::now(),
-                    })
                     .map_err(|err| discovery_failure(err, "discovery failed", OIDC_DISCOVERY_BLOCKED_BY_OUTBOUND_POLICY))
+                    .and_then(|metadata| {
+                        let metadata = DiscoveredProviderMetadata::Console(Box::new(metadata));
+                        metadata.validate_transport_security().map_err(|reason| {
+                            DiscoveryFailure::from(format!("{OIDC_DISCOVERY_BLOCKED_BY_OUTBOUND_POLICY}: {reason}"))
+                        })?;
+                        Ok(ProviderState {
+                            metadata,
+                            discovered_at: Instant::now(),
+                        })
+                    })
             };
             match discovered {
                 Ok(state) => return Ok(state),
@@ -470,16 +570,18 @@ pub(super) async fn validate_oidc_provider_config(config: &OidcProviderConfig) -
     validate_oidc_provider_config_with_http_client(config, &http_client).await
 }
 
-pub async fn validate_oidc_provider_config_with_extra_root_ca(
-    config: &OidcProviderConfig,
-    root_ca_pem: Option<&[u8]>,
-) -> Result<OidcProviderValidationResult, String> {
-    if root_ca_pem.is_none() {
-        return validate_oidc_provider_config(config).await;
-    }
+pub fn validate_oidc_provider_config_with_extra_root_ca<'a>(
+    config: &'a OidcProviderConfig,
+    root_ca_pem: Option<&'a [u8]>,
+) -> BoxFuture<'a, Result<OidcProviderValidationResult, String>> {
+    Box::pin(async move {
+        if root_ca_pem.is_none() {
+            return validate_oidc_provider_config(config).await;
+        }
 
-    let http_client = ReqwestHttpClient::new_with_extra_root_certs(oidc_extra_root_certs(root_ca_pem)?)?;
-    validate_oidc_provider_config_with_http_client(config, &http_client).await
+        let http_client = ReqwestHttpClient::new_with_extra_root_certs(oidc_extra_root_certs(root_ca_pem)?)?;
+        validate_oidc_provider_config_with_http_client(config, &http_client).await
+    })
 }
 
 async fn validate_oidc_provider_config_with_http_client(
@@ -562,7 +664,6 @@ async fn discover_provider_from_config_url(
         )
         .into());
     }
-
     let jwks_url = if explicit_issuer {
         jwks_url_from_config_url(&config.config_url, &issuer_url, provider_metadata.jwks_uri())?
     } else {
@@ -580,6 +681,9 @@ async fn discover_provider_from_config_url(
         Ok(jwks) => jwks,
         Err(err) => return Err(discovery_failure(err, "failed to fetch JWKS", OIDC_JWKS_BLOCKED_BY_OUTBOUND_POLICY)),
     };
+    provider_metadata
+        .validate_transport_security()
+        .map_err(|reason| DiscoveryFailure::from(format!("{OIDC_DISCOVERY_BLOCKED_BY_OUTBOUND_POLICY}: {reason}")))?;
 
     Ok(ProviderState {
         metadata: provider_metadata.set_jwks(jwks),

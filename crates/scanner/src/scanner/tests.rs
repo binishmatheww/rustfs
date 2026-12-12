@@ -12,10 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::heal_info::{classify_background_heal_read_error, decode_background_heal_info};
+use super::heal_info::{
+    ScannerBitrotStart, classify_background_heal_read_error, decode_background_heal_info, record_scanner_bitrot_status,
+    reset_bitrot_cadence_anchor_for_test, resolve_background_heal_info, scanner_bitrot_start_for_cycle,
+};
 use super::*;
+
+mod startup_gate;
+mod startup_observation;
 use crate::EcstoreResult;
-use crate::storage_api::owner::{WriteCommitGuard, WriteCompletion, ecstore_hold_namespace_commit};
+use crate::storage_api::owner::{
+    WriteCommitGuard, WriteCompletion, ecstore_hold_namespace_commit, ecstore_namespace_commits_pending,
+};
 use crate::storage_api::scan::{BucketOperations as _, ObjectIO as _};
 use crate::{
     DATA_USAGE_BLOOM_RECOVERY_PATH, DATA_USAGE_CACHE_KEY_FORMAT, DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT,
@@ -23,6 +31,10 @@ use crate::{
     Endpoints, InstanceContext, PoolEndpoints, ScannerGetObjectReader as GetObjectReader, ScannerObjectInfo as ObjectInfo,
     ScannerObjectOptions as ObjectOptions, ScannerPutObjReader as PutObjReader, init_bucket_metadata_sys_for_scanner_tests,
     init_ecstore_config_for_scanner_tests, init_local_disks_with_instance_ctx,
+};
+use jiff::Timestamp;
+use rustfs_scanner_metrics::metrics::{
+    ScannerUsagePublicationClass, ScannerUsagePublicationOutcome, ScannerUsagePublicationStatus,
 };
 use serial_test::serial;
 use std::collections::{HashMap, HashSet};
@@ -37,12 +49,17 @@ use tokio::time::{Duration, advance};
 
 const TEST_DEFAULT_SCANNER_CYCLE_SECS: u64 = 24 * 60 * 60;
 
+mod certified_bucket_snapshot;
 mod cycle_budget_publication;
 pub(super) mod cycle_persist_failure;
+mod gate_self_heal;
+mod paged_checkpoint;
 mod quota_reset_preservation;
 
 mod recovery_control;
+mod restore_deadline;
 mod scoped_ack_publication;
+mod wakeup_metrics;
 
 async fn setup_scanner_cycle_store() -> (tempfile::TempDir, Arc<ECStore>) {
     setup_scanner_cycle_store_with_usage_baseline(true).await
@@ -101,16 +118,36 @@ pub(super) async fn setup_scanner_cycle_store_at_path_with_layout_and_disk_prein
     drives_per_set: usize,
     preinitialize_disks: bool,
 ) -> Arc<ECStore> {
+    setup_scanner_cycle_store_with_pool_order(
+        root,
+        seed_usage_baseline,
+        &(0..pool_count).collect::<Vec<_>>(),
+        sets_per_pool,
+        drives_per_set,
+        preinitialize_disks,
+    )
+    .await
+}
+
+pub(super) async fn setup_scanner_cycle_store_with_pool_order(
+    root: &Path,
+    seed_usage_baseline: bool,
+    pool_order: &[usize],
+    sets_per_pool: usize,
+    drives_per_set: usize,
+    preinitialize_disks: bool,
+) -> Arc<ECStore> {
     init_ecstore_config_for_scanner_tests();
+    let pool_count = pool_order.len();
     let mut pools = Vec::with_capacity(pool_count);
-    for pool_index in 0..pool_count {
+    for (pool_index, physical_pool) in pool_order.iter().enumerate() {
         let mut endpoints = Vec::new();
         for set_index in 0..sets_per_pool {
             for disk_index in 0..drives_per_set {
                 let disk_path = if sets_per_pool == 1 {
-                    root.join(format!("pool{pool_index}/disk{disk_index}"))
+                    root.join(format!("pool{physical_pool}/disk{disk_index}"))
                 } else {
-                    root.join(format!("pool{pool_index}/set{set_index}/disk{disk_index}"))
+                    root.join(format!("pool{physical_pool}/set{set_index}/disk{disk_index}"))
                 };
                 tokio::fs::create_dir_all(&disk_path)
                     .await
@@ -131,7 +168,7 @@ pub(super) async fn setup_scanner_cycle_store_at_path_with_layout_and_disk_prein
             cmd_line: if pool_count == 1 && sets_per_pool == 1 {
                 "scanner-cycle-metrics".to_string()
             } else {
-                format!("scanner-cycle-metrics-pool-{pool_index}")
+                format!("scanner-cycle-metrics-pool-{physical_pool}")
             },
             platform: format!("OS: {} | Arch: {}", std::env::consts::OS, std::env::consts::ARCH),
         });
@@ -343,6 +380,101 @@ async fn restarted_main_loop_completes_durable_pause_backlog_catch_up() {
 
 #[tokio::test]
 #[serial]
+async fn running_main_loop_reports_claimed_epoch_across_restart() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let mut previous_epoch = 0;
+    let mut previous_cycle = 0;
+    for _ in 0..2 {
+        let ctx = CancellationToken::new();
+        let ready = ScannerRuntimeObservedProbe::install(&store, false);
+        let task = tokio::spawn(run_data_scanner(ctx.clone(), store.clone()));
+        let (epoch, cycle) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                ready.wait().await;
+                if let Ok((epoch, cycle)) = read_scanner_status_fence(store.clone()).await
+                    && epoch > previous_epoch
+                    && cycle.next > previous_cycle
+                {
+                    break (epoch, cycle.next);
+                }
+            }
+        })
+        .await
+        .expect("each scanner leadership claim must advance a persisted cycle");
+        let status = scanner_cycle_recovery_status();
+
+        ctx.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("scanner must stop after cancellation")
+            .expect("scanner task must not panic")
+            .expect("scanner must exit cleanly");
+        drop(ready);
+
+        assert_eq!(status.state, "healthy");
+        assert_eq!(status.leader_epoch, Some(epoch));
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, None);
+        previous_epoch = epoch;
+        previous_cycle = cycle;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn running_main_loop_starts_next_cycle_despite_maintenance_config_churn() {
+    temp_env::async_with_vars([(ENV_SCANNER_CYCLE, Some("2")), (ENV_SCANNER_START_DELAY_SECS, Some("0"))], async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+        global_metrics().set_cycle(None).await;
+        let (_temp_dir, store) = setup_scanner_cycle_store().await;
+        let ctx = CancellationToken::new();
+        let ready = ScannerRuntimeObservedProbe::install(&store, false);
+        let scanner_ctx = ctx.clone();
+        let scanner_store = store.clone();
+        let scanner_task = tokio::spawn(async move { run_data_scanner(scanner_ctx, scanner_store).await });
+        ready.wait().await;
+        let ScannerCycleStateStartup::Ready { cycle: initial, .. } = load_scanner_cycle_state_for_startup(store.clone()).await
+        else {
+            panic!("initial scanner cycle must persist its state");
+        };
+        drop(ready);
+        let churn_ctx = ctx.clone();
+        let churn = tokio::spawn(async move {
+            loop {
+                crate::scanner_io::record_scanner_maintenance_change("churning-lifecycle");
+                tokio::select! {
+                    _ = churn_ctx.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        });
+        let progressed = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let ScannerCycleStateStartup::Ready { cycle, .. } = load_scanner_cycle_state_for_startup(store.clone()).await
+                    && cycle.next > initial.next
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        ctx.cancel();
+        churn.await.expect("churn task");
+        tokio::time::timeout(Duration::from_secs(5), scanner_task)
+            .await
+            .expect("scanner cancellation")
+            .expect("scanner task")
+            .expect("scanner exit");
+        assert!(progressed.is_ok(), "maintenance wakes must not indefinitely move the next cycle deadline");
+        global_metrics().set_cycle(None).await;
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
 async fn running_main_loop_catches_up_pause_cleared_after_startup_observe() {
     temp_env::async_with_vars([(ENV_SCANNER_CYCLE, Some("1")), (ENV_SCANNER_START_DELAY_SECS, Some("0"))], async {
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();
@@ -476,6 +608,72 @@ async fn scanner_cycle_lock_fence_bounds_uncooperative_shutdown() {
 
     assert_eq!(output, None);
     assert!(cycle_ctx.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cluster_scanner_records_a_budget_deadline_before_the_first_worker_poll() {
+    let metrics = rustfs_scanner_metrics::metrics::Metrics::new();
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(
+        &ctx,
+        ScannerCycleBudgetConfig {
+            max_duration: Some(Duration::from_secs(1)),
+            ..Default::default()
+        },
+    );
+    budget.wait_for_stop().await;
+    advance(SCANNER_LOCK_LOSS_SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
+    let worker = std::future::poll_fn(|_| panic!("expired drain must win before polling the worker"));
+    let wait = await_observed_scanner_cycle(&metrics, 9, 40, &ctx, &budget, worker, std::future::pending()).await;
+    assert_eq!(wait, ScannerCycleWaitOutcome::Deadline { worker_stopped: false });
+    let attempt = metrics
+        .scanner_node_observation()
+        .await
+        .last_attempt
+        .expect("dropped attempt");
+    assert_eq!(
+        (attempt.epoch, attempt.cycle, attempt.result, attempt.partial_reason),
+        (9, 40, "partial", Some("runtime"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cluster_scanner_records_lock_loss_cancellation_and_cooperative_completion() {
+    let metrics = rustfs_scanner_metrics::metrics::Metrics::new();
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(&ctx, Default::default());
+    let wait = await_observed_scanner_cycle(&metrics, 9, 40, &ctx, &budget, std::future::pending(), std::future::ready(())).await;
+    assert_eq!(wait, ScannerCycleWaitOutcome::LockLost);
+    let attempt = metrics.scanner_node_observation().await.last_attempt.expect("lost lock");
+    assert_eq!(attempt.result, "lock_lost");
+    assert!(attempt.duration >= SCANNER_LOCK_LOSS_SHUTDOWN_TIMEOUT);
+
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(&ctx, Default::default());
+    ctx.cancel();
+    let wait = await_observed_scanner_cycle(&metrics, 9, 41, &ctx, &budget, std::future::pending(), std::future::pending()).await;
+    assert_eq!(wait, ScannerCycleWaitOutcome::Cancelled);
+    assert_eq!(
+        metrics
+            .scanner_node_observation()
+            .await
+            .last_attempt
+            .expect("cancelled attempt")
+            .result,
+        "cancelled"
+    );
+
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(&ctx, Default::default());
+    let worker = std::future::ready(ScannerCycleOutcome::Completed);
+    let wait = await_observed_scanner_cycle(&metrics, 9, 42, &ctx, &budget, worker, std::future::ready(())).await;
+    assert_eq!(wait, ScannerCycleWaitOutcome::LockLost);
+    let attempt = metrics
+        .scanner_node_observation()
+        .await
+        .last_attempt
+        .expect("cooperative result");
+    assert_eq!((attempt.cycle, attempt.result), (42, "success"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -685,7 +883,8 @@ async fn cycle_budget_deadline_handler_fences_and_releases_guard() {
     );
     budget.mark_cycle_state_persisted();
 
-    handle_scanner_cycle_deadline(
+    let service_cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let continuation = handle_scanner_cycle_deadline(
         &ctx,
         store.clone(),
         ScannerCycleDeadlineState {
@@ -693,12 +892,24 @@ async fn cycle_budget_deadline_handler_fences_and_releases_guard() {
             cycle_revision: &mut cycle_revision,
             leader_epoch: &mut leader_epoch,
             cycle_budget: &budget,
+            service_cohort: service_cohort.clone(),
             allow_bootstrap_pending: false,
         },
         true,
         &mut guard,
     )
-    .await;
+    .await
+    .expect("a fully drained and fenced deadline retains the live cohort across supervisor iterations");
+    assert!(Arc::ptr_eq(&continuation.cohort, &service_cohort));
+    assert!(continuation.matches_claim(&cycle_revision, 3));
+    assert!(
+        !continuation.matches_claim(&cycle_revision, 4),
+        "an intervening owner ends the continuation"
+    );
+    assert!(
+        !continuation.matches_claim(&DataUsageCacheRevision::Missing, 3),
+        "a replaced cursor ends the continuation"
+    );
 
     assert!(guard.is_released());
     assert_eq!(leader_epoch, 2, "deadline handler should claim the next epoch");
@@ -720,7 +931,7 @@ async fn checkpoint_runtime_handoff(store: Arc<MemoryConfigStore>, expected_cycl
     assert_eq!((cycle.next, saved_epoch), (expected_cycle, epoch));
     cycle.current = cycle.next;
     let ctx = CancellationToken::new();
-    let mut metrics = ScannerCycleMetricsGuard::new(cycle.clone(), Arc::new(RemoteScanProgress::default())).await;
+    let mut metrics = ScannerCycleMetricsGuard::new(cycle.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
     tokio::time::pause();
     let budget = ScannerCycleBudget::new(
         &ctx,
@@ -811,7 +1022,7 @@ async fn checkpoint_fixture_runtime_deadline_save_reload_resume() {
         .await
         .expect("initial cache revisions");
     checkpoint
-        .save_with_revisions_for_epoch(store.clone(), cache_name, &cache_revisions, 0)
+        .save_with_revisions_for_epoch(store.clone(), cache_name, &cache_revisions, 0, CancellationToken::new())
         .await
         .expect("publish the current checkpoint into the fenced store");
     let cache_path = rustfs_utils::path::path_join_buf(&[crate::BUCKET_META_PREFIX, cache_name]);
@@ -889,6 +1100,7 @@ impl Drop for ScannerDefaultCycleGuard {
 
 #[derive(Debug, Default)]
 struct MemoryConfigStore {
+    display_progress_generation: Option<u64>,
     #[cfg(feature = "diagnostic-read-version-caller")]
     entry_sources: Mutex<Vec<Option<crate::storage_api::ecstore_diagnostic::ReadVersionEntrySource>>>,
     #[cfg(feature = "diagnostic-read-version-caller")]
@@ -896,12 +1108,17 @@ struct MemoryConfigStore {
     #[cfg(feature = "diagnostic-read-version-caller")]
     pending_diagnostic_write: AtomicBool,
     objects: Mutex<HashMap<String, Vec<u8>>>,
+    bucket_list_calls: AtomicUsize,
     revisions: Mutex<HashMap<String, u64>>,
     insert_after_gets: Mutex<HashMap<String, Vec<u8>>>,
     read_errors: Mutex<HashMap<String, EcstoreError>>,
+    read_error_queue: Mutex<HashMap<String, std::collections::VecDeque<EcstoreError>>>,
     delayed_gets: Mutex<HashMap<String, Duration>>,
+    checkpoint_page_delay_ms: AtomicUsize,
     non_regular_objects: Mutex<HashSet<String>>,
     fail_put_number: Mutex<HashMap<String, usize>>,
+    /// Fail every put whose number is at least the stored value.
+    fail_puts_from: Mutex<HashMap<String, usize>>,
     object_not_found_put_number: Mutex<HashMap<String, usize>>,
     error_after_commit_put_number: Mutex<HashMap<String, usize>>,
     interleaving_puts: Mutex<HashMap<String, (usize, Vec<u8>)>>,
@@ -909,6 +1126,7 @@ struct MemoryConfigStore {
     cancel_after_successful_puts: Mutex<HashMap<String, (usize, CancellationToken)>>,
     replace_after_successful_puts: Mutex<HashMap<String, (usize, Vec<u8>)>>,
     error_after_commit_deletes: Mutex<HashSet<String>>,
+    fail_prefix_deletes: AtomicBool,
     cancel_after_deletes: Mutex<HashMap<String, CancellationToken>>,
     pause_next_publication_admission: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     put_counts: Mutex<HashMap<String, usize>>,
@@ -955,6 +1173,26 @@ impl crate::storage_api::scanner_io::ObjectIO for MemoryConfigStore {
             .await
             .push(crate::storage_api::ecstore_diagnostic::current_read_version_entry_source());
         let key = memory_config_key(bucket, object);
+        let _serial_page_read = if object.contains(".pages/") {
+            restore_deadline::admit_page(object).await
+        } else {
+            None
+        };
+        if object.contains(".pages/") {
+            let delay = self.checkpoint_page_delay_ms.load(Ordering::Relaxed);
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
+        }
+        if let Some(error) = self
+            .read_error_queue
+            .lock()
+            .await
+            .get_mut(&key)
+            .and_then(std::collections::VecDeque::pop_front)
+        {
+            return Err(error);
+        }
         if let Some(error) = self.read_errors.lock().await.get(&key).cloned() {
             return Err(error);
         }
@@ -1020,7 +1258,14 @@ impl crate::storage_api::scanner_io::ObjectIO for MemoryConfigStore {
             *put_count
         };
 
-        if self.fail_put_number.lock().await.get(&key) == Some(&put_count) {
+        if self.fail_put_number.lock().await.get(&key) == Some(&put_count)
+            || self
+                .fail_puts_from
+                .lock()
+                .await
+                .get(&key)
+                .is_some_and(|from| put_count >= *from)
+        {
             return Err(EcstoreError::other("injected put failure"));
         }
         if self.object_not_found_put_number.lock().await.get(&key) == Some(&put_count) {
@@ -1154,56 +1399,106 @@ fn test_randomized_cycle_delay_bounds_extreme_interval() {
 
 #[test]
 fn test_initial_scanner_delay_uses_configured_start_delay() {
-    let delay = initial_scanner_delay_for(Some(120));
-    assert!(delay >= Duration::from_secs(108));
-    assert!(delay <= Duration::from_secs(132));
+    let delay = scanner_startup_delay_policy(
+        &ScannerRuntimeConfig {
+            start_delay: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        false,
+        true,
+        false,
+    );
+    assert_eq!(delay, Some(Duration::from_secs(120)));
 }
 
 #[test]
 #[serial]
-fn test_initial_scanner_delay_uses_cycle_without_explicit_start_delay() {
-    with_var(ENV_SCANNER_CYCLE, Some("120"), || {
-        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
-        let delay = initial_scanner_delay_for(None);
-        assert!(delay >= Duration::from_secs(108));
-        assert!(delay <= Duration::from_secs(132));
+fn test_initial_scanner_delay_bounds_warm_startup_without_changing_cycle() {
+    with_unset_scanner_timing_env(|| {
+        for (cycle, startup) in [(1, 1), (30, 30), (60, 60), (21600, 60)] {
+            with_var(ENV_SCANNER_CYCLE, Some(cycle.to_string().as_str()), || {
+                crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+                let delay = scanner_startup_delay_policy(&resolve_scanner_runtime_config(), false, true, false);
+                let expected = Duration::from_secs(startup);
+                assert_eq!(delay, Some(expected), "cycle {cycle}");
+                assert_eq!(scanner_cycle_interval(), Duration::from_secs(cycle));
+            });
+        }
     });
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
 
 #[test]
 fn test_initial_scanner_delay_skips_for_cold_usage_cache_with_buckets() {
-    let delay = initial_scanner_delay_for_startup(Some(120), true, true, false);
-    assert_eq!(delay, Duration::ZERO);
+    let delay = scanner_startup_delay_policy(
+        &ScannerRuntimeConfig {
+            start_delay: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        true,
+        true,
+        false,
+    );
+    assert_eq!(delay, None);
 }
 
 #[test]
 fn test_initial_scanner_delay_keeps_configured_delay_for_warm_usage_cache_no_replication() {
-    let delay = initial_scanner_delay_for_startup(Some(120), false, true, false);
-    assert!(delay >= Duration::from_secs(108));
-    assert!(delay <= Duration::from_secs(132));
+    let delay = scanner_startup_delay_policy(
+        &ScannerRuntimeConfig {
+            start_delay: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        false,
+        true,
+        false,
+    );
+    assert_eq!(delay, Some(Duration::from_secs(120)));
 }
 
 #[test]
 fn test_initial_scanner_delay_skips_for_cold_usage_cache_without_buckets() {
-    let delay = initial_scanner_delay_for_startup(Some(120), true, false, false);
-    assert_eq!(delay, Duration::ZERO);
+    let delay = scanner_startup_delay_policy(
+        &ScannerRuntimeConfig {
+            start_delay: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        true,
+        false,
+        false,
+    );
+    assert_eq!(delay, None);
 }
 
 #[test]
 fn test_initial_scanner_delay_skips_for_active_replication_warm_cache() {
     // Warm cache + active replication rules → skip startup delay so that FAILED-status objects
     // from a crash are healed on the first cycle, not after a 27-33 min sleep.
-    let delay = initial_scanner_delay_for_startup(Some(120), false, true, true);
-    assert_eq!(delay, Duration::ZERO);
+    let delay = scanner_startup_delay_policy(
+        &ScannerRuntimeConfig {
+            start_delay: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        false,
+        true,
+        true,
+    );
+    assert_eq!(delay, None);
 }
 
 #[test]
 fn test_initial_scanner_delay_keeps_delay_for_replication_without_buckets() {
     // Active replication but no buckets → no objects to scan, keep normal delay.
-    let delay = initial_scanner_delay_for_startup(Some(120), false, false, true);
-    assert!(delay >= Duration::from_secs(108));
-    assert!(delay <= Duration::from_secs(132));
+    let delay = scanner_startup_delay_policy(
+        &ScannerRuntimeConfig {
+            start_delay: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        false,
+        false,
+        true,
+    );
+    assert_eq!(delay, Some(Duration::from_secs(120)));
 }
 
 #[test]
@@ -1288,6 +1583,10 @@ fn test_scan_cycle_partial_reason_maps_budget_reason() {
         scan_cycle_partial_reason(Some(ScannerCycleBudgetReason::Directories)),
         ScanCyclePartialReason::Directories
     );
+    assert_eq!(
+        scan_cycle_partial_reason(Some(ScannerCycleBudgetReason::Entries)),
+        ScanCyclePartialReason::Directories
+    );
     assert_eq!(scan_cycle_partial_reason(None), ScanCyclePartialReason::Unknown);
 }
 
@@ -1302,6 +1601,10 @@ fn test_scan_cycle_partial_source_maps_budget_reason() {
         scan_cycle_partial_source(Some(ScannerCycleBudgetReason::Directories)),
         Some(ScannerWorkSource::Usage)
     );
+    assert_eq!(
+        scan_cycle_partial_source(Some(ScannerCycleBudgetReason::Entries)),
+        Some(ScannerWorkSource::Usage)
+    );
     assert_eq!(scan_cycle_partial_source(None), None);
 }
 
@@ -1311,13 +1614,13 @@ async fn test_mark_scan_cycle_idle_clears_published_cycle_state() {
     let mut cycle_info = CurrentCycle {
         current: 12,
         next: 13,
-        cycle_completed: vec![Utc::now()],
-        started: Utc::now(),
+        cycle_completed: vec![Timestamp::now()],
+        started: Timestamp::now(),
     };
 
     global_metrics().set_current_scan_mode(HealScanMode::Deep);
     let mut cycle_metrics_guard =
-        ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+        ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
 
     mark_scan_cycle_idle(&mut cycle_info, &mut cycle_metrics_guard).await;
 
@@ -1340,7 +1643,7 @@ async fn test_mark_scan_cycle_idle_clears_published_cycle_state() {
 async fn scanner_cycle_metrics_guard_installs_budget_remote_progress() {
     let parent = CancellationToken::new();
     let old_budget = ScannerCycleBudget::new(&parent, ScannerCycleBudgetConfig::default());
-    let mut guard = ScannerCycleMetricsGuard::new(CurrentCycle::default(), old_budget.remote_scan_progress()).await;
+    let mut guard = ScannerCycleMetricsGuard::new(CurrentCycle::default(), 1, old_budget.remote_scan_progress()).await;
     old_budget.record_remote_progress(3, 2);
     guard.finish(CurrentCycle::default()).await;
     let previous = global_metrics().report().await;
@@ -1348,7 +1651,7 @@ async fn scanner_cycle_metrics_guard_installs_budget_remote_progress() {
     assert_eq!(previous.last_cycle_directories_scanned, 2);
 
     let budget = ScannerCycleBudget::new(&parent, ScannerCycleBudgetConfig::default());
-    let mut guard = ScannerCycleMetricsGuard::new(CurrentCycle::default(), budget.remote_scan_progress()).await;
+    let mut guard = ScannerCycleMetricsGuard::new(CurrentCycle::default(), 1, budget.remote_scan_progress()).await;
     budget.record_remote_progress(2, 1);
     old_budget.record_remote_progress(9, 7);
     let active = global_metrics().report().await;
@@ -1365,22 +1668,19 @@ async fn scanner_cycle_metrics_guard_installs_budget_remote_progress() {
 #[tokio::test]
 #[serial]
 async fn scanner_cycle_metrics_guard_covers_published_first_cycle_lifetime() {
-    let cycle_started = Utc::now() - chrono::Duration::seconds(5);
+    let cycle_started = Timestamp::now() - jiff::SignedDuration::from_secs(5);
     let mut cycle_info = CurrentCycle {
         current: 0,
         next: 1,
         started: cycle_started,
         ..Default::default()
     };
-    let mut guard = ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+    let mut guard = ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
     let setup_report = global_metrics().report().await;
     assert!(setup_report.current_cycle_active);
     assert_eq!(setup_report.current_cycle, 0);
-    assert_eq!(setup_report.current_started.as_second(), cycle_started.timestamp());
-    assert_eq!(
-        setup_report.current_started.subsec_nanosecond(),
-        i32::try_from(cycle_started.timestamp_subsec_nanos()).expect("chrono nanoseconds fit in i32")
-    );
+    assert_eq!(setup_report.current_started.as_second(), cycle_started.as_second());
+    assert_eq!(setup_report.current_started.subsec_nanosecond(), cycle_started.subsec_nanosecond());
 
     mark_scan_cycle_idle(&mut cycle_info, &mut guard).await;
     let idle_report = global_metrics().report().await;
@@ -1395,10 +1695,10 @@ async fn scanner_cycle_metrics_guard_keeps_active_cycle_published_during_finaliz
     let mut cycle_info = CurrentCycle {
         current: 12,
         next: 13,
-        started: Utc::now(),
+        started: Timestamp::now(),
         ..Default::default()
     };
-    let mut guard = ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+    let mut guard = ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
 
     cycle_info.current = 0;
     tokio::task::yield_now().await;
@@ -1421,9 +1721,10 @@ async fn scanner_cycle_metrics_guard_drop_clears_activity() {
         CurrentCycle {
             current: 12,
             next: 13,
-            started: Utc::now(),
+            started: Timestamp::now(),
             ..Default::default()
         },
+        1,
         Arc::new(RemoteScanProgress::default()),
     )
     .await;
@@ -1431,7 +1732,10 @@ async fn scanner_cycle_metrics_guard_drop_clears_activity() {
 
     drop(guard);
 
-    assert!(!global_metrics().report().await.current_cycle_active);
+    let report = global_metrics().report().await;
+    assert!(!report.current_cycle_active);
+    assert_eq!(report.usage_publication.outcome, ScannerUsagePublicationOutcome::Interrupted);
+    assert_eq!(report.usage_publication.pending_bucket_count, None);
     global_metrics().set_cycle(None).await;
 }
 
@@ -1488,13 +1792,106 @@ async fn run_data_scanner_cycle_publishes_activity_for_owner_lifetime() {
 
 #[tokio::test]
 #[serial]
-async fn coordinator_persists_only_an_observation_during_pending_put() {
+async fn single_drive_cycle_persists_usage_and_advances_with_healing_marker() {
+    use crate::scanner_io::{clear_dirty_usage_buckets_for_tests, tests::wait_for_namespace_commit_tails};
+    use crate::storage_api::scan::{HEALING_MARKER_PATH, MakeBucketOptions};
+
+    clear_dirty_usage_buckets_for_tests();
+    let temp_dir = tempfile::tempdir().expect("scanner cycle test directory should be created");
+    let store = setup_scanner_cycle_store_at_path_with_layout(temp_dir.path(), true, 1, 1, 1).await;
+    let bucket = "marked-drive-bucket";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("fixture bucket should be created");
+    let mut reader = PutObjReader::from_vec(vec![7; 16]);
+    store
+        .put_object(bucket, "object", &mut reader, &ObjectOptions::default())
+        .await
+        .expect("fixture object should persist");
+    wait_for_namespace_commit_tails(store.as_ref()).await;
+
+    let marker = temp_dir
+        .path()
+        .join("pool0/disk0")
+        .join(RUSTFS_META_BUCKET)
+        .join(HEALING_MARKER_PATH);
+    let marker_contents = b"leftover marker";
+    tokio::fs::write(&marker, marker_contents)
+        .await
+        .expect("fixture healing marker should persist");
+    let set = &store.pools[0].disk_set[0];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !set.get_online_disks_with_healing(true).await.1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("disk info should observe the marker after its cache expires");
+
+    let ctx = CancellationToken::new();
+    let mut cycle_info = CurrentCycle {
+        next: 1,
+        ..Default::default()
+    };
+    let mut revision = DataUsageCacheRevision::Missing;
+    let leader_epoch = 11;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_data_scanner_cycle(&ctx, &store, &mut cycle_info, &mut revision, leader_epoch),
+    )
+    .await
+    .expect("scanner cycle should finish");
+    assert!(
+        matches!(
+            outcome,
+            ScannerCycleOutcome::Completed | ScannerCycleOutcome::CompletedWithPendingMaintenance
+        ),
+        "unexpected cycle outcome: {outcome:?}",
+    );
+
+    let mut set_snapshot = DataUsageCache::default();
+    set_snapshot
+        .load_with_revisions(Arc::clone(set), DATA_USAGE_CACHE_NAME)
+        .await
+        .expect("set usage snapshot should be readable");
+    assert!(set_snapshot.info.snapshot_complete);
+    assert_eq!(set_snapshot.info.next_cycle, 1);
+
+    let usage = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .expect("global usage snapshot should be durable");
+    let usage: DataUsageInfo = serde_json::from_slice(&usage).expect("global usage snapshot should decode");
+    assert!(usage.usage_snapshot_complete);
+    assert!(usage.last_update.is_some());
+    assert_eq!(usage.buckets_usage[bucket].objects_count, 1);
+
+    let persisted_cycle = read_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
+        .await
+        .expect("scanner cycle cursor should be durable");
+    let (persisted_cycle, persisted_epoch) =
+        decode_scanner_cycle_state(&persisted_cycle).expect("scanner cycle cursor should decode");
+    assert_eq!(persisted_epoch, leader_epoch);
+    assert_eq!(persisted_cycle.next, 2);
+    assert_eq!(tokio::fs::read(marker).await.expect("healing marker should remain"), marker_contents);
+    clear_dirty_usage_buckets_for_tests();
+    global_metrics().set_cycle(None).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn coordinator_publishes_authority_during_pending_put() {
     for drives_per_set in [1, 4] {
-        assert_bootstrap_observation_retry(drives_per_set).await;
+        assert_bootstrap_authority_during_pending_put(drives_per_set).await;
     }
 }
 
-async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
+/// A PUT whose rename fanout is still pending when the walk finishes used to
+/// turn the first cycle into an observation and keep authority bootstrap
+/// pending until a quiet retry (rustfs/rustfs#8494). The tail is ordinary
+/// namespace activity: the cycle publishes authority, discharges bootstrap,
+/// and the object the tail commits afterwards is the next cycle's work.
+async fn assert_bootstrap_authority_during_pending_put(drives_per_set: usize) {
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
     let temp_dir = tempfile::tempdir().expect("bootstrap directory should be created");
     let store = setup_scanner_cycle_store_at_path_with_layout(temp_dir.path(), false, 1, 1, drives_per_set).await;
@@ -1546,15 +1943,14 @@ async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
         .expect("cold object should persist before scanning");
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
     crate::scanner_io::record_dirty_usage_bucket(&bucket);
-    let dirty_before = crate::scanner_io::dirty_usage_buckets_for_tests();
     let baseline = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
         .await
         .expect("fixture usage baseline should be readable");
     let pending = ecstore_hold_namespace_commit(store.as_ref());
     assert_eq!(
         scanner_local_publication_defer_reason(store.as_ref(), false).await,
-        Some(ScannerCycleDeferReason::ActivityBaselineUnavailable),
-        "an ordinary namespace commit must not be classified as data movement"
+        None,
+        "an ordinary namespace commit is neither data movement nor a publication fence"
     );
     assert_eq!(
         scanner_local_publication_defer_reason(store.as_ref(), true).await,
@@ -1582,6 +1978,7 @@ async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
             ScannerCycleScheduling {
                 requires_full_scan: true,
                 service_cohort: None,
+                scope_retry: None,
             },
         ),
     )
@@ -1591,43 +1988,46 @@ async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
     assert!(
         matches!(
             outcome,
-            ScannerCycleOutcome::Superseded | ScannerCycleOutcome::Partial | ScannerCycleOutcome::CompletedWithPendingMaintenance
+            ScannerCycleOutcome::Completed | ScannerCycleOutcome::CompletedWithPendingMaintenance
         ),
-        "a pending PUT may store an observation without publishing authority: {outcome:?}"
+        "a pending PUT tail must not withhold authority from a complete walk: {outcome:?}"
     );
     finish_scanner_pause_backlog_cycle(&mut pause_backlog, &store, pause_backlog_attempt, outcome).await;
     let pause_backlog_status = scanner_pause_backlog_status(store.clone()).await;
     assert_eq!(pause_backlog_status.phase, ScannerPauseBacklogPhase::Idle);
     assert!(!pause_backlog_status.pending_full_scan);
     assert_eq!(pause_backlog_status.catch_up_attempts, 0);
-    assert_eq!(crate::scanner_io::dirty_usage_buckets_for_tests(), dirty_before);
+    assert!(
+        !crate::scanner_io::dirty_usage_buckets_for_tests().contains_key(&bucket),
+        "a certified bucket leaves the dirty map"
+    );
     assert!(
         matches!(revision, DataUsageCacheRevision::Etag(_)),
-        "the cycle-state floor should advance after its durable observation"
+        "the cycle-state floor should advance after its durable publication"
     );
-    assert_eq!(
-        read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
-            .await
-            .expect("the prior authoritative usage must remain readable"),
-        baseline,
-        "the pending candidate must not replace the authoritative baseline"
-    );
-    let observed = read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str())
+    let published = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
         .await
-        .expect("the pending cycle should persist its non-authoritative observation");
-    let observed: DataUsageInfo = serde_json::from_slice(&observed).expect("observed usage should decode");
-    assert_eq!(observed.usage_snapshot_converged, Some(false));
-    assert!(observed.is_complete_bucket_usage_snapshot());
-    assert_eq!(observed.objects_total_count, 2);
-    assert!(!bootstrap.record_cycle(outcome));
-    assert!(bootstrap.pending(), "an observation cannot discharge authority bootstrap");
+        .expect("the authoritative usage should be persisted");
+    assert_ne!(published, baseline, "the complete cycle replaces the bootstrap baseline");
+    let published: DataUsageInfo = serde_json::from_slice(&published).expect("published usage should decode");
+    assert_eq!(published.usage_snapshot_converged, Some(true));
+    assert!(!published.usage_snapshot_observational);
+    assert!(published.is_complete_bucket_usage_snapshot());
+    assert_eq!(published.objects_total_count, 2);
+    assert!(bootstrap.record_cycle(outcome));
+    assert!(
+        !bootstrap.pending(),
+        "a complete cycle under a pending PUT tail discharges authority bootstrap"
+    );
     crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
     let displayed = crate::storage_api::scanner_io::load_admin_data_usage_from_backend_cached(store.clone())
         .await
-        .expect("admin should load the durable complete observation");
+        .expect("admin should load the durable authoritative snapshot");
     assert_eq!(displayed.objects_total_count, 2);
-    assert_eq!(displayed.usage_snapshot_converged, Some(false));
+    assert_eq!(displayed.usage_snapshot_converged, Some(true));
 
+    // The tail commits a larger body after the walk. Its bucket is shaded
+    // for the next cycle exactly as the production mutation observer does.
     let committed_body = b"committed-after-walk";
     let mut reader = PutObjReader::from_vec(committed_body.to_vec());
     {
@@ -1645,7 +2045,7 @@ async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
             .await
             .expect("the pending tail must change the physical object before it drains");
     }
-    assert_eq!(crate::scanner_io::dirty_usage_buckets_for_tests(), dirty_before);
+    crate::scanner_io::record_dirty_usage_bucket(&bucket);
     drop(pending);
     let retry_budget = ScannerCycleBudget::new_with_progress_tracking(&ctx, ScannerCycleBudgetConfig::default());
     let retry_cycle = cycle_info.next;
@@ -1666,21 +2066,28 @@ async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
                     true,
                 ),
                 service_cohort: None,
+                scope_retry: None,
             },
         ),
     )
     .await
     .expect("the same cycle must converge after the pending PUT drains");
+    // Without a recorded Deep window both layouts run Normal (an erasure set
+    // used to open a Deep window here and revisit every bucket), so the
+    // retry reuses the cold inventory and only walks the dirty bucket.
     assert_eq!(
         retry_budget.progress().0,
-        if drives_per_set == 1 { 1 } else { 2 },
-        "Normal retries reuse cold inventory; Deep retries still visit every bucket"
+        1,
+        "Normal retries reuse cold inventory (drives_per_set={drives_per_set})"
     );
     assert!(matches!(
         outcome,
         ScannerCycleOutcome::Completed | ScannerCycleOutcome::CompletedWithPendingMaintenance
     ));
-    assert!(bootstrap.record_cycle(outcome));
+    assert!(
+        !bootstrap.record_cycle(outcome),
+        "authority bootstrap was already discharged by the first cycle"
+    );
     assert!(!bootstrap.pending());
     assert_eq!(cycle_info.next, retry_cycle + 1);
     assert!(!crate::scanner_io::dirty_usage_buckets_for_tests().contains_key(&bucket));
@@ -1707,7 +2114,7 @@ async fn assert_bootstrap_observation_retry(drives_per_set: usize) {
 
 #[tokio::test]
 #[serial]
-async fn complete_cycle_keeps_strict_publication_fence_with_observational_flag() {
+async fn complete_cycle_keeps_movement_fence_with_observational_flag() {
     let (_temp_dir, store) = setup_scanner_cycle_store().await;
     let pending = ecstore_hold_namespace_commit(store.as_ref());
 
@@ -1719,16 +2126,31 @@ async fn complete_cycle_keeps_strict_publication_fence_with_observational_flag()
     assert!(!complete_uses_observation, "a converged Complete snapshot is authoritative");
     assert_eq!(
         scanner_local_publication_defer_reason(store.as_ref(), complete_uses_observation).await,
-        Some(ScannerCycleDeferReason::ActivityBaselineUnavailable),
-        "a Complete cycle must remain fenced while an ordinary namespace commit is pending"
+        None,
+        "an ordinary namespace commit shades its bucket; it is not a publication fence"
     );
+    drop(pending);
+
+    // A terminal decommission entry is storage movement the operator must
+    // clear: it fences the authoritative and the observational route alike.
+    store.pool_meta.write().await.pools[0].decommission = Some(crate::storage_api::owner::EcstorePoolDecommissionInfo {
+        failed: true,
+        ..Default::default()
+    });
+    for observational_only in [false, true] {
+        assert_eq!(
+            scanner_local_publication_defer_reason(store.as_ref(), observational_only).await,
+            Some(ScannerCycleDeferReason::DataMovement),
+            "observational_only={observational_only}"
+        );
+    }
+    store.pool_meta.write().await.pools[0].decommission = None;
 
     assert!(uses_observation(ScannerCycleStatus::Superseded));
     assert!(uses_observation(ScannerCycleStatus::Deferred(
         ScannerCycleDeferReason::ActivityBaselineUnavailable
     )));
     assert!(!uses_observation(ScannerCycleStatus::Deferred(ScannerCycleDeferReason::DataMovement)));
-    drop(pending);
 }
 
 #[tokio::test]
@@ -1760,10 +2182,10 @@ async fn test_finalize_partial_scan_cycle_advances_and_persists_counter() {
         current: 12,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     let mut cycle_metrics_guard =
-        ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+        ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
 
     assert!(finalize_partial_scan_cycle(&ctx, store.clone(), &mut cycle_info, &mut revision, 1, &mut cycle_metrics_guard,).await);
 
@@ -1797,10 +2219,10 @@ async fn scanner_cycle_recovers_to_newer_durable_cache_floor() {
         current: 12,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     let mut cycle_metrics_guard =
-        ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+        ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
 
     assert!(
         persist_required_scanner_cycle_floor(
@@ -1838,10 +2260,10 @@ async fn scanner_cycle_rejects_invalid_cache_floor() {
         current: 12,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     let mut cycle_metrics_guard =
-        ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+        ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
 
     assert!(
         !persist_required_scanner_cycle_floor(
@@ -1863,7 +2285,7 @@ async fn scanner_cycle_rejects_invalid_cache_floor() {
         ..Default::default()
     };
     let mut max_cycle_metrics_guard =
-        ScannerCycleMetricsGuard::new(max_cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+        ScannerCycleMetricsGuard::new(max_cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
     assert!(
         !persist_required_scanner_cycle_floor(
             &ctx,
@@ -1887,7 +2309,7 @@ fn scanner_cycle_state_decodes_legacy_and_fenced_formats() {
         current: 12,
         next: 13,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     let mut legacy = cycle.next.to_le_bytes().to_vec();
     legacy.extend(cycle.marshal().expect("legacy cycle state should encode"));
@@ -2090,11 +2512,19 @@ async fn corrupt_cycle_state_is_quarantined_once() {
     assert_eq!(marker.quarantine_path, DATA_USAGE_BLOOM_RECOVERY_PATH.as_str());
     assert_eq!(marker.classification, "corrupt");
 
-    // A second startup sees the matching marker before consuming the poison body.
+    // A second startup sees the durable marker before consuming the poison
+    // body and schedules the automatic rebuild instead of blocking again.
     assert!(matches!(
         load_scanner_cycle_state_for_startup(store.clone()).await,
-        ScannerCycleStateStartup::Blocked
+        ScannerCycleStateStartup::RebuildFromQuarantine {
+            revision: DataUsageCacheRevision::Etag(ref revision)
+        } if revision == "memory-7"
     ));
+    assert_eq!(
+        store.objects.lock().await.get(&marker_key),
+        Some(&marker_data),
+        "scheduling the rebuild must not rewrite the marker"
+    );
 
     // Replacing the primary object advances its revision; the stale marker must
     // not quarantine the newer, valid state.
@@ -2167,8 +2597,24 @@ async fn concurrent_leaders_cannot_quarantine_newer_cycle_state() {
         load_scanner_cycle_state_for_startup(store.clone()),
         load_scanner_cycle_state_for_startup(store.clone()),
     );
-    assert!(matches!(first, ScannerCycleStateStartup::Blocked));
-    assert!(matches!(second, ScannerCycleStateStartup::Blocked));
+    // Whichever contender publishes the marker blocks; the other either races
+    // the marker write (blocked or transient) or sees the durable marker and
+    // schedules the rebuild. Neither may quarantine a different revision.
+    for outcome in [&first, &second] {
+        assert!(
+            matches!(
+                outcome,
+                ScannerCycleStateStartup::Blocked
+                    | ScannerCycleStateStartup::Transient(_)
+                    | ScannerCycleStateStartup::RebuildFromQuarantine { .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(
+        matches!(first, ScannerCycleStateStartup::Blocked) || matches!(second, ScannerCycleStateStartup::Blocked),
+        "one contender must publish the marker: {first:?} / {second:?}"
+    );
 
     let marker_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_RECOVERY_PATH.as_str());
     let marker_data = store
@@ -2473,7 +2919,7 @@ async fn full_rescan_reset_preserves_valid_primary_when_marker_is_malformed() {
 #[serial]
 async fn full_rescan_reset_resumes_cleanup_pending_preserved_primary() {
     let (_temp_dir, store) = setup_scanner_cycle_store().await;
-    let completed_at = Utc::now();
+    let completed_at = Timestamp::now();
     let primary = CurrentCycle {
         current: 3,
         next: 42,
@@ -3104,8 +3550,8 @@ async fn scanner_usage_floor_recovers_rc3_empty_fences_and_preserves_cycle_numbe
     let mut cycle = CurrentCycle {
         current: 17_117,
         next: 17_118,
-        cycle_completed: vec![Utc::now()],
-        started: Utc::now(),
+        cycle_completed: vec![Timestamp::now()],
+        started: Timestamp::now(),
     };
     assert_eq!(
         prepare_cycle_for_usage_floor_bootstrap(&mut cycle, restart_floor, restart_state),
@@ -3695,7 +4141,7 @@ async fn scanner_usage_floor_recovery_retry_budget_uses_marker_epoch_identity() 
     persisted_usage_floor_for_startup(store.clone(), true)
         .await
         .expect("legacy empty primary should enter recovery");
-    assert!(record_scanner_cycle_recovery_retry(3));
+    assert_eq!(record_scanner_cycle_recovery_retry(3, Duration::from_secs(1)).attempt, 3);
     let first_detected = scanner_cycle_recovery_status().first_detected_at_unix_secs;
 
     let primary = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
@@ -3858,10 +4304,22 @@ fn scanner_usage_floor_failure_is_exposed_and_cleared() {
     assert_eq!(blocked.reason.as_deref(), Some("persisted usage floor is invalid"));
     let first_detected = blocked.first_detected_at_unix_secs;
 
-    assert!(record_scanner_cycle_recovery_retry(2));
+    let retry = record_scanner_cycle_recovery_retry(2, Duration::from_secs(1));
+    assert_eq!(retry.attempt, 2);
+    assert_eq!(retry.delay, Duration::from_secs(2));
+    let scheduled = scanner_cycle_recovery_status();
+    assert_eq!(scheduled.retry_count, 2);
+    assert!(scheduled.next_attempt_at_unix_secs.is_some());
+    assert!(
+        scheduled
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("persisted usage floor is invalid; next automatic attempt at unix "))
+    );
     record_scanner_usage_floor_failure("persisted usage floor remains invalid".to_string());
     let retried = scanner_cycle_recovery_status();
-    assert_eq!(retried.retry_count, 2);
+    assert_eq!(retried.retry_count, 0, "the supervisor owns the retry budget across attempts");
+    assert!(retried.next_attempt_at_unix_secs.is_none());
     assert_eq!(retried.first_detected_at_unix_secs, first_detected);
 
     clear_scanner_usage_floor_failure();
@@ -3883,7 +4341,7 @@ fn scanner_usage_floor_recovery_stays_retryable_until_claim_cleanup() {
     assert_eq!(pending.quarantine_path.as_deref(), Some(DATA_USAGE_RECOVERY_PATH.as_str()));
     let first_detected = pending.first_detected_at_unix_secs;
 
-    assert!(record_scanner_cycle_recovery_retry(3));
+    assert_eq!(record_scanner_cycle_recovery_retry(3, Duration::from_secs(1)).attempt, 3);
     record_legacy_incomplete_usage_floor_recovery_pending(7);
     let retried = scanner_cycle_recovery_status();
     assert_eq!(retried.retry_count, 3);
@@ -3915,7 +4373,7 @@ fn scanner_cache_cycle_ahead_is_visible_until_a_later_scan_clears_it() {
     assert_eq!(observed_again.retry_count, 0);
     assert_eq!(observed_again.first_detected_at_unix_secs, first_detected);
 
-    assert!(record_scanner_cycle_recovery_retry(4));
+    assert_eq!(record_scanner_cycle_recovery_retry(4, Duration::from_secs(1)).attempt, 4);
     assert_eq!(scanner_cycle_recovery_status().retry_count, 0);
 
     record_scanner_cache_cycle_recovery_attempt();
@@ -4283,15 +4741,40 @@ fn scanner_startup_treats_incomplete_usage_snapshot_as_cold() {
     legacy.usage_snapshot_complete = false;
 
     assert!(data_usage_info_is_cold(&legacy));
-    assert!(!data_usage_info_is_cold(&complete_usage_with_bucket_count(
-        Some(std::time::SystemTime::now()),
-        1,
-    )));
+    let mut certified = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 1);
+    certified
+        .buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some(Uuid::from_u128(1).to_string());
+    assert!(!data_usage_info_is_cold(&certified));
     assert!(!data_usage_info_is_cold(&DataUsageInfo {
         last_update: Some(std::time::SystemTime::now()),
         usage_snapshot_complete: true,
         ..Default::default()
     }));
+}
+
+#[test]
+fn scanner_startup_treats_legacy_bucket_identity_as_cold() {
+    let legacy = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 1);
+    assert!(data_usage_info_is_cold(&legacy));
+    assert!(usage_cache_needs_prompt_scan(&legacy, None));
+
+    let mut invalid = legacy.clone();
+    invalid
+        .buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some("not-a-uuid".to_owned());
+    assert!(data_usage_info_is_cold(&invalid));
+
+    let mut nil = legacy;
+    nil.buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some(Uuid::nil().to_string());
+    assert!(data_usage_info_is_cold(&nil));
 }
 
 #[test]
@@ -4540,8 +5023,8 @@ fn missing_usage_floor_discards_unfenced_cycle_progress() {
     let mut cycle = CurrentCycle {
         current: 11,
         next: 12,
-        cycle_completed: vec![Utc::now()],
-        started: Utc::now(),
+        cycle_completed: vec![Timestamp::now()],
+        started: Timestamp::now(),
     };
 
     assert_eq!(
@@ -4785,9 +5268,21 @@ async fn scanner_backup_sync_distinguishes_movement_from_missing_or_corrupt_prim
 
 #[async_trait::async_trait]
 impl crate::ScannerConfigObjectDelete for MemoryConfigStore {
+    async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
+        self.display_progress_generation
+    }
     async fn delete_config_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> EcstoreResult<ObjectInfo> {
         let key = memory_config_key(bucket, object);
         let mut objects = self.objects.lock().await;
+        if opts.delete_prefix && !opts.delete_prefix_object {
+            if self.fail_prefix_deletes.load(Ordering::Relaxed) {
+                return Err(EcstoreError::other("injected prefix deletion failure"));
+            }
+            assert!(opts.http_preconditions.is_none(), "fixture prefix deletion cannot condition one object");
+            objects.retain(|object, _| !object.starts_with(&key));
+            self.revisions.lock().await.retain(|object, _| !object.starts_with(&key));
+            return Ok(ObjectInfo::default());
+        }
         if !objects.contains_key(&key) {
             return Err(EcstoreError::FileNotFound);
         }
@@ -4853,16 +5348,17 @@ async fn test_finalize_partial_scan_cycle_reports_persist_failure() {
     let store = Arc::new(MemoryConfigStore::default());
     let ctx = CancellationToken::new();
     let key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_NAME_PATH.as_str());
-    store.fail_put_number.lock().await.insert(key, 1);
+    // Every attempt of the bounded in-save retry fails.
+    store.fail_puts_from.lock().await.insert(key, 1);
     let mut revision = DataUsageCacheRevision::Missing;
     let mut cycle_info = CurrentCycle {
         current: 12,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     let mut cycle_metrics_guard =
-        ScannerCycleMetricsGuard::new(cycle_info.clone(), Arc::new(RemoteScanProgress::default())).await;
+        ScannerCycleMetricsGuard::new(cycle_info.clone(), 1, Arc::new(RemoteScanProgress::default())).await;
 
     assert!(!finalize_partial_scan_cycle(&ctx, store, &mut cycle_info, &mut revision, 1, &mut cycle_metrics_guard,).await);
     assert_eq!(cycle_info.next, 13);
@@ -4882,7 +5378,7 @@ async fn test_persist_scanner_cycle_state_reconciles_newer_winner() {
         current: 0,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut initial, &mut initial_revision, 1).await);
 
@@ -4919,7 +5415,7 @@ async fn test_persist_scanner_cycle_state_retries_after_stale_winner() {
         current: 0,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut initial, &mut initial_revision, 1).await);
 
@@ -4953,7 +5449,7 @@ async fn test_persist_scanner_cycle_state_stops_retry_after_leader_fence() {
         current: 0,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut initial, &mut revision, 1).await);
 
@@ -4993,7 +5489,7 @@ async fn test_leadership_claim_preserves_usage_epoch_floor_across_old_epoch_conf
         current: 0,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut cycle, &mut revision, 1).await);
     seed_usage_snapshot_for_leadership_claim(&store).await;
@@ -5098,15 +5594,15 @@ async fn recovered_usage_bootstrap_claim_conflicts_preserve_the_highest_cycle_nu
         cycle = CurrentCycle {
             current: 17_117,
             next: 17_118,
-            cycle_completed: vec![Utc::now()],
-            started: Utc::now(),
+            cycle_completed: vec![Timestamp::now()],
+            started: Timestamp::now(),
         };
         let key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_NAME_PATH.as_str());
         let winner = CurrentCycle {
             current: winner_next.saturating_sub(1),
             next: winner_next,
-            cycle_completed: vec![Utc::now()],
-            started: Utc::now(),
+            cycle_completed: vec![Timestamp::now()],
+            started: Timestamp::now(),
         };
         store
             .interleaving_puts
@@ -5296,8 +5792,8 @@ async fn scanner_legacy_usage_backup_survives_fencing_and_restart_after_real_met
         .await
         .expect_err("truncated primary must fail in the real object reader");
     assert!(
-        error.to_string().contains("InlineData value out of range"),
-        "unexpected truncated-primary error: {error}"
+        matches!(error, EcstoreError::FileCorrupt),
+        "unexpected truncated-primary error: {error:?}"
     );
     assert_eq!(
         read_config_with_revision(store.clone(), &backup_path)
@@ -5507,8 +6003,8 @@ async fn scanner_usage_state_reset_publishes_fenced_bootstrap_marker() {
     let cycle = CurrentCycle {
         current: 41,
         next: 42,
-        cycle_completed: vec![Utc::now()],
-        started: Utc::now(),
+        cycle_completed: vec![Timestamp::now()],
+        started: Timestamp::now(),
     };
     save_config(
         store.clone(),
@@ -5534,9 +6030,30 @@ async fn scanner_usage_state_reset_publishes_fenced_bootstrap_marker() {
             .expect("usage slot should persist");
     }
 
+    let metrics_guard = ScannerCycleMetricsGuard::new(cycle.clone(), 7, Arc::new(RemoteScanProgress::default())).await;
+    let old_publication = ScannerUsagePublicationStatus {
+        scanner_epoch: Some(7),
+        cycle: Some(41),
+        class: ScannerUsagePublicationClass::CompleteConverged,
+        outcome: ScannerUsagePublicationOutcome::Saved,
+        pending_bucket_count: Some(0),
+        ..Default::default()
+    };
+    metrics_guard.publication.record(old_publication.clone());
     let result = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
         .await
         .expect("usage state reset should publish a fenced bootstrap marker");
+    assert_eq!(
+        global_metrics().report().await.usage_publication,
+        ScannerUsagePublicationStatus::default()
+    );
+    metrics_guard.publication.record(old_publication);
+    assert_eq!(
+        global_metrics().report().await.usage_publication,
+        ScannerUsagePublicationStatus::default()
+    );
+    drop(metrics_guard);
+    global_metrics().set_cycle(None).await;
 
     assert_eq!(result.status, "reset");
     assert_eq!(result.mode, "full-rebuild");
@@ -5668,6 +6185,26 @@ async fn scanner_usage_state_reset_bootstrap_survives_stale_cleanup_slots_after_
         persisted_usage_floor(store).await.is_err(),
         "bootstrap marker must still not become an authoritative usage floor"
     );
+}
+
+#[test]
+fn scanner_bootstrap_snapshot_recognizes_durable_generation_and_incarnation_history() {
+    let mut marker = scanner_usage_bootstrap_marker(std::time::SystemTime::UNIX_EPOCH, Some(9));
+    assert!(data_usage_info_is_bootstrap_pending(&marker));
+    marker.usage_snapshot_initial_bootstrap = true;
+    marker.usage_snapshot_initial_view_version = Some(1);
+    marker
+        .usage_snapshot_noninitial_buckets
+        .insert("small".into(), Uuid::from_u128(1).to_string());
+    let reopened: DataUsageInfo =
+        serde_json::from_slice(&serde_json::to_vec(&marker).expect("marker should encode")).expect("marker should reopen");
+    assert!(data_usage_info_is_bootstrap_pending(&reopened));
+    assert_eq!(reopened.usage_snapshot_rebuild_generation, marker.usage_snapshot_rebuild_generation);
+    let mut legacy = scanner_usage_bootstrap_marker(std::time::SystemTime::UNIX_EPOCH, Some(9));
+    legacy.usage_snapshot_rebuild_generation = None;
+    assert!(data_usage_info_is_bootstrap_pending(&legacy));
+    marker.objects_total_count = 1;
+    assert!(!data_usage_info_is_bootstrap_pending(&marker));
 }
 
 #[tokio::test]
@@ -5870,8 +6407,8 @@ async fn scanner_usage_state_reset_resumes_real_store_cleanup_boundaries_after_r
         let cycle = CurrentCycle {
             current: 12,
             next: 42,
-            cycle_completed: vec![Utc::now()],
-            started: Utc::now(),
+            cycle_completed: vec![Timestamp::now()],
+            started: Timestamp::now(),
         };
         save_config(
             store.clone(),
@@ -6016,30 +6553,47 @@ async fn scanner_usage_state_reset_cancels_during_publication_admission() {
     }
 }
 
+/// Corrupt slots without any cycle state are the rustfs/rustfs#8670 shape. The
+/// full rebuild starts from the empty baseline exactly as a missing floor
+/// does: the result is a bootstrap-pending marker, never an authoritative zero
+/// floor, so quota-bearing buckets keep failing closed until a complete
+/// publication. A valid backup still supplies the recovery floor instead.
 #[tokio::test]
 #[serial]
-async fn scanner_usage_state_reset_rejects_corruption_without_a_trusted_floor() {
+async fn scanner_usage_state_reset_rebuilds_corruption_without_a_trusted_floor_from_empty_baseline() {
     let (_temp_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
     save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), b"{corrupt".to_vec())
         .await
         .expect("corrupt primary should persist");
-    let before = read_config_with_revision(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+    let result = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
         .await
-        .expect("evidence should load");
-    let err = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
+        .expect("corrupt slots without a cycle state start from the empty baseline");
+    assert_eq!(result.leader_epoch, 1);
+    assert_eq!(result.next_cycle, 0);
+    assert_eq!(result.usage_state, "bootstrap-pending");
+    let primary = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
         .await
-        .expect_err("corruption must not become a zero floor");
-    assert!(err.to_string().contains("no trusted cycle or usage floor"), "{err}");
-    assert_eq!(
-        read_config_with_revision(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .expect("reset should replace the corrupt primary with a bootstrap marker");
+    let primary: DataUsageInfo = serde_json::from_slice(&primary).expect("bootstrap marker should decode");
+    assert!(data_usage_info_is_bootstrap_pending(&primary), "corruption must not become a zero floor");
+    assert!(!data_usage_info_has_persisted_baseline_identity(&primary));
+    let (cycle, leader_epoch) = decode_scanner_cycle_state(
+        &read_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
             .await
-            .expect("evidence should remain"),
-        before
-    );
-    assert!(matches!(
-        read_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await,
-        Err(EcstoreError::ConfigNotFound)
-    ));
+            .expect("reset should fence a fresh cycle state"),
+    )
+    .expect("fenced cycle state should decode");
+    assert_eq!((cycle.next, leader_epoch), (0, 1));
+    let (floor, startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("startup should accept the bootstrap marker");
+    assert_eq!(startup, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(floor.leader_epoch, 1);
+
+    let (_temp_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), b"{corrupt".to_vec())
+        .await
+        .expect("corrupt primary should persist");
     let mut backup = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0);
     backup.scanner_epoch = Some(7);
     backup.scanner_cycle = Some(40);
@@ -6091,10 +6645,12 @@ async fn scanner_usage_state_reset_rejects_replaced_intent_and_newer_cleanup_slo
     assert_eq!(read_config(store, &path).await.expect("newer snapshot should remain"), bytes);
 }
 
+/// Valid JSON without a baseline identity proves no floor either. The full
+/// rebuild treats it like corruption: it starts from the empty baseline with
+/// a bootstrap-pending marker instead of promoting the untrusted values.
 #[tokio::test]
 #[serial]
-async fn scanner_usage_state_reset_rejects_decodable_untrusted_floor() {
-    let (_temp_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
+async fn scanner_usage_state_reset_rebuilds_decodable_untrusted_floor_from_empty_baseline() {
     let invalid_identity = DataUsageInfo {
         usage_snapshot_complete: true,
         buckets_count: 1,
@@ -6102,6 +6658,7 @@ async fn scanner_usage_state_reset_rejects_decodable_untrusted_floor() {
         ..Default::default()
     };
     for usage in [DataUsageInfo::default(), invalid_identity] {
+        let (_temp_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
         save_config(
             store.clone(),
             DATA_USAGE_OBJ_NAME_PATH.as_str(),
@@ -6109,23 +6666,22 @@ async fn scanner_usage_state_reset_rejects_decodable_untrusted_floor() {
         )
         .await
         .expect("untrusted primary should persist");
-        let before = read_config_with_revision(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        let result = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
             .await
-            .expect("primary should load");
-        let err = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
+            .expect("an untrusted floor without a cycle state starts from the empty baseline");
+        assert_eq!((result.leader_epoch, result.next_cycle), (1, 0));
+        assert_eq!(result.usage_state, "bootstrap-pending");
+        let primary = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
             .await
-            .expect_err("valid JSON alone cannot prove a usage floor");
-        assert!(err.to_string().contains("no trusted cycle or usage floor"), "{err}");
-        assert_eq!(
-            read_config_with_revision(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
-                .await
-                .expect("evidence should remain"),
-            before
-        );
-        assert!(matches!(
-            read_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await,
-            Err(EcstoreError::ConfigNotFound)
-        ));
+            .expect("reset should replace the untrusted primary with a bootstrap marker");
+        let primary: DataUsageInfo = serde_json::from_slice(&primary).expect("bootstrap marker should decode");
+        assert!(data_usage_info_is_bootstrap_pending(&primary), "valid JSON alone must not become a floor");
+        assert_eq!(primary.buckets_count, 0, "untrusted values must not be promoted");
+        let (floor, startup) = persisted_usage_floor_for_startup(store.clone(), true)
+            .await
+            .expect("startup should accept the bootstrap marker");
+        assert_eq!(startup, PersistedUsageFloorStartup::BootstrapPending);
+        assert_eq!(floor.leader_epoch, 1);
     }
 }
 
@@ -6302,7 +6858,7 @@ async fn test_leadership_claim_confirms_commit_after_returned_error() {
         current: 0,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     let mut persisted_epoch = 0;
     seed_usage_snapshot_for_leadership_claim(&store).await;
@@ -6370,7 +6926,7 @@ async fn test_leadership_claim_usage_fence_rejects_old_inflight_writer() {
     let mut revision = DataUsageCacheRevision::Missing;
     let mut cycle = CurrentCycle {
         next: 12,
-        started: Utc::now(),
+        started: Timestamp::now(),
         ..Default::default()
     };
     let mut persisted_epoch = 4;
@@ -6416,7 +6972,7 @@ async fn cycle_budget_lease_takeover_rejects_old_generation() {
         current: 0,
         next: 12,
         cycle_completed: vec![],
-        started: Utc::now(),
+        started: Timestamp::now(),
     };
     assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut cycle, &mut revision, 1).await);
     seed_usage_snapshot_for_leadership_claim(&store).await;
@@ -6606,6 +7162,7 @@ async fn test_observational_usage_defers_when_authoritative_baseline_is_missing(
     let (sender, receiver) = mpsc::channel(1);
     let mut observation = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(20)), 1);
     observation.usage_snapshot_converged = Some(false);
+    observation.usage_snapshot_observational = true;
     sender.send(observation).await.expect("observation should enqueue");
     drop(sender);
 
@@ -6654,6 +7211,7 @@ async fn test_observational_usage_uses_fenced_backup_when_v2_primary_has_no_iden
     let (sender, receiver) = mpsc::channel(1);
     let mut observation = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(20)), 1);
     observation.usage_snapshot_converged = Some(false);
+    observation.usage_snapshot_observational = true;
     sender.send(observation).await.expect("observation should enqueue");
     drop(sender);
 
@@ -6695,6 +7253,7 @@ async fn test_observational_usage_uses_bootstrap_pending_primary_as_baseline() {
     let (sender, receiver) = mpsc::channel(1);
     let mut observation = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(20)), 1);
     observation.usage_snapshot_converged = Some(false);
+    observation.usage_snapshot_observational = true;
     sender.send(observation).await.expect("observation should enqueue");
     drop(sender);
 
@@ -7308,6 +7867,9 @@ async fn test_store_data_usage_in_backend_advances_past_changed_same_epoch_cycle
         last_update: Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(20)),
         scanner_epoch: Some(8),
         scanner_cycle: Some(12),
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_pending_buckets: (0..7).map(|index| format!("pending-{index}")).collect(),
+        usage_snapshot_pending_bucket_count: 7,
         ..complete_usage_with_bucket_count(None, 2)
     };
     store
@@ -7322,16 +7884,42 @@ async fn test_store_data_usage_in_backend_advances_past_changed_same_epoch_cycle
             last_update: Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
             scanner_epoch: Some(8),
             scanner_cycle: Some(12),
+            usage_snapshot_converged: Some(true),
             ..complete_usage_with_bucket_count(None, 3)
         })
         .await
         .expect("changed retry snapshot should enqueue");
     drop(sender);
 
-    let outcome =
-        store_data_usage_in_backend_with_outcome_for_epoch(CancellationToken::new(), store.clone(), receiver, Some(8)).await;
+    let publication =
+        store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+            CancellationToken::new(),
+            store.clone(),
+            receiver,
+            Some(8),
+            None,
+            ScannerPublicationFence::new(None, None, None),
+            || async { None },
+        )
+        .await;
 
-    assert_eq!(outcome, DataUsagePersistOutcome::PriorCycleDurable);
+    assert_eq!(publication.outcome(), DataUsagePersistOutcome::PriorCycleDurable);
+    let status = publication.observation_for_attempt(8, 12, false, publication.outcome());
+    assert_eq!(status.class, ScannerUsagePublicationClass::CompletePending);
+    assert_eq!(
+        status.pending_bucket_count,
+        Some(7),
+        "read the existing snapshot, not the converged retry"
+    );
+    assert_eq!(status.snapshot_updated_at_unix_secs, Some(20));
+    let fenced = publication.observation_for_attempt(
+        8,
+        12,
+        false,
+        DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseReleaseFailed),
+    );
+    assert_eq!(fenced.outcome, ScannerUsagePublicationOutcome::Deferred);
+    assert_eq!(fenced.pending_bucket_count, None);
     assert_eq!(store.put_counts.lock().await.get(&key), None);
     let saved = store
         .objects
@@ -7577,6 +8165,7 @@ async fn test_store_data_usage_in_backend_preserves_superseded_status() {
             scanner_epoch: Some(7),
             scanner_cycle: Some(11),
             usage_snapshot_converged: Some(false),
+            usage_snapshot_observational: true,
             ..complete_usage_with_bucket_count(None, 1)
         })
         .await
@@ -7605,6 +8194,56 @@ async fn test_store_data_usage_in_backend_preserves_superseded_status() {
 }
 
 #[tokio::test]
+async fn test_store_data_usage_in_backend_publishes_pending_bucket_certification_as_authoritative() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let authoritative_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBJ_NAME_PATH.as_str());
+    let observed_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str());
+    let authoritative = DataUsageInfo {
+        scanner_epoch: Some(7),
+        scanner_cycle: Some(10),
+        usage_snapshot_converged: Some(true),
+        ..complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 1)
+    };
+    store.objects.lock().await.insert(
+        authoritative_key.clone(),
+        serde_json::to_vec(&authoritative).expect("authoritative snapshot should encode"),
+    );
+    store.revisions.lock().await.insert(authoritative_key.clone(), 1);
+
+    let (sender, receiver) = mpsc::channel(1);
+    sender
+        .send(DataUsageInfo {
+            last_update: Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            scanner_epoch: Some(7),
+            scanner_cycle: Some(11),
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_pending_buckets: vec!["bucket-0".to_string()],
+            usage_snapshot_pending_bucket_count: 1,
+            ..complete_usage_with_bucket_count(None, 1)
+        })
+        .await
+        .expect("certified usage snapshot should enqueue");
+    drop(sender);
+
+    let outcome = store_data_usage_in_backend_with_outcome(CancellationToken::new(), store.clone(), receiver).await;
+    assert_eq!(outcome, DataUsagePersistOutcome::Saved);
+    let objects = store.objects.lock().await;
+    assert!(
+        !objects.contains_key(&observed_key),
+        "pending buckets do not make a snapshot observational"
+    );
+    let saved = serde_json::from_slice::<DataUsageInfo>(objects.get(&authoritative_key).expect("authoritative snapshot"))
+        .expect("persisted usage snapshot should decode");
+    assert_eq!(saved.scanner_cycle, Some(11));
+    assert_eq!(saved.usage_snapshot_converged, Some(false));
+    assert_eq!(saved.usage_snapshot_pending_buckets, vec!["bucket-0".to_string()]);
+    assert_eq!(saved.usage_snapshot_pending_bucket_count, 1);
+    assert!(!saved.usage_snapshot_observational);
+    assert_eq!(saved.usage_snapshot_authoritative_baseline, None);
+    assert!(data_usage_info_has_persisted_baseline_identity(&saved));
+}
+
+#[tokio::test]
 #[serial]
 async fn test_store_data_usage_in_backend_removes_observed_after_authoritative_save() {
     let store = Arc::new(MemoryConfigStore::default());
@@ -7627,6 +8266,7 @@ async fn test_store_data_usage_in_backend_removes_observed_after_authoritative_s
             scanner_epoch: Some(7),
             scanner_cycle: Some(11),
             usage_snapshot_converged: Some(false),
+            usage_snapshot_observational: true,
             ..complete_usage_with_bucket_count(None, 1)
         })
         .await
@@ -8607,7 +9247,7 @@ fn clean_idle_backoff_grows_to_cap() {
 }
 
 #[test]
-fn superseded_retry_backoff_grows_caps_and_resets_after_convergence() {
+fn retry_backoff_grows_caps_and_resets_after_convergence() {
     let mut backoff = ScannerRetryBackoff::default();
     assert_eq!(backoff.retry_interval(Duration::from_secs(24 * 60 * 60)), None);
 
@@ -8631,7 +9271,7 @@ fn superseded_retry_backoff_grows_caps_and_resets_after_convergence() {
 }
 
 #[test]
-fn superseded_retry_backoff_respects_a_faster_configured_cycle() {
+fn retry_backoff_respects_a_faster_configured_cycle() {
     let mut backoff = ScannerRetryBackoff::default();
     backoff.record_retryable_cycle(true);
 
@@ -8643,7 +9283,7 @@ fn superseded_retry_backoff_respects_a_faster_configured_cycle() {
 }
 
 #[test]
-fn superseded_retry_backoff_grows_from_the_default_cycle() {
+fn retry_backoff_grows_from_the_default_cycle() {
     let mut backoff = ScannerRetryBackoff::default();
     // The first race after a write burst retries in seconds, not a whole
     // cycle, while repeated supersedes still climb toward the cap.
@@ -8663,7 +9303,7 @@ fn superseded_retry_preserves_explicit_cycle_cadence() {
         ..Default::default()
     };
     assert_eq!(
-        scanner_superseded_retry_interval(backoff, &default_config, ScannerMaintenanceFeatures::default()),
+        scanner_superseded_retry_interval(backoff, &default_config),
         Some(SCANNER_RETRY_BASE_INTERVAL),
         "the default adaptive cadence must retain fast convergence"
     );
@@ -8673,24 +9313,24 @@ fn superseded_retry_preserves_explicit_cycle_cadence() {
         ScannerRuntimeConfigSource::Config,
         ScannerRuntimeConfigSource::ScannerCompatConfig,
     ] {
-        let runtime_config = ScannerRuntimeConfig {
-            cycle_interval: Duration::from_secs(6 * 60 * 60),
-            cycle_interval_source: source,
-            ..Default::default()
-        };
-
-        for features in [
-            ScannerMaintenanceFeatures::default(),
-            ScannerMaintenanceFeatures {
-                lifecycle: true,
+        for cycle_secs in [1, 3, 600, 6 * 60 * 60] {
+            let runtime_config = ScannerRuntimeConfig {
+                cycle_interval: Duration::from_secs(cycle_secs),
+                cycle_interval_source: source,
                 ..Default::default()
-            },
-        ] {
-            assert_eq!(
-                scanner_superseded_retry_interval(backoff, &runtime_config, features),
-                Some(runtime_config.cycle_interval),
-                "{source:?} cycle cadence must not be shortened by convergence retries"
-            );
+            };
+            let mut backoff = ScannerRetryBackoff::default();
+            assert_eq!(scanner_superseded_retry_interval(backoff, &runtime_config), None);
+            for _ in 0..40 {
+                backoff.record_retryable_cycle(true);
+                assert_eq!(
+                    scanner_superseded_retry_interval(backoff, &runtime_config),
+                    Some(runtime_config.cycle_interval),
+                    "{source:?} cycle cadence must hold throughout convergence retries"
+                );
+            }
+            backoff.record_retryable_cycle(false);
+            assert_eq!(scanner_superseded_retry_interval(backoff, &runtime_config), None);
         }
     }
 }
@@ -8711,7 +9351,7 @@ fn superseded_retry_does_not_delay_required_maintenance() {
     for consecutive_cycles in 1..=12 {
         backoff.record_retryable_cycle(true);
         assert_eq!(
-            scanner_superseded_retry_interval(backoff, &config, features),
+            scanner_superseded_retry_interval(backoff, &config),
             Some(config.cycle_interval),
             "superseded cycle {consecutive_cycles} must preserve regular maintenance"
         );
@@ -8719,19 +9359,147 @@ fn superseded_retry_does_not_delay_required_maintenance() {
 }
 
 #[test]
-fn superseded_retry_only_caps_regular_maintenance() {
+fn scope_fallback_retry_paces_full_walks_up_to_the_cycle_interval() {
     let config = ScannerRuntimeConfig {
         cycle_interval: Duration::from_secs(60),
         ..Default::default()
     };
     let mut backoff = ScannerRetryBackoff::default();
-    for _ in 0..6 {
+    assert_eq!(scanner_scope_fallback_retry_interval(backoff, &config), None);
+
+    // Repeated fallbacks back off from seconds and settle on the ordinary
+    // cadence: never back to back, never starved by the 30-minute cap.
+    for expected in [5, 10, 20, 40, 60, 60] {
+        backoff.record_retryable_cycle(true);
+        assert_eq!(
+            scanner_scope_fallback_retry_interval(backoff, &config),
+            Some(Duration::from_secs(expected))
+        );
+    }
+    for _ in 0..40 {
+        backoff.record_retryable_cycle(true);
+    }
+    assert_eq!(scanner_scope_fallback_retry_interval(backoff, &config), Some(config.cycle_interval));
+
+    // The wait disables the immediate dirty-usage wake and defers cluster
+    // activity, which is what keeps full walks from running back to back.
+    let generations = ScannerCycleObservedGenerations::for_wait(
+        &config,
+        scanner_scope_fallback_retry_interval(backoff, &config),
+        crate::scanner_io::dirty_usage_generation(),
+        crate::runtime_config::scanner_runtime_config_generation(),
+        crate::scanner_io::scanner_maintenance_generation(),
+    );
+    assert!(generations.dirty_usage.is_none());
+    assert!(generations.defer_cluster_activity);
+    // The paced timer wake still requests a scope, so a scoped cycle resumes
+    // as soon as one is admitted.
+    assert!(!ScannerMaintenanceFeatures::default().requires_full_scan(
+        Some(scanner_maintenance_generation()),
+        scanner_maintenance_generation(),
+        ScannerCycleWakeReason::Timer,
+        true,
+    ));
+
+    // A scoped (or otherwise non-fallback) cycle resets the schedule.
+    backoff.record_retryable_cycle(false);
+    assert_eq!(scanner_scope_fallback_retry_interval(backoff, &config), None);
+}
+
+#[test]
+fn scope_fallback_retry_preserves_explicit_and_fast_cycle_cadence() {
+    let mut backoff = ScannerRetryBackoff::default();
+    backoff.record_retryable_cycle(true);
+    for source in [
+        ScannerRuntimeConfigSource::Env,
+        ScannerRuntimeConfigSource::Config,
+        ScannerRuntimeConfigSource::ScannerCompatConfig,
+    ] {
+        let config = ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(6 * 60 * 60),
+            cycle_interval_source: source,
+            ..Default::default()
+        };
+        assert_eq!(
+            scanner_scope_fallback_retry_interval(backoff, &config),
+            Some(config.cycle_interval),
+            "{source:?} cycle cadence is a duty-cycle floor for fallback walks"
+        );
+    }
+    let fastest = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(1),
+        ..Default::default()
+    };
+    for _ in 0..8 {
+        backoff.record_retryable_cycle(true);
+    }
+    assert_eq!(scanner_scope_fallback_retry_interval(backoff, &fastest), Some(Duration::from_secs(1)));
+}
+
+#[test]
+fn superseded_retry_caps_at_the_default_cycle_and_resets_after_convergence() {
+    let config = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut backoff = ScannerRetryBackoff::default();
+    assert_eq!(scanner_superseded_retry_interval(backoff, &config), None);
+    for expected in [5, 10, 20, 40, 60, 60, 60, 60] {
+        backoff.record_retryable_cycle(true);
+        assert_eq!(scanner_superseded_retry_interval(backoff, &config), Some(Duration::from_secs(expected)));
+    }
+    backoff.consecutive_cycles = u32::MAX;
+    assert_eq!(scanner_superseded_retry_interval(backoff, &config), Some(config.cycle_interval));
+    backoff.record_retryable_cycle(true);
+    assert_eq!(scanner_superseded_retry_interval(backoff, &config), Some(config.cycle_interval));
+    backoff.record_retryable_cycle(false);
+    assert_eq!(scanner_superseded_retry_interval(backoff, &config), None);
+}
+
+#[test]
+fn pending_maintenance_retry_converges_promptly_and_caps_at_cycle_interval() {
+    let config = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut backoff = ScannerRetryBackoff::default();
+    assert_eq!(scanner_pending_maintenance_retry_interval(backoff, &config), None);
+    for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+        backoff.record_retryable_cycle(true);
+        assert_eq!(
+            scanner_pending_maintenance_retry_interval(backoff, &config),
+            Some(Duration::from_secs(expected))
+        );
+    }
+    backoff.record_retryable_cycle(false);
+    assert_eq!(scanner_pending_maintenance_retry_interval(backoff, &config), None);
+}
+
+#[test]
+fn superseded_retry_caps_fast_cycles_without_changing_the_generic_retry_cap() {
+    let mut backoff = ScannerRetryBackoff::default();
+    for _ in 0..40 {
         backoff.record_retryable_cycle(true);
     }
     assert_eq!(
-        scanner_superseded_retry_interval(backoff, &config, ScannerMaintenanceFeatures::default()),
-        Some(Duration::from_secs(160)),
+        backoff.retry_interval(Duration::from_secs(60)),
+        Some(Duration::from_secs(30 * 60)),
+        "deferred and transient retries must retain the generic cap"
     );
+    for cycle_secs in [0, 1, 3, 60, 6 * 60 * 60] {
+        let config = ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(cycle_secs),
+            ..Default::default()
+        };
+        assert_eq!(
+            scanner_superseded_retry_interval(backoff, &config),
+            Some(Duration::from_secs(cycle_secs.max(1))),
+        );
+    }
+}
+
+#[test]
+fn superseded_retry_timer_keeps_required_maintenance_full_scans() {
     for features in [
         ScannerMaintenanceFeatures {
             lifecycle: true,
@@ -8746,28 +9514,23 @@ fn superseded_retry_only_caps_regular_maintenance() {
             ..Default::default()
         },
     ] {
-        assert_eq!(scanner_superseded_retry_interval(backoff, &config, features), Some(config.cycle_interval));
-        assert_eq!(scanner_superseded_retry_interval(ScannerRetryBackoff::default(), &config, features), None);
+        assert!(features.requires_full_scan(Some(7), 7, ScannerCycleWakeReason::Timer, true));
     }
 }
 
 #[tokio::test(start_paused = true)]
 #[serial]
-async fn superseded_maintenance_wait_keeps_convergence_fencing() {
+async fn superseded_retry_wait_keeps_convergence_fencing_at_the_default_cycle() {
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
     let config = ScannerRuntimeConfig {
         cycle_interval: Duration::from_secs(60),
-        ..Default::default()
-    };
-    let features = ScannerMaintenanceFeatures {
-        lifecycle: true,
         ..Default::default()
     };
     let mut backoff = ScannerRetryBackoff::default();
     for _ in 0..12 {
         backoff.record_retryable_cycle(true);
     }
-    let interval = scanner_superseded_retry_interval(backoff, &config, features);
+    let interval = scanner_superseded_retry_interval(backoff, &config);
     assert_eq!(interval, Some(config.cycle_interval));
     let generations = ScannerCycleObservedGenerations::for_wait(
         &config,
@@ -8782,19 +9545,28 @@ async fn superseded_maintenance_wait_keeps_convergence_fencing() {
     let mut seen = Some(BTreeMap::from([("node-2".to_string(), scanner_node_activity("epoch-a", 7, 3))]));
     let changed = BTreeMap::from([("node-2".to_string(), scanner_node_activity("epoch-a", 8, 3))]);
     let started = tokio::time::Instant::now();
-    let reason = wait_for_next_scanner_cycle_with_activity(
+    let mut wait = Box::pin(wait_for_next_scanner_cycle_with_activity(
         &ctx,
-        interval.expect("maintenance must retain its convergence interval"),
+        interval.expect("superseded retry must retain its convergence interval"),
         Some(Duration::from_secs(1)),
         &mut seen,
         generations,
         || false,
         || std::future::ready(Ok(changed.clone())),
-    )
-    .await;
+    ));
+    assert!(matches!(futures::poll!(&mut wait), Poll::Pending));
+    crate::scanner_io::record_dirty_usage_bucket("photos");
+    assert!(matches!(futures::poll!(&mut wait), Poll::Pending));
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(15)).await;
+        crate::scanner_io::record_dirty_usage_bucket("photos");
+        assert!(matches!(futures::poll!(&mut wait), Poll::Pending));
+    }
+    let reason = wait.await;
     assert_eq!(reason, ScannerCycleWakeReason::Timer);
     assert_eq!(started.elapsed(), config.cycle_interval);
     assert_eq!(seen, Some(changed));
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
 }
 
 #[test]
@@ -9802,6 +10574,8 @@ async fn test_wait_for_next_scanner_cycle_wakes_for_repeated_dirty_bucket() {
 #[serial]
 async fn test_wait_for_next_scanner_cycle_reschedules_for_runtime_config() {
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    let config = startup_gate::startup_config(&[("alert_excess_versions", "1000")]);
+    crate::runtime_config::apply_scanner_runtime_config(&config).expect("initial scanner config should apply");
     let observed_generation = crate::runtime_config::scanner_runtime_config_generation();
     let ctx = CancellationToken::new();
     let mut wait = Box::pin(wait_for_next_scanner_cycle(
@@ -9814,9 +10588,8 @@ async fn test_wait_for_next_scanner_cycle_reschedules_for_runtime_config() {
     ));
     assert!(matches!(futures::poll!(&mut wait), Poll::Pending));
 
-    let mut config = rustfs_config::server_config::Config::new();
-    config.set_defaults();
-    crate::runtime_config::apply_scanner_runtime_config(&config).expect("default scanner config should apply");
+    let config = startup_gate::startup_config(&[("alert_excess_versions", "1001")]);
+    crate::runtime_config::apply_scanner_runtime_config(&config).expect("changed scanner config should apply");
     let reason = tokio::time::timeout(Duration::from_secs(1), wait)
         .await
         .expect("runtime config should wake scanner before timer");
@@ -9938,6 +10711,7 @@ async fn recovery_wake_interrupts_normal_cycle_wait() {
 
 fn scanner_node_activity(epoch: &str, namespace_generation: u64, maintenance_generation: u64) -> ScannerNodeActivity {
     ScannerNodeActivity {
+        checkpoint_instance_id: None,
         instance_id: epoch.to_string(),
         namespace_generation,
         maintenance_generation,
@@ -9958,7 +10732,10 @@ fn scoped_scan_remote_dirty_coverage_invalidates_local_bucket_current() {
     let remote = after.get_mut("remote").expect("remote activity should exist");
     remote.dirty_usage_generation += 1;
     remote.dirty_usage_pending = true;
-    assert_eq!(scanner_activity_structural_digest(&before), scanner_activity_structural_digest(&after));
+    assert_eq!(
+        scanner_activity_structural_digest(&before, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_structural_digest(&after, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
+    );
     let old_plan = crate::scanner_io::checkpoint_fixture_bucket_digest(
         DataUsageScanPlanDigest(scanner_activity_snapshot_digest(&before)),
         None,
@@ -9999,6 +10776,8 @@ fn scoped_scan_remote_dirty_coverage_invalidates_local_bucket_current() {
                 require_source: true,
                 tier_registry_generation: None,
                 checkpoint_identity: None,
+                checkpoint_plan_digest: None,
+                completed_checkpoint_cycle_floor: None,
             },
         ),
         crate::scanner_io::DataUsageCacheScanState::Prepared {
@@ -10009,23 +10788,46 @@ fn scoped_scan_remote_dirty_coverage_invalidates_local_bucket_current() {
 }
 
 #[test]
-fn post_lease_activity_proof_rejects_a_put_tail_that_finished_before_lease_acquisition() {
-    let before = BTreeMap::from([("node-2".to_string(), scanner_node_activity("epoch-a", 7, 3))]);
-    let expected_digest = Some(scanner_activity_snapshot_digest(&before));
-    assert_eq!(scanner_post_lease_activity_defer_reason(expected_digest, Ok(before.clone())), None);
+fn post_lease_activity_proof_rejects_a_peer_whose_dirty_usage_moved_before_lease_acquisition() {
+    let before = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("local", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("epoch-a", 7, 3)),
+    ]);
+    assert_eq!(scanner_post_lease_activity_defer_reason(Some(&before), Ok(before.clone()), None), None);
 
+    // Local generation movement in the lease window is the next cycle's
+    // work: its buckets stay in the dirty map and the walk remains certified.
+    let mut local_shaded = before.clone();
+    let local = local_shaded
+        .get_mut(LOCAL_SCANNER_ACTIVITY_NODE)
+        .expect("local node should be present");
+    local.namespace_generation += 1;
+    local.dirty_usage_generation += 1;
+    local.dirty_usage_pending = true;
+    assert_eq!(scanner_post_lease_activity_defer_reason(Some(&before), Ok(local_shaded), None), None);
+
+    // A peer PUT tail that drained before the lease leaves the movement
+    // generation accepted by the lease unchanged, but the peer's dirty state
+    // moved and this phase cannot name its buckets.
     let mut after = before.clone();
-    after
-        .get_mut("node-2")
-        .expect("writer should be present")
-        .namespace_generation += 1;
+    let writer = after.get_mut("node-2").expect("writer should be present");
+    writer.namespace_generation += 1;
+    writer.dirty_usage_generation += 1;
     assert_eq!(
         before["node-2"].movement_generation, after["node-2"].movement_generation,
         "the existing movement-only lease remains valid after a PUT tail drains"
     );
     assert!(scanner_activity_allows_usage_publication(&after));
-    let reason = scanner_post_lease_activity_defer_reason(expected_digest, Ok(after));
+    let reason = scanner_post_lease_activity_defer_reason(Some(&before), Ok(after), None);
     assert_eq!(reason, Some(ScannerCycleDeferReason::ActivityBaselineUnavailable));
+
+    // A guardrail field moving in the window still defers.
+    let mut moved = before.clone();
+    moved.get_mut("node-2").expect("peer should be present").movement_generation += 1;
+    assert_eq!(
+        scanner_post_lease_activity_defer_reason(Some(&before), Ok(moved), None),
+        Some(ScannerCycleDeferReason::ActivityBaselineUnavailable)
+    );
 
     let result = ScannerCycleResult::new(ScannerCycleStatus::Complete, None).with_remote_dirty_usage_acknowledgements(vec![
         ScannerDirtyUsageAcknowledgement {
@@ -10109,18 +10911,16 @@ fn remote_lease_validation_failure_preserves_movement_defer_for_remote_fence_los
 #[test]
 fn post_lease_activity_proof_requires_a_complete_matching_baseline() {
     let before = BTreeMap::from([("node-2".to_string(), scanner_node_activity("epoch-a", 7, 3))]);
-    let digest = scanner_activity_snapshot_digest(&before);
     let mut blocked = before.clone();
     blocked.get_mut("node-2").expect("peer should be present").publication_blocked = true;
-    let blocked_digest = scanner_activity_snapshot_digest(&blocked);
     for (expected, observed) in [
-        (None, Ok(before)),
-        (Some(digest), Err("peer is unavailable".to_string())),
-        (Some(digest), Ok(BTreeMap::new())),
-        (Some(blocked_digest), Ok(blocked)),
+        (None, Ok(before.clone())),
+        (Some(&before), Err("peer is unavailable".to_string())),
+        (Some(&before), Ok(BTreeMap::new())),
+        (Some(&blocked), Ok(blocked.clone())),
     ] {
         assert_eq!(
-            scanner_post_lease_activity_defer_reason(expected, observed),
+            scanner_post_lease_activity_defer_reason(expected, observed, None),
             Some(ScannerCycleDeferReason::ActivityBaselineUnavailable)
         );
     }
@@ -10167,6 +10967,14 @@ fn scanner_activity_snapshot_fences_data_movement() {
     assert!(scanner_activity_allows_usage_publication(&idle));
     assert!(!scanner_activity_allows_usage_publication(&moving));
     assert_ne!(scanner_activity_snapshot_digest(&idle), scanner_activity_snapshot_digest(&moving));
+    let mut v7 = idle;
+    v7.get_mut("node-2").expect("node").protocol_version = crate::SCANNER_ACTIVITY_V7_PROTOCOL_VERSION;
+    assert!(
+        scanner_activity_allows_usage_publication(&v7),
+        "v7 still authenticates terminal movement state"
+    );
+    v7.get_mut("node-2").expect("node").protocol_version = crate::SCANNER_ACTIVITY_V6_PROTOCOL_VERSION;
+    assert!(!scanner_activity_allows_usage_publication(&v7));
 }
 
 #[test]
@@ -10195,14 +11003,14 @@ fn scanner_activity_structural_digest_ignores_regular_bucket_writes() {
 
     assert_ne!(scanner_activity_snapshot_digest(&baseline), scanner_activity_snapshot_digest(&written));
     assert_eq!(
-        scanner_activity_structural_digest(&baseline),
-        scanner_activity_structural_digest(&written),
+        scanner_activity_structural_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_structural_digest(&written, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
         "bucket writes are refreshed through the dirty-bucket scope rather than invalidating every cache"
     );
 }
 
 #[test]
-fn scanner_activity_structural_digest_fences_restart_and_maintenance() {
+fn scanner_activity_structural_digest_fences_restart_and_maintenance_but_not_publication_pauses() {
     let baseline = BTreeMap::from([("node-2".to_string(), scanner_node_activity("epoch-a", 7, 3))]);
     let mut restarted = baseline.clone();
     restarted.get_mut("node-2").expect("node should exist").instance_id = "epoch-b".to_string();
@@ -10211,17 +11019,219 @@ fn scanner_activity_structural_digest_fences_restart_and_maintenance() {
         .get_mut("node-2")
         .expect("node should exist")
         .maintenance_generation = 4;
+    let mut paused = baseline.clone();
+    paused.get_mut("node-2").expect("node should exist").publication_blocked = true;
 
+    // A restarted peer may have lost its last dirty-hint window and a changed
+    // maintenance rule needs a maintenance pass, so both invalidate every
+    // reusable result (the baseline and the set caches).
     assert_ne!(
-        scanner_activity_structural_digest(&baseline),
-        scanner_activity_structural_digest(&restarted)
+        scanner_activity_structural_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_structural_digest(&restarted, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
     );
     assert_ne!(
-        scanner_activity_structural_digest(&baseline),
-        scanner_activity_structural_digest(&maintained)
+        scanner_activity_structural_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_structural_digest(&maintained, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
+    );
+    // A publication pause describes nothing about the heap: it vetoes the
+    // cycle it moves in and is part of no identity.
+    assert_eq!(
+        scanner_activity_structural_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_structural_digest(&paused, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
+    );
+    assert_eq!(scanner_activity_snapshot_digest(&baseline), scanner_activity_snapshot_digest(&paused));
+    assert_eq!(
+        scanner_activity_coverage_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_coverage_digest(&paused, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
+    );
+    assert_eq!(
+        scanner_activity_guardrail_veto(&baseline, &paused).map(|veto| veto.field),
+        Some("publication_blocked")
     );
 }
 
+#[test]
+fn scanner_activity_coverage_digest_survives_restart_and_maintenance_but_fences_the_heap() {
+    let baseline = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("process-1", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("remote-a", 7, 3)),
+    ]);
+    type Mutation = (&'static str, Box<dyn Fn(&mut ScannerNodeActivity)>);
+
+    // A coordinator restart, a maintenance publication, a publication pause
+    // or the local node's own generations do not change the namespace a
+    // sweep traverses, so a checkpoint resumes under the same plan; each of
+    // the first three is still a guardrail veto on its own.
+    let same_coverage: Vec<Mutation> = vec![
+        ("instance_id", Box::new(|activity| activity.instance_id = "restarted".to_string())),
+        ("maintenance_generation", Box::new(|activity| activity.maintenance_generation += 1)),
+        ("publication_blocked", Box::new(|activity| activity.publication_blocked = true)),
+    ];
+    for host in [LOCAL_SCANNER_ACTIVITY_NODE, "node-2"] {
+        for (field, mutate) in &same_coverage {
+            let mut changed = baseline.clone();
+            mutate(changed.get_mut(host).expect("host should be present"));
+            assert_eq!(
+                scanner_activity_coverage_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                scanner_activity_coverage_digest(&changed, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                "{field} on {host} must not change the coverage identity"
+            );
+            assert_eq!(
+                scanner_activity_guardrail_veto(&baseline, &changed).map(|veto| veto.field),
+                Some(*field),
+                "{field} on {host} still vetoes the cycle it moved in"
+            );
+        }
+    }
+    let local_generations: Vec<Mutation> = vec![
+        ("namespace_generation", Box::new(|activity| activity.namespace_generation += 1)),
+        ("dirty_usage_generation", Box::new(|activity| activity.dirty_usage_generation += 1)),
+        ("dirty_usage_pending", Box::new(|activity| activity.dirty_usage_pending = true)),
+    ];
+    for (field, mutate) in &local_generations {
+        let mut changed = baseline.clone();
+        mutate(changed.get_mut(LOCAL_SCANNER_ACTIVITY_NODE).expect("local activity"));
+        assert_eq!(
+            scanner_activity_coverage_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+            scanner_activity_coverage_digest(&changed, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+            "local {field} is certified per bucket through the bucket's own dirty generation"
+        );
+        // A peer's generations stay in: its dirty buckets are acknowledged
+        // per cycle, so a write there between two halves of a sweep must
+        // restart the sweep.
+        let mut peer_changed = baseline.clone();
+        mutate(peer_changed.get_mut("node-2").expect("peer activity"));
+        assert_ne!(
+            scanner_activity_coverage_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+            scanner_activity_coverage_digest(&peer_changed, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+            "remote {field} must change the coverage identity"
+        );
+    }
+    let heap: Vec<Mutation> = vec![
+        ("protocol_version", Box::new(|activity| activity.protocol_version += 1)),
+        ("topology_digest", Box::new(|activity| activity.topology_digest = [4; 32])),
+        ("data_movement_active", Box::new(|activity| activity.data_movement_active = true)),
+        ("movement_generation", Box::new(|activity| activity.movement_generation += 1)),
+    ];
+    for host in [LOCAL_SCANNER_ACTIVITY_NODE, "node-2"] {
+        for (field, mutate) in &heap {
+            let mut changed = baseline.clone();
+            mutate(changed.get_mut(host).expect("host should be present"));
+            assert_ne!(
+                scanner_activity_coverage_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                scanner_activity_coverage_digest(&changed, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                "{field} on {host} must change the coverage identity"
+            );
+            assert_ne!(
+                scanner_activity_structural_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                scanner_activity_structural_digest(&changed, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                "{field} on {host} must change the reuse identity"
+            );
+        }
+    }
+    let mut peer_lost = baseline.clone();
+    peer_lost.remove("node-2");
+    assert_ne!(
+        scanner_activity_coverage_digest(&baseline, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_coverage_digest(&peer_lost, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
+    );
+}
+
+#[test]
+fn scanner_checkpoint_coverage_survives_clean_leader_rotation() {
+    let first = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("leader-a", 0, 0)),
+        ("node-b".to_string(), scanner_node_activity("peer-b", 0, 0)),
+        ("node-c".to_string(), scanner_node_activity("peer-c", 0, 0)),
+    ]);
+    let second = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("leader-b", 0, 0)),
+        ("node-a".to_string(), scanner_node_activity("peer-a", 0, 0)),
+        ("node-c".to_string(), scanner_node_activity("peer-c", 0, 0)),
+    ]);
+    assert_eq!(
+        scanner_activity_coverage_digest(&first, "node-a"),
+        scanner_activity_coverage_digest(&second, "node-b"),
+        "a quiet namespace must retain checkpoint coverage when a different node becomes leader"
+    );
+    assert_ne!(
+        scanner_activity_structural_digest(&first, "node-a"),
+        scanner_activity_structural_digest(&second, "node-b"),
+        "restarted processes must invalidate completed results even with reset mutation counters"
+    );
+    let mut rotated = first.clone();
+    let previous_leader = rotated.remove(LOCAL_SCANNER_ACTIVITY_NODE).expect("previous leader");
+    let next_leader = rotated.remove("node-b").expect("next leader");
+    rotated.insert("node-a".to_string(), previous_leader);
+    rotated.insert(LOCAL_SCANNER_ACTIVITY_NODE.to_string(), next_leader);
+    assert_eq!(
+        scanner_activity_structural_digest(&first, "node-a"),
+        scanner_activity_structural_digest(&rotated, "node-b"),
+        "a leadership change alone must retain completed coverage"
+    );
+    rotated.get_mut("node-a").expect("previous leader").namespace_generation += 1;
+    assert_ne!(
+        scanner_activity_coverage_digest(&first, "node-a"),
+        scanner_activity_coverage_digest(&rotated, "node-b"),
+        "a write on the previous coordinator must invalidate its completed coverage"
+    );
+}
+
+#[test]
+fn bucket_checkpoint_plan_survives_a_coordinator_restart() {
+    let bucket_info = |name: &str| crate::storage_api::scanner_io::BucketInfo {
+        name: name.to_string(),
+        created: None,
+        deleted: None,
+        versioning: false,
+        object_locking: false,
+    };
+    let buckets = vec![bucket_info("alpha"), bucket_info("beta")];
+    let before = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("process-1", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("remote-a", 7, 3)),
+    ]);
+    let mut restarted = before.clone();
+    let local = restarted
+        .get_mut(LOCAL_SCANNER_ACTIVITY_NODE)
+        .expect("local activity should exist");
+    local.instance_id = "process-2".to_string();
+    local.namespace_generation = 0;
+    local.maintenance_generation = 0;
+    local.dirty_usage_generation = 0;
+    local.dirty_usage_pending = false;
+    local.publication_blocked = true;
+
+    // The plan a bucket checkpoint was started under must be the plan the
+    // restarted coordinator requests, or every resumed sweep restarts as
+    // mixed coverage and the bucket can never certify (rustfs/rustfs#8494).
+    // The reuse plan does change: finished results are walked again.
+    let coverage_plan = |snapshot| {
+        crate::scanner_io::scanner_bucket_plan_digest(
+            &buckets,
+            scanner_activity_coverage_digest(snapshot, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        )
+    };
+    let reuse_plan = |snapshot| {
+        crate::scanner_io::scanner_bucket_plan_digest(
+            &buckets,
+            scanner_activity_structural_digest(snapshot, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+        )
+    };
+    assert_eq!(coverage_plan(&before), coverage_plan(&restarted));
+    assert_ne!(reuse_plan(&before), reuse_plan(&restarted));
+
+    let mut extra_bucket = buckets.clone();
+    extra_bucket.push(bucket_info("gamma"));
+    assert_ne!(
+        coverage_plan(&before),
+        crate::scanner_io::scanner_bucket_plan_digest(
+            &extra_bucket,
+            scanner_activity_coverage_digest(&before, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE)
+        ),
+        "the bucket list stays part of the plan"
+    );
+}
 #[test]
 fn scanner_dirty_usage_acknowledgements_exclude_local_and_clean_nodes() {
     let snapshot = BTreeMap::from([
@@ -10348,6 +11358,132 @@ fn remote_restart_is_distinct_from_deferred_cluster_activity() {
         ScannerActivityObservation::RemoteRestarted
     );
     assert!(scanner_activity_observed_work(ScannerActivityObservation::RemoteRestarted));
+}
+
+type ActivityFieldMutations = Vec<(&'static str, Box<dyn Fn(&mut ScannerNodeActivity)>)>;
+
+#[test]
+fn guardrail_veto_is_attributed_to_the_field_and_host_that_moved() {
+    let before = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("local", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("remote", 7, 3)),
+    ]);
+    assert_eq!(scanner_activity_guardrail_veto(&before, &before), None);
+
+    let cases: ActivityFieldMutations = vec![
+        ("instance_id", Box::new(|activity| activity.instance_id = "restarted".to_string())),
+        ("protocol_version", Box::new(|activity| activity.protocol_version += 1)),
+        ("topology_digest", Box::new(|activity| activity.topology_digest = [4; 32])),
+        ("maintenance_generation", Box::new(|activity| activity.maintenance_generation += 1)),
+        ("data_movement_active", Box::new(|activity| activity.data_movement_active = true)),
+        ("movement_generation", Box::new(|activity| activity.movement_generation += 1)),
+        ("publication_blocked", Box::new(|activity| activity.publication_blocked = true)),
+    ];
+    for host in [LOCAL_SCANNER_ACTIVITY_NODE, "node-2"] {
+        for (field, mutate) in &cases {
+            let mut after = before.clone();
+            mutate(after.get_mut(host).expect("host should be present"));
+            let veto = scanner_activity_guardrail_veto(&before, &after).unwrap_or_else(|| panic!("{field} on {host} must veto"));
+            assert_eq!(veto.field, *field, "{host}");
+            assert_eq!(veto.host, host);
+            assert_eq!(veto.reason(), format!("{field}@{host}"));
+            assert!(SCANNER_ACTIVITY_GUARDRAIL_VETO_FIELDS.contains(field));
+        }
+    }
+
+    let mut peer_lost = before.clone();
+    peer_lost.remove("node-2");
+    assert_eq!(
+        scanner_activity_guardrail_veto(&before, &peer_lost),
+        Some(ScannerActivityGuardrailVeto::new("node-2", "peer_set"))
+    );
+    let mut peer_added = before.clone();
+    peer_added.insert("node-3".to_string(), scanner_node_activity("third", 1, 1));
+    assert_eq!(
+        scanner_activity_guardrail_veto(&before, &peer_added),
+        Some(ScannerActivityGuardrailVeto::new("node-3", "peer_set"))
+    );
+}
+
+#[test]
+fn generation_movement_shades_buckets_without_a_guardrail_veto() {
+    let before = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("local", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("remote", 7, 3)),
+    ]);
+    let shade: ActivityFieldMutations = vec![
+        ("namespace_generation", Box::new(|activity| activity.namespace_generation += 1)),
+        ("dirty_usage_generation", Box::new(|activity| activity.dirty_usage_generation += 1)),
+        ("dirty_usage_pending", Box::new(|activity| activity.dirty_usage_pending = true)),
+    ];
+    for host in [LOCAL_SCANNER_ACTIVITY_NODE, "node-2"] {
+        for (field, mutate) in &shade {
+            let mut after = before.clone();
+            mutate(after.get_mut(host).expect("host should be present"));
+            assert_ne!(after, before);
+            assert_eq!(scanner_activity_guardrail_veto(&before, &after), None, "{field} on {host} must not veto");
+            assert!(SCANNER_ACTIVITY_SHADE_FIELDS.contains(field));
+            assert_eq!(
+                scanner_activity_structural_digest(&before, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                scanner_activity_structural_digest(&after, crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE),
+                "{field} must stay outside the structural digest"
+            );
+        }
+    }
+
+    // Everything shaded at once on every host is still not a veto.
+    let mut all_shaded = before.clone();
+    for activity in all_shaded.values_mut() {
+        activity.namespace_generation += 3;
+        activity.dirty_usage_generation += 3;
+        activity.dirty_usage_pending = true;
+    }
+    assert_eq!(scanner_activity_guardrail_veto(&before, &all_shaded), None);
+}
+
+#[test]
+fn peer_dirty_usage_movement_is_reported_for_remote_hosts_only() {
+    let before = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("local", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("remote", 7, 3)),
+    ]);
+    assert_eq!(scanner_peer_dirty_usage_moved(&before, &before), None);
+
+    let mut local_moved = before.clone();
+    let local = local_moved
+        .get_mut(LOCAL_SCANNER_ACTIVITY_NODE)
+        .expect("local activity should exist");
+    local.dirty_usage_generation += 1;
+    local.dirty_usage_pending = true;
+    local.namespace_generation += 1;
+    assert_eq!(scanner_peer_dirty_usage_moved(&before, &local_moved), None);
+
+    let mut remote_namespace_only = before.clone();
+    remote_namespace_only
+        .get_mut("node-2")
+        .expect("remote activity should exist")
+        .namespace_generation += 1;
+    assert_eq!(scanner_peer_dirty_usage_moved(&before, &remote_namespace_only), None);
+
+    let mut remote_generation = before.clone();
+    remote_generation
+        .get_mut("node-2")
+        .expect("remote activity should exist")
+        .dirty_usage_generation += 1;
+    assert_eq!(
+        scanner_peer_dirty_usage_moved(&before, &remote_generation),
+        Some(ScannerActivityGuardrailVeto::new("node-2", "dirty_usage_generation"))
+    );
+
+    let mut remote_pending = before.clone();
+    remote_pending
+        .get_mut("node-2")
+        .expect("remote activity should exist")
+        .dirty_usage_pending = true;
+    assert_eq!(
+        scanner_peer_dirty_usage_moved(&before, &remote_pending),
+        Some(ScannerActivityGuardrailVeto::new("node-2", "dirty_usage_pending"))
+    );
 }
 
 #[test]
@@ -10658,7 +11794,11 @@ async fn scanner_activity_probe_wait_stops_after_leader_lock_loss() {
 #[serial]
 fn test_get_cycle_scan_mode_runs_deep_until_selection_window_completes() {
     with_var(ENV_SCANNER_BITROT_CYCLE_SECS, Some("3600"), || {
-        let mode = get_cycle_scan_mode(10, 0, Some(Utc::now()), ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024));
+        let start = ScannerBitrotStart::Window {
+            cycle: 0,
+            started: Timestamp::now(),
+        };
+        let mode = get_cycle_scan_mode(10, start, ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024));
         assert_eq!(mode, HealScanMode::Deep);
     });
 }
@@ -10667,15 +11807,20 @@ fn test_get_cycle_scan_mode_runs_deep_until_selection_window_completes() {
 #[serial]
 fn test_get_cycle_scan_mode_respects_elapsed_bitrot_cycle() {
     with_var(ENV_SCANNER_BITROT_CYCLE_SECS, Some("3600"), || {
-        let recent = Utc::now() - chrono::Duration::minutes(30);
-        let old = Utc::now() - chrono::Duration::hours(2);
+        let recent = Timestamp::now() - jiff::SignedDuration::from_mins(30);
+        let old = Timestamp::now() - jiff::SignedDuration::from_hours(2);
 
+        let recent = ScannerBitrotStart::Window {
+            cycle: 0,
+            started: recent,
+        };
+        let old = ScannerBitrotStart::Window { cycle: 0, started: old };
         assert_eq!(
-            get_cycle_scan_mode(2048, 0, Some(recent), ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024)),
+            get_cycle_scan_mode(2048, recent, ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024)),
             HealScanMode::Normal
         );
         assert_eq!(
-            get_cycle_scan_mode(2048, 0, Some(old), ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024)),
+            get_cycle_scan_mode(2048, old, ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024)),
             HealScanMode::Deep
         );
     });
@@ -10686,22 +11831,247 @@ fn test_get_cycle_scan_mode_respects_elapsed_bitrot_cycle() {
 fn test_get_cycle_scan_mode_can_disable_periodic_deep_scan() {
     with_var(ENV_SCANNER_BITROT_CYCLE_SECS, Some("off"), || {
         assert_eq!(
-            get_cycle_scan_mode(1, 0, None, ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1)),
+            get_cycle_scan_mode(1, ScannerBitrotStart::None, ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1)),
+            HealScanMode::Normal
+        );
+        assert_eq!(
+            get_cycle_scan_mode(
+                1,
+                ScannerBitrotStart::Anchor(Timestamp::now() - jiff::SignedDuration::from_hours((400) * 24)),
+                ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1)
+            ),
             HealScanMode::Normal
         );
     });
 }
 
 #[test]
+fn scan_mode_without_recorded_bitrot_start_stays_normal_until_the_cycle_elapses() {
+    // Regression for rustfs/backlog#2905 (rustfs/rustfs#8015): a cycle that
+    // finds no recorded bitrot start (missing heal object, or a save that
+    // keeps failing) must not open a Deep window. Three consecutive cycles
+    // with the default `BackgroundHealInfo` used to run Deep through the
+    // selection window because `bitrot_start_cycle` defaults to 0.
+    let policy = ScannerBitrotPolicy::new(Some(Duration::from_secs(3600)), true, 1024);
+    let modes: Vec<_> = (1..=3)
+        .map(|cycle| get_cycle_scan_mode(cycle, ScannerBitrotStart::None, policy))
+        .collect();
+    assert_eq!(modes, vec![HealScanMode::Normal; 3]);
+
+    // An in-memory anchor counts the cadence without opening a selection
+    // window: Normal until the cycle elapses, Deep afterwards.
+    let anchored = ScannerBitrotStart::Anchor(Timestamp::now());
+    let modes: Vec<_> = (1..=3).map(|cycle| get_cycle_scan_mode(cycle, anchored, policy)).collect();
+    assert_eq!(modes, vec![HealScanMode::Normal; 3]);
+    assert_eq!(
+        get_cycle_scan_mode(
+            4,
+            ScannerBitrotStart::Anchor(Timestamp::now() - jiff::SignedDuration::from_hours(2)),
+            policy
+        ),
+        HealScanMode::Deep
+    );
+
+    // A recorded Deep window keeps its selection window, and an elapsed
+    // cadence still triggers the next window.
+    let started = Timestamp::now();
+    let window = ScannerBitrotStart::Window { cycle: 1, started };
+    assert_eq!(get_cycle_scan_mode(1, window, policy), HealScanMode::Deep);
+    assert_eq!(
+        get_cycle_scan_mode(
+            2048,
+            ScannerBitrotStart::Window {
+                cycle: 1,
+                started: started - jiff::SignedDuration::from_hours(2),
+            },
+            policy
+        ),
+        HealScanMode::Deep
+    );
+    assert_eq!(get_cycle_scan_mode(2048, window, policy), HealScanMode::Normal);
+}
+
+#[test]
+#[serial]
+fn bitrot_cadence_anchor_is_remembered_in_memory_without_a_persisted_write() {
+    reset_bitrot_cadence_anchor_for_test();
+    let now = Timestamp::now();
+    let policy = ScannerBitrotPolicy::new(Some(Duration::from_secs(3600)), true, 1024);
+
+    // A Normal cycle without a recorded window writes nothing to storage ...
+    assert!(
+        background_heal_info_for_scan_start(BackgroundHealInfo::default(), 3, HealScanMode::Normal, now, policy).is_none(),
+        "a Normal cycle must not persist a start that would open a Deep window"
+    );
+
+    // ... but the process anchors the cadence at its first such cycle and
+    // keeps that anchor for later cycles.
+    let first = scanner_bitrot_start_for_cycle(&BackgroundHealInfo::default(), now);
+    assert_eq!(first, ScannerBitrotStart::Anchor(now));
+    let later = scanner_bitrot_start_for_cycle(&BackgroundHealInfo::default(), now + jiff::SignedDuration::from_hours(2));
+    assert_eq!(later, ScannerBitrotStart::Anchor(now));
+    assert_eq!(get_cycle_scan_mode(4, later, policy), HealScanMode::Normal);
+
+    // A recorded window start takes precedence over the anchor.
+    let recorded = BackgroundHealInfo {
+        bitrot_start_time: Some(now),
+        bitrot_start_cycle: 7,
+        current_scan_mode: HealScanMode::Normal,
+    };
+    assert_eq!(
+        scanner_bitrot_start_for_cycle(&recorded, now),
+        ScannerBitrotStart::Window { cycle: 7, started: now }
+    );
+
+    // Once the cadence elapses on the anchor, the Deep cycle records the
+    // window start for persistence (and for the in-memory record).
+    let opened = background_heal_info_for_scan_start(BackgroundHealInfo::default(), 9, HealScanMode::Deep, now, policy)
+        .expect("opening a Deep window records its start");
+    assert_eq!(opened.bitrot_start_cycle, 9);
+    assert_eq!(opened.bitrot_start_time, Some(now));
+    assert_eq!(opened.current_scan_mode, HealScanMode::Deep);
+    reset_bitrot_cadence_anchor_for_test();
+}
+
+#[test]
+#[serial]
+fn bitrot_start_memory_record_outlives_a_skipped_persisted_save() {
+    reset_bitrot_cadence_anchor_for_test();
+    let now = Timestamp::now();
+    let policy = ScannerBitrotPolicy::new(Some(Duration::from_secs(3600)), true, 1024);
+    let recorded = BackgroundHealInfo {
+        bitrot_start_time: Some(now),
+        bitrot_start_cycle: 4,
+        current_scan_mode: HealScanMode::Normal,
+    };
+
+    // Storage never returned a start (missing object, or a save skipped
+    // without movement admission): the in-memory record keeps the cadence.
+    let (info, source) = resolve_background_heal_info(None, Some(&recorded));
+    assert_eq!(source, ScannerBitrotStartSource::Memory);
+    assert_eq!(info.bitrot_start_cycle, 4);
+    let start = scanner_bitrot_start_for_cycle(&info, now);
+    assert_eq!(start, ScannerBitrotStart::Window { cycle: 4, started: now });
+    assert_eq!(
+        get_cycle_scan_mode(5, start, policy),
+        HealScanMode::Deep,
+        "a remembered start keeps the Deep selection window it opened"
+    );
+    assert_eq!(
+        get_cycle_scan_mode(2048, start, policy),
+        HealScanMode::Normal,
+        "and stays Normal after the window until the cadence elapses"
+    );
+
+    // A persisted start wins ties and older in-memory records.
+    let stored = BackgroundHealInfo {
+        bitrot_start_time: Some(now),
+        bitrot_start_cycle: 4,
+        current_scan_mode: HealScanMode::Deep,
+    };
+    let (info, source) = resolve_background_heal_info(Some(&stored), Some(&recorded));
+    assert_eq!(source, ScannerBitrotStartSource::Persisted);
+    assert_eq!(info.current_scan_mode, HealScanMode::Deep);
+
+    // A newer in-memory start (a Deep window opened after the last
+    // successful save) wins over the stale persisted record.
+    let newer = BackgroundHealInfo {
+        bitrot_start_time: Some(now + jiff::SignedDuration::from_secs(1)),
+        bitrot_start_cycle: 9,
+        current_scan_mode: HealScanMode::Deep,
+    };
+    let (info, source) = resolve_background_heal_info(Some(&stored), Some(&newer));
+    assert_eq!(source, ScannerBitrotStartSource::Memory);
+    assert_eq!(info.bitrot_start_cycle, 9);
+
+    // Nothing recorded anywhere: the persisted record is used as-is, the
+    // source says so, and the cycle runs Normal instead of opening a window.
+    let legacy = BackgroundHealInfo {
+        bitrot_start_time: None,
+        bitrot_start_cycle: 0,
+        current_scan_mode: HealScanMode::Deep,
+    };
+    let (info, source) = resolve_background_heal_info(Some(&legacy), None);
+    assert_eq!(source, ScannerBitrotStartSource::None);
+    assert_eq!(info.current_scan_mode, HealScanMode::Deep);
+    let start = scanner_bitrot_start_for_cycle(&info, now);
+    assert_eq!(start, ScannerBitrotStart::Anchor(now));
+    assert_eq!(get_cycle_scan_mode(1, start, policy), HealScanMode::Normal);
+    reset_bitrot_cadence_anchor_for_test();
+}
+
+#[test]
+#[serial]
+fn scan_mode_status_reports_bitrot_start_source_and_topology_support() {
+    let now = Timestamp::now();
+    let info = BackgroundHealInfo {
+        bitrot_start_time: Some(now),
+        bitrot_start_cycle: 2,
+        current_scan_mode: HealScanMode::Normal,
+    };
+    record_scanner_bitrot_status(
+        scanner_bitrot_start_for_cycle(&info, now),
+        ScannerBitrotStartSource::Memory,
+        false,
+        HealScanMode::Normal,
+    );
+
+    let status = scanner_bitrot_status();
+    assert!(!status.deep_scan_supported);
+    assert_eq!(status.bitrot_start_source, ScannerBitrotStartSource::Memory);
+    assert_eq!(status.bitrot_start_source.as_str(), "memory");
+    assert_eq!(status.bitrot_start_kind, "deep_window");
+    assert_eq!(status.bitrot_start_cycle, 2);
+    assert_eq!(
+        status.bitrot_start_unix_secs,
+        u64::try_from(now.as_second()).expect("current time is after the epoch")
+    );
+    assert_eq!(status.current_scan_mode, "normal");
+    let encoded = serde_json::to_value(status).expect("bitrot status serializes");
+    assert_eq!(encoded["bitrot_start_source"], "memory");
+    assert_eq!(encoded["deep_scan_supported"], false);
+
+    record_scanner_bitrot_status(ScannerBitrotStart::None, ScannerBitrotStartSource::None, true, HealScanMode::Deep);
+    let status = scanner_bitrot_status();
+    assert!(status.deep_scan_supported);
+    assert_eq!(status.bitrot_start_source, ScannerBitrotStartSource::None);
+    assert_eq!(status.bitrot_start_kind, "none");
+    assert_eq!(status.bitrot_start_unix_secs, 0);
+    assert_eq!(status.current_scan_mode, "deep");
+
+    record_scanner_bitrot_status(
+        ScannerBitrotStart::Anchor(now),
+        ScannerBitrotStartSource::Memory,
+        true,
+        HealScanMode::Normal,
+    );
+    let status = scanner_bitrot_status();
+    assert_eq!(status.bitrot_start_kind, "anchor");
+    assert_eq!(status.bitrot_start_cycle, 0);
+    assert_eq!(
+        status.bitrot_start_unix_secs,
+        u64::try_from(now.as_second()).expect("current time is after the epoch")
+    );
+}
+
+#[test]
 fn test_erasure_sd_does_not_enter_deep_scan_mode() {
-    let started = Utc::now();
+    let started = Timestamp::now();
     let cycle = Some(Duration::from_secs(3600));
 
     let unsupported_policy = ScannerBitrotPolicy::new(cycle, false, 1024);
-    assert_eq!(get_cycle_scan_mode(10, 10, Some(started), unsupported_policy), HealScanMode::Normal);
-    assert_eq!(get_cycle_scan_mode(11, 10, None, unsupported_policy), HealScanMode::Normal);
+    let window = ScannerBitrotStart::Window { cycle: 10, started };
+    assert_eq!(get_cycle_scan_mode(10, window, unsupported_policy), HealScanMode::Normal);
     assert_eq!(
-        get_cycle_scan_mode(10, 10, None, ScannerBitrotPolicy::new(Some(Duration::ZERO), false, 1024)),
+        get_cycle_scan_mode(11, ScannerBitrotStart::None, unsupported_policy),
+        HealScanMode::Normal
+    );
+    assert_eq!(
+        get_cycle_scan_mode(11, ScannerBitrotStart::Anchor(started), unsupported_policy),
+        HealScanMode::Normal
+    );
+    assert_eq!(
+        get_cycle_scan_mode(10, ScannerBitrotStart::None, ScannerBitrotPolicy::new(Some(Duration::ZERO), false, 1024)),
         HealScanMode::Normal
     );
 
@@ -10718,7 +12088,7 @@ fn test_erasure_sd_does_not_enter_deep_scan_mode() {
 #[test]
 #[serial]
 fn test_background_heal_info_for_scan_start_marks_deep_active() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let info = background_heal_info_for_scan_start(
         BackgroundHealInfo::default(),
         7,
@@ -10750,7 +12120,7 @@ fn background_heal_read_failures_never_become_initializable_defaults() {
 #[serial]
 fn test_background_heal_info_for_scan_start_keeps_deep_window_start() {
     with_var_unset(ENV_SCANNER_BITROT_CYCLE_SECS, || {
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let info = BackgroundHealInfo {
             bitrot_start_time: Some(started_at),
             bitrot_start_cycle: 7,
@@ -10761,7 +12131,7 @@ fn test_background_heal_info_for_scan_start_keeps_deep_window_start() {
             info,
             8,
             HealScanMode::Deep,
-            Utc::now(),
+            Timestamp::now(),
             ScannerBitrotPolicy::new(bitrot_scan_cycle(), true, 1024),
         )
         .expect("deep scan should mark active status");
@@ -10774,7 +12144,7 @@ fn test_background_heal_info_for_scan_start_keeps_deep_window_start() {
 
 #[test]
 fn test_background_heal_info_for_scan_complete_marks_deep_idle() {
-    let started_at = Utc::now();
+    let started_at = Timestamp::now();
     let info = BackgroundHealInfo {
         bitrot_start_time: Some(started_at),
         bitrot_start_cycle: 7,
@@ -10792,7 +12162,7 @@ fn test_background_heal_info_for_scan_complete_marks_deep_idle() {
 #[test]
 fn test_background_heal_info_for_scan_complete_leaves_normal_scan_unchanged() {
     let info = BackgroundHealInfo {
-        bitrot_start_time: Some(Utc::now()),
+        bitrot_start_time: Some(Timestamp::now()),
         bitrot_start_cycle: 7,
         current_scan_mode: HealScanMode::Normal,
     };
@@ -10803,7 +12173,7 @@ fn test_background_heal_info_for_scan_complete_leaves_normal_scan_unchanged() {
 #[test]
 fn test_background_heal_info_for_failed_scan_preserves_deep_mode() {
     let info = BackgroundHealInfo {
-        bitrot_start_time: Some(Utc::now()),
+        bitrot_start_time: Some(Timestamp::now()),
         bitrot_start_cycle: 7,
         current_scan_mode: HealScanMode::Deep,
     };
@@ -10813,13 +12183,134 @@ fn test_background_heal_info_for_failed_scan_preserves_deep_mode() {
 
 #[test]
 fn test_retain_recent_cycle_completions_keeps_last_entries() {
-    let base = Utc::now();
+    let base = Timestamp::now();
     let keep = data_usage_update_dir_cycles() as usize;
-    let mut completed: Vec<_> = (0..keep + 2).map(|i| base + chrono::Duration::seconds(i as i64)).collect();
+    let mut completed: Vec<_> = (0..keep + 2)
+        .map(|i| base + jiff::SignedDuration::from_secs(i as i64))
+        .collect();
 
     retain_recent_cycle_completions(&mut completed);
 
     assert_eq!(completed.len(), keep);
-    assert_eq!(completed.first().copied(), Some(base + chrono::Duration::seconds(2)));
-    assert_eq!(completed.last().copied(), Some(base + chrono::Duration::seconds((keep + 1) as i64)));
+    assert_eq!(completed.first().copied(), Some(base + jiff::SignedDuration::from_secs(2)));
+    assert_eq!(completed.last().copied(), Some(base + jiff::SignedDuration::from_secs((keep + 1) as i64)));
+}
+
+#[tokio::test]
+#[serial]
+async fn fence_scanner_usage_epoch_invalidates_admin_usage_snapshot_cache_and_clears_pre_fence_observed() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+
+    let mut authoritative = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 0);
+    authoritative.scanner_epoch = Some(2);
+    authoritative.scanner_cycle = Some(10);
+    authoritative.usage_snapshot_converged = Some(true);
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&authoritative).expect("authoritative usage snapshot should encode"),
+    )
+    .await
+    .expect("authoritative usage snapshot should persist");
+
+    let mut observed = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 0);
+    observed.scanner_epoch = Some(2);
+    observed.scanner_cycle = Some(11);
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_converged = Some(false);
+    observed.usage_snapshot_authoritative_baseline = Some(authoritative.snapshot_identity());
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).expect("observed usage snapshot should encode"),
+    )
+    .await
+    .expect("observed usage snapshot should persist");
+
+    let cached_before = crate::storage_api::scanner_io::load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("admin cache should load pre-fence usage snapshot");
+    assert_eq!(cached_before.scanner_epoch, Some(2));
+
+    fence_scanner_usage_epoch_with_expected_epoch(&CancellationToken::new(), store.clone(), 3, None, false, || true)
+        .await
+        .expect("usage epoch fencing should succeed");
+
+    let cached_after = crate::storage_api::scanner_io::load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("admin cache should immediately observe the fenced epoch");
+    assert_eq!(
+        cached_after.scanner_epoch,
+        Some(3),
+        "epoch fencing must invalidate admin_data_usage_snapshot_cache immediately"
+    );
+    assert!(
+        matches!(
+            read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await,
+            Err(EcstoreError::ConfigNotFound)
+        ),
+        "epoch fencing should remove stale pre-fence observed usage snapshot"
+    );
+
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+async fn reload_cycle_state_under_same_epoch_retries_transient_read_errors_and_rejects_fence_loss() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_NAME_PATH.as_str());
+    let durable = CurrentCycle {
+        next: 19,
+        ..Default::default()
+    };
+    let encoded = encode_scanner_cycle_state(&durable, 3).expect("cycle state should encode");
+    store.objects.lock().await.insert(key.clone(), encoded);
+    store.revisions.lock().await.insert(key.clone(), 7);
+    store.read_error_queue.lock().await.insert(
+        key.clone(),
+        std::collections::VecDeque::from([EcstoreError::ErasureReadQuorum, EcstoreError::ErasureReadQuorum]),
+    );
+
+    let ctx = CancellationToken::new();
+    let mut cycle_info = CurrentCycle {
+        next: 20,
+        ..Default::default()
+    };
+    let mut cycle_revision = DataUsageCacheRevision::Etag("stale".to_string());
+    let outcome =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert_eq!(outcome, ReloadCycleStateOutcome::Reloaded);
+    assert_eq!(cycle_info.next, 19);
+    assert_eq!(cycle_revision, DataUsageCacheRevision::Etag("memory-7".to_string()));
+
+    store
+        .read_errors
+        .lock()
+        .await
+        .insert(key.clone(), EcstoreError::ErasureReadQuorum);
+    let transient =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert!(
+        matches!(transient, ReloadCycleStateOutcome::TransientUnavailable(_)),
+        "persistent transient quorum error should defer under the same epoch: {transient:?}"
+    );
+
+    store.read_errors.lock().await.insert(key.clone(), EcstoreError::FileCorrupt);
+    let corrupt =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert!(
+        matches!(corrupt, ReloadCycleStateOutcome::FenceLost(_)),
+        "corrupt durable state must fail closed and drop the leader iteration: {corrupt:?}"
+    );
+
+    store.read_errors.lock().await.remove(&key);
+    let newer_encoded = encode_scanner_cycle_state(&durable, 4).expect("newer epoch state should encode");
+    store.objects.lock().await.insert(key, newer_encoded);
+    let fenced =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert!(
+        matches!(fenced, ReloadCycleStateOutcome::FenceLost(_)),
+        "a newer persisted epoch must fail closed and drop the leader iteration: {fenced:?}"
+    );
 }

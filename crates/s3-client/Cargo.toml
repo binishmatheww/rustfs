@@ -25,18 +25,23 @@ keywords = ["s3", "client", "tiering", "rustfs", "Minio"]
 categories = ["web-programming", "development-tools", "network-programming"]
 documentation = "https://docs.rs/rustfs-s3-client/latest/rustfs_s3_client/"
 
+[features]
+default = []
+fips = ["rustfs-signer/fips", "rustfs-tls-runtime/fips"]
+
 [dependencies]
 rustfs-checksums.workspace = true
 rustfs-config.workspace = true
+rustfs-gateway-types.workspace = true
 rustfs-rio.workspace = true
+rustfs-s3-types.workspace = true
 rustfs-signer.workspace = true
 rustfs-storage-api.workspace = true
 rustfs-tls-runtime.workspace = true
-rustfs-utils = { workspace = true, features = ["full"] }
+rustfs-utils = { workspace = true, features = ["crypto", "egress", "hash", "http", "io", "net", "path"] }
 base64-simd.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 hex-simd = { workspace = true }
-enumset = { workspace = true }
 futures.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -47,11 +52,10 @@ hyper-rustls = { workspace = true, default-features = false, features = ["native
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "server-graceful", "tracing"] }
 lazy_static.workspace = true
 md-5.workspace = true
-quick-xml = { workspace = true, features = ["serialize", "async-tokio"] }
+quick-xml = { workspace = true, features = ["serialize"] }
 rand = { workspace = true, features = ["serde"] }
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 rustls-pki-types.workspace = true
-s3s = { workspace = true, features = ["minio"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }

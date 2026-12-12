@@ -73,7 +73,7 @@ fn msg(message: &'static str) -> Sample {
 #[test]
 fn seed_rule_set_is_valid_and_complete() {
     let set = seed_rule_set();
-    assert_eq!(set.rules().len(), 69);
+    assert_eq!(set.rules().len(), 72);
     // Every message-matching rule carries at least one anchor for the CI
     // guard; the only anchor-less rules are the two structural matchers
     // (panic kind, scanner target+level).
@@ -165,7 +165,7 @@ fn every_rule_has_a_positive_sample() {
         ("lock-acquire-timeout", msg("Lock acquisition timeout for resource 'b/o' after 30s")),
         ("lock-quorum-nodes", msg("Quorum not reached: required 3, achieved 1")),
         ("lock-owner-mismatch", msg("Not the lock owner: lock_id abc, owner node1")),
-        ("dist-unlock-failed", msg("distributed unlock failed on client: node2")),
+        ("dist-unlock-failed", msg("Distributed unlock cleanup failed on client")),
         (
             "lock-state-inconsistent",
             msg("Atomic state inconsistency during exclusive lock release: owner=x, atomic_state=101"),
@@ -196,6 +196,47 @@ fn every_rule_has_a_positive_sample() {
         ),
         ("heal-orphan-reclaim-failed", msg("heal_object: orphan data-dir reclaim failed")),
         ("heal-task-failure", msg("Heal task execution failed: worker died")),
+        (
+            "heal-delete-generation-conflict",
+            Sample {
+                message: "Committed delete conflicts with the live object generation",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "blocked_delete_generation_conflict"),
+                    ("bucket", "photos"),
+                    ("object", "a.bin"),
+                    ("transaction", "t-1"),
+                ],
+                ..Default::default()
+            },
+        ),
+        (
+            "heal-delete-legacy-ambiguous",
+            Sample {
+                message: "Delete recovery found an ambiguous legacy residue; operator inspection is required",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "blocked_delete_legacy_ambiguous"),
+                    ("bucket", "photos"),
+                    ("object", "b.bin"),
+                    ("version_id", "None"),
+                ],
+                ..Default::default()
+            },
+        ),
+        (
+            "heal-verification-unavailable",
+            Sample {
+                message: "Heal attempt completed without independent verification",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "verification_unavailable"),
+                    ("task_id", "task-1"),
+                    ("detail", "legacy mrf unverified"),
+                ],
+                ..Default::default()
+            },
+        ),
         // scanner
         ("scanner-partial-cache", msg("Scanner stopped with partial data usage cache")),
         (
@@ -306,6 +347,106 @@ fn every_rule_has_a_positive_sample() {
 }
 
 #[test]
+fn distributed_unlock_rule_matches_current_and_legacy_failures_only() {
+    let engine = engine();
+    for (message, expected) in [
+        ("Distributed unlock cleanup failed on client", true),
+        ("distributed unlock failed on client: node2", true),
+        ("Failed to acquire lock on client node2", true),
+        ("Distributed unlock cleanup completed", false),
+        ("Deferred distributed unlock cleanup converged", false),
+        ("Distributed unlock cleanup was not confirmed by client", false),
+        ("Distributed unlock cleanup remains unconfirmed after deferred retries", false),
+    ] {
+        let sample = Sample {
+            message,
+            level: Some(LogLevel::Warn),
+            target: "rustfs_lock::distributed_lock",
+            ..Default::default()
+        };
+        let matched = engine
+            .matches(&event(&sample))
+            .iter()
+            .any(|&index| engine.rules()[index].id == "dist-unlock-failed");
+        assert_eq!(matched, expected, "unexpected match for {message}");
+    }
+}
+
+#[test]
+fn heal_scheduler_states_match_their_failure_rules() {
+    let engine = engine();
+    for (sample, expected) in [
+        (
+            Sample {
+                message: "Heal scheduler task failed",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "task_failed"),
+                    ("bucket", "b"),
+                    ("object", "o"),
+                    ("version_id", "None"),
+                ],
+                ..Default::default()
+            },
+            "heal-task-failure",
+        ),
+        (
+            Sample {
+                message: "Committed delete conflicts with the live object generation",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "blocked_delete_generation_conflict"),
+                ],
+                ..Default::default()
+            },
+            "heal-delete-generation-conflict",
+        ),
+        (
+            Sample {
+                message: "Delete recovery found an ambiguous legacy residue; operator inspection is required",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "blocked_delete_legacy_ambiguous"),
+                    ("bucket", "b"),
+                    ("object", "o"),
+                    ("version_id", "None"),
+                ],
+                ..Default::default()
+            },
+            "heal-delete-legacy-ambiguous",
+        ),
+        (
+            Sample {
+                message: "Heal attempt completed without independent verification",
+                fields: &[("event", "heal_scheduler_state"), ("state", "verification_unavailable")],
+                ..Default::default()
+            },
+            "heal-verification-unavailable",
+        ),
+    ] {
+        let hits = engine.matches(&event(&sample));
+        assert!(
+            hits.iter().any(|&index| engine.rules()[index].id == expected),
+            "{expected} did not match its scheduler sample; hits: {:?}",
+            hits.iter()
+                .map(|&index| engine.rules()[index].id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let started = Sample {
+        message: "Heal scheduler task started",
+        fields: &[("event", "heal_scheduler_state"), ("state", "task_started")],
+        ..Default::default()
+    };
+    let hits = engine.matches(&event(&started));
+    assert!(
+        hits.iter().all(|&index| !engine.rules()[index].id.starts_with("heal-")),
+        "task_started must not be diagnosed as a heal failure"
+    );
+}
+
+#[test]
 fn heal_writer_rule_requires_all_targets_and_retains_legacy_messages() {
     let engine = engine();
     for (sample, expected) in [
@@ -342,6 +483,46 @@ fn heal_writer_rule_requires_all_targets_and_retains_legacy_messages() {
             .iter()
             .any(|&index| engine.rules()[index].id == "heal-all-writes-failed");
         assert_eq!(matched, expected);
+    }
+}
+
+#[test]
+fn server_config_corrupt_matches_current_and_legacy_failures_only() {
+    let engine = engine();
+    for (sample, expected) in [
+        (msg("Persisted server config could not be decoded; the read remains failed"), true),
+        (
+            Sample {
+                fields: &[("event", "server_config_decode_failed")],
+                ..msg("config read failed")
+            },
+            true,
+        ),
+        (
+            Sample {
+                fields: &[("event", "server_config_decrypt_failed")],
+                ..msg("config read failed")
+            },
+            true,
+        ),
+        (msg("persisted server config cannot be decoded, object is corrupt"), true),
+        (msg("server config corrupt: invalid JSON"), true),
+        (msg("server config is corrupt after heal"), true),
+        (
+            Sample {
+                level: Some(LogLevel::Warn),
+                fields: &[("event", "server_config_compatibility_ignored"), ("state", "ignored")],
+                ..msg("Persisted server config contains unsupported settings; unknown fields are retained but not applied")
+            },
+            false,
+        ),
+        (msg("config read failed"), false),
+    ] {
+        let matched = engine
+            .matches(&event(&sample))
+            .iter()
+            .any(|&index| engine.rules()[index].id == "server-config-corrupt");
+        assert_eq!(matched, expected, "sample: {} ({:?})", sample.message, sample.fields);
     }
 }
 
@@ -387,6 +568,15 @@ fn smoke_samples_hit_exact_rule_sets() {
         &["unknown-access-key"],
     );
     exact(&msg("HTTP transport failed: BrokenPipe while streaming response body"), &[]);
+    exact(
+        &Sample {
+            fields: &[("event", "startup_endpoint_dns_failed"), ("host", "node5")],
+            ..msg("DNS deadline exhausted")
+        },
+        &["endpoint-resolve-failed"],
+    );
+    exact(&msg("Startup endpoint DNS resolution failed"), &["endpoint-resolve-failed"]);
+    exact(&msg("retrying endpoint local-host detection after temporary DNS error"), &[]);
     // Internode auth failures legitimately hit both the internode rule and
     // the generic client signature rule.
     exact(

@@ -21,17 +21,19 @@
 //! that bucket, and with `bucket`+`object` it flushes that one identity — the
 //! only remediation for a poisoned entry short of a node restart.
 
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::current_object_data_cache;
-use crate::admin::utils::json_response;
+use crate::admin::utils::owned_json_response;
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_object_data_cache::{ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
 use rustfs_policy::policy::action::{Action, AdminAction};
-use s3s::{Body, S3Request, S3Response, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -40,6 +42,8 @@ struct ObjectDataCacheStatsResponse {
     mode: &'static str,
     disabled: bool,
     entries: u64,
+    peak_entries: u64,
+    max_entries: u64,
     lookups: u64,
     hits: u64,
     fills: u64,
@@ -74,16 +78,18 @@ pub fn register_object_data_cache_route(r: &mut S3Router<AdminOperation>) -> std
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize(req: &S3Request<Body>, action: AdminAction) -> S3Result<()> {
-    if req.credentials.is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
-    authorize_admin_request(req, vec![Action::AdminAction(action)]).await?;
-    Ok(())
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
-fn query_value(req: &S3Request<Body>, key: &str) -> Option<String> {
-    req.uri.query().and_then(|query| {
+fn query_value(req: &AdminRequest, key: &str) -> Option<String> {
+    req.uri().query().and_then(|query| {
         url::form_urlencoded::parse(query.as_bytes())
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
@@ -102,16 +108,19 @@ pub struct ObjectDataCacheStatsHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ObjectDataCacheStatsHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::ServerInfoAdminAction).await?;
 
         let response = match current_object_data_cache() {
             Some(adapter) => {
                 let snapshot = adapter.stats();
+                let max_entries = adapter.max_entries();
                 ObjectDataCacheStatsResponse {
                     mode: adapter.mode().as_str(),
                     disabled: adapter.is_disabled(),
                     entries: snapshot.entries,
+                    peak_entries: snapshot.peak_entries,
+                    max_entries,
                     lookups: snapshot.lookups,
                     hits: snapshot.hits,
                     fills: snapshot.fills,
@@ -125,6 +134,8 @@ impl Operation for ObjectDataCacheStatsHandler {
                 mode: "disabled",
                 disabled: true,
                 entries: 0,
+                peak_entries: 0,
+                max_entries: 0,
                 lookups: 0,
                 hits: 0,
                 fills: 0,
@@ -135,7 +146,7 @@ impl Operation for ObjectDataCacheStatsHandler {
             },
         };
 
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -143,7 +154,7 @@ pub struct ObjectDataCacheFlushHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ObjectDataCacheFlushHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;
 
         let bucket = query_value(&req, "bucket");
@@ -170,7 +181,7 @@ impl Operation for ObjectDataCacheFlushHandler {
         };
 
         let (outcome, removed_keys) = invalidation_outcome(&result);
-        json_response(
+        owned_json_response(
             StatusCode::OK,
             &ObjectDataCacheFlushResponse {
                 scope,
@@ -187,7 +198,7 @@ impl Operation for ObjectDataCacheFlushHandler {
 mod tests {
     use super::*;
     use http::HeaderMap;
-    use s3s::S3ErrorCode;
+    use rustfs_s3_types::S3ErrorCode;
 
     #[test]
     fn flush_outcome_maps_removed_and_noop() {
@@ -203,17 +214,12 @@ mod tests {
     /// message they have always returned (rustfs/backlog#1829).
     #[tokio::test]
     async fn authorize_keeps_its_missing_credentials_message() {
-        let req = S3Request {
-            input: Body::from(String::new()),
-            method: Method::GET,
-            uri: "/rustfs/admin/v3/object-data-cache/stats".parse().expect("uri should parse"),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
+        let req =
+            crate::admin::operation::test_support::TestRequest::new(Method::GET, "/rustfs/admin/v3/object-data-cache/stats")
+                .headers(HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(rustfs_s3_types::Body::from(String::new()))
+                .build();
 
         let err = authorize(&req, AdminAction::ServerInfoAdminAction)
             .await

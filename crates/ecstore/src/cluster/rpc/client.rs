@@ -13,22 +13,35 @@
 // limitations under the License.
 
 #[cfg(test)]
-use crate::cluster::rpc::http_auth::RPC_REPLAY_SCOPE_VERSION_HEADER;
+use crate::cluster::fleet_capabilities::{CapabilityBits, FleetCapabilityRuntime};
 use crate::cluster::rpc::http_auth::{
-    AuthenticatedPeerReplayCapabilities, RPC_AUTH_VERSION_HEADER, RPC_AUTH_VERSION_V2, RPC_BOOT_EPOCH_CHALLENGE_HEADER,
-    RPC_CONTENT_SHA256_HEADER, RPC_REPLAY_CACHE_CAPABILITY_HEADER, RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER,
-    RollingMutationBodyDigest, TIMESTAMP_HEADER, internode_rpc_body_digest_strict,
-    verify_tonic_peer_replay_capabilities_response,
+    AuthenticatedPeerCapabilityBitset, AuthenticatedPeerMsgpackCapabilities, AuthenticatedPeerReplayCapabilities,
+    PeerCapabilityBitsetObservation, RPC_AUTH_VERSION_HEADER, RPC_AUTH_VERSION_V2, RPC_BOOT_EPOCH_CHALLENGE_HEADER,
+    RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CONTENT_SHA256_HEADER, RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER,
+    RPC_MSGPACK_MANIFEST_CAPABILITY_V1, RPC_REPLAY_CACHE_CAPABILITY_HEADER, RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER,
+    RollingMutationBodyDigest, TIMESTAMP_HEADER, gen_tonic_replay_scope_headers_with_admission, internode_rpc_body_digest_strict,
+    rpc_background_admission, verify_tonic_peer_capability_bitset_for_authenticated_epoch,
+    verify_tonic_peer_msgpack_capability_for_authenticated_epoch, verify_tonic_peer_replay_capabilities_response,
 };
-use crate::cluster::rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, normalize_tonic_rpc_audience};
+#[cfg(test)]
+use crate::cluster::rpc::http_auth::{
+    CapabilityBitsetAdvertisement, RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+    RPC_REPLAY_SCOPE_VERSION_HEADER, tonic_boot_epoch_response_headers_with_capabilities,
+};
+#[cfg(test)]
+use crate::cluster::rpc::http_auth::{
+    tonic_boot_epoch_response_headers_with_msgpack_capability, tonic_msgpack_manifest_capability_requested,
+};
+use crate::cluster::rpc::{gen_tonic_signature_headers, normalize_tonic_rpc_audience};
 #[cfg(test)]
 use crate::cluster::rpc::{tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers};
-use crate::disk::error::{DiskError, Error as DiskErrorType, RpcStatusError};
+use crate::disk::error::{DiskError, Error as DiskErrorType, RPC_PEER_REPLAY_CAPABILITY_CHANGED, RpcStatusError};
 #[cfg(test)]
 use crate::runtime::sources as runtime_sources;
 use http::{Request as HttpRequest, Response as HttpResponse, Uri};
+use rustfs_common::{GrpcConnectionSnapshot, GrpcConnectionState};
 use rustfs_protos::{
-    ChannelClass, get_channel_for_class,
+    ChannelClass, InternodeChannel, get_internode_channel_for_class,
     proto_gen::node_service::{
         heal_control_service_client::HealControlServiceClient, node_service_client::NodeServiceClient,
         scanner_control_service_client::ScannerControlServiceClient,
@@ -41,10 +54,14 @@ use std::{
     future::Future,
     io::ErrorKind,
     pin::Pin,
-    sync::{LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
     task::{Context, Poll},
+    time::Duration,
 };
-use tonic::{service::interceptor::InterceptedService, transport::Channel};
+use tonic::{codegen::StdError, service::interceptor::InterceptedService};
 use tower::Service;
 use tracing::debug;
 use uuid::Uuid;
@@ -66,11 +83,18 @@ pub(crate) async fn scanner_control_time_out_client(
     addr: &str,
     interceptor: TonicInterceptor,
 ) -> crate::error::Result<ScannerControlServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
+    refresh_revoked_peer_replay_capability(addr).await;
     let interceptor = interceptor.with_rpc_audience(addr)?;
-    let channel = get_channel_for_class(addr, ChannelClass::Control)
+    let channel = get_internode_channel_for_class(addr, ChannelClass::Control)
         .await
         .map_err(|err| crate::error::Error::other(err.to_string()))?;
-    let channel = ReplayScopeChannel::new(channel, interceptor.replay_scope_audience());
+    let connection_state = channel.connection_state();
+    let interceptor = interceptor.with_connection_state(connection_state.clone());
+    let channel = ReplayScopeChannel::new(
+        ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
+        interceptor.replay_scope_audience(),
+        connection_state,
+    );
     let limit = rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_REQUEST_BYTES as usize;
     Ok(ScannerControlServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(limit)
@@ -81,10 +105,17 @@ pub async fn heal_control_time_out_client(
     addr: &str,
     interceptor: TonicInterceptor,
 ) -> Result<HealControlServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, Box<dyn Error>> {
+    refresh_revoked_peer_replay_capability(addr).await;
     let interceptor = interceptor.with_rpc_audience(addr)?;
-    let channel = get_channel_for_class(addr, ChannelClass::Control).await?;
+    let channel = get_internode_channel_for_class(addr, ChannelClass::Control).await?;
+    let connection_state = channel.connection_state();
+    let interceptor = interceptor.with_connection_state(connection_state.clone());
     let max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
-    let channel = ReplayScopeChannel::new(channel, interceptor.replay_scope_audience());
+    let channel = ReplayScopeChannel::new(
+        ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
+        interceptor.replay_scope_audience(),
+        connection_state,
+    );
     Ok(HealControlServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size))
@@ -94,10 +125,17 @@ pub async fn tier_mutation_control_time_out_client(
     addr: &str,
     interceptor: TonicInterceptor,
 ) -> Result<TierMutationControlServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, Box<dyn Error>> {
+    refresh_revoked_peer_replay_capability(addr).await;
     let interceptor = interceptor.with_rpc_audience(addr)?;
-    let channel = get_channel_for_class(addr, ChannelClass::Control).await?;
+    let channel = get_internode_channel_for_class(addr, ChannelClass::Control).await?;
+    let connection_state = channel.connection_state();
+    let interceptor = interceptor.with_connection_state(connection_state.clone());
     let max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
-    let channel = ReplayScopeChannel::new(channel, interceptor.replay_scope_audience());
+    let channel = ReplayScopeChannel::new(
+        ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
+        interceptor.replay_scope_audience(),
+        connection_state,
+    );
     Ok(TierMutationControlServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size))
@@ -105,7 +143,7 @@ pub async fn tier_mutation_control_time_out_client(
 
 /// Build a `NodeServiceClient` bound to the [`ChannelClass`]-appropriate channel for `addr`.
 ///
-/// Bulk `bytes`-carrying RPCs (ReadAll/WriteAll/CompareAndUpdateFile/ReadMultiple/BatchReadVersion) pass
+/// Bulk `bytes`-carrying RPCs, including native pool metadata recovery inventories, pass
 /// [`ChannelClass::Bulk`] so, when channel isolation is enabled, they are physically isolated
 /// from lock/health RPCs; everything else uses [`ChannelClass::Control`]. When isolation is
 /// disabled the two classes resolve to the same cached channel, i.e. legacy behavior.
@@ -114,14 +152,98 @@ pub async fn node_service_time_out_client_for_class(
     interceptor: TonicInterceptor,
     class: ChannelClass,
 ) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, Box<dyn Error>> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    node_service_client_without_capability_refresh(addr, interceptor, class).await
+}
+
+async fn node_service_client_without_capability_refresh(
+    addr: &str,
+    interceptor: TonicInterceptor,
+    class: ChannelClass,
+) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, Box<dyn Error>> {
     let interceptor = interceptor.with_rpc_audience(addr)?;
-    let channel = get_channel_for_class(addr, class).await?;
+    let channel = get_internode_channel_for_class(addr, class).await?;
+    Ok(node_client_on_channel(channel, interceptor))
+}
+
+/// Select the control client before building a batch body. A known rejection
+/// only disables the optional batch route for this peer incarnation.
+pub(crate) async fn node_service_rename_batch_client(
+    addr: &str,
+    interceptor: TonicInterceptor,
+) -> Result<Option<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>>, Box<dyn Error>> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = interceptor.with_rpc_audience(addr)?;
+    let channel = get_internode_channel_for_class(addr, ChannelClass::Control).await?;
+    if let (TonicInterceptor::Signature(signature), Some(connection)) = (&interceptor, channel.connection_snapshot())
+        && let Some(audience) = signature.audience.as_deref()
+        && rename_batch_unsupported(audience, connection)
+    {
+        return Ok(None);
+    }
+    Ok(Some(node_client_on_channel(channel, interceptor)))
+}
+
+pub(crate) async fn staged_shard_verification_client(
+    addr: &str,
+    interceptor: TonicInterceptor,
+) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, Box<dyn Error>> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = interceptor.with_rpc_audience(addr)?;
+    let channel = rustfs_protos::staged_shard_verification_channel(addr).await?;
+    Ok(node_client_on_channel(channel, interceptor))
+}
+
+fn node_client_on_channel(
+    channel: rustfs_protos::InternodeChannel,
+    interceptor: TonicInterceptor,
+) -> NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>> {
+    let connection_state = channel.connection_state();
+    let interceptor = interceptor.with_connection_state(connection_state.clone());
 
     let max_message_size = rustfs_protos::internode_rpc_max_message_size();
-    let channel = ReplayScopeChannel::new(channel, interceptor.replay_scope_audience());
-    Ok(NodeServiceClient::with_interceptor(channel, interceptor)
+    let channel = ReplayScopeChannel::new(
+        ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
+        interceptor.replay_scope_audience(),
+        connection_state,
+    );
+    NodeServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(max_message_size)
-        .max_encoding_message_size(max_message_size))
+        .max_encoding_message_size(max_message_size)
+}
+
+/// Build an eligible request client and capture its peer capability exactly once for this RPC.
+pub(crate) async fn node_service_time_out_client_for_class_with_msgpack_policy(
+    addr: &str,
+    interceptor: TonicInterceptor,
+    class: ChannelClass,
+) -> Result<
+    (
+        NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>,
+        MsgpackSendPolicy,
+    ),
+    Box<dyn Error>,
+> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = interceptor.with_rpc_audience(addr)?;
+    let audience = interceptor.replay_scope_audience();
+    let channel = get_internode_channel_for_class(addr, class).await?;
+    let connection_state = channel.connection_state();
+    let policy =
+        prepare_msgpack_send_policy(audience.as_deref(), connection_state.as_ref().and_then(GrpcConnectionState::snapshot));
+    let interceptor = interceptor.with_connection_state(connection_state.clone());
+    let max_message_size = rustfs_protos::internode_rpc_max_message_size();
+    let channel = ReplayScopeChannel::new(
+        ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
+        audience,
+        connection_state,
+    );
+    Ok((
+        NodeServiceClient::with_interceptor(channel, interceptor)
+            .max_decoding_message_size(max_message_size)
+            .max_encoding_message_size(max_message_size),
+        policy,
+    ))
 }
 
 pub(crate) async fn node_service_delete_recovery_client(
@@ -129,11 +251,18 @@ pub(crate) async fn node_service_delete_recovery_client(
     interceptor: TonicInterceptor,
     timeout: std::time::Duration,
 ) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, DiskError> {
+    refresh_revoked_peer_replay_capability(addr).await;
     let interceptor = interceptor.with_rpc_audience(addr).map_err(DiskError::from)?;
-    let channel = rustfs_protos::create_channel_with_timeout(addr, timeout)
+    let channel = rustfs_protos::create_internode_channel_with_timeout(addr, timeout)
         .await
         .map_err(|error| DiskError::RemoteClientUnavailable(error.to_string()))?;
-    let channel = ReplayScopeChannel::new(channel, interceptor.replay_scope_audience());
+    let connection_state = channel.connection_state();
+    let interceptor = interceptor.with_connection_state(connection_state.clone());
+    let channel = ReplayScopeChannel::new(
+        ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
+        interceptor.replay_scope_audience(),
+        connection_state,
+    );
     let max_message_size = rustfs_protos::internode_rpc_max_message_size();
     Ok(NodeServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(max_message_size)
@@ -246,10 +375,332 @@ pub(crate) fn is_network_like_disk_error(err: &DiskErrorType) -> bool {
 pub struct ReplayScopeChannel<S> {
     inner: S,
     audience: Option<String>,
+    connection_state: Option<GrpcConnectionState>,
+    #[cfg(test)]
+    expected_topology_fingerprint: Option<String>,
 }
 
 /// The channel type used by internode clients after v2 authentication and replay-scope handling.
-pub type AuthenticatedChannel = ReplayScopeChannel<Channel>;
+pub type AuthenticatedChannel = ReplayScopeChannel<ConnectionGenerationChannel<BatchLockDeadlineChannel<InternodeChannel>>>;
+
+const CONNECTION_GENERATION_PENDING: u8 = 0;
+const CONNECTION_GENERATION_DISPATCHED: u8 = 1;
+const CONNECTION_GENERATION_REJECTED: u8 = 2;
+
+#[derive(Debug)]
+struct ConnectionGenerationGuardInner {
+    expected: GrpcConnectionSnapshot,
+    expected_boot_epoch: Option<Uuid>,
+    outcome: AtomicU8,
+}
+
+/// A request-owned proof that its encoded body targets one physical connection generation.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnectionGenerationGuard(Arc<ConnectionGenerationGuardInner>);
+
+impl ConnectionGenerationGuard {
+    pub(crate) fn new(expected: GrpcConnectionSnapshot) -> Self {
+        Self(Arc::new(ConnectionGenerationGuardInner {
+            expected,
+            expected_boot_epoch: None,
+            outcome: AtomicU8::new(CONNECTION_GENERATION_PENDING),
+        }))
+    }
+
+    fn for_peer_capability(expected: GrpcConnectionSnapshot, boot_epoch: Uuid) -> Self {
+        Self(Arc::new(ConnectionGenerationGuardInner {
+            expected,
+            expected_boot_epoch: Some(boot_epoch),
+            outcome: AtomicU8::new(CONNECTION_GENERATION_PENDING),
+        }))
+    }
+
+    fn expected_peer_capability(&self) -> Option<(GrpcConnectionSnapshot, Uuid)> {
+        self.0.expected_boot_epoch.map(|boot_epoch| (self.0.expected, boot_epoch))
+    }
+
+    fn reject_before_dispatch(&self) {
+        let _ = self.0.outcome.compare_exchange(
+            CONNECTION_GENERATION_PENDING,
+            CONNECTION_GENERATION_REJECTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn validate_before_call(&self, current: Option<GrpcConnectionSnapshot>) -> Result<(), StaleConnectionGenerationError> {
+        if self.0.outcome.load(Ordering::Acquire) == CONNECTION_GENERATION_PENDING && current == Some(self.0.expected) {
+            return Ok(());
+        }
+        self.reject_before_dispatch();
+        Err(StaleConnectionGenerationError::new(self.0.expected, current))
+    }
+
+    fn begin_payload(&self, current: Option<GrpcConnectionSnapshot>) -> Result<(), tonic::Status> {
+        if current != Some(self.0.expected) {
+            self.reject_before_dispatch();
+            return Err(stale_connection_generation_status());
+        }
+        self.0
+            .outcome
+            .compare_exchange(
+                CONNECTION_GENERATION_PENDING,
+                CONNECTION_GENERATION_DISPATCHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| stale_connection_generation_status())
+    }
+
+    fn rejected_before_dispatch(&self) -> bool {
+        self.0.outcome.load(Ordering::Acquire) == CONNECTION_GENERATION_REJECTED
+    }
+}
+
+fn stale_connection_generation_status() -> tonic::Status {
+    tonic::Status::aborted("internode connection generation changed before request dispatch")
+}
+
+#[derive(Debug)]
+struct StaleConnectionGenerationError {
+    expected: GrpcConnectionSnapshot,
+    current: Option<GrpcConnectionSnapshot>,
+    status: tonic::Status,
+}
+
+impl StaleConnectionGenerationError {
+    fn new(expected: GrpcConnectionSnapshot, current: Option<GrpcConnectionSnapshot>) -> Self {
+        Self {
+            expected,
+            current,
+            status: stale_connection_generation_status(),
+        }
+    }
+}
+
+impl std::fmt::Display for StaleConnectionGenerationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "internode connection changed before dispatch (expected {:?}, current {:?})",
+            self.expected, self.current
+        )
+    }
+}
+
+impl Error for StaleConnectionGenerationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.status)
+    }
+}
+
+pin_project_lite::pin_project! {
+    #[project = ConnectionGenerationFutureProj]
+    #[doc(hidden)]
+    pub enum ConnectionGenerationFuture<F, Response> {
+        Inner { #[pin] future: F },
+        Rejected { #[pin] future: std::future::Ready<Result<Response, StdError>> },
+    }
+}
+
+impl<F, Response, InnerError> Future for ConnectionGenerationFuture<F, Response>
+where
+    F: Future<Output = Result<Response, InnerError>>,
+    InnerError: Into<StdError>,
+{
+    type Output = Result<Response, StdError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            ConnectionGenerationFutureProj::Inner { future } => future.poll(context).map_err(Into::into),
+            ConnectionGenerationFutureProj::Rejected { future } => future.poll(context),
+        }
+    }
+}
+
+/// Rejects a stale encoded request before dispatching any body data to tonic's channel.
+#[derive(Clone, Debug)]
+pub struct ConnectionGenerationChannel<S> {
+    inner: S,
+    connection_state: Option<GrpcConnectionState>,
+}
+
+impl<S> ConnectionGenerationChannel<S> {
+    fn new(inner: S, connection_state: Option<GrpcConnectionState>) -> Self {
+        Self { inner, connection_state }
+    }
+}
+
+impl<S> Service<HttpRequest<tonic::body::Body>> for ConnectionGenerationChannel<S>
+where
+    S: Service<HttpRequest<tonic::body::Body>>,
+    S::Error: Into<StdError>,
+{
+    type Response = S::Response;
+    type Error = StdError;
+    type Future = ConnectionGenerationFuture<S::Future, S::Response>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(context).map_err(Into::into)
+    }
+
+    fn call(&mut self, mut request: HttpRequest<tonic::body::Body>) -> Self::Future {
+        let Some(guard) = request.extensions().get::<ConnectionGenerationGuard>().cloned() else {
+            return ConnectionGenerationFuture::Inner {
+                future: self.inner.call(request),
+            };
+        };
+        let current = self.connection_state.as_ref().and_then(GrpcConnectionState::snapshot);
+        if let Err(error) = guard.validate_before_call(current) {
+            return ConnectionGenerationFuture::Rejected {
+                future: std::future::ready(Err(Box::new(error))),
+            };
+        }
+        let body = std::mem::replace(request.body_mut(), tonic::body::Body::empty());
+        *request.body_mut() = tonic::body::Body::new(ConnectionGenerationBody {
+            inner: body,
+            guard,
+            connection_state: self.connection_state.clone(),
+            checked: false,
+            failed: false,
+        });
+        ConnectionGenerationFuture::Inner {
+            future: self.inner.call(request),
+        }
+    }
+}
+
+struct ConnectionGenerationBody {
+    inner: tonic::body::Body,
+    guard: ConnectionGenerationGuard,
+    connection_state: Option<GrpcConnectionState>,
+    checked: bool,
+    failed: bool,
+}
+
+impl http_body::Body for ConnectionGenerationBody {
+    type Data = bytes::Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(context));
+        if let Some(Ok(frame)) = &frame
+            && frame.is_data()
+            && !self.checked
+        {
+            let current = self.connection_state.as_ref().and_then(GrpcConnectionState::snapshot);
+            if let Err(error) = self.guard.begin_payload(current) {
+                self.failed = true;
+                return Poll::Ready(Some(Err(error)));
+            }
+            self.checked = true;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.failed || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Gate lock-batch payloads after the transport's internal readiness queues.
+/// Other RPC bodies pass through without an additional wrapper.
+#[derive(Clone, Debug)]
+pub struct BatchLockDeadlineChannel<S> {
+    inner: S,
+}
+
+impl<S> BatchLockDeadlineChannel<S> {
+    fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S> Service<HttpRequest<tonic::body::Body>> for BatchLockDeadlineChannel<S>
+where
+    S: Service<HttpRequest<tonic::body::Body>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: HttpRequest<tonic::body::Body>) -> Self::Future {
+        if let Some(deadline) = request.extensions().get::<BatchLockRpcDeadline>().cloned() {
+            let body = std::mem::replace(request.body_mut(), tonic::body::Body::empty());
+            *request.body_mut() = tonic::body::Body::new(BatchLockDeadlineBody {
+                inner: body,
+                deadline,
+                dispatched: false,
+                failed: false,
+            });
+        }
+        self.inner.call(request)
+    }
+}
+
+struct BatchLockDeadlineBody {
+    inner: tonic::body::Body,
+    deadline: BatchLockRpcDeadline,
+    dispatched: bool,
+    failed: bool,
+}
+
+impl http_body::Body for BatchLockDeadlineBody {
+    type Data = bytes::Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        if !self.dispatched
+            && let Err(error) = self.deadline.remaining_before_dispatch()
+        {
+            self.failed = true;
+            return Poll::Ready(Some(Err(error)));
+        }
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        if let Some(Ok(frame)) = &frame
+            && frame.is_data()
+            && !self.dispatched
+        {
+            // Codec work can consume the deadline in this poll. Arbitrate only
+            // after encoding, immediately before any payload leaves the body.
+            if let Err(error) = self.deadline.mark_dispatched() {
+                self.failed = true;
+                return Poll::Ready(Some(Err(error)));
+            }
+            self.dispatched = true;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.failed || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PeerReplayCapability {
@@ -257,21 +708,272 @@ enum PeerReplayCapability {
     Revoked,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerMsgpackCapability {
+    Capable { boot_epoch: Uuid, connection_generation: u64 },
+    Unsupported { boot_epoch: Uuid, connection_generation: u64 },
+    Revoked { connection_generation: u64 },
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct PeerReplayState {
     boot_epoch: Option<Uuid>,
     cache_capability: Option<PeerReplayCapability>,
+    // Compatibility state for unit services and externally injected untracked channels. Production
+    // channels use the per-channel map in `PeerReplayRegistry`.
+    msgpack_capability: Option<PeerMsgpackCapability>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PeerReplayStateSnapshot(PeerReplayState);
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PeerReplayStateSnapshot {
+    replay: PeerReplayState,
+    connection: Option<GrpcConnectionSnapshot>,
+    msgpack_capability: Option<PeerMsgpackCapability>,
+}
 
-static PEER_REPLAY_STATES: LazyLock<Mutex<HashMap<String, PeerReplayState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+impl PeerReplayStateSnapshot {
+    #[cfg(test)]
+    fn untracked(replay: PeerReplayState) -> Self {
+        Self {
+            msgpack_capability: replay.msgpack_capability,
+            replay,
+            connection: None,
+        }
+    }
+}
+
+/// Observe-only snapshot of a peer's versioned fleet capability bitset for one authenticated epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerFleetCapabilityObservation {
+    /// Peer proved its capability bitset for the expected topology fingerprint.
+    Supported(AuthenticatedPeerCapabilityBitset),
+    /// Peer omitted the versioned capability bitset headers (`1.0.x` peer compatibility).
+    Unsupported { boot_epoch: Uuid },
+    /// Peer sent malformed, partial, unknown-version, wrong-topology, or tampered bitset headers.
+    Rejected { boot_epoch: Uuid },
+}
+
+impl PeerFleetCapabilityObservation {
+    /// Return the authenticated peer boot epoch associated with this observation.
+    #[must_use]
+    pub const fn boot_epoch(self) -> Uuid {
+        match self {
+            Self::Supported(bitset) => bitset.boot_epoch,
+            Self::Unsupported { boot_epoch } | Self::Rejected { boot_epoch } => boot_epoch,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RecordedFleetCapabilityObservation {
+    topology_fingerprint: String,
+    dispatch_seq: u64,
+    recorded_seq: u64,
+    observation: PeerFleetCapabilityObservation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingFleetCapabilityObservation {
+    topology_fingerprint: String,
+    dispatch_seq: u64,
+    expected_topology_epoch: Option<u64>,
+    observation: PeerFleetCapabilityObservation,
+}
+
+// Bounds state left by explicitly rebuilt channel IDs. Eviction only forces that connection to
+// request another proof; it cannot enable msgpack sending.
+const MSGPACK_CONNECTION_STATES_PER_PEER: usize = 64;
+const RENAME_BATCH_REJECTION_CAPACITY: usize = 512;
+const FLEET_CAPABILITY_PEER_CAPACITY: usize = 512;
+
+/// Monotonic invalidation epoch bumped whenever the cluster's fleet probe topology changes or
+/// enters conflict so in-flight pre-cutover RPC responses cannot repopulate stale observations.
+static FLEET_CAPABILITY_TOPOLOGY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct PeerReplayRegistry {
+    replay: HashMap<String, PeerReplayState>,
+    msgpack_by_channel: HashMap<String, HashMap<u64, PeerMsgpackCapability>>,
+    rename_batch_rejections: HashMap<String, (GrpcConnectionSnapshot, Uuid)>,
+    fleet_capability_by_peer: HashMap<String, RecordedFleetCapabilityObservation>,
+    fleet_capability_dispatch_seq: u64,
+    fleet_capability_record_seq: u64,
+}
+
+impl PeerReplayRegistry {
+    fn snapshot(&self, audience: &str, connection: Option<GrpcConnectionSnapshot>) -> PeerReplayStateSnapshot {
+        let replay = self.replay.get(audience).copied().unwrap_or_default();
+        let msgpack_capability = match connection {
+            Some(connection) => self
+                .msgpack_by_channel
+                .get(audience)
+                .and_then(|channels| channels.get(&connection.channel_id))
+                .copied(),
+            None => replay.msgpack_capability,
+        };
+        PeerReplayStateSnapshot {
+            replay,
+            connection,
+            msgpack_capability,
+        }
+    }
+
+    fn set_msgpack_capability(
+        &mut self,
+        audience: &str,
+        connection: Option<GrpcConnectionSnapshot>,
+        capability: PeerMsgpackCapability,
+    ) {
+        let Some(connection) = connection else {
+            self.replay.entry(audience.to_owned()).or_default().msgpack_capability = Some(capability);
+            return;
+        };
+        let channels = self.msgpack_by_channel.entry(audience.to_owned()).or_default();
+        if channels.len() >= MSGPACK_CONNECTION_STATES_PER_PEER
+            && !channels.contains_key(&connection.channel_id)
+            && let Some(victim) = channels.keys().next().copied()
+        {
+            channels.remove(&victim);
+        }
+        channels.insert(connection.channel_id, capability);
+    }
+
+    fn next_fleet_capability_dispatch_seq(&mut self) -> u64 {
+        self.fleet_capability_dispatch_seq = self.fleet_capability_dispatch_seq.wrapping_add(1).max(1);
+        self.fleet_capability_dispatch_seq
+    }
+
+    fn set_fleet_capability(
+        &mut self,
+        audience: &str,
+        topology_fingerprint: String,
+        dispatch_seq: u64,
+        observation: PeerFleetCapabilityObservation,
+    ) {
+        if let Some(existing) = self.fleet_capability_by_peer.get(audience)
+            && existing.observation.boot_epoch() == observation.boot_epoch()
+            && existing.topology_fingerprint == topology_fingerprint
+            && dispatch_seq != 0
+            && existing.dispatch_seq > dispatch_seq
+        {
+            return;
+        }
+        if self.fleet_capability_by_peer.len() >= FLEET_CAPABILITY_PEER_CAPACITY
+            && !self.fleet_capability_by_peer.contains_key(audience)
+            && let Some(victim) = self
+                .fleet_capability_by_peer
+                .iter()
+                .min_by_key(|(_, entry)| entry.recorded_seq)
+                .map(|(key, _)| key.clone())
+        {
+            self.fleet_capability_by_peer.remove(&victim);
+        }
+        self.fleet_capability_record_seq = self.fleet_capability_record_seq.wrapping_add(1).max(1);
+        let recorded_seq = self.fleet_capability_record_seq;
+        self.fleet_capability_by_peer.insert(
+            audience.to_owned(),
+            RecordedFleetCapabilityObservation {
+                topology_fingerprint,
+                dispatch_seq,
+                recorded_seq,
+                observation,
+            },
+        );
+    }
+}
+
+static PEER_REPLAY_STATES: LazyLock<Mutex<PeerReplayRegistry>> = LazyLock::new(|| Mutex::new(PeerReplayRegistry::default()));
+
+fn rename_batch_unsupported(audience: &str, connection: GrpcConnectionSnapshot) -> bool {
+    PEER_REPLAY_STATES.lock().is_ok_and(|states| {
+        states
+            .rename_batch_rejections
+            .get(audience)
+            .is_some_and(|(known, boot_epoch)| {
+                *known == connection
+                    && states.replay.get(audience).is_some_and(|state| {
+                        state.boot_epoch == Some(*boot_epoch) && state.cache_capability != Some(PeerReplayCapability::Revoked)
+                    })
+            })
+    })
+}
+
+impl PeerReplayRegistry {
+    fn remember_rename_batch_rejection(&mut self, audience: String, connection: GrpcConnectionSnapshot, boot_epoch: Uuid) {
+        if !self.replay.get(&audience).is_some_and(|state| {
+            state.boot_epoch == Some(boot_epoch) && state.cache_capability != Some(PeerReplayCapability::Revoked)
+        }) || self
+            .rename_batch_rejections
+            .get(&audience)
+            .is_some_and(|(known, _)| known.generation >= connection.generation)
+        {
+            return;
+        }
+
+        // Eviction only permits another ordinary batch attempt.
+        if self.rename_batch_rejections.len() >= RENAME_BATCH_REJECTION_CAPACITY
+            && !self.rename_batch_rejections.contains_key(&audience)
+            && let Some(victim) = self.rename_batch_rejections.keys().next().cloned()
+        {
+            self.rename_batch_rejections.remove(&victim);
+        }
+        self.rename_batch_rejections.insert(audience, (connection, boot_epoch));
+    }
+}
+
+fn remember_rename_batch_rejection(audience: String, connection: GrpcConnectionSnapshot, boot_epoch: Uuid) {
+    if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
+        states.remember_rename_batch_rejection(audience, connection, boot_epoch);
+    }
+}
+
+fn explicit_batch_rejection(status: http::StatusCode, headers: &http::HeaderMap) -> bool {
+    status == http::StatusCode::OK
+        && headers.get("grpc-status").is_some_and(|value| value.as_bytes() == b"12")
+        && !headers.contains_key("grpc-status-details-bin")
+        && tonic::Status::from_header_map(headers).is_some_and(|status| status.code() == tonic::Code::Unimplemented)
+}
 
 impl<S> ReplayScopeChannel<S> {
-    fn new(inner: S, audience: Option<String>) -> Self {
-        Self { inner, audience }
+    fn new(inner: S, audience: Option<String>, connection_state: Option<GrpcConnectionState>) -> Self {
+        Self {
+            inner,
+            audience,
+            connection_state,
+            #[cfg(test)]
+            expected_topology_fingerprint: None,
+        }
     }
+
+    #[cfg(test)]
+    fn with_expected_topology_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.expected_topology_fingerprint = Some(fingerprint.into());
+        self
+    }
+}
+
+/// Invalidate all cached observe-only peer fleet capability observations across a topology change
+/// or topology conflict and advance the topology epoch so in-flight pre-cutover RPC responses are
+/// discarded fail-closed.
+pub(crate) fn clear_all_peer_fleet_capabilities() {
+    FLEET_CAPABILITY_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
+        states.fleet_capability_by_peer.clear();
+    }
+}
+
+/// Read the latest observe-only fleet capability bitset observation recorded for `audience`.
+///
+/// Normalizes `audience` to match `PeerReplayRegistry`'s canonical lowercase authority keys.
+#[must_use]
+pub fn peer_observed_fleet_capability(audience: &str) -> Option<PeerFleetCapabilityObservation> {
+    let normalized = normalize_tonic_rpc_audience(audience).ok()?;
+    PEER_REPLAY_STATES.lock().ok().and_then(|states| {
+        states
+            .fleet_capability_by_peer
+            .get(&normalized)
+            .map(|entry| entry.observation)
+    })
 }
 
 #[allow(dead_code, reason = "replay-state probe asserted by this file's tests (backlog#1823)")]
@@ -279,8 +981,312 @@ fn peer_replay_state(audience: &str) -> PeerReplayState {
     PEER_REPLAY_STATES
         .lock()
         .ok()
-        .and_then(|states| states.get(audience).copied())
+        .and_then(|states| states.replay.get(audience).copied())
         .unwrap_or_default()
+}
+
+/// Whether the next authenticated response should carry a fresh capability proof.
+///
+/// This state remains observational until the encoder captures this generation and the transport
+/// rejects a stale generation before dispatch; it must not by itself authorize omitting JSON.
+fn should_request_msgpack_capability(state: PeerReplayStateSnapshot) -> bool {
+    let expected_generation = state.connection.map_or(0, |connection| connection.generation);
+    match (state.replay.boot_epoch, state.msgpack_capability) {
+        (
+            Some(boot_epoch),
+            Some(
+                PeerMsgpackCapability::Capable {
+                    boot_epoch: capability_epoch,
+                    connection_generation,
+                }
+                | PeerMsgpackCapability::Unsupported {
+                    boot_epoch: capability_epoch,
+                    connection_generation,
+                },
+            ),
+        ) => boot_epoch != capability_epoch || expected_generation != connection_generation,
+        _ => true,
+    }
+}
+
+fn validate_peer_capability_guard(guard: &ConnectionGenerationGuard, state: PeerReplayStateSnapshot) {
+    let Some((expected_connection, expected_boot_epoch)) = guard.expected_peer_capability() else {
+        return;
+    };
+    let capability_is_current = state.connection == Some(expected_connection)
+        && state.replay.boot_epoch == Some(expected_boot_epoch)
+        && matches!(
+            state.msgpack_capability,
+            Some(PeerMsgpackCapability::Capable {
+                boot_epoch,
+                connection_generation,
+            }) if boot_epoch == expected_boot_epoch
+                && connection_generation == expected_connection.generation
+        );
+    if !capability_is_current {
+        guard.reject_before_dispatch();
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MsgpackSendMode {
+    DualWrite,
+    ManualFleet,
+    PeerCapable { guard: ConnectionGenerationGuard },
+}
+
+/// One eligible RPC's immutable JSON/msgpack decision and optional pre-dispatch guard.
+#[derive(Clone, Debug)]
+pub(crate) struct MsgpackSendPolicy {
+    mode: MsgpackSendMode,
+}
+
+impl MsgpackSendPolicy {
+    #[cfg(test)]
+    pub(crate) fn for_test(omit_eligible_json: bool) -> Self {
+        Self {
+            mode: if omit_eligible_json {
+                MsgpackSendMode::ManualFleet
+            } else {
+                MsgpackSendMode::DualWrite
+            },
+        }
+    }
+
+    fn dual_write(reason: &'static str) -> Self {
+        rustfs_io_metrics::internode_metrics::global_internode_metrics().record_msgpack_send_decision("dual_write", reason);
+        Self {
+            mode: MsgpackSendMode::DualWrite,
+        }
+    }
+
+    fn manual_fleet() -> Self {
+        rustfs_io_metrics::internode_metrics::global_internode_metrics()
+            .record_msgpack_send_decision("msgpack_only", "manual_fleet");
+        Self {
+            mode: MsgpackSendMode::ManualFleet,
+        }
+    }
+
+    fn peer_capable(connection: GrpcConnectionSnapshot, boot_epoch: Uuid) -> Self {
+        rustfs_io_metrics::internode_metrics::global_internode_metrics()
+            .record_msgpack_send_decision("msgpack_only", "peer_capable");
+        Self {
+            mode: MsgpackSendMode::PeerCapable {
+                guard: ConnectionGenerationGuard::for_peer_capability(connection, boot_epoch),
+            },
+        }
+    }
+
+    pub(crate) fn omit_eligible_json(&self) -> bool {
+        !matches!(self.mode, MsgpackSendMode::DualWrite)
+    }
+
+    pub(crate) fn guard_request<T>(&self, request: &mut tonic::Request<T>) {
+        if let MsgpackSendMode::PeerCapable { guard } = &self.mode {
+            request.extensions_mut().insert(guard.clone());
+        }
+    }
+
+    /// Switch one peer-capability attempt to dual-write only after a proven local rejection.
+    pub(crate) fn retry_dual_write_after_local_rejection(&mut self) -> bool {
+        let rejected = matches!(
+            &self.mode,
+            MsgpackSendMode::PeerCapable { guard } if guard.rejected_before_dispatch()
+        );
+        if rejected {
+            *self = Self::dual_write("peer_revoked");
+        }
+        rejected
+    }
+}
+
+fn prepare_msgpack_send_policy(audience: Option<&str>, connection: Option<GrpcConnectionSnapshot>) -> MsgpackSendPolicy {
+    prepare_msgpack_send_policy_with_gates(
+        audience,
+        connection,
+        rustfs_protos::internode_rpc_msgpack_only(),
+        rustfs_protos::internode_rpc_msgpack_peer_capability_enabled(),
+    )
+}
+
+fn prepare_msgpack_send_policy_with_gates(
+    audience: Option<&str>,
+    connection: Option<GrpcConnectionSnapshot>,
+    manual_fleet: bool,
+    peer_capability: bool,
+) -> MsgpackSendPolicy {
+    if manual_fleet {
+        return MsgpackSendPolicy::manual_fleet();
+    }
+    if !peer_capability {
+        return MsgpackSendPolicy::dual_write("not_requested");
+    }
+    let (Some(audience), Some(connection)) = (audience, connection) else {
+        return MsgpackSendPolicy::dual_write("peer_unknown");
+    };
+    let Ok(states) = PEER_REPLAY_STATES.lock() else {
+        return MsgpackSendPolicy::dual_write("peer_unknown");
+    };
+    let snapshot = states.snapshot(audience, Some(connection));
+    let (capable_epoch, revoked) = match (snapshot.replay.boot_epoch, snapshot.msgpack_capability) {
+        (
+            Some(boot_epoch),
+            Some(PeerMsgpackCapability::Capable {
+                boot_epoch: capability_epoch,
+                connection_generation,
+            }),
+        ) if boot_epoch == capability_epoch && connection.generation == connection_generation => (Some(boot_epoch), false),
+        (_, Some(PeerMsgpackCapability::Revoked { connection_generation })) if connection.generation == connection_generation => {
+            (None, true)
+        }
+        _ => (None, false),
+    };
+    drop(states);
+    if let Some(boot_epoch) = capable_epoch {
+        MsgpackSendPolicy::peer_capable(connection, boot_epoch)
+    } else if revoked {
+        MsgpackSendPolicy::dual_write("peer_revoked")
+    } else {
+        MsgpackSendPolicy::dual_write("peer_unknown")
+    }
+}
+
+pub(crate) fn peer_authenticated_boot_epoch_for_addr(addr: &str) -> Option<Uuid> {
+    let uri = addr.parse::<Uri>().ok()?;
+    let audience = uri
+        .authority()
+        .and_then(|authority| normalize_tonic_rpc_audience(authority.as_str()).ok())?;
+    PEER_REPLAY_STATES
+        .lock()
+        .ok()
+        .and_then(|states| states.replay.get(&audience).and_then(|state| state.boot_epoch))
+}
+
+#[cfg(test)]
+pub(crate) fn set_peer_authenticated_boot_epoch_for_addr_for_test(addr: &str, boot_epoch: Option<Uuid>) {
+    let Ok(uri) = addr.parse::<Uri>() else {
+        return;
+    };
+    let Some(Ok(audience)) = uri
+        .authority()
+        .map(|authority| normalize_tonic_rpc_audience(authority.as_str()))
+    else {
+        return;
+    };
+    let previous = if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
+        let entry = states.replay.entry(audience.clone()).or_default();
+        let prev = entry.boot_epoch;
+        entry.boot_epoch = boot_epoch;
+        prev
+    } else {
+        None
+    };
+    if let (Some(old_epoch), Some(new_epoch)) = (previous, boot_epoch)
+        && old_epoch != new_epoch
+    {
+        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        let _ = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
+        super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForceBootEpochProbe;
+
+const REPLAY_CAPABILITY_REFRESH_TIMEOUT: Duration = Duration::from_millis(1500);
+const REPLAY_CAPABILITY_REFRESH_BACKOFF: Duration = Duration::from_millis(500);
+const REPLAY_CAPABILITY_REFRESH_GATE_CAPACITY: usize = 512;
+
+static REPLAY_CAPABILITY_REFRESH_NOT_BEFORE: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rpc_audience_for_addr(addr: &str) -> Option<String> {
+    let uri = addr.parse::<Uri>().ok()?;
+    uri.authority()
+        .and_then(|authority| normalize_tonic_rpc_audience(authority.as_str()).ok())
+}
+
+fn peer_replay_cache_revoked(audience: &str) -> bool {
+    PEER_REPLAY_STATES.lock().is_ok_and(|states| {
+        matches!(
+            states.replay.get(audience).and_then(|state| state.cache_capability),
+            Some(PeerReplayCapability::Revoked)
+        )
+    })
+}
+
+fn reserve_replay_capability_refresh(audience: &str, hold: Duration) -> bool {
+    let Ok(mut gates) = REPLAY_CAPABILITY_REFRESH_NOT_BEFORE.lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if gates.get(audience).is_some_and(|next| *next > now) {
+        return false;
+    }
+    if gates.len() >= REPLAY_CAPABILITY_REFRESH_GATE_CAPACITY && !gates.contains_key(audience) {
+        gates.retain(|_, next| *next > now);
+    }
+    if gates.len() >= REPLAY_CAPABILITY_REFRESH_GATE_CAPACITY && !gates.contains_key(audience) {
+        return false;
+    }
+    gates.insert(audience.to_owned(), now + hold);
+    true
+}
+
+fn defer_replay_capability_refresh(audience: &str) {
+    if let Ok(mut gates) = REPLAY_CAPABILITY_REFRESH_NOT_BEFORE.lock() {
+        gates.insert(audience.to_owned(), std::time::Instant::now() + REPLAY_CAPABILITY_REFRESH_BACKOFF);
+    }
+}
+
+fn clear_replay_capability_refresh_gate(audience: &str) {
+    if let Ok(mut gates) = REPLAY_CAPABILITY_REFRESH_NOT_BEFORE.lock() {
+        gates.remove(audience);
+    }
+}
+
+/// A restart can revoke a pinned replay-cache capability. Body-bound mutations
+/// stay fail-closed until this signed read-only probe proves the new epoch.
+/// One probe is in flight per audience; a peer that stays revoked is not probed
+/// again until the backoff measured from that probe's completion.
+async fn refresh_revoked_peer_replay_capability(addr: &str) {
+    let Some(audience) = rpc_audience_for_addr(addr) else {
+        return;
+    };
+    if !peer_replay_cache_revoked(&audience) || !reserve_replay_capability_refresh(&audience, REPLAY_CAPABILITY_REFRESH_TIMEOUT) {
+        return;
+    }
+    let _ = probe_authenticated_peer_boot_epoch_for_addr(addr, REPLAY_CAPABILITY_REFRESH_TIMEOUT).await;
+    if peer_replay_cache_revoked(&audience) {
+        defer_replay_capability_refresh(&audience);
+        return;
+    }
+    clear_replay_capability_refresh_gate(&audience);
+}
+
+/// Actively probe a peer's cryptographically authenticated boot epoch via a signed v2 gRPC `Ping`
+/// with a fresh challenge nonce (bypassing any stale v3 replay-scope epoch so a restarted peer can
+/// answer the challenge and prove its new boot epoch).
+pub(crate) async fn probe_authenticated_peer_boot_epoch_for_addr(addr: &str, timeout: Duration) -> Option<Uuid> {
+    let probe = async {
+        let mut client = node_service_client_without_capability_refresh(
+            addr,
+            TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
+            ChannelClass::Control,
+        )
+        .await
+        .ok()?;
+        let mut request = tonic::Request::new(rustfs_protos::proto_gen::node_service::PingRequest {
+            version: 1,
+            body: bytes::Bytes::new(),
+        });
+        request.extensions_mut().insert(ForceBootEpochProbe);
+        let _ = client.ping(request).await;
+        peer_authenticated_boot_epoch_for_addr(addr)
+    };
+    tokio::time::timeout(timeout, probe).await.ok().flatten()
 }
 
 pub(crate) fn clear_peer_replay_state_for_addr(addr: &str) -> std::io::Result<()> {
@@ -292,64 +1298,203 @@ pub(crate) fn clear_peer_replay_state_for_addr(addr: &str) -> std::io::Result<()
         .map(|authority| normalize_tonic_rpc_audience(authority.as_str()))
         .ok_or_else(|| std::io::Error::other("Missing gRPC peer authority"))??;
     if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
-        states.remove(&audience);
+        states.replay.remove(&audience);
+        states.msgpack_by_channel.remove(&audience);
+        states.rename_batch_rejections.remove(&audience);
+        states.fleet_capability_by_peer.remove(&audience);
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_peer_replay_response(
     audience: String,
     sent_state: PeerReplayState,
     response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
 ) {
+    apply_peer_capabilities_response(audience, sent_state, response, None);
+}
+
+#[cfg(test)]
+fn apply_peer_capabilities_response(
+    audience: String,
+    sent_state: PeerReplayState,
+    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
+    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
+) {
+    apply_peer_capabilities_response_for_connection(
+        audience,
+        PeerReplayStateSnapshot::untracked(sent_state),
+        replay_response,
+        msgpack_response,
+        None,
+    );
+}
+
+#[cfg(test)]
+fn apply_peer_capabilities_response_for_connection(
+    audience: String,
+    sent_state: PeerReplayStateSnapshot,
+    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
+    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
+    current_connection: Option<GrpcConnectionSnapshot>,
+) {
+    apply_peer_capabilities_response_for_connection_inner(
+        audience,
+        sent_state,
+        replay_response,
+        msgpack_response,
+        None,
+        current_connection,
+        false,
+    );
+}
+
+fn apply_peer_capabilities_response_for_connection_inner(
+    audience: String,
+    sent_state: PeerReplayStateSnapshot,
+    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
+    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
+    fleet_capability_observation: Option<PendingFleetCapabilityObservation>,
+    current_connection: Option<GrpcConnectionSnapshot>,
+    allow_revoked_legacy_rollback: bool,
+) {
+    let mut changed_boot_epoch: Option<(Uuid, Uuid, bool)> = None;
+    let mut first_authenticated_boot: Option<(Uuid, bool)> = None;
+    let new_peer_has_dynamic_replay_cache = replay_response.as_ref().is_ok_and(|response| response.dynamic_replay_cache);
     if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
-        let current_state = states.get(&audience).copied().unwrap_or_default();
+        let current_snapshot = states.snapshot(&audience, sent_state.connection);
+        let current_state = current_snapshot.replay;
+        // A forced probe changes request signing only. Its response still belongs to the dispatch epoch.
+        if sent_state.replay.boot_epoch != current_state.boot_epoch {
+            return;
+        }
         let mut next_state = current_state;
-        if let Ok(response) = &response
-            && sent_state.boot_epoch == current_state.boot_epoch
-        {
+        if let Ok(response) = &replay_response {
             next_state.boot_epoch = Some(response.boot_epoch);
         }
 
-        if sent_state.boot_epoch == current_state.boot_epoch {
-            let response_capability = response
-                .as_ref()
-                .ok()
-                .filter(|response| response.dynamic_replay_cache)
-                .map(|response| response.boot_epoch);
-            match (sent_state.cache_capability, current_state.cache_capability, response_capability) {
-                (None, None, Some(boot_epoch))
-                | (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), Some(boot_epoch)) => {
-                    next_state.cache_capability = Some(PeerReplayCapability::Capable { boot_epoch });
-                }
-                (
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: sent_boot_epoch,
-                    }),
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: current_boot_epoch,
-                    }),
-                    Some(response_boot_epoch),
-                ) if sent_boot_epoch == current_boot_epoch => {
-                    next_state.cache_capability = Some(PeerReplayCapability::Capable {
-                        boot_epoch: response_boot_epoch,
-                    });
-                }
-                (
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: sent_boot_epoch,
-                    }),
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: current_boot_epoch,
-                    }),
-                    None,
-                ) if sent_boot_epoch == current_boot_epoch => {
+        let response_capability = replay_response
+            .as_ref()
+            .ok()
+            .filter(|response| response.dynamic_replay_cache)
+            .map(|response| response.boot_epoch);
+        let authenticated_legacy_rollback = matches!(
+            &replay_response,
+            Ok(response)
+                if !response.dynamic_replay_cache
+                    && Some(response.boot_epoch) != current_state.boot_epoch
+        ) && !internode_rpc_body_digest_strict();
+        match (sent_state.replay.cache_capability, current_state.cache_capability, response_capability) {
+            (None, None, Some(boot_epoch))
+            | (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), Some(boot_epoch)) => {
+                next_state.cache_capability = Some(PeerReplayCapability::Capable { boot_epoch });
+            }
+            (
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: sent_boot_epoch,
+                }),
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: current_boot_epoch,
+                }),
+                Some(response_boot_epoch),
+            ) if sent_boot_epoch == current_boot_epoch => {
+                next_state.cache_capability = Some(PeerReplayCapability::Capable {
+                    boot_epoch: response_boot_epoch,
+                });
+            }
+            (
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: sent_boot_epoch,
+                }),
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: current_boot_epoch,
+                }),
+                None,
+            ) if sent_boot_epoch == current_boot_epoch => {
+                if authenticated_legacy_rollback {
+                    next_state.cache_capability = None;
+                } else {
                     next_state.cache_capability = Some(PeerReplayCapability::Revoked);
                 }
-                _ => {}
+            }
+            (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), None)
+                if allow_revoked_legacy_rollback && authenticated_legacy_rollback =>
+            {
+                next_state.cache_capability = None;
+            }
+            _ => {}
+        }
+
+        if current_state.boot_epoch != next_state.boot_epoch {
+            states.msgpack_by_channel.remove(&audience);
+            states.rename_batch_rejections.remove(&audience);
+            states.fleet_capability_by_peer.remove(&audience);
+            if let (Some(old_epoch), Some(new_epoch)) = (current_state.boot_epoch, next_state.boot_epoch) {
+                changed_boot_epoch = Some((old_epoch, new_epoch, new_peer_has_dynamic_replay_cache));
+            } else if current_state.boot_epoch.is_none()
+                && let Some(new_epoch) = next_state.boot_epoch
+            {
+                first_authenticated_boot = Some((new_epoch, new_peer_has_dynamic_replay_cache));
             }
         }
-        states.insert(audience, next_state);
+        if let Some(pending) = fleet_capability_observation {
+            let topology_epoch_matches = pending
+                .expected_topology_epoch
+                .is_none_or(|expected| FLEET_CAPABILITY_TOPOLOGY_EPOCH.load(Ordering::Acquire) == expected);
+            if topology_epoch_matches {
+                states.set_fleet_capability(&audience, pending.topology_fingerprint, pending.dispatch_seq, pending.observation);
+            }
+        }
+        if next_state.cache_capability == Some(PeerReplayCapability::Revoked) {
+            states.rename_batch_rejections.remove(&audience);
+        }
+        if sent_state.msgpack_capability == current_snapshot.msgpack_capability
+            && sent_state.connection == current_connection
+            && let Some(response) = msgpack_response
+        {
+            let connection_generation = sent_state.connection.map_or(0, |connection| connection.generation);
+            let capability = match response {
+                Ok(response) if response.msgpack_compat_manifest => PeerMsgpackCapability::Capable {
+                    boot_epoch: response.boot_epoch,
+                    connection_generation,
+                },
+                Ok(response) => PeerMsgpackCapability::Unsupported {
+                    boot_epoch: response.boot_epoch,
+                    connection_generation,
+                },
+                Err(_) => PeerMsgpackCapability::Revoked { connection_generation },
+            };
+            if sent_state.connection.is_some() {
+                states.set_msgpack_capability(&audience, sent_state.connection, capability);
+            } else {
+                next_state.msgpack_capability = Some(capability);
+            }
+        }
+        states.replay.insert(audience.clone(), next_state);
+    }
+    if let Some((old_epoch, new_epoch, capable)) = changed_boot_epoch {
+        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed_with_capability(
+            &audience, old_epoch, new_epoch, capable,
+        );
+        let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
+        let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation_sync(
+            &audience,
+            new_epoch,
+            retired_active,
+        );
+        super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    } else if let Some((new_epoch, capable)) = first_authenticated_boot {
+        let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
+        let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation_sync(
+            &audience,
+            new_epoch,
+            retired_active,
+        );
+        if capable {
+            super::internode_data_transport::on_authenticated_peer_capable_first_boot(&audience);
+        }
     }
 }
 
@@ -357,6 +1502,7 @@ fn rename_data_grpc_stage(path: &str) -> bool {
     matches!(
         path,
         "/node_service.NodeService/RenameData"
+            | "/node_service.NodeService/RenameMultipartData"
             | "/node_service.NodeService/RenameDataAtIncarnation"
             | "/node_service.NodeService/RenameDataWithQuotaFence"
     )
@@ -379,6 +1525,7 @@ where
     }
 
     fn call(&mut self, mut request: HttpRequest<ReqBody>) -> Self::Future {
+        let rpc_method = request.extensions().get::<tonic::GrpcMethod<'_>>().cloned();
         let observe_rename_data = rustfs_io_metrics::put_stage_metrics_enabled() && rename_data_grpc_stage(request.uri().path());
         let request_scope_started = if observe_rename_data {
             rustfs_io_metrics::put_stage_timer()
@@ -393,11 +1540,23 @@ where
                 == Some(RPC_AUTH_VERSION_V2)
         });
         let challenge = authenticated.then(Uuid::new_v4);
+        let force_boot_epoch_probe = request.extensions().get::<ForceBootEpochProbe>().is_some();
         let sent_state = request
             .extensions()
             .get::<PeerReplayStateSnapshot>()
-            .map(|snapshot| snapshot.0)
+            .copied()
             .unwrap_or_default();
+        if let Some(guard) = request.extensions().get::<ConnectionGenerationGuard>() {
+            validate_peer_capability_guard(guard, sent_state);
+        }
+        let msgpack_capability_requested = authenticated && should_request_msgpack_capability(sent_state);
+        if msgpack_capability_requested
+            && request.uri().path() == "/node_service.NodeService/Ping"
+            && request.extensions().get::<ConnectionGenerationGuard>().is_none()
+            && let Some(expected) = sent_state.connection
+        {
+            request.extensions_mut().insert(ConnectionGenerationGuard::new(expected));
+        }
         if let (Some(audience), Some(challenge)) = (self.audience.as_deref(), challenge) {
             // The challenge is independently HMAC-authenticated by the response proof. It is not
             // part of v2 so old peers ignore it, while a new peer can safely advertise its epoch.
@@ -405,17 +1564,38 @@ where
                 RPC_BOOT_EPOCH_CHALLENGE_HEADER,
                 challenge.to_string().parse().expect("UUID must be a valid header value"),
             );
-            if let (Some(boot_epoch), Some(timestamp), Some(content_sha256)) = (
-                sent_state.boot_epoch,
-                request.headers().get(TIMESTAMP_HEADER).and_then(|value| value.to_str().ok()),
-                request
-                    .headers()
-                    .get(RPC_CONTENT_SHA256_HEADER)
-                    .and_then(|value| value.to_str().ok()),
-            ) {
-                match gen_tonic_replay_scope_headers(audience, request.uri().path(), timestamp, content_sha256, boot_epoch) {
+            if msgpack_capability_requested {
+                request.headers_mut().insert(
+                    RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER,
+                    RPC_MSGPACK_MANIFEST_CAPABILITY_V1
+                        .parse()
+                        .expect("static msgpack capability must be a valid header value"),
+                );
+            }
+            if !force_boot_epoch_probe
+                && let (Some(boot_epoch), Some(timestamp), Some(content_sha256)) = (
+                    sent_state.replay.boot_epoch,
+                    request.headers().get(TIMESTAMP_HEADER).and_then(|value| value.to_str().ok()),
+                    request
+                        .headers()
+                        .get(RPC_CONTENT_SHA256_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                )
+            {
+                match rpc_background_admission(request.headers()).and_then(|background| {
+                    gen_tonic_replay_scope_headers_with_admission(
+                        audience,
+                        request.uri().path(),
+                        timestamp,
+                        content_sha256,
+                        boot_epoch,
+                        background,
+                    )
+                }) {
                     Ok(headers) => request.headers_mut().extend(headers),
-                    Err(error) => debug!(error = %error, "could not attach replay-scoped RPC signature"),
+                    Err(error) => {
+                        debug!(error = %error, "could not attach replay-scoped RPC signature")
+                    }
                 }
             }
         }
@@ -425,6 +1605,28 @@ where
         );
 
         let audience = self.audience.clone();
+        let connection_state = self.connection_state.clone();
+        #[cfg(test)]
+        let use_configured_topology = self.expected_topology_fingerprint.is_none();
+        #[cfg(not(test))]
+        let use_configured_topology = true;
+        let topology_epoch_before = use_configured_topology.then(|| FLEET_CAPABILITY_TOPOLOGY_EPOCH.load(Ordering::Acquire));
+        #[cfg(test)]
+        let expected_topology_fingerprint = self
+            .expected_topology_fingerprint
+            .clone()
+            .or_else(crate::services::notification_sys::configured_fleet_topology_fingerprint);
+        #[cfg(not(test))]
+        let expected_topology_fingerprint = crate::services::notification_sys::configured_fleet_topology_fingerprint();
+        let fleet_capability_dispatch_seq = if authenticated {
+            PEER_REPLAY_STATES
+                .lock()
+                .ok()
+                .map(|mut states| states.next_fleet_capability_dispatch_seq())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let future = self.inner.call(request);
         Box::pin(async move {
             let response = if observe_rename_data {
@@ -445,20 +1647,114 @@ where
             };
             if let (Some(audience), Some(challenge)) = (audience, challenge) {
                 let response_state = verify_tonic_peer_replay_capabilities_response(&audience, challenge, response.headers());
+                let msgpack_response = msgpack_capability_requested.then(|| match &response_state {
+                    Ok(authenticated) => verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
+                        &audience,
+                        challenge,
+                        authenticated.boot_epoch,
+                        response.headers(),
+                    ),
+                    Err(_) => Err(std::io::Error::other("RPC boot epoch capability verification failed")),
+                });
+                let active_topology_still_matches = if use_configured_topology {
+                    crate::services::notification_sys::configured_fleet_topology_fingerprint().as_deref()
+                        == expected_topology_fingerprint.as_deref()
+                } else {
+                    true
+                };
+                let fleet_capability_observation = match (
+                    active_topology_still_matches,
+                    &response_state,
+                    expected_topology_fingerprint.as_deref().filter(|fp| !fp.trim().is_empty()),
+                ) {
+                    (true, Ok(authenticated), Some(expected_topology)) => {
+                        let observation = match verify_tonic_peer_capability_bitset_for_authenticated_epoch(
+                            &audience,
+                            challenge,
+                            authenticated.boot_epoch,
+                            expected_topology,
+                            response.headers(),
+                        ) {
+                            Ok(PeerCapabilityBitsetObservation::Supported(bitset)) => {
+                                PeerFleetCapabilityObservation::Supported(bitset)
+                            }
+                            Ok(PeerCapabilityBitsetObservation::Unsupported { boot_epoch }) => {
+                                PeerFleetCapabilityObservation::Unsupported { boot_epoch }
+                            }
+                            Err(error) => {
+                                debug!(
+                                    event = "internode_rpc_capability_bitset_proof_rejected",
+                                    component = "ecstore",
+                                    subsystem = "rpc_client",
+                                    result = "rejected",
+                                    audience = audience.rsplit('@').next().unwrap_or("unknown"),
+                                    rpc_service = rpc_method.as_ref().map(|method| method.service()).unwrap_or("unknown"),
+                                    rpc_method = rpc_method.as_ref().map(|method| method.method()).unwrap_or("unknown"),
+                                    http_status = response.status().as_u16(),
+                                    bitset_proof_present = response.headers().contains_key(RPC_CAPABILITY_BITSET_PROOF_HEADER),
+                                    error = %error,
+                                    "internode RPC capability bitset proof rejected"
+                                );
+                                PeerFleetCapabilityObservation::Rejected {
+                                    boot_epoch: authenticated.boot_epoch,
+                                }
+                            }
+                        };
+                        Some(PendingFleetCapabilityObservation {
+                            topology_fingerprint: expected_topology.to_owned(),
+                            dispatch_seq: fleet_capability_dispatch_seq,
+                            expected_topology_epoch: topology_epoch_before,
+                            observation,
+                        })
+                    }
+                    _ => None,
+                };
                 if let Err(error) = &response_state
                     && (response.headers().contains_key(RPC_REPLAY_CACHE_CAPABILITY_HEADER)
-                        || response.headers().contains_key(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER))
+                        || response.headers().contains_key(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER)
+                        || matches!(sent_state.replay.cache_capability, Some(PeerReplayCapability::Capable { .. })))
                 {
                     debug!(
                         event = "internode_rpc_capability_proof_rejected",
                         component = "ecstore",
                         subsystem = "rpc_client",
                         result = "rejected",
+                        audience = audience.rsplit('@').next().unwrap_or("unknown"),
+                        rpc_service = rpc_method.as_ref().map(|method| method.service()).unwrap_or("unknown"),
+                        rpc_method = rpc_method.as_ref().map(|method| method.method()).unwrap_or("unknown"),
+                        http_status = response.status().as_u16(),
+                        grpc_status = response.headers().get("grpc-status").and_then(|value| value.to_str().ok()).unwrap_or("trailers"),
+                        capability_present = response.headers().contains_key(RPC_REPLAY_CACHE_CAPABILITY_HEADER),
+                        capability_proof_present = response.headers().contains_key(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER),
                         error = %error,
                         "internode RPC capability proof rejected"
                     )
                 }
-                apply_peer_replay_response(audience, sent_state, response_state);
+                let current_connection = connection_state.as_ref().and_then(GrpcConnectionState::snapshot);
+                // A delayed or reconnected call cannot teach a different physical connection.
+                let rejection = if rpc_method
+                    .as_ref()
+                    .is_some_and(|method| method.service() == "node_service.NodeService" && method.method() == "RenameDataBatch")
+                    && explicit_batch_rejection(response.status(), response.headers())
+                    && let Some(connection) = current_connection.filter(|_| current_connection == sent_state.connection)
+                    && let Ok(proof) = &response_state
+                {
+                    Some((audience.clone(), connection, proof.boot_epoch))
+                } else {
+                    None
+                };
+                apply_peer_capabilities_response_for_connection_inner(
+                    audience,
+                    sent_state,
+                    response_state,
+                    msgpack_response,
+                    fleet_capability_observation,
+                    current_connection,
+                    force_boot_epoch_probe,
+                );
+                if let Some((audience, connection, boot_epoch)) = rejection {
+                    remember_rename_batch_rejection(audience, connection, boot_epoch);
+                }
             }
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_REPLAY_RESPONSE,
@@ -469,9 +1765,86 @@ where
     }
 }
 
+/// A batch may leave local readiness queues only while its original budget is live.
+/// Cancellation and submission arbitrate once so a cancelled caller cannot send later.
+#[derive(Clone, Debug)]
+pub(crate) struct BatchLockRpcDeadline {
+    deadline: tokio::time::Instant,
+    max_acquire_wait: Duration,
+    dispatch: Arc<AtomicU8>,
+}
+
+impl BatchLockRpcDeadline {
+    const PENDING: u8 = 0;
+    const DISPATCHED: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    pub(crate) fn new(deadline: tokio::time::Instant, max_acquire_wait: Duration) -> Self {
+        Self {
+            deadline,
+            max_acquire_wait,
+            dispatch: Arc::new(AtomicU8::new(Self::PENDING)),
+        }
+    }
+
+    /// True proves that this batch cannot send payload or enter the server lock handler.
+    /// Transport headers may already have left an internal channel queue.
+    pub(crate) fn cancel_before_dispatch(&self) -> bool {
+        match self
+            .dispatch
+            .compare_exchange(Self::PENDING, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => true,
+            Err(state) => state == Self::CANCELLED,
+        }
+    }
+
+    pub(crate) fn was_dispatched(&self) -> bool {
+        self.dispatch.load(Ordering::Acquire) == Self::DISPATCHED
+    }
+
+    fn remaining_before_dispatch(&self) -> Result<Duration, tonic::Status> {
+        let remaining = self.deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining <= self.max_acquire_wait || self.dispatch.load(Ordering::Acquire) == Self::CANCELLED {
+            return Err(tonic::Status::deadline_exceeded("Lock batch budget exhausted before payload dispatch"));
+        }
+        Ok(remaining)
+    }
+
+    fn update_timeout(&self, request: &mut tonic::Request<()>) -> Result<(), tonic::Status> {
+        request.set_timeout(self.remaining_before_dispatch()?);
+        Ok(())
+    }
+
+    fn mark_dispatched(&self) -> Result<(), tonic::Status> {
+        self.remaining_before_dispatch()?;
+        self.dispatch
+            .compare_exchange(Self::PENDING, Self::DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| tonic::Status::deadline_exceeded("Lock batch cancelled before dispatch"))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn dispatch_payload_for_test(&self) -> Result<(), tonic::Status> {
+        use http_body_util::BodyExt as _;
+        let mut body = BatchLockDeadlineBody {
+            inner: tonic::body::Body::new(http_body_util::Full::new(bytes::Bytes::from_static(b"payload"))),
+            deadline: self.clone(),
+            dispatched: false,
+            failed: false,
+        };
+        match body.frame().await {
+            Some(Ok(frame)) if frame.is_data() => Ok(()),
+            Some(Err(error)) => Err(error),
+            _ => Err(tonic::Status::internal("test lock payload did not produce a data frame")),
+        }
+    }
+}
+
 pub struct TonicSignatureInterceptor {
     audience: Option<String>,
     body_digest_strict: bool,
+    connection_state: Option<GrpcConnectionState>,
 }
 
 impl tonic::service::Interceptor for TonicSignatureInterceptor {
@@ -491,15 +1864,15 @@ impl tonic::service::Interceptor for TonicSignatureInterceptor {
         // RUSTFS_COMPAT_TODO(disk-mutation-body-digest): use cache-free v2 for peers without an authenticated boot epoch. Remove after every supported peer advertises the authenticated dynamic replay-cache capability and body-digest strict mode is the default.
         // beta.11 verifies v2 body digests but stores their nonces in a fixed-size cache.
         let rolling_mutation = req.extensions().get::<RollingMutationBodyDigest>().is_some();
-        let peer_state = PEER_REPLAY_STATES
+        let connection = self.connection_state.as_ref().and_then(GrpcConnectionState::snapshot);
+        let peer_snapshot = PEER_REPLAY_STATES
             .lock()
             .map_err(|_| tonic::Status::unauthenticated("RPC peer capability state unavailable"))?
-            .get(audience)
-            .copied()
-            .unwrap_or_default();
+            .snapshot(audience, connection);
+        let peer_state = peer_snapshot.replay;
         let content_sha256 = if content_sha256.is_some() {
             if peer_state.cache_capability == Some(PeerReplayCapability::Revoked) {
-                return Err(tonic::Status::unauthenticated("RPC peer replay capability changed"));
+                return Err(tonic::Status::unauthenticated(RPC_PEER_REPLAY_CAPABILITY_CHANGED));
             }
             if rolling_mutation && !self.body_digest_strict && peer_state.boot_epoch.is_none() {
                 None
@@ -512,7 +1885,7 @@ impl tonic::service::Interceptor for TonicSignatureInterceptor {
         let headers = gen_tonic_signature_headers(audience, method.service(), method.method(), content_sha256)
             .map_err(|_| tonic::Status::unauthenticated("No valid auth token"))?;
         req.metadata_mut().as_mut().extend(headers);
-        req.extensions_mut().insert(PeerReplayStateSnapshot(peer_state));
+        req.extensions_mut().insert(peer_snapshot);
         inject_trace_context_into_metadata(req.metadata_mut());
         inject_request_id_into_metadata(req.metadata_mut());
         Ok(req)
@@ -523,6 +1896,7 @@ pub fn gen_tonic_signature_interceptor() -> TonicSignatureInterceptor {
     TonicSignatureInterceptor {
         audience: None,
         body_digest_strict: internode_rpc_body_digest_strict(),
+        connection_state: None,
     }
 }
 
@@ -554,6 +1928,13 @@ impl TonicInterceptor {
         Ok(self)
     }
 
+    fn with_connection_state(mut self, connection_state: Option<GrpcConnectionState>) -> Self {
+        if let Self::Signature(interceptor) = &mut self {
+            interceptor.connection_state = connection_state;
+        }
+        self
+    }
+
     fn replay_scope_audience(&self) -> Option<String> {
         match self {
             Self::Signature(interceptor) => interceptor.audience.clone(),
@@ -563,11 +1944,21 @@ impl TonicInterceptor {
 }
 
 impl tonic::service::Interceptor for TonicInterceptor {
-    fn call(&mut self, req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
-        match self {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        let batch_deadline = req.extensions().get::<BatchLockRpcDeadline>().cloned();
+        if let Some(deadline) = &batch_deadline {
+            deadline.update_timeout(&mut req)?;
+        }
+        let mut req = match self {
             TonicInterceptor::Signature(interceptor) => interceptor.call(req),
             TonicInterceptor::NoOp(interceptor) => interceptor.call(req),
+        }?;
+        if let Some(deadline) = batch_deadline {
+            // Signing consumes budget, but Channel readiness only reserves a
+            // queue slot. The payload body arbitrates actual dispatch later.
+            deadline.update_timeout(&mut req)?;
         }
+        Ok(req)
     }
 }
 
@@ -581,6 +1972,106 @@ mod tests {
     use tonic::service::Interceptor;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     use tracing_subscriber::{Registry, layer::SubscriberExt};
+
+    #[tokio::test]
+    async fn connection_generation_guard_rejects_only_local_predispatch_races() {
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct DrainBodyService {
+            calls: Arc<AtomicUsize>,
+            payloads: Arc<AtomicUsize>,
+        }
+
+        impl Service<HttpRequest<tonic::body::Body>> for DrainBodyService {
+            type Response = HttpResponse<tonic::body::Body>;
+            type Error = tonic::Status;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, request: HttpRequest<tonic::body::Body>) -> Self::Future {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let payloads = Arc::clone(&self.payloads);
+                Box::pin(async move {
+                    let mut body = request.into_body();
+                    match body.frame().await {
+                        Some(Ok(frame)) if frame.is_data() => {
+                            payloads.fetch_add(1, Ordering::SeqCst);
+                            Ok(HttpResponse::new(tonic::body::Body::empty()))
+                        }
+                        Some(Err(error)) => Err(error),
+                        _ => Err(tonic::Status::internal("guard test body did not produce payload data")),
+                    }
+                })
+            }
+        }
+
+        fn request(guard: ConnectionGenerationGuard) -> HttpRequest<tonic::body::Body> {
+            let mut request =
+                HttpRequest::new(tonic::body::Body::new(http_body_util::Full::new(bytes::Bytes::from_static(b"payload"))));
+            request.extensions_mut().insert(guard);
+            request
+        }
+
+        fn has_local_generation_source(status: &tonic::Status) -> bool {
+            let mut source = status.source();
+            while let Some(error) = source {
+                if error.downcast_ref::<StaleConnectionGenerationError>().is_some() {
+                    return true;
+                }
+                source = error.source();
+            }
+            false
+        }
+
+        let state = GrpcConnectionState::new();
+        let first = state.record_connected();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let payloads = Arc::new(AtomicUsize::new(0));
+        let service = DrainBodyService {
+            calls: Arc::clone(&calls),
+            payloads: Arc::clone(&payloads),
+        };
+        let mut channel = ConnectionGenerationChannel::new(service, Some(state.clone()));
+
+        let rejected_before_call = ConnectionGenerationGuard::new(first);
+        let second = state.record_connected();
+        let error = channel
+            .call(request(rejected_before_call.clone()))
+            .await
+            .expect_err("stale generation must fail before inner call");
+        let status = tonic::Status::from_error(error);
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(has_local_generation_source(&status));
+        assert!(rejected_before_call.rejected_before_dispatch());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(payloads.load(Ordering::SeqCst), 0);
+        assert!(!has_local_generation_source(&tonic::Status::aborted(status.message())));
+
+        let rejected_before_payload = ConnectionGenerationGuard::new(second);
+        let pending = channel.call(request(rejected_before_payload.clone()));
+        let third = state.record_connected();
+        let error = pending
+            .await
+            .expect_err("generation change before body poll must reject payload");
+        assert_eq!(tonic::Status::from_error(error).code(), tonic::Code::Aborted);
+        assert!(rejected_before_payload.rejected_before_dispatch());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(payloads.load(Ordering::SeqCst), 0);
+
+        let dispatched = ConnectionGenerationGuard::new(third);
+        channel
+            .call(request(dispatched.clone()))
+            .await
+            .expect("matching generation dispatches payload");
+        assert!(!dispatched.rejected_before_dispatch());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(payloads.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn delete_recovery_channel_uses_its_scoped_deadline() {
@@ -726,9 +2217,14 @@ mod tests {
             let challenge = tonic_boot_epoch_challenge(request.headers())
                 .expect("client challenge must be syntactically valid")
                 .expect("authenticated client request must carry a boot epoch challenge");
+            let msgpack_capability_requested = tonic_msgpack_manifest_capability_requested(request.headers());
             let mut response = HttpResponse::new(());
-            let mut headers = tonic_boot_epoch_response_headers(&self.audience, challenge)
-                .expect("test server must be able to sign an epoch proof");
+            let mut headers = tonic_boot_epoch_response_headers_with_msgpack_capability(
+                &self.audience,
+                challenge,
+                self.include_capability && msgpack_capability_requested,
+            )
+            .expect("test server must be able to sign an epoch proof");
             if !self.include_capability {
                 headers.remove(RPC_REPLAY_CACHE_CAPABILITY_HEADER);
                 headers.remove(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER);
@@ -763,6 +2259,136 @@ mod tests {
         test_request_for("Ping")
     }
 
+    #[test]
+    fn batch_dispatch_and_cancellation_have_one_winner() {
+        for _ in 0..100 {
+            let deadline = BatchLockRpcDeadline::new(tokio::time::Instant::now() + Duration::from_secs(1), Duration::ZERO);
+            let other = deadline.clone();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let other_barrier = barrier.clone();
+            let submit = std::thread::spawn(move || {
+                other_barrier.wait();
+                other.mark_dispatched().is_ok()
+            });
+            barrier.wait();
+            let cancelled = deadline.cancel_before_dispatch();
+            let submitted = submit.join().expect("submission thread");
+            assert_ne!(cancelled, submitted);
+            assert_eq!(deadline.was_dispatched(), submitted);
+            assert!(deadline.mark_dispatched().is_err());
+        }
+    }
+
+    #[test]
+    fn batch_interceptor_rejects_exhausted_wait_reserve_before_submission() {
+        let deadline =
+            BatchLockRpcDeadline::new(tokio::time::Instant::now() + Duration::from_millis(20), Duration::from_millis(30));
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(deadline.clone());
+        let status = TonicInterceptor::NoOp(NoOpInterceptor)
+            .call(request)
+            .expect_err("insufficient wait reserve");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert!(!deadline.was_dispatched());
+        assert!(deadline.cancel_before_dispatch());
+    }
+
+    #[test]
+    fn batch_interceptor_rejects_cancelled_ready_request_and_accepts_live_budget() {
+        let deadline = BatchLockRpcDeadline::new(tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_millis(1));
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(deadline.clone());
+        assert!(deadline.cancel_before_dispatch());
+        assert!(TonicInterceptor::NoOp(NoOpInterceptor).call(request).is_err());
+        assert!(!deadline.was_dispatched());
+
+        let deadline = BatchLockRpcDeadline::new(tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_millis(1));
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(deadline.clone());
+        let request = TonicInterceptor::NoOp(NoOpInterceptor).call(request).expect("live budget");
+        assert!(!deadline.was_dispatched(), "interceptor completion does not bypass the transport queue");
+        assert!(request.metadata().contains_key("grpc-timeout"));
+        assert!(deadline.cancel_before_dispatch());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_body_rejects_payload_after_channel_queue_deadline() {
+        let deadline = BatchLockRpcDeadline::new(tokio::time::Instant::now() + Duration::from_millis(20), Duration::ZERO);
+        tokio::time::advance(Duration::from_millis(21)).await;
+        let error = deadline
+            .dispatch_payload_for_test()
+            .await
+            .expect_err("queued payload expired");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(!deadline.was_dispatched());
+        assert!(deadline.cancel_before_dispatch());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_body_rejects_payload_when_encoding_crosses_deadline_in_one_poll() {
+        use http_body_util::BodyExt as _;
+        struct SlowEncodingBody {
+            deadline: tokio::time::Instant,
+        }
+        impl http_body::Body for SlowEncodingBody {
+            type Data = bytes::Bytes;
+            type Error = tonic::Status;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                // Model codec work that begins before the deadline but blocks
+                // this single poll until the original budget has expired.
+                tokio::time::resume();
+                std::thread::sleep(
+                    self.deadline.saturating_duration_since(tokio::time::Instant::now()) + Duration::from_millis(1),
+                );
+                Poll::Ready(Some(Ok(http_body::Frame::data(bytes::Bytes::from_static(b"encoded payload")))))
+            }
+        }
+        let expires = tokio::time::Instant::now() + Duration::from_millis(20);
+        let deadline = BatchLockRpcDeadline::new(expires, Duration::ZERO);
+        let mut body = BatchLockDeadlineBody {
+            inner: tonic::body::Body::new(SlowEncodingBody { deadline: expires }),
+            deadline: deadline.clone(),
+            dispatched: false,
+            failed: false,
+        };
+        let error = body
+            .frame()
+            .await
+            .expect("first frame result")
+            .expect_err("late encoded payload");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(!deadline.was_dispatched());
+        assert!(deadline.cancel_before_dispatch());
+        assert!(body.frame().await.is_none(), "failed body must not expose a later frame");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_body_keeps_cleanup_responsibility_after_first_payload() {
+        use http_body_util::BodyExt as _;
+        let deadline = BatchLockRpcDeadline::new(tokio::time::Instant::now() + Duration::from_millis(20), Duration::ZERO);
+        let frames = futures::stream::iter([
+            Ok::<_, tonic::Status>(http_body::Frame::data(bytes::Bytes::from_static(b"first"))),
+            Ok(http_body::Frame::data(bytes::Bytes::from_static(b"last"))),
+        ]);
+        let mut body = BatchLockDeadlineBody {
+            inner: tonic::body::Body::new(http_body_util::StreamBody::new(frames)),
+            deadline: deadline.clone(),
+            dispatched: false,
+            failed: false,
+        };
+        assert!(body.frame().await.expect("first frame").expect("live payload").is_data());
+        assert!(deadline.was_dispatched());
+        assert!(!deadline.cancel_before_dispatch());
+        tokio::time::advance(Duration::from_millis(21)).await;
+        assert!(body.frame().await.expect("last frame").expect("late drain").is_data());
+        assert!(body.frame().await.is_none());
+        assert!(!deadline.cancel_before_dispatch(), "a sent payload requires late cleanup ownership");
+    }
+
     fn test_request_for(method: &'static str) -> tonic::Request<()> {
         let mut request = tonic::Request::new(());
         request
@@ -779,20 +2405,28 @@ mod tests {
         TonicSignatureInterceptor {
             audience: Some(audience.to_string()),
             body_digest_strict,
+            connection_state: None,
         }
     }
 
     fn clear_peer_capability(audience: &str) {
-        PEER_REPLAY_STATES
+        let mut states = PEER_REPLAY_STATES
             .lock()
-            .expect("peer capability cache lock must not be poisoned")
-            .remove(audience);
+            .expect("peer capability cache lock must not be poisoned");
+        states.replay.remove(audience);
+        states.msgpack_by_channel.remove(audience);
+        states.rename_batch_rejections.remove(audience);
+        states.fleet_capability_by_peer.remove(audience);
+        if let Ok(normalized) = normalize_tonic_rpc_audience(audience) {
+            states.fleet_capability_by_peer.remove(&normalized);
+        }
     }
 
     fn set_peer_capability(audience: &str, state: PeerReplayState) {
         PEER_REPLAY_STATES
             .lock()
             .expect("peer capability cache lock must not be poisoned")
+            .replay
             .insert(audience.to_string(), state);
     }
 
@@ -817,7 +2451,7 @@ mod tests {
         );
         request
             .extensions_mut()
-            .insert(PeerReplayStateSnapshot(peer_replay_state(audience)));
+            .insert(PeerReplayStateSnapshot::untracked(peer_replay_state(audience)));
         request
     }
 
@@ -825,6 +2459,13 @@ mod tests {
         AuthenticatedPeerReplayCapabilities {
             boot_epoch,
             dynamic_replay_cache,
+        }
+    }
+
+    fn authenticated_msgpack_response(boot_epoch: Uuid, msgpack_compat_manifest: bool) -> AuthenticatedPeerMsgpackCapabilities {
+        AuthenticatedPeerMsgpackCapabilities {
+            boot_epoch,
+            msgpack_compat_manifest,
         }
     }
 
@@ -1075,7 +2716,7 @@ mod tests {
             include_capability: true,
             seen_headers,
         };
-        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()));
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), None);
         futures::executor::block_on(channel.call(replay_scope_request(audience, "Ping")))
             .expect("authenticated capability probe must complete");
 
@@ -1126,7 +2767,7 @@ mod tests {
             include_capability: true,
             seen_headers: std::sync::Arc::new(Mutex::new(Vec::new())),
         };
-        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()));
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), None);
         futures::executor::block_on(channel.call(replay_scope_request(audience, "Ping")))
             .expect("invalid capability response must still complete");
 
@@ -1155,13 +2796,20 @@ mod tests {
             include_capability: false,
             seen_headers: seen_headers.clone(),
         };
-        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()));
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), None);
         futures::executor::block_on(channel.call(replay_scope_request(audience, "Ping")))
             .expect("legacy boot proof response must complete");
 
         let state = peer_replay_state(audience);
         assert!(state.boot_epoch.is_some(), "authenticated legacy proof must enable replay-scoped v3");
         assert_eq!(state.cache_capability, None);
+        assert_eq!(
+            state.msgpack_capability,
+            state.boot_epoch.map(|boot_epoch| PeerMsgpackCapability::Unsupported {
+                boot_epoch,
+                connection_generation: 0,
+            })
+        );
 
         let mut interceptor = test_interceptor_for(audience, false);
         let request = rolling_mutation_request("Lock");
@@ -1191,6 +2839,10 @@ mod tests {
             headers[1].contains_key(RPC_REPLAY_SCOPE_VERSION_HEADER),
             "authenticated legacy boot proof must enable v3 on a non-Ping request"
         );
+        assert!(
+            !headers[1].contains_key(RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER),
+            "an unsupported capability bound to the current epoch must not be probed per request"
+        );
     }
 
     #[test]
@@ -1206,6 +2858,7 @@ mod tests {
         let epoch_one_state = PeerReplayState {
             boot_epoch: Some(epoch_one),
             cache_capability: Some(PeerReplayCapability::Capable { boot_epoch: epoch_one }),
+            msgpack_capability: None,
         };
         assert_eq!(peer_replay_state(audience), epoch_one_state);
 
@@ -1216,6 +2869,7 @@ mod tests {
             PeerReplayState {
                 boot_epoch: Some(epoch_one),
                 cache_capability: Some(PeerReplayCapability::Revoked),
+                msgpack_capability: None,
             }
         );
 
@@ -1227,8 +2881,44 @@ mod tests {
             PeerReplayState {
                 boot_epoch: Some(epoch_two),
                 cache_capability: Some(PeerReplayCapability::Capable { boot_epoch: epoch_two }),
+                msgpack_capability: None,
             }
         );
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn forced_probe_keeps_newer_authenticated_peer_state() {
+        ensure_test_rpc_secret();
+        let audience = "forced-boot-proof-client-test:9000";
+        clear_peer_capability(audience);
+        let initial_epoch = Uuid::new_v4();
+        apply_peer_replay_response(
+            audience.to_string(),
+            PeerReplayState::default(),
+            Ok(authenticated_peer_response(initial_epoch, true)),
+        );
+        let service = EpochProofService {
+            audience: audience.to_string(),
+            include_capability: true,
+            seen_headers: std::sync::Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), None);
+        let mut request = replay_scope_request(audience, "Ping");
+        request.extensions_mut().insert(ForceBootEpochProbe);
+        futures::executor::block_on(channel.call(request)).expect("forced probe must learn the authenticated peer epoch");
+        let before = peer_replay_state(audience);
+        assert!(before.boot_epoch.is_some_and(|epoch| epoch != initial_epoch));
+
+        let mut request = replay_scope_request(audience, "Ping");
+        request.extensions_mut().insert(ForceBootEpochProbe);
+        let pending_response = channel.call(request);
+        let newer_epoch = Uuid::new_v4();
+        apply_peer_replay_response(audience.to_string(), before, Ok(authenticated_peer_response(newer_epoch, true)));
+        let newer_state = peer_replay_state(audience);
+        assert_eq!(newer_state.boot_epoch, Some(newer_epoch));
+        futures::executor::block_on(pending_response).expect("in-flight probe must still return its transport response");
+        assert_eq!(peer_replay_state(audience), newer_state);
         clear_peer_capability(audience);
     }
 
@@ -1243,10 +2933,12 @@ mod tests {
         let revoked_epoch_one = PeerReplayState {
             boot_epoch: Some(epoch_one),
             cache_capability: Some(PeerReplayCapability::Revoked),
+            msgpack_capability: None,
         };
         PEER_REPLAY_STATES
             .lock()
             .expect("peer replay state lock must not be poisoned")
+            .replay
             .insert(audience.to_string(), revoked_epoch_one);
 
         apply_peer_replay_response(
@@ -1261,8 +2953,360 @@ mod tests {
             PeerReplayState {
                 boot_epoch: Some(epoch_three),
                 cache_capability: Some(PeerReplayCapability::Revoked),
+                msgpack_capability: None,
             },
             "a stale dynamic-cache proof must not cross a newer authenticated boot epoch"
+        );
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn msgpack_capability_is_epoch_bound_and_reordered_responses_cannot_restore_it() {
+        let audience = "msgpack-capability-epoch-test:9000";
+        let epoch_one = Uuid::new_v4();
+        let epoch_two = Uuid::new_v4();
+        clear_peer_capability(audience);
+
+        let unknown = PeerReplayState::default();
+        apply_peer_capabilities_response(
+            audience.to_string(),
+            unknown,
+            Ok(authenticated_peer_response(epoch_one, true)),
+            Some(Ok(authenticated_msgpack_response(epoch_one, true))),
+        );
+        let epoch_one_state = peer_replay_state(audience);
+        assert_eq!(
+            epoch_one_state.msgpack_capability,
+            Some(PeerMsgpackCapability::Capable {
+                boot_epoch: epoch_one,
+                connection_generation: 0,
+            })
+        );
+        assert!(!should_request_msgpack_capability(PeerReplayStateSnapshot::untracked(epoch_one_state)));
+
+        apply_peer_capabilities_response(
+            audience.to_string(),
+            epoch_one_state,
+            Ok(authenticated_peer_response(epoch_two, true)),
+            None,
+        );
+        let needs_epoch_two_probe = peer_replay_state(audience);
+        assert_eq!(needs_epoch_two_probe.boot_epoch, Some(epoch_two));
+        assert_eq!(
+            needs_epoch_two_probe.msgpack_capability,
+            Some(PeerMsgpackCapability::Capable {
+                boot_epoch: epoch_one,
+                connection_generation: 0,
+            })
+        );
+        assert!(
+            should_request_msgpack_capability(PeerReplayStateSnapshot::untracked(needs_epoch_two_probe)),
+            "a new boot epoch must require a fresh capability proof"
+        );
+
+        apply_peer_capabilities_response(
+            audience.to_string(),
+            needs_epoch_two_probe,
+            Ok(authenticated_peer_response(epoch_two, true)),
+            Some(Ok(authenticated_msgpack_response(epoch_two, false))),
+        );
+        let epoch_two_state = peer_replay_state(audience);
+        assert_eq!(
+            epoch_two_state.msgpack_capability,
+            Some(PeerMsgpackCapability::Unsupported {
+                boot_epoch: epoch_two,
+                connection_generation: 0,
+            })
+        );
+        assert!(!should_request_msgpack_capability(PeerReplayStateSnapshot::untracked(epoch_two_state)));
+
+        apply_peer_capabilities_response(
+            audience.to_string(),
+            epoch_one_state,
+            Ok(authenticated_peer_response(epoch_one, true)),
+            Some(Ok(authenticated_msgpack_response(epoch_one, true))),
+        );
+        assert_eq!(
+            peer_replay_state(audience),
+            epoch_two_state,
+            "a delayed capability proof must not cross a newer boot epoch"
+        );
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn invalid_msgpack_capability_proof_remains_retryable_without_enabling_send_policy() {
+        let audience = "msgpack-capability-retry-test:9000";
+        let boot_epoch = Uuid::new_v4();
+        clear_peer_capability(audience);
+
+        let unknown = PeerReplayState::default();
+        apply_peer_capabilities_response(
+            audience.to_string(),
+            unknown,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Err(std::io::Error::other("forged msgpack capability proof"))),
+        );
+        let revoked = peer_replay_state(audience);
+        assert_eq!(
+            revoked.msgpack_capability,
+            Some(PeerMsgpackCapability::Revoked {
+                connection_generation: 0,
+            })
+        );
+        assert!(should_request_msgpack_capability(PeerReplayStateSnapshot::untracked(revoked)));
+
+        apply_peer_capabilities_response(
+            audience.to_string(),
+            revoked,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Ok(authenticated_msgpack_response(boot_epoch, true))),
+        );
+        let recovered = peer_replay_state(audience);
+        assert_eq!(
+            recovered.msgpack_capability,
+            Some(PeerMsgpackCapability::Capable {
+                boot_epoch,
+                connection_generation: 0,
+            })
+        );
+        assert!(!should_request_msgpack_capability(PeerReplayStateSnapshot::untracked(recovered)));
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn msgpack_capability_is_scoped_to_channel_and_physical_connection_generation() {
+        let audience = "msgpack-connection-generation-test:9000";
+        let boot_epoch = Uuid::new_v4();
+        let control_one = GrpcConnectionSnapshot {
+            channel_id: 11,
+            generation: 101,
+        };
+        let bulk = GrpcConnectionSnapshot {
+            channel_id: 12,
+            generation: 102,
+        };
+        clear_peer_capability(audience);
+
+        let control_unknown = PEER_REPLAY_STATES
+            .lock()
+            .expect("peer replay registry")
+            .snapshot(audience, Some(control_one));
+        apply_peer_capabilities_response_for_connection(
+            audience.to_string(),
+            control_unknown,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Ok(authenticated_msgpack_response(boot_epoch, true))),
+            Some(control_one),
+        );
+        let (control_capable, bulk_unknown) = {
+            let states = PEER_REPLAY_STATES.lock().expect("peer replay registry");
+            (states.snapshot(audience, Some(control_one)), states.snapshot(audience, Some(bulk)))
+        };
+        assert!(!should_request_msgpack_capability(control_capable));
+        assert!(should_request_msgpack_capability(bulk_unknown));
+
+        apply_peer_capabilities_response_for_connection(
+            audience.to_string(),
+            bulk_unknown,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Ok(authenticated_msgpack_response(boot_epoch, false))),
+            Some(bulk),
+        );
+        let (control_still_capable, bulk_unsupported) = {
+            let states = PEER_REPLAY_STATES.lock().expect("peer replay registry");
+            (states.snapshot(audience, Some(control_one)), states.snapshot(audience, Some(bulk)))
+        };
+        assert!(!should_request_msgpack_capability(control_still_capable));
+        assert!(!should_request_msgpack_capability(bulk_unsupported));
+
+        let control_two = GrpcConnectionSnapshot {
+            channel_id: control_one.channel_id,
+            generation: 103,
+        };
+        let reconnected = PEER_REPLAY_STATES
+            .lock()
+            .expect("peer replay registry")
+            .snapshot(audience, Some(control_two));
+        assert!(should_request_msgpack_capability(reconnected));
+        apply_peer_capabilities_response_for_connection(
+            audience.to_string(),
+            reconnected,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Ok(authenticated_msgpack_response(boot_epoch, true))),
+            Some(control_two),
+        );
+        apply_peer_capabilities_response_for_connection(
+            audience.to_string(),
+            control_capable,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Ok(authenticated_msgpack_response(boot_epoch, true))),
+            Some(control_two),
+        );
+        let current = PEER_REPLAY_STATES
+            .lock()
+            .expect("peer replay registry")
+            .snapshot(audience, Some(control_two));
+        assert_eq!(
+            current.msgpack_capability,
+            Some(PeerMsgpackCapability::Capable {
+                boot_epoch,
+                connection_generation: control_two.generation,
+            })
+        );
+        assert!(!should_request_msgpack_capability(current));
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn msgpack_send_policy_requires_exact_capability_and_retries_only_local_rejection() {
+        let audience = "msgpack-send-policy-test:9000";
+        let boot_epoch = Uuid::new_v4();
+        let connection = GrpcConnectionSnapshot {
+            channel_id: 21,
+            generation: 201,
+        };
+        clear_peer_capability(audience);
+        let unknown = PEER_REPLAY_STATES
+            .lock()
+            .expect("peer replay registry")
+            .snapshot(audience, Some(connection));
+        apply_peer_capabilities_response_for_connection(
+            audience.to_string(),
+            unknown,
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            Some(Ok(authenticated_msgpack_response(boot_epoch, true))),
+            Some(connection),
+        );
+
+        let mut peer_policy = prepare_msgpack_send_policy_with_gates(Some(audience), Some(connection), false, true);
+        assert!(peer_policy.omit_eligible_json());
+        let mut request = tonic::Request::new(());
+        peer_policy.guard_request(&mut request);
+        assert!(request.extensions().get::<ConnectionGenerationGuard>().is_some());
+        let MsgpackSendMode::PeerCapable { guard } = &peer_policy.mode else {
+            panic!("proved peer must use guarded msgpack-only policy");
+        };
+        let guard = guard.clone();
+        {
+            let mut states = PEER_REPLAY_STATES.lock().expect("peer replay registry");
+            states.set_msgpack_capability(
+                audience,
+                Some(connection),
+                PeerMsgpackCapability::Revoked {
+                    connection_generation: connection.generation,
+                },
+            );
+        }
+        let revoked = PEER_REPLAY_STATES
+            .lock()
+            .expect("peer replay registry")
+            .snapshot(audience, Some(connection));
+        validate_peer_capability_guard(&guard, revoked);
+        assert!(peer_policy.retry_dual_write_after_local_rejection());
+        assert!(!peer_policy.omit_eligible_json());
+        assert!(!peer_policy.retry_dual_write_after_local_rejection());
+
+        let replacement = GrpcConnectionSnapshot {
+            channel_id: connection.channel_id,
+            generation: connection.generation + 1,
+        };
+        let unknown_policy = prepare_msgpack_send_policy_with_gates(Some(audience), Some(replacement), false, true);
+        assert!(!unknown_policy.omit_eligible_json());
+        let manual_policy = prepare_msgpack_send_policy_with_gates(None, None, true, false);
+        assert!(manual_policy.omit_eligible_json());
+        let disabled_policy = prepare_msgpack_send_policy_with_gates(Some(audience), Some(connection), false, false);
+        assert!(!disabled_policy.omit_eligible_json());
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn rename_batch_rejection_table_remains_bounded_during_peer_churn() {
+        let mut states = PeerReplayRegistry::default();
+        let epoch = Uuid::new_v4();
+        let mut last = String::new();
+        for index in 0..=RENAME_BATCH_REJECTION_CAPACITY {
+            let audience = format!("rename-churn-{index}:9000");
+            let connection = GrpcConnectionState::new().record_connected();
+            states.replay.insert(
+                audience.clone(),
+                PeerReplayState {
+                    boot_epoch: Some(epoch),
+                    ..Default::default()
+                },
+            );
+            states.remember_rename_batch_rejection(audience.clone(), connection, epoch);
+            last = audience;
+        }
+        assert_eq!(states.rename_batch_rejections.len(), RENAME_BATCH_REJECTION_CAPACITY);
+        assert!(states.rename_batch_rejections.contains_key(&last));
+    }
+
+    #[test]
+    fn rename_batch_rejection_agrees_with_tonics_initial_status() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("grpc-status", http::HeaderValue::from_static("12"));
+        assert!(explicit_batch_rejection(http::StatusCode::OK, &headers));
+        assert!(!explicit_batch_rejection(http::StatusCode::NOT_FOUND, &headers));
+        headers.insert("grpc-message", http::HeaderValue::from_static("%FF"));
+        assert!(!explicit_batch_rejection(http::StatusCode::OK, &headers));
+        headers.clear();
+        headers.insert("grpc-status", http::HeaderValue::from_static("14"));
+        assert!(!explicit_batch_rejection(http::StatusCode::OK, &headers));
+    }
+
+    #[test]
+    fn rename_batch_rejection_follows_the_physical_connection_and_boot_epoch() {
+        let audience = "rename-batch-rejection-generation-test:9000";
+        clear_peer_capability(audience);
+        let epoch = Uuid::new_v4();
+        let state = GrpcConnectionState::new();
+        let first = state.record_connected();
+        set_peer_capability(
+            audience,
+            PeerReplayState {
+                boot_epoch: Some(epoch),
+                ..Default::default()
+            },
+        );
+        remember_rename_batch_rejection(audience.to_owned(), first, epoch);
+        assert!(rename_batch_unsupported(audience, first));
+
+        let second = state.record_connected();
+        assert!(!rename_batch_unsupported(audience, second));
+        remember_rename_batch_rejection(audience.to_owned(), second, epoch);
+        remember_rename_batch_rejection(audience.to_owned(), first, epoch);
+        assert!(
+            rename_batch_unsupported(audience, second),
+            "a late response cannot replace the latest generation"
+        );
+        assert!(!rename_batch_unsupported(audience, first));
+
+        set_peer_capability(
+            audience,
+            PeerReplayState {
+                boot_epoch: Some(epoch),
+                cache_capability: Some(PeerReplayCapability::Revoked),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !rename_batch_unsupported(audience, second),
+            "a revoked proof cannot suppress a fresh probe"
+        );
+
+        let restarted_epoch = Uuid::new_v4();
+        set_peer_capability(
+            audience,
+            PeerReplayState {
+                boot_epoch: Some(restarted_epoch),
+                ..Default::default()
+            },
+        );
+        remember_rename_batch_rejection(audience.to_owned(), second, epoch);
+        assert!(
+            !rename_batch_unsupported(audience, second),
+            "a superseded boot epoch cannot suppress a fresh probe"
         );
         clear_peer_capability(audience);
     }
@@ -1276,6 +3320,7 @@ mod tests {
             PeerReplayState {
                 boot_epoch: Some(boot_epoch),
                 cache_capability: Some(PeerReplayCapability::Capable { boot_epoch }),
+                msgpack_capability: None,
             },
         );
 
@@ -1298,7 +3343,7 @@ mod tests {
             request
                 .extensions()
                 .get::<PeerReplayStateSnapshot>()
-                .map(|snapshot| snapshot.0),
+                .map(|snapshot| snapshot.replay),
             Some(PeerReplayState::default()),
             "interceptor must preserve its unknown-state admission snapshot"
         );
@@ -1306,17 +3351,19 @@ mod tests {
         let capable_state = PeerReplayState {
             boot_epoch: Some(boot_epoch),
             cache_capability: Some(PeerReplayCapability::Capable { boot_epoch }),
+            msgpack_capability: None,
         };
         PEER_REPLAY_STATES
             .lock()
             .expect("peer capability cache lock must not be poisoned")
+            .replay
             .insert(audience.to_string(), capable_state);
         let (metadata, extensions, body) = request.into_parts();
         let mut request = HttpRequest::new(body);
         *request.uri_mut() = "/node_service.NodeService/Lock".parse().expect("test RPC URI must parse");
         *request.headers_mut() = metadata.into_headers();
         *request.extensions_mut() = extensions;
-        let mut channel = ReplayScopeChannel::new(MissingProofService, Some(audience.to_string()));
+        let mut channel = ReplayScopeChannel::new(MissingProofService, Some(audience.to_string()), None);
 
         futures::executor::block_on(channel.call(request)).expect("in-flight request response must complete");
 
@@ -1372,14 +3419,16 @@ mod tests {
         PEER_REPLAY_STATES
             .lock()
             .expect("peer capability cache lock must not be poisoned")
+            .replay
             .insert(
                 audience.to_string(),
                 PeerReplayState {
                     boot_epoch: Some(boot_epoch),
                     cache_capability: Some(PeerReplayCapability::Capable { boot_epoch }),
+                    msgpack_capability: None,
                 },
             );
-        let mut channel = ReplayScopeChannel::new(MissingProofService, Some(audience.to_string()));
+        let mut channel = ReplayScopeChannel::new(MissingProofService, Some(audience.to_string()), None);
         futures::executor::block_on(channel.call(replay_scope_request(audience, "Ping")))
             .expect("legacy response must complete before capability rejection");
 
@@ -1389,8 +3438,75 @@ mod tests {
             .expect_err("a peer that loses its pinned capability must fail closed");
 
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
-        assert_eq!(error.message(), "RPC peer replay capability changed");
+        assert_eq!(error.message(), RPC_PEER_REPLAY_CAPABILITY_CHANGED);
         clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn authenticated_legacy_rollback_unpins_capability_and_rejects_same_epoch_strip() {
+        ensure_test_rpc_secret();
+        let audience = "legacy-rollback-capability-client-test:9000";
+        let main_epoch = Uuid::new_v4();
+        let v107_epoch = Uuid::new_v4();
+        let capable = PeerReplayState {
+            boot_epoch: Some(main_epoch),
+            cache_capability: Some(PeerReplayCapability::Capable { boot_epoch: main_epoch }),
+            msgpack_capability: None,
+        };
+        set_peer_capability(audience, capable);
+
+        // Stripping capability header under the SAME boot_epoch must fail closed -> Revoked.
+        apply_peer_replay_response(audience.to_string(), capable, Ok(authenticated_peer_response(main_epoch, false)));
+        assert_eq!(peer_replay_state(audience).cache_capability, Some(PeerReplayCapability::Revoked));
+
+        // Reset to Capable and simulate authenticated rolling rollback to v1.0.7 (fresh boot_epoch).
+        set_peer_capability(audience, capable);
+        apply_peer_replay_response(audience.to_string(), capable, Ok(authenticated_peer_response(v107_epoch, false)));
+        assert_eq!(
+            peer_replay_state(audience),
+            PeerReplayState {
+                boot_epoch: Some(v107_epoch),
+                cache_capability: None,
+                msgpack_capability: None,
+            }
+        );
+        let mut interceptor = test_interceptor_for(audience, false);
+        interceptor
+            .call(rolling_mutation_request("Lock"))
+            .expect("authenticated rolling rollback to v1.0.7 must permit lock RPCs");
+        clear_peer_capability(audience);
+    }
+
+    #[tokio::test]
+    async fn revoked_replay_refresh_backs_off_after_a_failed_probe() {
+        let addr = "http://127.0.0.1:1";
+        let audience = super::rpc_audience_for_addr(addr).expect("closed-port probe audience");
+        clear_peer_capability(&audience);
+        super::clear_replay_capability_refresh_gate(&audience);
+        set_peer_capability(
+            &audience,
+            PeerReplayState {
+                boot_epoch: Some(Uuid::new_v4()),
+                cache_capability: Some(PeerReplayCapability::Revoked),
+                msgpack_capability: None,
+            },
+        );
+
+        super::refresh_revoked_peer_replay_capability(addr).await;
+        assert!(
+            super::peer_replay_cache_revoked(&audience),
+            "a refused probe must not restore a revoked capability"
+        );
+        let started = std::time::Instant::now();
+        super::refresh_revoked_peer_replay_capability(addr).await;
+        let second = started.elapsed();
+
+        clear_peer_capability(&audience);
+        super::clear_replay_capability_refresh_gate(&audience);
+        assert!(
+            second < std::time::Duration::from_millis(400),
+            "a failed probe must suppress the next refresh, took {second:?}"
+        );
     }
 
     #[tokio::test]
@@ -1434,6 +3550,7 @@ mod tests {
             let pinned = PeerReplayState {
                 boot_epoch: Some(old_epoch),
                 cache_capability: Some(PeerReplayCapability::Capable { boot_epoch: old_epoch }),
+                msgpack_capability: None,
             };
             set_peer_capability(&audience, pinned);
             apply_peer_replay_response(audience.clone(), pinned, Err(std::io::Error::other("startup response omitted proof")));
@@ -1538,43 +3655,49 @@ mod tests {
                 tokio::time::timeout(std::time::Duration::from_secs(10), client.load_transition_tier_config_once_outcome())
                     .await
                     .expect("recovery attempt must finish");
-            assert_eq!(reloads.load(Ordering::SeqCst), 0, "revoked mutation must never reach the peer");
-            assert_eq!(
-                pings.load(Ordering::SeqCst),
-                1,
-                "revoked capability must trigger a signed read-only probe"
-            );
-            if proof == "rejected" {
+            if proof == "valid" {
+                assert!(
+                    matches!(first, TierConfigReloadOutcome::Success),
+                    "an authenticated capability proof must admit the same reload"
+                );
+                assert_eq!(reloads.load(Ordering::SeqCst), 1);
+                assert_eq!(pings.load(Ordering::SeqCst), 1, "one signed probe precedes the mutation");
+                assert_eq!(peer_replay_state(&audience).boot_epoch, Some(server_epoch));
+                assert!(matches!(
+                    peer_replay_state(&audience).cache_capability,
+                    Some(PeerReplayCapability::Capable { .. })
+                ));
+            } else if proof == "rejected" {
+                assert_eq!(reloads.load(Ordering::SeqCst), 0, "rejected credentials must not admit a mutation");
+                assert!(pings.load(Ordering::SeqCst) >= 1, "revoked capability must probe before failing");
                 assert!(
                     matches!(first, TierConfigReloadOutcome::Terminal(_)),
                     "invalid credentials must stay terminal"
                 );
+                assert_eq!(peer_replay_state(&audience).cache_capability, Some(PeerReplayCapability::Revoked));
             } else {
+                assert_eq!(reloads.load(Ordering::SeqCst), 0, "unverified proof must not admit a mutation");
+                assert!(
+                    pings.load(Ordering::SeqCst) >= 1,
+                    "revoked capability must trigger a signed read-only probe"
+                );
                 assert!(
                     matches!(
                         first,
                         TierConfigReloadOutcome::TransientReconnect(_) | TierConfigReloadOutcome::TransientRetrySameChannel(_)
                     ),
-                    "a probe response must schedule another guarded reload"
+                    "a probe that does not restore capability must stay retryable"
                 );
                 let second =
                     tokio::time::timeout(std::time::Duration::from_secs(10), client.load_transition_tier_config_once_outcome())
                         .await
                         .expect("second reload attempt must finish");
-                if proof == "valid" {
-                    assert!(matches!(second, TierConfigReloadOutcome::Success));
-                    assert_eq!(reloads.load(Ordering::SeqCst), 1);
-                    assert_eq!(pings.load(Ordering::SeqCst), 1);
-                    assert_eq!(peer_replay_state(&audience).boot_epoch, Some(server_epoch));
-                } else {
-                    assert!(matches!(
-                        second,
-                        TierConfigReloadOutcome::TransientReconnect(_) | TierConfigReloadOutcome::TransientRetrySameChannel(_)
-                    ));
-                    assert_eq!(reloads.load(Ordering::SeqCst), 0, "unverified proof must not admit a mutation");
-                    assert_eq!(pings.load(Ordering::SeqCst), 2);
-                    assert_eq!(peer_replay_state(&audience).cache_capability, Some(PeerReplayCapability::Revoked));
-                }
+                assert!(matches!(
+                    second,
+                    TierConfigReloadOutcome::TransientReconnect(_) | TierConfigReloadOutcome::TransientRetrySameChannel(_)
+                ));
+                assert_eq!(reloads.load(Ordering::SeqCst), 0, "unverified proof must not admit a mutation");
+                assert_eq!(peer_replay_state(&audience).cache_capability, Some(PeerReplayCapability::Revoked));
             }
             server.abort();
             let _ = server.await;
@@ -1605,15 +3728,31 @@ mod tests {
             include_capability: true,
             seen_headers: seen_headers.clone(),
         };
-        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()));
-        let make_request = || replay_scope_request(audience, "Ping");
+        let connection_state = GrpcConnectionState::new();
+        let first_connection = connection_state.record_connected();
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), Some(connection_state.clone()));
+        let make_request = || {
+            let mut request = replay_scope_request(audience, "Ping");
+            let snapshot = PEER_REPLAY_STATES
+                .lock()
+                .expect("peer replay registry")
+                .snapshot(audience, connection_state.snapshot());
+            request.extensions_mut().insert(snapshot);
+            request
+        };
 
         futures::executor::block_on(channel.call(make_request())).expect("first request must complete");
         futures::executor::block_on(channel.call(make_request())).expect("second request must complete");
+        let second_connection = connection_state.record_connected();
+        futures::executor::block_on(channel.call(make_request())).expect("reconnected request must complete");
 
         let headers = seen_headers.lock().expect("test header capture lock must not be poisoned");
-        assert_eq!(headers.len(), 2);
+        assert_eq!(headers.len(), 3);
         assert!(headers[0].contains_key(RPC_BOOT_EPOCH_CHALLENGE_HEADER));
+        assert!(
+            headers[0].contains_key(RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER),
+            "the first authenticated request must probe an unknown peer capability"
+        );
         assert!(
             !headers[0].contains_key(RPC_REPLAY_SCOPE_VERSION_HEADER),
             "the first request must remain v2-compatible until the peer proves its epoch"
@@ -1621,6 +3760,27 @@ mod tests {
         assert!(
             headers[1].contains_key(RPC_REPLAY_SCOPE_VERSION_HEADER),
             "the second request must carry the replay-scoped v3 signature"
+        );
+        assert!(
+            !headers[1].contains_key(RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER),
+            "a capability proved for the current boot epoch must not be probed per request"
+        );
+        assert!(
+            headers[2].contains_key(RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER),
+            "a transparent reconnect must request a proof for its new physical generation"
+        );
+        assert_eq!(first_connection.channel_id, second_connection.channel_id);
+        assert_ne!(first_connection.generation, second_connection.generation);
+        let state = PEER_REPLAY_STATES
+            .lock()
+            .expect("peer replay registry")
+            .snapshot(audience, Some(second_connection));
+        assert_eq!(
+            state.msgpack_capability,
+            state.replay.boot_epoch.map(|boot_epoch| PeerMsgpackCapability::Capable {
+                boot_epoch,
+                connection_generation: second_connection.generation,
+            })
         );
         clear_peer_capability(audience);
     }
@@ -1667,5 +3827,520 @@ mod tests {
                 .expect("traceparent metadata should be injected");
             assert!(traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
         });
+    }
+
+    #[tokio::test]
+    async fn authenticated_first_boot_proof_promotes_new_epoch_and_reclaims_stale_inbound_guard() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, LockRequest, LockType, ObjectKey};
+
+        let audience = format!("auth-first-boot-lock-promote-{}:9000", Uuid::new_v4());
+        let old_epoch = Uuid::new_v4();
+        let new_epoch = Uuid::new_v4();
+        clear_peer_capability(&audience);
+
+        let local_client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+        let key = ObjectKey::new("bucket", "auth-boot-promote-key");
+        let (reclaimed_init, _) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, old_epoch, Some(1000)).await;
+        assert_eq!(reclaimed_init, 0);
+
+        let old_req = LockRequest::new(key.clone(), LockType::Exclusive, &audience)
+            .with_owner_incarnation(old_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(local_client.acquire_lock(&old_req).await.expect("old grant").success);
+
+        // Unverified inbound observation of new_epoch must not retire old_epoch.
+        let (reclaimed_unverified, retired_unverified) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, new_epoch, Some(1005)).await;
+        assert_eq!(reclaimed_unverified, 0);
+        assert!(retired_unverified.is_empty());
+        assert!(!rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, old_epoch));
+
+        // Authenticated boot-epoch proof promotes new_epoch, synchronously retires old_epoch,
+        // and synchronously reclaims old_epoch's orphaned guard before returning.
+        apply_peer_replay_response(
+            audience.clone(),
+            PeerReplayState::default(),
+            Ok(authenticated_peer_response(new_epoch, true)),
+        );
+        assert!(
+            rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, old_epoch),
+            "authenticated boot proof must synchronously retire previous active incarnation"
+        );
+        assert!(
+            local_client
+                .check_status(&old_req.lock_id)
+                .await
+                .expect("check old status")
+                .is_none(),
+            "authenticated boot proof must synchronously reclaim stale incarnation guard"
+        );
+
+        let new_req = LockRequest::new(key, LockType::Exclusive, &audience)
+            .with_owner_incarnation(new_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(local_client.acquire_lock(&new_req).await.expect("new grant").success);
+        assert!(local_client.release(&new_req.lock_id).await.expect("release new grant"));
+        clear_peer_capability(&audience);
+    }
+
+    #[tokio::test]
+    async fn authenticated_boot_proof_reclaims_stale_guards_synchronously_without_tokio_runtime() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, LockRequest, LockType, ObjectKey};
+
+        let audience = format!("auth-sync-no-rt-reclaim-{}:9000", Uuid::new_v4());
+        let initial_epoch = Uuid::new_v4();
+        let epoch_one = Uuid::new_v4();
+        let epoch_two = Uuid::new_v4();
+        clear_peer_capability(&audience);
+
+        let local_client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+        let key_first = ObjectKey::new("bucket", "sync-reclaim-first-boot");
+        let (reclaimed_init, _) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, initial_epoch, Some(1000)).await;
+        assert_eq!(reclaimed_init, 0);
+
+        let initial_req = LockRequest::new(key_first.clone(), LockType::Exclusive, &audience)
+            .with_owner_incarnation(initial_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(local_client.acquire_lock(&initial_req).await.expect("initial grant").success);
+
+        // 1. first_authenticated_boot on a non-Tokio OS thread must synchronously reclaim initial_epoch.
+        let audience_first = audience.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "helper thread must have no Tokio runtime handle"
+            );
+            apply_peer_replay_response(
+                audience_first,
+                PeerReplayState::default(),
+                Ok(authenticated_peer_response(epoch_one, true)),
+            );
+        })
+        .join()
+        .expect("first boot sync reclaim thread should not panic");
+
+        assert!(rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, initial_epoch));
+        assert!(
+            local_client
+                .check_status(&initial_req.lock_id)
+                .await
+                .expect("check initial guard status")
+                .is_none(),
+            "first_authenticated_boot must synchronously reclaim stale guard even without Tokio Handle"
+        );
+
+        let epoch_one_req = LockRequest::new(key_first, LockType::Exclusive, &audience)
+            .with_owner_incarnation(epoch_one)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            local_client
+                .acquire_lock(&epoch_one_req)
+                .await
+                .expect("epoch_one grant")
+                .success
+        );
+
+        // 2. changed_boot_epoch on a non-Tokio OS thread must synchronously reclaim epoch_one.
+        let sent_state = peer_replay_state(&audience);
+        let audience_second = audience.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "helper thread must have no Tokio runtime handle"
+            );
+            apply_peer_replay_response(audience_second, sent_state, Ok(authenticated_peer_response(epoch_two, true)));
+        })
+        .join()
+        .expect("changed boot sync reclaim thread should not panic");
+
+        assert!(rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, epoch_one));
+        assert!(
+            local_client
+                .check_status(&epoch_one_req.lock_id)
+                .await
+                .expect("check epoch_one guard status")
+                .is_none(),
+            "changed_boot_epoch must synchronously reclaim stale guard even without Tokio Handle"
+        );
+
+        let epoch_two_req = LockRequest::new(ObjectKey::new("bucket", "sync-reclaim-first-boot"), LockType::Exclusive, &audience)
+            .with_owner_incarnation(epoch_two)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            local_client
+                .acquire_lock(&epoch_two_req)
+                .await
+                .expect("epoch_two grant")
+                .success
+        );
+        assert!(local_client.release(&epoch_two_req.lock_id).await.expect("release epoch_two"));
+        clear_peer_capability(&audience);
+    }
+
+    #[derive(Clone)]
+    struct CapabilityBitsetTestService {
+        audience: String,
+        mode: CapabilityBitsetTestMode,
+    }
+
+    #[derive(Clone)]
+    enum CapabilityBitsetTestMode {
+        LegacyMissing,
+        Valid {
+            topology_fingerprint: String,
+            reader_bits: CapabilityBits,
+            writer_bits: CapabilityBits,
+        },
+        Tampered {
+            topology_fingerprint: String,
+            reader_bits: CapabilityBits,
+            writer_bits: CapabilityBits,
+        },
+    }
+
+    impl Service<HttpRequest<()>> for CapabilityBitsetTestService {
+        type Response = HttpResponse<()>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: HttpRequest<()>) -> Self::Future {
+            let challenge = tonic_boot_epoch_challenge(request.headers())
+                .expect("client challenge must be syntactically valid")
+                .expect("authenticated client request must carry a boot epoch challenge");
+            let msgpack_requested = tonic_msgpack_manifest_capability_requested(request.headers());
+            let mut headers = match &self.mode {
+                CapabilityBitsetTestMode::LegacyMissing => {
+                    tonic_boot_epoch_response_headers_with_msgpack_capability(&self.audience, challenge, msgpack_requested)
+                        .expect("legacy response headers")
+                }
+                CapabilityBitsetTestMode::Valid {
+                    topology_fingerprint,
+                    reader_bits,
+                    writer_bits,
+                }
+                | CapabilityBitsetTestMode::Tampered {
+                    topology_fingerprint,
+                    reader_bits,
+                    writer_bits,
+                } => tonic_boot_epoch_response_headers_with_capabilities(
+                    &self.audience,
+                    challenge,
+                    msgpack_requested,
+                    Some(CapabilityBitsetAdvertisement {
+                        bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                        supported_reader_bits: *reader_bits,
+                        active_writer_bits: *writer_bits,
+                        topology_fingerprint,
+                    }),
+                )
+                .expect("capability bitset response headers"),
+            };
+            if matches!(self.mode, CapabilityBitsetTestMode::Tampered { .. }) {
+                headers.insert(
+                    RPC_CAPABILITY_BITSET_HEADER,
+                    http::HeaderValue::from_static("v1:0000000000000055:00000000000000ff"),
+                );
+            }
+            let mut response = HttpResponse::new(());
+            response.headers_mut().extend(headers);
+            std::future::ready(Ok(response))
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_scope_channel_observes_capability_bitset_without_breaking_legacy_or_msgpack() {
+        ensure_test_rpc_secret();
+        let audience = format!("fleet-cap-peer-{}:9000", Uuid::new_v4());
+        let expected_topology = "expected-topology-sha256";
+        clear_peer_capability(&audience);
+
+        // 1. 1.0.x peer omits capability bitset headers => Unsupported, zero error, msgpack unaffected.
+        let mut legacy_channel = ReplayScopeChannel::new(
+            CapabilityBitsetTestService {
+                audience: audience.clone(),
+                mode: CapabilityBitsetTestMode::LegacyMissing,
+            },
+            Some(audience.clone()),
+            None,
+        )
+        .with_expected_topology_fingerprint(expected_topology);
+        legacy_channel
+            .call(replay_scope_request(&audience, "Ping"))
+            .await
+            .expect("1.0.x peer missing bitset headers must succeed without error");
+        let observed_epoch = peer_replay_state(&audience).boot_epoch.expect("boot epoch learned");
+        assert_eq!(
+            peer_observed_fleet_capability(&audience),
+            Some(PeerFleetCapabilityObservation::Unsupported {
+                boot_epoch: observed_epoch,
+            })
+        );
+        assert!(matches!(
+            peer_replay_state(&audience).msgpack_capability,
+            Some(PeerMsgpackCapability::Capable { boot_epoch, .. }) if boot_epoch == observed_epoch
+        ));
+
+        // 2. 1.1.0+ peer advertises matching topology + valid capability bitset => Supported.
+        let reader_bits = FleetCapabilityRuntime::local_supported_reader_bits();
+        let writer_bits = CapabilityBits::SHARD_INTEGRITY_WRITE_V1;
+        let mut capable_channel = ReplayScopeChannel::new(
+            CapabilityBitsetTestService {
+                audience: audience.clone(),
+                mode: CapabilityBitsetTestMode::Valid {
+                    topology_fingerprint: expected_topology.to_string(),
+                    reader_bits,
+                    writer_bits,
+                },
+            },
+            Some(audience.clone()),
+            None,
+        )
+        .with_expected_topology_fingerprint(expected_topology);
+        capable_channel
+            .call(replay_scope_request(&audience, "Ping"))
+            .await
+            .expect("capable peer RPC must succeed");
+        assert_eq!(
+            peer_observed_fleet_capability(&audience),
+            Some(PeerFleetCapabilityObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch: observed_epoch,
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: reader_bits,
+                active_writer_bits: writer_bits,
+            }))
+        );
+
+        // 3. Wrong topology fingerprint => Rejected (replaces previous Supported), RPC still succeeds.
+        let mut wrong_topology_channel = ReplayScopeChannel::new(
+            CapabilityBitsetTestService {
+                audience: audience.clone(),
+                mode: CapabilityBitsetTestMode::Valid {
+                    topology_fingerprint: "other-topology-sha256".to_string(),
+                    reader_bits,
+                    writer_bits,
+                },
+            },
+            Some(audience.clone()),
+            None,
+        )
+        .with_expected_topology_fingerprint(expected_topology);
+        wrong_topology_channel
+            .call(replay_scope_request(&audience, "Ping"))
+            .await
+            .expect("observe-only rejection must not fail RPC or evict connection");
+        assert_eq!(
+            peer_observed_fleet_capability(&audience),
+            Some(PeerFleetCapabilityObservation::Rejected {
+                boot_epoch: observed_epoch,
+            })
+        );
+
+        // 4. Tampered bitset => Rejected while msgpack and replay capabilities stay untouched.
+        let mut tampered_channel = ReplayScopeChannel::new(
+            CapabilityBitsetTestService {
+                audience: audience.clone(),
+                mode: CapabilityBitsetTestMode::Tampered {
+                    topology_fingerprint: expected_topology.to_string(),
+                    reader_bits,
+                    writer_bits,
+                },
+            },
+            Some(audience.clone()),
+            None,
+        )
+        .with_expected_topology_fingerprint(expected_topology);
+        tampered_channel
+            .call(replay_scope_request(&audience, "Ping"))
+            .await
+            .expect("tampered bitset must remain observe-only in PR 1");
+        assert_eq!(
+            peer_observed_fleet_capability(&audience),
+            Some(PeerFleetCapabilityObservation::Rejected {
+                boot_epoch: observed_epoch,
+            })
+        );
+        assert!(matches!(
+            peer_replay_state(&audience).msgpack_capability,
+            Some(PeerMsgpackCapability::Capable { boot_epoch, .. }) if boot_epoch == observed_epoch
+        ));
+        // 5. Mixed-case audience lookups normalize consistently and invalid authorities return None.
+        assert_eq!(
+            peer_observed_fleet_capability(&audience.to_ascii_uppercase()),
+            Some(PeerFleetCapabilityObservation::Rejected {
+                boot_epoch: observed_epoch,
+            })
+        );
+        assert_eq!(peer_observed_fleet_capability("not a valid authority!!!"), None);
+        clear_peer_capability(&audience);
+    }
+
+    #[derive(Clone)]
+    struct GatedCapabilityBitsetService {
+        audience: String,
+        topology_fingerprint: String,
+        reader_bits: CapabilityBits,
+        writer_bits: CapabilityBits,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl Service<HttpRequest<()>> for GatedCapabilityBitsetService {
+        type Response = HttpResponse<()>;
+        type Error = std::convert::Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: HttpRequest<()>) -> Self::Future {
+            let challenge = tonic_boot_epoch_challenge(request.headers())
+                .expect("client challenge must be syntactically valid")
+                .expect("authenticated client request must carry a boot epoch challenge");
+            let msgpack_requested = tonic_msgpack_manifest_capability_requested(request.headers());
+            let headers = tonic_boot_epoch_response_headers_with_capabilities(
+                &self.audience,
+                challenge,
+                msgpack_requested,
+                Some(CapabilityBitsetAdvertisement {
+                    bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                    supported_reader_bits: self.reader_bits,
+                    active_writer_bits: self.writer_bits,
+                    topology_fingerprint: &self.topology_fingerprint,
+                }),
+            )
+            .expect("capability bitset response headers");
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                let mut response = HttpResponse::new(());
+                response.headers_mut().extend(headers);
+                Ok(response)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_scope_channel_ignores_reordered_same_epoch_fleet_capability_response() {
+        ensure_test_rpc_secret();
+        let audience = format!("fleet-cap-order-{}:9000", Uuid::new_v4());
+        let expected_topology = "expected-order-topology-sha256";
+        clear_peer_capability(&audience);
+
+        let reader_bits = FleetCapabilityRuntime::local_supported_reader_bits();
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        // Dispatch older RPC first (gated before completion) with stale active_writer_bits = EMPTY.
+        let mut older_channel = ReplayScopeChannel::new(
+            GatedCapabilityBitsetService {
+                audience: audience.clone(),
+                topology_fingerprint: expected_topology.to_string(),
+                reader_bits,
+                writer_bits: CapabilityBits::EMPTY,
+                gate: Some(Arc::clone(&gate)),
+            },
+            Some(audience.clone()),
+            None,
+        )
+        .with_expected_topology_fingerprint(expected_topology);
+        let older_future = older_channel.call(replay_scope_request(&audience, "Ping"));
+
+        // Dispatch newer RPC second and let it complete first with active_writer_bits = A1.
+        let mut newer_channel = ReplayScopeChannel::new(
+            GatedCapabilityBitsetService {
+                audience: audience.clone(),
+                topology_fingerprint: expected_topology.to_string(),
+                reader_bits,
+                writer_bits: CapabilityBits::SHARD_INTEGRITY_WRITE_V1,
+                gate: None,
+            },
+            Some(audience.clone()),
+            None,
+        )
+        .with_expected_topology_fingerprint(expected_topology);
+        newer_channel
+            .call(replay_scope_request(&audience, "Ping"))
+            .await
+            .expect("newer RPC must succeed");
+        let observed_epoch = peer_replay_state(&audience).boot_epoch.expect("boot epoch learned");
+        let expected_newer = PeerFleetCapabilityObservation::Supported(AuthenticatedPeerCapabilityBitset {
+            boot_epoch: observed_epoch,
+            bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+            supported_reader_bits: reader_bits,
+            active_writer_bits: CapabilityBits::SHARD_INTEGRITY_WRITE_V1,
+        });
+        assert_eq!(peer_observed_fleet_capability(&audience), Some(expected_newer));
+
+        // Now complete the older RPC; same-epoch sequence fencing must prevent overwriting newer state.
+        gate.notify_one();
+        older_future.await.expect("older RPC must succeed");
+        assert_eq!(peer_observed_fleet_capability(&audience), Some(expected_newer));
+        clear_peer_capability(&audience);
+    }
+
+    #[test]
+    fn peer_replay_registry_fleet_capability_evicts_oldest_and_fences_topology_epoch() {
+        let mut registry = PeerReplayRegistry::default();
+        let boot_epoch = Uuid::new_v4();
+        let make_obs = |writer_raw: u64| {
+            PeerFleetCapabilityObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch,
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: FleetCapabilityRuntime::local_supported_reader_bits(),
+                active_writer_bits: CapabilityBits::from_raw(writer_raw),
+            })
+        };
+
+        // Insert FLEET_CAPABILITY_PEER_CAPACITY + 1 peers; peer-0 (oldest recorded_seq) must be evicted.
+        for i in 0..=FLEET_CAPABILITY_PEER_CAPACITY {
+            let seq = registry.next_fleet_capability_dispatch_seq();
+            registry.set_fleet_capability(&format!("peer-{i}:9000"), "topo-v1".to_string(), seq, make_obs(i as u64));
+        }
+        assert_eq!(registry.fleet_capability_by_peer.len(), FLEET_CAPABILITY_PEER_CAPACITY);
+        assert!(
+            !registry.fleet_capability_by_peer.contains_key("peer-0:9000"),
+            "oldest peer entry must be evicted deterministically at capacity"
+        );
+        assert!(registry.fleet_capability_by_peer.contains_key("peer-1:9000"));
+        assert!(
+            registry
+                .fleet_capability_by_peer
+                .contains_key(&format!("peer-{FLEET_CAPABILITY_PEER_CAPACITY}:9000"))
+        );
+
+        // Stale topology epoch must discard pending observations on apply.
+        let audience = format!("fleet-cap-epoch-{}:9000", Uuid::new_v4());
+        clear_peer_capability(&audience);
+        let stale_epoch = FLEET_CAPABILITY_TOPOLOGY_EPOCH.load(Ordering::Acquire).wrapping_sub(1);
+        apply_peer_capabilities_response_for_connection_inner(
+            audience.clone(),
+            PeerReplayStateSnapshot::default(),
+            Ok(authenticated_peer_response(boot_epoch, true)),
+            None,
+            Some(PendingFleetCapabilityObservation {
+                topology_fingerprint: "topo-before-expand".to_string(),
+                dispatch_seq: 1,
+                expected_topology_epoch: Some(stale_epoch),
+                observation: make_obs(2),
+            }),
+            None,
+            false,
+        );
+        assert_eq!(
+            peer_observed_fleet_capability(&audience),
+            None,
+            "stale topology epoch must discard pre-cutover fleet capability observation"
+        );
+        clear_peer_capability(&audience);
     }
 }

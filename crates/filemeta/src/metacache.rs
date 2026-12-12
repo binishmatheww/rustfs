@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::filemeta::msgp_decode::MAX_MSGP_ELEMENT_SIZE;
 use crate::{
     Error, FileInfo, FileInfoOpts, FileInfoVersions, FileMeta, FileMetaShallowVersion, Result, VersionType, get_file_info,
-    merge_file_meta_versions, merge_file_meta_versions_with_write_quorum,
 };
 use arc_swap::ArcSwapOption;
 use rmp::Marker;
@@ -53,12 +51,6 @@ pub struct MetadataResolutionParams {
     pub requested_versions: usize,
     pub bucket: String,
     pub strict: bool,
-    /// Number of set drives that were unreachable when the listing snapshot was
-    /// taken. Write-quorum enforcement relaxes each version's required quorum by
-    /// this amount (never below `obj_quorum`): a version legally committed at
-    /// write quorum can have that many of its metadata copies on drives no
-    /// reader could consult, and must not be dropped for it.
-    pub write_quorum_slack: usize,
     pub candidates: Vec<Vec<FileMetaShallowVersion>>,
 }
 
@@ -124,7 +116,7 @@ pub struct MetaCacheHealDiscovery {
 
 impl MetaCacheEntry {
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let mut wr = Vec::with_capacity(11 + self.name.len() + self.metadata.len());
         rmp::encode::write_bool(&mut wr, true)?;
         rmp::encode::write_str(&mut wr, &self.name)?;
         rmp::encode::write_bin(&mut wr, &self.metadata)?;
@@ -141,14 +133,13 @@ impl MetaCacheEntry {
             return idx.is_none() || idx.unwrap() == self.name.len() - separator.len();
         }
 
-        let ext = self.name.trim_start_matches(dir);
+        // Strip `dir` exactly once: a repeated strip would treat `a/a/b` as a
+        // direct child of `a/`.
+        let Some(ext) = self.name.strip_prefix(dir) else {
+            return false;
+        };
 
-        if ext.len() != self.name.len() {
-            let idx = ext.find(separator);
-            return idx.is_none() || idx.unwrap() == ext.len() - separator.len();
-        }
-
-        false
+        ext.find(separator).is_none_or(|idx| idx == ext.len() - separator.len())
     }
 
     pub fn is_object(&self) -> bool {
@@ -161,10 +152,11 @@ impl MetaCacheEntry {
 
     pub fn is_latest_delete_marker(&mut self) -> bool {
         if let Some(cached) = &self.cached {
-            if cached.versions.is_empty() {
-                return true;
-            }
-            return cached.versions[0].header.version_type == VersionType::Delete;
+            return cached
+                .versions
+                .iter()
+                .find(|version| !version.header.free_version())
+                .is_none_or(|version| version.header.version_type == VersionType::Delete);
         }
 
         if !FileMeta::is_xl2_v1_format(&self.metadata) {
@@ -181,12 +173,11 @@ impl MetaCacheEntry {
         }
 
         match self.xl_meta() {
-            Ok(res) => {
-                if res.versions.is_empty() {
-                    return true;
-                }
-                res.versions[0].header.version_type == VersionType::Delete
-            }
+            Ok(res) => res
+                .versions
+                .iter()
+                .find(|version| !version.header.free_version())
+                .is_none_or(|version| version.header.version_type == VersionType::Delete),
             Err(_) => true,
         }
     }
@@ -244,9 +235,13 @@ impl MetaCacheEntry {
             });
         }
 
-        let mut fm = FileMeta::new();
-        fm.unmarshal_msg(&self.metadata)?;
-        let mut versions = fm.get_file_info_versions(bucket, self.name.as_str(), false)?;
+        if let Some(fm) = &self.cached {
+            let mut versions = fm.get_file_info_versions(bucket, self.name.as_str(), false)?;
+            versions.free_versions.clear();
+            return Ok(versions);
+        }
+
+        let mut versions = FileMeta::decode_file_info_versions_from_buf(&self.metadata, bucket, self.name.as_str(), false)?;
         versions.free_versions.clear();
         Ok(versions)
     }
@@ -265,11 +260,14 @@ impl MetaCacheEntry {
             });
         }
 
-        let mut fm = FileMeta::new();
-        fm.unmarshal_msg(&self.metadata)?;
-        // `get_file_info_versions(..., false)` is the existing path that
-        // separates persisted tier free-version records into `free_versions`.
-        fm.get_file_info_versions(bucket, self.name.as_str(), false)
+        if let Some(fm) = &self.cached {
+            return fm.get_file_info_versions(bucket, self.name.as_str(), false);
+        }
+
+        // `decode_file_info_versions_from_buf(..., false)` separates persisted
+        // tier free-version records into `free_versions` without allocating an
+        // intermediate `FileMeta`.
+        FileMeta::decode_file_info_versions_from_buf(&self.metadata, bucket, self.name.as_str(), false)
     }
 
     pub fn matches(&self, other: Option<&MetaCacheEntry>, strict: bool) -> (Option<MetaCacheEntry>, bool) {
@@ -293,17 +291,17 @@ impl MetaCacheEntry {
         }
 
         let self_vers = match &self.cached {
-            Some(file_meta) => file_meta.clone(),
+            Some(file_meta) => std::borrow::Cow::Borrowed(file_meta),
             None => match FileMeta::load(&self.metadata) {
-                Ok(meta) => meta,
+                Ok(meta) => std::borrow::Cow::Owned(meta),
                 Err(_) => return (None, false),
             },
         };
 
         let other_vers = match &other.cached {
-            Some(file_meta) => file_meta.clone(),
+            Some(file_meta) => std::borrow::Cow::Borrowed(file_meta),
             None => match FileMeta::load(&other.metadata) {
-                Ok(meta) => meta,
+                Ok(meta) => std::borrow::Cow::Owned(meta),
                 Err(_) => return (None, false),
             },
         };
@@ -323,17 +321,7 @@ impl MetaCacheEntry {
 
         let mut prefer = None;
         for (s_version, o_version) in self_vers.versions.iter().zip(other_vers.versions.iter()) {
-            if s_version.header != o_version.header {
-                if s_version.header.has_ec() != o_version.header.has_ec() {
-                    // One version has EC and the other doesn't - may have been written later.
-                    // Compare without considering EC.
-                    let (mut a, mut b) = (s_version.header.clone(), o_version.header.clone());
-                    (a.ec_n, a.ec_m, b.ec_n, b.ec_m) = (0, 0, 0, 0);
-                    if a == b {
-                        continue;
-                    }
-                }
-
+            if !FileMeta::headers_match_strict(&s_version.header, &o_version.header) {
                 if !strict && s_version.header.matches_not_strict(&o_version.header) {
                     if prefer.is_none() {
                         if s_version.header.sorts_before(&o_version.header) {
@@ -364,22 +352,68 @@ impl MetaCacheEntry {
         (prefer, true)
     }
 
-    pub fn xl_meta(&mut self) -> Result<FileMeta> {
+    pub fn matches_strict_borrowed(&mut self, other: &MetaCacheEntry) -> bool {
+        if self.name != other.name {
+            return false;
+        }
+
+        if other.is_dir() || self.is_dir() {
+            return other.is_dir() == self.is_dir();
+        }
+
+        if self.cached.is_none() && other.cached.is_none() {
+            return FileMeta::buffers_match_strict(&self.metadata, &other.metadata);
+        }
+
+        self.matches_strict(other)
+    }
+
+    pub fn matches_strict(&mut self, other: &MetaCacheEntry) -> bool {
+        if self.name != other.name {
+            return false;
+        }
+
+        if other.is_dir() || self.is_dir() {
+            return other.is_dir() == self.is_dir();
+        }
+
+        let Ok(self_vers) = self.xl_meta_ref() else {
+            return false;
+        };
+
+        if let Some(other_vers) = &other.cached {
+            if self_vers.versions.len() != other_vers.versions.len() {
+                return false;
+            }
+            return self_vers
+                .versions
+                .iter()
+                .zip(other_vers.versions.iter())
+                .all(|(s, o)| FileMeta::headers_match_strict(&s.header, &o.header));
+        }
+
+        self_vers.matches_buf_strict(&other.metadata)
+    }
+
+    pub fn xl_meta_ref(&mut self) -> Result<&FileMeta> {
         if self.is_dir() {
             return Err(Error::FileNotFound);
         }
 
-        if let Some(meta) = &self.cached {
-            Ok(meta.clone())
-        } else {
+        if self.cached.is_none() {
             if self.metadata.is_empty() {
                 return Err(Error::FileNotFound);
             }
 
             let meta = FileMeta::load(&self.metadata)?;
-            self.cached = Some(meta.clone());
-            Ok(meta)
+            self.cached = Some(meta);
         }
+
+        Ok(self.cached.as_ref().expect("cached metadata must be populated"))
+    }
+
+    pub fn xl_meta(&mut self) -> Result<FileMeta> {
+        self.xl_meta_ref().cloned()
     }
 }
 
@@ -393,11 +427,7 @@ impl MetaCacheEntries {
     }
 
     pub fn resolve(&self, params: MetadataResolutionParams) -> Option<MetaCacheEntry> {
-        self.resolve_inner(params, false)
-    }
-
-    pub fn resolve_with_write_quorum(&self, params: MetadataResolutionParams) -> Option<MetaCacheEntry> {
-        self.resolve_inner(params, true)
+        Self::resolve_inner(&self.0, params)
     }
 
     /// Resolve the cross-disk UNION of every version present on ANY disk slot.
@@ -422,7 +452,6 @@ impl MetaCacheEntries {
             requested_versions: 0,
             bucket: bucket.to_string(),
             strict: false,
-            write_quorum_slack: 0,
             candidates: Vec::new(),
         })
     }
@@ -469,7 +498,7 @@ impl MetaCacheEntries {
                     continue;
                 }
             };
-            let mut entry_seen = HashSet::new();
+            let mut entry_seen: HashSet<(Option<Uuid>, MetaCacheHealCandidateKind)> = HashSet::new();
 
             for shallow in meta.versions {
                 let version = match shallow.parse_version_meta() {
@@ -549,18 +578,25 @@ impl MetaCacheEntries {
                 // non-destructive inspection fallback when its part arrays
                 // are parseable but incomplete; never use that fallback for
                 // a candidate carrying a real version id.
-                let file_info = match version.clone().into_fileinfo(bucket, &entry.name, true) {
-                    Ok(file_info) => file_info,
-                    Err(_) if version_id.is_none() && matches!(kind, MetaCacheHealCandidateKind::UnversionedObject) => {
-                        discovery.unverified_count = discovery.unverified_count.saturating_add(1);
-                        match version.into_fileinfo(bucket, &entry.name, false) {
-                            Ok(file_info) => file_info,
-                            Err(_) => continue,
+                let file_info = if version_id.is_none() && matches!(kind, MetaCacheHealCandidateKind::UnversionedObject) {
+                    let fallback_version = version.clone();
+                    match version.into_fileinfo(bucket, &entry.name, true) {
+                        Ok(file_info) => file_info,
+                        Err(_) => {
+                            discovery.unverified_count = discovery.unverified_count.saturating_add(1);
+                            match fallback_version.into_fileinfo(bucket, &entry.name, false) {
+                                Ok(file_info) => file_info,
+                                Err(_) => continue,
+                            }
                         }
                     }
-                    Err(_) => {
-                        discovery.unverified_count = discovery.unverified_count.saturating_add(1);
-                        continue;
+                } else {
+                    match version.into_fileinfo(bucket, &entry.name, true) {
+                        Ok(file_info) => file_info,
+                        Err(_) => {
+                            discovery.unverified_count = discovery.unverified_count.saturating_add(1);
+                            continue;
+                        }
                     }
                 };
                 if file_info.volume != bucket || file_info.name != entry.name {
@@ -568,20 +604,19 @@ impl MetaCacheEntries {
                     continue;
                 }
 
-                let candidate = MetaCacheHealCandidate {
-                    object: entry.name.clone(),
-                    version_id,
-                    kind,
-                    replica_count: 1,
-                };
-                let key = (candidate.object.clone(), candidate.version_id, candidate.kind.clone());
-                if entry_seen.contains(&key) {
+                if !entry_seen.insert((version_id, kind.clone())) {
                     continue;
                 }
+                let key = (entry.name.clone(), version_id, kind.clone());
                 if let Some(index) = seen.get(&key).copied() {
-                    entry_seen.insert(key);
                     discovery.candidates[index].replica_count = discovery.candidates[index].replica_count.saturating_add(1);
                 } else if discovery.candidates.len() >= limit {
+                    let candidate = MetaCacheHealCandidate {
+                        object: key.0,
+                        version_id,
+                        kind,
+                        replica_count: 1,
+                    };
                     // Keep the validated candidate list bounded, but retain a
                     // bounded object-level continuation so the scanner cannot
                     // silently lose every version of a busy object.
@@ -596,7 +631,12 @@ impl MetaCacheEntries {
                     }
                     continue;
                 } else {
-                    entry_seen.insert(key.clone());
+                    let candidate = MetaCacheHealCandidate {
+                        object: key.0.clone(),
+                        version_id,
+                        kind,
+                        replica_count: 1,
+                    };
                     seen.insert(key, discovery.candidates.len());
                     discovery.candidates.push(candidate);
                 }
@@ -606,8 +646,8 @@ impl MetaCacheEntries {
         discovery
     }
 
-    fn resolve_inner(&self, mut params: MetadataResolutionParams, enforce_write_quorum: bool) -> Option<MetaCacheEntry> {
-        if self.0.is_empty() {
+    fn resolve_inner(entries: &[Option<MetaCacheEntry>], mut params: MetadataResolutionParams) -> Option<MetaCacheEntry> {
+        if entries.is_empty() {
             debug!(
                 bucket = %params.bucket,
                 dir_quorum = params.dir_quorum,
@@ -618,50 +658,91 @@ impl MetaCacheEntries {
         }
 
         let mut dir_exists = 0;
-        let mut directory = None;
+        let mut directory: Option<&MetaCacheEntry> = None;
         let mut selected = None;
+        let mut invalid_entries: Vec<usize> = Vec::new();
+        let mut fallback_borrowed = Vec::new();
 
         params.candidates.clear();
         let mut objs_agree = 0;
         let mut objs_valid = 0;
 
-        for entry in self.0.iter().flatten() {
-            let mut entry = entry.clone();
-
+        for (entry_idx, entry) in entries.iter().flatten().enumerate() {
             debug!(entry = %entry.name, "metacache resolve examining candidate entry");
             if entry.name.is_empty() {
                 continue;
             }
             if entry.is_dir() {
                 dir_exists += 1;
-                directory = Some(entry.clone());
+                directory = Some(entry);
                 debug!(entry = %entry.name, "metacache resolve observed directory candidate");
                 continue;
             }
 
-            let xl = match entry.xl_meta() {
-                Ok(xl) => xl,
-                Err(e) => {
-                    debug!(entry = %entry.name, error = ?e, "metacache resolve skipped candidate with unreadable xl.meta");
+            let Some((current_selected_idx, current_selected, selected_borrowed)) = &mut selected else {
+                let initial_borrowed = if let Some(fm) = &entry.cached {
+                    fm.borrow_cached()
+                } else if entry.metadata.is_empty() {
+                    debug!(entry = %entry.name, "metacache resolve skipped candidate with empty xl.meta");
                     continue;
+                } else {
+                    match FileMeta::decode_borrowed(&entry.metadata) {
+                        Ok(borrowed) => borrowed,
+                        Err(e) => {
+                            invalid_entries.push(entry_idx);
+                            debug!(entry = %entry.name, error = ?e, "metacache resolve skipped candidate with unreadable xl.meta");
+                            continue;
+                        }
+                    }
+                };
+                selected = Some((entry_idx, entry, initial_borrowed));
+                objs_valid = 1;
+                objs_agree = 1;
+                debug!(entry = %entry.name, "metacache resolve selected initial candidate");
+                continue;
+            };
+
+            let same_name = entry.name == current_selected.name;
+            let outcome = if std::ptr::eq(entry, *current_selected) {
+                Some(true)
+            } else if let Some(fm) = &entry.cached {
+                let (res, maybe_prev) = selected_borrowed.compare_cached(fm, same_name, params.strict);
+                if let Some(prev) = maybe_prev {
+                    fallback_borrowed.push((*current_selected_idx, prev));
+                }
+                res
+            } else if entry.metadata.is_empty() {
+                debug!(entry = %entry.name, "metacache resolve skipped candidate with empty xl.meta");
+                continue;
+            } else if current_selected.cached.is_none() && entry.metadata == current_selected.metadata {
+                same_name.then_some(true)
+            } else {
+                let hint = fallback_borrowed.last().map(|(_, b)| b);
+                match FileMeta::validate_and_compare_borrowed(&entry.metadata, selected_borrowed, hint, same_name, params.strict)
+                {
+                    Ok((res, maybe_borrowed)) => {
+                        if let Some(borrowed) = maybe_borrowed {
+                            let saved_idx = if res == Some(true) { *current_selected_idx } else { entry_idx };
+                            fallback_borrowed.push((saved_idx, borrowed));
+                        }
+                        res
+                    }
+                    Err(e) => {
+                        invalid_entries.push(entry_idx);
+                        debug!(entry = %entry.name, error = ?e, "metacache resolve skipped candidate with unreadable xl.meta");
+                        continue;
+                    }
                 }
             };
 
             objs_valid += 1;
-            params.candidates.push(xl.versions.clone());
-
-            if selected.is_none() {
-                selected = Some(entry.clone());
-                objs_agree = 1;
-                debug!(entry = %entry.name, "metacache resolve selected initial candidate");
-                continue;
-            }
-
-            if let (prefer, true) = entry.matches(selected.as_ref(), params.strict) {
-                selected = prefer;
+            if let Some(prefer_self) = outcome {
+                if prefer_self {
+                    *current_selected_idx = entry_idx;
+                    *current_selected = entry;
+                }
                 objs_agree += 1;
                 debug!(entry = %entry.name, "metacache resolve preferred candidate during reconciliation");
-                continue;
             }
         }
 
@@ -669,14 +750,14 @@ impl MetaCacheEntries {
         // Keep directory evidence separate so its arrival cannot displace an
         // object that meets the metadata quorum.
         let directory = directory.filter(|_| dir_exists >= params.dir_quorum);
-        let Some(selected) = selected else {
+        let Some((_selected_idx, selected_ref, selected_borrowed)) = selected else {
             debug!(
                 bucket = %params.bucket,
                 dir_quorum = params.dir_quorum,
                 obj_quorum = params.obj_quorum,
                 "metacache resolve could not select any candidate entry"
             );
-            return directory;
+            return directory.cloned();
         };
 
         // If we would never be able to reach the required object quorum.
@@ -686,64 +767,73 @@ impl MetaCacheEntries {
                 obj_quorum = params.obj_quorum,
                 "metacache resolve did not have enough valid object candidates to satisfy quorum"
             );
-            return directory;
+            return directory.cloned();
         }
 
+        // Every valid copy agrees and `objs_valid` already reached the quorum.
         if objs_agree == objs_valid {
-            let required_quorum = if enforce_write_quorum {
-                selected
-                    .cached
-                    .as_ref()
-                    .and_then(|cached| cached.versions.first())
-                    .map(|version| {
-                        version
-                            .write_quorum(params.obj_quorum)
-                            .saturating_sub(params.write_quorum_slack)
-                            .max(params.obj_quorum)
-                    })
-                    .unwrap_or(params.obj_quorum)
-            } else {
-                params.obj_quorum
-            };
+            debug!(
+                selected = %selected_ref.name,
+                objs_agree,
+                objs_valid,
+                "metacache resolve reused selected candidate because all valid object entries agreed"
+            );
+            let selected_fm = selected_ref
+                .cached
+                .clone()
+                .unwrap_or_else(|| selected_borrowed.into_file_meta());
+            return Some(MetaCacheEntry {
+                name: selected_ref.name.clone(),
+                metadata: selected_ref.metadata.clone(),
+                cached: Some(selected_fm),
+                reusable: selected_ref.reusable,
+            });
+        }
 
-            if objs_agree >= required_quorum {
-                debug!(
-                    selected = %selected.name,
-                    objs_agree,
-                    objs_valid,
-                    "metacache resolve reused selected candidate because all valid object entries agreed"
-                );
-                return Some(selected);
+        let selected_meta_ver = selected_borrowed.meta_ver;
+        let mut streams: Vec<Vec<(&crate::FileMetaVersionHeader, &[u8])>> = Vec::with_capacity(objs_valid);
+        for (entry_idx, entry) in entries.iter().flatten().enumerate() {
+            if entry.name.is_empty() || entry.is_dir() || invalid_entries.contains(&entry_idx) {
+                continue;
+            }
+            if let Some(fm) = &entry.cached {
+                streams.push(fm.versions.iter().map(|v| (&v.header, v.meta.as_slice())).collect());
+            } else if std::ptr::eq(entry, selected_ref)
+                || (selected_ref.cached.is_none() && entry.metadata == selected_ref.metadata)
+            {
+                streams.push(selected_borrowed.as_borrowed_stream());
+            } else if let Some((_, borrowed)) = fallback_borrowed.iter().find(|(idx, _)| *idx == entry_idx) {
+                streams.push(borrowed.as_borrowed_stream());
+            } else if let Some(stream) = selected_borrowed
+                .stream_from_prevalidated_matching_buf(&entry.metadata)
+                .or_else(|| {
+                    fallback_borrowed
+                        .iter()
+                        .find_map(|(_, b)| b.stream_from_prevalidated_matching_buf(&entry.metadata))
+                })
+            {
+                streams.push(stream);
             }
         }
+        debug_assert_eq!(streams.len(), objs_valid);
 
-        let Some(cached) = selected.cached else {
-            debug!(selected = %selected.name, "metacache resolve could not merge because selected candidate had no cached metadata");
-            return directory;
-        };
-
-        let versions = if enforce_write_quorum {
-            merge_file_meta_versions_with_write_quorum(
-                params.obj_quorum,
-                params.strict,
-                params.requested_versions,
-                params.write_quorum_slack,
-                &params.candidates,
-            )
-        } else {
-            merge_file_meta_versions(params.obj_quorum, params.strict, params.requested_versions, &params.candidates)
-        };
+        let versions = crate::filemeta::merge_file_meta_borrowed_streams(
+            params.obj_quorum,
+            params.strict,
+            params.requested_versions,
+            streams,
+        );
         if versions.is_empty() {
             debug!(
-                selected = %selected.name,
+                selected = %selected_ref.name,
                 requested_versions = params.requested_versions,
                 "metacache resolve produced no merged versions after reconciliation"
             );
-            return directory;
+            return directory.cloned();
         }
 
         let merged_cached = FileMeta {
-            meta_ver: cached.meta_ver,
+            meta_ver: selected_meta_ver,
             versions,
             ..Default::default()
         };
@@ -752,18 +842,18 @@ impl MetaCacheEntries {
             Ok(meta) => meta,
             Err(e) => {
                 warn!(
-                    selected = %selected.name,
+                    selected = %selected_ref.name,
                     error = ?e,
                     "metacache resolve failed to marshal merged metadata entry"
                 );
-                return directory;
+                return directory.cloned();
             }
         };
 
         // Merge if we have disagreement.
         // Create a new merged result.
         let new_selected = MetaCacheEntry {
-            name: selected.name.clone(),
+            name: selected_ref.name.clone(),
             cached: Some(merged_cached),
             reusable: true,
             metadata,
@@ -779,7 +869,7 @@ impl MetaCacheEntries {
     }
 
     pub fn first_found(&self) -> (Option<MetaCacheEntry>, usize) {
-        (self.0.iter().find(|x| x.is_some()).cloned().unwrap_or_default(), self.0.len())
+        (self.0.iter().flatten().next().cloned(), self.0.len())
     }
 }
 
@@ -811,12 +901,6 @@ fn normalize_version_id(version_id: Option<Uuid>) -> Option<Uuid> {
 }
 
 #[derive(Debug, Default)]
-pub struct MetaCacheEntriesSortedResult {
-    pub entries: Option<MetaCacheEntriesSorted>,
-    pub err: Option<Error>,
-}
-
-#[derive(Debug, Default)]
 pub struct MetaCacheEntriesSorted {
     pub o: MetaCacheEntries,
     pub list_id: Option<String>,
@@ -830,16 +914,44 @@ impl MetaCacheEntriesSorted {
         entries
     }
 
+    /// Drop every entry whose name is at or before `marker`.
+    ///
+    /// Entries are sorted by name, so this keeps the suffix starting at the
+    /// first name strictly after the marker; when no such entry exists the
+    /// page is empty. The split index is taken over the raw slots so that
+    /// `None` placeholders cannot shift it.
     pub fn forward_past(&mut self, marker: Option<String>) {
-        if let Some(val) = marker
-            && let Some(idx) = self.o.0.iter().flatten().position(|v| v.name > val)
-        {
-            self.o.0 = self.o.0.split_off(idx);
+        let Some(val) = marker else {
+            return;
+        };
+        let idx = self
+            .o
+            .0
+            .iter()
+            .position(|v| v.as_ref().is_some_and(|v| v.name > val))
+            .unwrap_or(self.o.0.len());
+        if idx > 0 {
+            self.o.0.drain(..idx);
         }
     }
 }
 
 const METACACHE_STREAM_VERSION: u8 = 2;
+const METACACHE_READ_CHUNK_SIZE: usize = 64 << 10;
+/// Upper bound on one incremental reservation while accumulating a single
+/// metacache element. Read rounds double from [`METACACHE_READ_CHUNK_SIZE`]
+/// up to this bound so a legitimately large xl.meta does not pay one small
+/// read per chunk, while a corrupt length prefix still cannot force a
+/// reservation larger than the payload that has already arrived (see
+/// rustfs/rustfs#2715 and rustfs/rustfs#9120).
+const METACACHE_READ_MAX_CHUNK_SIZE: usize = 4 << 20;
+/// msgpack `false`: the entry-stream terminator, and the only byte a legacy
+/// reader accepts after it (see `MetacacheWriter::close_with_limit_reached`).
+const METACACHE_TERMINATOR: u8 = 0xc2;
+/// Terminator markers a writer appends after the first one to carry the
+/// producer-stop trailer: one marks a stop at the per-disk limit, two mark
+/// the end of the namespace.
+const METACACHE_TRAILER_MAX_MARKERS: u8 = 2;
 
 #[derive(Debug)]
 pub struct MetacacheWriter<W> {
@@ -884,26 +996,71 @@ impl<W: AsyncWrite + Unpin> MetacacheWriter<W> {
                 return Err(Error::other("metacacheWriter: no name"));
             }
 
-            self.write_obj(obj).await?;
+            Self::encode_obj(&mut self.buf, obj)?;
+            if self.buf.len() >= METACACHE_READ_CHUNK_SIZE {
+                self.flush().await?;
+            }
         }
 
+        if !self.buf.is_empty() {
+            self.flush().await?;
+        }
+
+        Ok(())
+    }
+
+    fn encode_obj(buf: &mut Vec<u8>, obj: &MetaCacheEntry) -> Result<()> {
+        buf.reserve(11 + obj.name.len() + obj.metadata.len());
+        rmp::encode::write_bool(buf, true).map_err(|e| Error::other(format!("{e:?}")))?;
+        rmp::encode::write_str(buf, &obj.name).map_err(|e| Error::other(format!("{e:?}")))?;
+        rmp::encode::write_bin(buf, &obj.metadata).map_err(|e| Error::other(format!("{e:?}")))?;
         Ok(())
     }
 
     pub async fn write_obj(&mut self, obj: &MetaCacheEntry) -> Result<()> {
         self.init().await?;
 
-        rmp::encode::write_bool(&mut self.buf, true).map_err(|e| Error::other(format!("{e:?}")))?;
-        rmp::encode::write_str(&mut self.buf, &obj.name).map_err(|e| Error::other(format!("{e:?}")))?;
-        rmp::encode::write_bin(&mut self.buf, &obj.metadata).map_err(|e| Error::other(format!("{e:?}")))?;
+        Self::encode_obj(&mut self.buf, obj)?;
         self.flush().await?;
 
         Ok(())
     }
 
-    pub async fn close(&mut self) -> Result<()> {
+    pub async fn write_obj_buffered(&mut self, obj: &MetaCacheEntry) -> Result<()> {
         self.init().await?;
-        rmp::encode::write_bool(&mut self.buf, false).map_err(|e| Error::other(format!("{e:?}")))?;
+
+        Self::encode_obj(&mut self.buf, obj)?;
+        if self.buf.len() >= METACACHE_READ_CHUNK_SIZE {
+            self.flush().await?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn close(&mut self) -> Result<()> {
+        self.close_with_limit_reached(false).await
+    }
+
+    /// Terminates the stream and records whether the producer stopped at its
+    /// own limit instead of at the end of its namespace.
+    ///
+    /// The trailer is encoded as extra terminator markers after the usual
+    /// `false`: one more means "stopped at the limit", two more mean "reached
+    /// the end of the namespace". Repeating the terminator is the only
+    /// encoding every deployed reader already tolerates: a legacy
+    /// `MetacacheReader` keeps polling a stream after its first `false` and
+    /// reports a clean EOF for each repeated `false`, whereas any other
+    /// trailing byte would decode as a corrupt entry. A legacy writer emits a
+    /// single `false`, which a new reader reports as "no trailer". Rolling
+    /// upgrades are therefore safe in both directions. The exhausted stream
+    /// gets the longer trailer so that a trailer cut short by the transport
+    /// can only be misread as "may have more", never as "complete".
+    pub async fn close_with_limit_reached(&mut self, limit_reached: bool) -> Result<()> {
+        self.init().await?;
+        let markers = 2 + usize::from(!limit_reached);
+        for _ in 0..markers {
+            rmp::encode::write_bool(&mut self.buf, false).map_err(|e| Error::other(format!("{e:?}")))?;
+        }
         self.flush().await?;
         Ok(())
     }
@@ -912,10 +1069,17 @@ impl<W: AsyncWrite + Unpin> MetacacheWriter<W> {
 pub struct MetacacheReader<R> {
     rd: R,
     init: bool,
+    in_entry: bool,
     err: Option<Error>,
     buf: Vec<u8>,
-    offset: usize,
-    current: Option<MetaCacheEntry>,
+    pos: usize,
+    has_current: bool,
+    /// The terminator has been consumed; later reads report EOF without
+    /// touching `rd`.
+    terminated: bool,
+    /// Trailer decoded after the terminator; `None` while the stream is open
+    /// and for streams written before the trailer existed.
+    limit_reached: Option<bool>,
 }
 
 impl<R: AsyncRead + Unpin> MetacacheReader<R> {
@@ -923,49 +1087,176 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
         Self {
             rd,
             init: false,
+            in_entry: false,
             err: None,
             buf: Vec::new(),
-            offset: 0,
-            current: None,
+            pos: 0,
+            has_current: false,
+            terminated: false,
+            limit_reached: None,
+        }
+    }
+
+    /// Whether the producer stopped at its own limit, as recorded by
+    /// `MetacacheWriter::close_with_limit_reached`. `None` until the
+    /// terminator has been read, and for legacy streams without a trailer.
+    pub fn limit_reached(&self) -> Option<bool> {
+        self.limit_reached
+    }
+
+    /// Consumes the trailer that may follow the terminator just read.
+    ///
+    /// EOF is not an error here: it is how a legacy writer ends a stream. A
+    /// foreign byte ends the trailer too; nothing after the terminator is an
+    /// entry, so it is left unread.
+    async fn read_trailer(&mut self) -> Result<()> {
+        self.terminated = true;
+        let mut markers = 0u8;
+        while markers < METACACHE_TRAILER_MAX_MARKERS {
+            match self.peek_byte().await? {
+                Some(METACACHE_TERMINATOR) => {
+                    self.pos += 1;
+                    markers += 1;
+                }
+                _ => break,
+            }
+        }
+        self.limit_reached = match markers {
+            0 => None,
+            1 => Some(true),
+            _ => Some(false),
+        };
+        self.reset();
+        Ok(())
+    }
+
+    async fn peek_byte(&mut self) -> Result<Option<u8>> {
+        if self.pos < self.buf.len() {
+            return Ok(Some(self.buf[self.pos]));
+        }
+        self.buf.clear();
+        self.pos = 0;
+        let extra = usize::from(METACACHE_TRAILER_MAX_MARKERS);
+        if let Err(e) = self.buf.try_reserve(extra) {
+            let err = Error::other(format!("metacache stream: buffer allocation of {extra} bytes failed: {e}"));
+            self.err = Some(err.clone());
+            return Err(err);
+        }
+        let mut dst = bytes::BufMut::limit(&mut self.buf, extra);
+        match self.rd.read_buf(&mut dst).await {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(self.buf[0])),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => {
+                let err = Error::from(e);
+                self.err = Some(err.clone());
+                Err(err)
+            }
         }
     }
 
     pub async fn read_more(&mut self, read_size: usize) -> Result<&[u8]> {
-        // `read_size` is usually a length decoded from the stream itself, so
-        // it is untrusted: a corrupted length prefix must yield a decode
-        // error instead of a huge allocation that aborts the process
-        // (see rustfs/rustfs#2715).
-        if read_size > MAX_MSGP_ELEMENT_SIZE {
-            let err = Error::other(format!(
-                "metacache stream corrupt: element length {read_size} exceeds the {MAX_MSGP_ELEMENT_SIZE} byte limit"
-            ));
-            self.err = Some(err.clone());
-            return Err(err);
+        self.read_more_inner(read_size, true).await
+    }
+
+    async fn read_more_inner(&mut self, read_size: usize, lookahead: bool) -> Result<&[u8]> {
+        if let Some(err) = &self.err {
+            return Err(err.clone());
         }
 
-        let pref = self.offset;
-        let ext_size = pref + read_size;
+        if self.buf.len() - self.pos >= read_size {
+            let start = self.pos;
+            self.pos += read_size;
+            return Ok(&self.buf[start..self.pos]);
+        }
 
-        if self.buf.len() < ext_size {
-            let extra = ext_size - self.buf.len();
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+
+        // A whole xl.meta can legitimately exceed the limit on its individual
+        // msgpack values. Grow only as payload arrives, so a corrupt length
+        // prefix cannot cause a speculative allocation of the advertised size.
+        let mut chunk = METACACHE_READ_CHUNK_SIZE;
+        while self.buf.len() < read_size {
+            let start = self.buf.len();
+            let extra = if lookahead {
+                let min_chunk = METACACHE_READ_CHUNK_SIZE.saturating_sub(start);
+                (read_size - start).clamp(min_chunk, chunk)
+            } else {
+                (read_size - start).min(chunk)
+            };
             if let Err(e) = self.buf.try_reserve(extra) {
                 let err = Error::other(format!("metacache stream: buffer allocation of {extra} bytes failed: {e}"));
                 self.err = Some(err.clone());
                 return Err(err);
             }
-            self.buf.resize(ext_size, 0);
+            let mut dst = bytes::BufMut::limit(&mut self.buf, extra);
+            match self.rd.read_buf(&mut dst).await {
+                Ok(0) => {
+                    // Listings treat Unexpected/UnexpectedEof as clean exhaustion.
+                    // An incomplete entry must not hide remaining keys. Preserve
+                    // the existing empty/between-entry EOF handling.
+                    let err = if self.in_entry {
+                        Error::FileCorrupt
+                    } else {
+                        Error::Unexpected
+                    };
+                    self.err = Some(err.clone());
+                    return Err(err);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let err = match e.kind() {
+                        std::io::ErrorKind::UnexpectedEof if self.in_entry => Error::FileCorrupt,
+                        _ => Error::from(e),
+                    };
+                    self.err = Some(err.clone());
+                    return Err(err);
+                }
+            }
+            chunk = chunk.saturating_mul(2).min(METACACHE_READ_MAX_CHUNK_SIZE);
         }
 
-        self.rd.read_exact(&mut self.buf[pref..ext_size]).await?;
+        self.pos = read_size;
+        Ok(&self.buf[..read_size])
+    }
 
-        self.offset += read_size;
-
-        Ok(&self.buf[pref..ext_size])
+    async fn discard(&mut self, mut size: usize) -> Result<()> {
+        let avail = self.buf.len() - self.pos;
+        if size <= avail {
+            self.pos += size;
+            self.reset();
+            return Ok(());
+        }
+        size -= avail;
+        self.buf.clear();
+        self.pos = 0;
+        while size > 0 {
+            let chunk = size.min(METACACHE_READ_CHUNK_SIZE);
+            self.read_more_inner(chunk, false).await?;
+            size -= chunk;
+            self.buf.clear();
+            self.pos = 0;
+        }
+        Ok(())
     }
 
     fn reset(&mut self) {
-        self.buf.clear();
-        self.offset = 0;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > METACACHE_READ_CHUNK_SIZE {
+                self.buf.shrink_to(METACACHE_READ_CHUNK_SIZE);
+            }
+        } else if self.pos >= METACACHE_READ_CHUNK_SIZE {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+            if self.buf.capacity() > METACACHE_READ_CHUNK_SIZE {
+                self.buf.shrink_to(METACACHE_READ_CHUNK_SIZE);
+            }
+        }
     }
 
     async fn check_init(&mut self) -> Result<()> {
@@ -1041,6 +1332,85 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
         Ok(u32::from_be_bytes(buf.try_into().expect("Slice with incorrect length")))
     }
 
+    pub fn skip_current(&mut self) -> bool {
+        if self.has_current && self.init && self.err.is_none() {
+            self.has_current = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn try_peek_buffered(&mut self) -> Option<Result<Option<MetaCacheEntry>>> {
+        if !self.init || self.err.is_some() || self.terminated {
+            return None;
+        }
+
+        let avail = &self.buf[self.pos..];
+        let &first = avail.first()?;
+        if first != 0xc3 {
+            return None;
+        }
+
+        let str_marker = *avail.get(1)?;
+        let (str_hdr, str_len) = match str_marker {
+            0xa0..=0xbf => (1usize, usize::from(str_marker & 0x1f)),
+            0xd9 => (2usize, usize::from(*avail.get(2)?)),
+            0xda => (3usize, usize::from(u16::from_be_bytes([*avail.get(2)?, *avail.get(3)?]))),
+            0xdb => (
+                5usize,
+                usize::try_from(u32::from_be_bytes([*avail.get(2)?, *avail.get(3)?, *avail.get(4)?, *avail.get(5)?])).ok()?,
+            ),
+            _ => return None,
+        };
+
+        let bin_offset = 1usize.checked_add(str_hdr)?.checked_add(str_len)?;
+        let bin_marker = *avail.get(bin_offset)?;
+        let (bin_hdr, bin_len) = match bin_marker {
+            0xc4 => (2usize, usize::from(*avail.get(bin_offset + 1)?)),
+            0xc5 => (
+                3usize,
+                usize::from(u16::from_be_bytes([*avail.get(bin_offset + 1)?, *avail.get(bin_offset + 2)?])),
+            ),
+            0xc6 => (
+                5usize,
+                usize::try_from(u32::from_be_bytes([
+                    *avail.get(bin_offset + 1)?,
+                    *avail.get(bin_offset + 2)?,
+                    *avail.get(bin_offset + 3)?,
+                    *avail.get(bin_offset + 4)?,
+                ]))
+                .ok()?,
+            ),
+            _ => return None,
+        };
+
+        let total_len = bin_offset.checked_add(bin_hdr)?.checked_add(bin_len)?;
+        if avail.len() < total_len {
+            return None;
+        }
+
+        let Ok(decoded) = from_utf8(&avail[1 + str_hdr..bin_offset]) else {
+            return None;
+        };
+        let name = decoded.to_owned();
+        let metadata = if bin_len == 0 {
+            Vec::new()
+        } else {
+            avail[bin_offset + bin_hdr..total_len].to_vec()
+        };
+
+        self.pos += total_len;
+        self.reset();
+        self.has_current = true;
+        Some(Ok(Some(MetaCacheEntry {
+            name,
+            metadata,
+            cached: None,
+            reusable: false,
+        })))
+    }
+
     pub async fn skip(&mut self, size: usize) -> Result<()> {
         self.check_init().await?;
 
@@ -1048,17 +1418,25 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
             return Err(err.clone());
         }
 
+        if size == 0 {
+            return Ok(());
+        }
+
         let mut n = size;
 
-        if self.current.is_some() {
+        if self.has_current {
             n -= 1;
-            self.current = None;
+            self.has_current = false;
         }
 
         while n > 0 {
+            if self.terminated {
+                return Ok(());
+            }
             match rmp::decode::read_bool(&mut self.read_more(1).await?) {
                 Ok(res) => {
                     if !res {
+                        self.read_trailer().await?;
                         return Ok(());
                     }
                 }
@@ -1069,10 +1447,12 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
                 }
             };
 
+            self.in_entry = true;
             let l = self.read_str_len().await?;
-            let _ = self.read_more(l as usize).await?;
+            self.discard(usize::try_from(l).map_err(Error::other)?).await?;
             let l = self.read_bin_len().await?;
-            let _ = self.read_more(l as usize).await?;
+            self.discard(usize::try_from(l).map_err(Error::other)?).await?;
+            self.in_entry = false;
 
             n -= 1;
         }
@@ -1087,9 +1467,14 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
             return Err(err.clone());
         }
 
+        if self.terminated {
+            return Ok(None);
+        }
+
         match rmp::decode::read_bool(&mut self.read_more(1).await?) {
             Ok(res) => {
                 if !res {
+                    self.read_trailer().await?;
                     return Ok(None);
                 }
             }
@@ -1100,11 +1485,11 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
             }
         };
 
+        self.in_entry = true;
         let l = self.read_str_len().await?;
 
         let buf = self.read_more(l as usize).await?;
-        let name_buf = buf.to_vec();
-        let name = match from_utf8(&name_buf) {
+        let name = match from_utf8(buf) {
             Ok(decoded) => decoded.to_owned(),
             Err(err) => {
                 self.err = Some(Error::other(err.to_string()));
@@ -1114,21 +1499,22 @@ impl<R: AsyncRead + Unpin> MetacacheReader<R> {
 
         let l = self.read_bin_len().await?;
 
-        let buf = self.read_more(l as usize).await?;
+        let metadata = if l == 0 {
+            Vec::new()
+        } else {
+            self.read_more(l as usize).await?.to_vec()
+        };
 
-        let metadata = buf.to_vec();
-
+        self.in_entry = false;
         self.reset();
 
-        let entry = Some(MetaCacheEntry {
+        self.has_current = true;
+        Ok(Some(MetaCacheEntry {
             name,
             metadata,
             cached: None,
             reusable: false,
-        });
-        self.current = entry.clone();
-
-        Ok(entry)
+        }))
     }
 
     pub async fn read_all(&mut self) -> Result<Vec<MetaCacheEntry>> {
@@ -1266,6 +1652,58 @@ mod tests {
     use tokio::sync::{Notify, oneshot};
     use uuid::Uuid;
 
+    fn named_entry(name: &str) -> MetaCacheEntry {
+        MetaCacheEntry {
+            name: name.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_in_dir_strips_the_directory_prefix_once() {
+        assert!(named_entry("a/b").is_in_dir("a/", "/"));
+        assert!(named_entry("a/b/").is_in_dir("a/", "/"));
+        assert!(named_entry("a/").is_in_dir("a/", "/"));
+        // `a/a/b` lives in `a/a/`, not directly in `a/`.
+        assert!(!named_entry("a/a/b").is_in_dir("a/", "/"));
+        assert!(!named_entry("b/c").is_in_dir("a/", "/"));
+        assert!(named_entry("top").is_in_dir("", "/"));
+        assert!(named_entry("top/").is_in_dir("", "/"));
+        assert!(!named_entry("top/leaf").is_in_dir("", "/"));
+    }
+
+    #[test]
+    fn forward_past_drops_every_entry_at_or_before_the_marker() {
+        let sorted = |names: &[&str]| MetaCacheEntriesSorted {
+            o: MetaCacheEntries(names.iter().map(|name| Some(named_entry(name))).collect()),
+            ..Default::default()
+        };
+
+        let mut entries = sorted(&["a", "b", "c"]);
+        entries.forward_past(Some("b".to_owned()));
+        assert_eq!(entries.entries().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["c"]);
+
+        let mut entries = sorted(&["a", "b"]);
+        entries.forward_past(Some("b".to_owned()));
+        assert!(entries.entries().is_empty(), "nothing sorts after the marker");
+
+        let mut entries = sorted(&["a", "b"]);
+        entries.forward_past(Some("z".to_owned()));
+        assert!(entries.entries().is_empty(), "a marker past every entry empties the page");
+
+        let mut entries = sorted(&["a", "b"]);
+        entries.forward_past(None);
+        assert_eq!(entries.entries().len(), 2, "no marker keeps the page intact");
+
+        // A `None` slot before the split point must not shift the retained suffix.
+        let mut entries = MetaCacheEntriesSorted {
+            o: MetaCacheEntries(vec![None, Some(named_entry("a")), Some(named_entry("b")), Some(named_entry("c"))]),
+            ..Default::default()
+        };
+        entries.forward_past(Some("a".to_owned()));
+        assert_eq!(entries.entries().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+    }
+
     #[tokio::test]
     async fn test_writer() {
         let mut f = Cursor::new(Vec::new());
@@ -1295,6 +1733,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_reader_consecutive_peeks_and_mixed_skips_preserve_entries() {
+        let entries: Vec<_> = [vec![], vec![1, 2, 3], vec![], vec![4, 5], vec![]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, metadata)| MetaCacheEntry {
+                name: format!("object-{i}"),
+                metadata,
+                ..Default::default()
+            })
+            .collect();
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = MetacacheWriter::new(&mut output);
+        writer.write(&entries).await.expect("mixed metadata entries must encode");
+        writer.close().await.expect("stream must close");
+        let mut reader = MetacacheReader::new(Cursor::new(output.into_inner()));
+        assert_eq!(reader.peek().await.expect("first entry must decode"), Some(entries[0].clone()));
+        assert_eq!(reader.peek().await.expect("peek must advance without skip"), Some(entries[1].clone()));
+        reader.skip(0).await.expect("zero skip must preserve the current entry");
+        reader
+            .skip(2)
+            .await
+            .expect("skip must consume the current and following entry");
+        assert_eq!(reader.read_all().await.expect("remaining entries must decode"), entries[3..]);
+    }
+
+    struct FragmentedReader<'a> {
+        data: &'a [u8],
+        chunk: usize,
+        reads: usize,
+    }
+
+    impl AsyncRead for FragmentedReader<'_> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let count = this.data.len().min(this.chunk).min(buf.remaining());
+            buf.put_slice(&this.data[..count]);
+            this.data = &this.data[count..];
+            this.reads += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reader_buffered_wire_frames_survive_fragmented_reads_and_skips() {
+        for version in [1, 2] {
+            let mut bytes = vec![0xcc, version];
+            let payloads = [
+                vec![1; METACACHE_READ_CHUNK_SIZE - 1],
+                vec![],
+                vec![3; METACACHE_READ_CHUNK_SIZE + 1],
+            ];
+            for (i, payload) in payloads.iter().enumerate() {
+                rmp::encode::write_bool(&mut bytes, true).expect("entry marker");
+                rmp::encode::write_str(&mut bytes, &format!("key-{i}")).expect("entry name");
+                rmp::encode::write_bin(&mut bytes, payload).expect("entry metadata");
+            }
+            rmp::encode::write_bool(&mut bytes, false).expect("stream end");
+            for chunk in [1, 2, 7, 4096, METACACHE_READ_CHUNK_SIZE] {
+                let mut reader = MetacacheReader::new(FragmentedReader {
+                    data: &bytes,
+                    chunk,
+                    reads: 0,
+                });
+                assert_eq!(reader.peek().await.expect("first entry").expect("present").metadata, payloads[0]);
+                reader.skip(2).await.expect("consume first and empty second entries");
+                let last = reader.peek().await.expect("last entry").expect("present");
+                assert_eq!(last.name, "key-2");
+                assert_eq!(last.metadata, payloads[2]);
+                assert!(reader.peek().await.expect("valid terminator").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reader_coalesces_small_entries_without_per_field_reads() {
+        let mut bytes = vec![0xcc, 2];
+        for _ in 0..1000 {
+            bytes.extend_from_slice(&[0xc3, 0xa1, b'x', 0xc4, 1, 0x42]);
+        }
+        let mut legacy = bytes.clone();
+        legacy.push(METACACHE_TERMINATOR);
+        // A current writer that reached the end of its namespace.
+        bytes.extend_from_slice(&[METACACHE_TERMINATOR; 3]);
+        let mut reader = MetacacheReader::new(FragmentedReader {
+            data: &bytes,
+            chunk: METACACHE_READ_CHUNK_SIZE,
+            reads: 0,
+        });
+        assert_eq!(reader.read_all().await.expect("decode page").len(), 1000);
+        assert_eq!(reader.rd.reads, 1, "a ready page smaller than 64 KiB needs one stream read");
+        assert_eq!(reader.limit_reached(), Some(false));
+
+        let mut reader = MetacacheReader::new(FragmentedReader {
+            data: &legacy,
+            chunk: METACACHE_READ_CHUNK_SIZE,
+            reads: 0,
+        });
+        assert_eq!(reader.read_all().await.expect("decode legacy page").len(), 1000);
+        assert_eq!(reader.rd.reads, 2, "a legacy stream needs one more read to learn that no trailer follows");
+        assert_eq!(reader.limit_reached(), None);
+    }
+
+    #[tokio::test]
+    async fn test_reader_invalid_utf8_name_remains_a_sticky_error() {
+        let stream = vec![0xcc, 2, 0xc3, 0xa1, 0xff, 0xc4, 0, 0xc2];
+        let mut reader = MetacacheReader::new(Cursor::new(stream));
+        let err = reader.peek().await.expect_err("invalid UTF-8 name must be rejected");
+        assert!(err.to_string().contains("utf-8"));
+        assert_eq!(reader.peek().await.expect_err("invalid name must leave a sticky error"), err);
+    }
+
+    #[tokio::test]
     async fn empty_writer_emits_a_valid_stream() {
         let mut output = Cursor::new(Vec::new());
         let mut writer = MetacacheWriter::new(&mut output);
@@ -1302,6 +1856,139 @@ mod tests {
 
         let mut reader = MetacacheReader::new(Cursor::new(output.into_inner()));
         assert!(reader.read_all().await.expect("empty stream should decode").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reader_preserves_empty_and_between_entry_eof() {
+        let mut empty = MetacacheReader::new(Cursor::new(Vec::<u8>::new()));
+        assert_eq!(empty.peek().await.expect_err("legacy empty producer must remain EOF"), Error::Unexpected);
+
+        // A complete entry without a final false marker is a supported legacy EOF.
+        let stream = vec![0xcc, 2, 0xc3, 0xa1, b'x', 0xc4, 1, 0x42];
+        let mut reader = MetacacheReader::new(Cursor::new(stream.clone()));
+        assert!(reader.peek().await.expect("complete entry must decode").is_some());
+        reader.skip(1).await.expect("current entry must advance");
+        assert_eq!(reader.peek().await.expect_err("between-entry EOF must remain EOF"), Error::Unexpected);
+
+        let mut reader = MetacacheReader::new(Cursor::new(stream));
+        reader.skip(1).await.expect("complete entry must be skippable");
+        assert_eq!(reader.peek().await.expect_err("skip must restore between-entry state"), Error::Unexpected);
+    }
+
+    #[tokio::test]
+    async fn trailer_round_trips_limit_reached_through_a_new_reader() {
+        for limit_reached in [false, true] {
+            let entries = (0..3)
+                .map(|i| MetaCacheEntry {
+                    name: format!("item{i}"),
+                    metadata: vec![i as u8, 7],
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            let mut output = Cursor::new(Vec::new());
+            let mut writer = MetacacheWriter::new(&mut output);
+            writer.write(&entries).await.expect("entries should be written");
+            writer
+                .close_with_limit_reached(limit_reached)
+                .await
+                .expect("stream should close with a trailer");
+            let bytes = output.into_inner();
+
+            let mut reader = MetacacheReader::new(Cursor::new(bytes.clone()));
+            assert_eq!(reader.limit_reached(), None, "the trailer is unknown until the terminator is read");
+            assert_eq!(reader.read_all().await.expect("stream should decode"), entries);
+            assert_eq!(reader.limit_reached(), Some(limit_reached));
+            // Polling past the terminator stays a clean EOF and never decodes
+            // the trailer as data.
+            assert!(reader.peek().await.expect("EOF must be idempotent").is_none());
+            reader.skip(1).await.expect("skipping past EOF must be a no-op");
+            assert_eq!(reader.limit_reached(), Some(limit_reached));
+
+            // Skipping through the terminator decodes the trailer as well.
+            let mut reader = MetacacheReader::new(Cursor::new(bytes));
+            reader.skip(10).await.expect("skip must stop at the terminator");
+            assert_eq!(reader.limit_reached(), Some(limit_reached));
+            assert!(reader.peek().await.expect("EOF after skip").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_without_trailer_reads_as_no_trailer() {
+        // A pre-trailer writer: version, one entry, a single terminator.
+        let stream = vec![0xcc, 2, 0xc3, 0xa1, b'x', 0xc4, 1, 0x42, METACACHE_TERMINATOR];
+        let mut reader = MetacacheReader::new(Cursor::new(stream));
+        let entries = reader.read_all().await.expect("legacy stream must decode");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "x");
+        assert_eq!(reader.limit_reached(), None);
+        assert!(reader.peek().await.expect("legacy EOF must be idempotent").is_none());
+    }
+
+    #[tokio::test]
+    async fn trailer_stream_decodes_for_a_reader_that_stops_at_the_first_terminator() {
+        // Emulates the decoding loop of a reader that predates the trailer: it
+        // yields every entry, and whatever it can still read afterwards must
+        // decode as another clean terminator rather than as an entry.
+        let entries = (0..3)
+            .map(|i| MetaCacheEntry {
+                name: format!("item{i}"),
+                metadata: vec![i as u8],
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = MetacacheWriter::new(&mut output);
+        writer.write(&entries).await.expect("entries should be written");
+        writer
+            .close_with_limit_reached(true)
+            .await
+            .expect("stream should close at the limit");
+        let bytes = output.into_inner();
+
+        let mut cursor = &bytes[..];
+        assert_eq!(rmp::decode::read_u8(&mut cursor).expect("version"), METACACHE_STREAM_VERSION);
+        let mut decoded = Vec::new();
+        while rmp::decode::read_bool(&mut cursor).expect("entry marker") {
+            let len = rmp::decode::read_str_len(&mut cursor).expect("name length") as usize;
+            let name = from_utf8(&cursor[..len]).expect("name is utf8").to_owned();
+            cursor = &cursor[len..];
+            let len = rmp::decode::read_bin_len(&mut cursor).expect("metadata length") as usize;
+            let metadata = cursor[..len].to_vec();
+            cursor = &cursor[len..];
+            decoded.push(MetaCacheEntry {
+                name,
+                metadata,
+                ..Default::default()
+            });
+        }
+        assert_eq!(decoded, entries);
+        assert!(!cursor.is_empty(), "the trailer must follow the first terminator");
+        assert!(
+            cursor.iter().all(|byte| *byte == METACACHE_TERMINATOR),
+            "every trailer byte must be a terminator a legacy reader accepts: {cursor:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reader_truncated_entry_is_corruption_at_each_field() {
+        // Missing name marker, name bytes, bin marker, bin length, or bin payload.
+        for suffix in [vec![], vec![0xa1], vec![0xa0], vec![0xa0, 0xc4], vec![0xa0, 0xc4, 1]] {
+            let mut stream = vec![0xcc, 2, 0xc3];
+            stream.extend(suffix);
+            let mut reader = MetacacheReader::new(Cursor::new(stream.clone()));
+            assert_eq!(
+                reader.peek().await.expect_err("incomplete entry must not become listing EOF"),
+                Error::FileCorrupt
+            );
+            let mut reader = MetacacheReader::new(Cursor::new(stream));
+            assert_eq!(
+                reader
+                    .skip(1)
+                    .await
+                    .expect_err("incomplete skipped entry must not become listing EOF"),
+                Error::FileCorrupt
+            );
+        }
     }
 
     fn corrupt_stream_with_metadata_len(len_marker: u8, len: u32) -> Vec<u8> {
@@ -1324,10 +2011,14 @@ mod tests {
         let data = corrupt_stream_with_metadata_len(0xc6, u32::MAX);
         let mut r = MetacacheReader::new(Cursor::new(data));
         let err = r.peek().await.expect_err("corrupt bin length prefix must fail to decode");
-        assert!(err.to_string().contains("exceeds"), "error should mention the exceeded limit, got: {err}");
+        assert_eq!(err, Error::FileCorrupt);
+        assert!(
+            r.buf.capacity() <= 2 * METACACHE_READ_CHUNK_SIZE,
+            "a length prefix must not reserve its payload"
+        );
 
         // The reader must stay in the error state instead of retrying.
-        assert!(r.peek().await.is_err());
+        assert_eq!(r.peek().await.expect_err("decode errors must remain sticky"), err);
     }
 
     #[tokio::test]
@@ -1341,35 +2032,220 @@ mod tests {
 
         let mut r = MetacacheReader::new(Cursor::new(data));
         let err = r.peek().await.expect_err("corrupt str length prefix must fail to decode");
-        assert!(err.to_string().contains("exceeds"), "error should mention the exceeded limit, got: {err}");
+        assert_eq!(err, Error::FileCorrupt);
+        assert!(
+            r.buf.capacity() <= 2 * METACACHE_READ_CHUNK_SIZE,
+            "a length prefix must not reserve its payload"
+        );
+        assert_eq!(r.peek().await.expect_err("decode errors must remain sticky"), err);
     }
 
     #[tokio::test]
     async fn test_reader_skip_rejects_corrupt_length_prefix() {
         let data = corrupt_stream_with_metadata_len(0xc6, u32::MAX);
         let mut r = MetacacheReader::new(Cursor::new(data));
-        assert!(r.skip(1).await.is_err(), "skip over a corrupt length prefix must fail");
+        let err = r.skip(1).await.expect_err("skip over a corrupt length prefix must fail");
+        assert_eq!(err, Error::FileCorrupt);
+        assert!(r.buf.capacity() <= METACACHE_READ_CHUNK_SIZE);
+        assert_eq!(r.skip(1).await.expect_err("skip errors must remain sticky"), err);
+        assert_eq!(r.peek().await.expect_err("skip failure must prevent decoding another entry"), err);
     }
 
-    /// Large-but-legitimate records (well above typical sizes, below the
-    /// corruption guard) must still round-trip.
+    #[tokio::test]
+    async fn test_reader_truncated_payload_after_multiple_chunks() {
+        let mut data = corrupt_stream_with_metadata_len(0xc6, u32::MAX);
+        data.extend(std::iter::repeat_n(0xab, 2 * METACACHE_READ_CHUNK_SIZE + 7));
+        let mut reader = MetacacheReader::new(Cursor::new(data));
+        let err = reader.peek().await.expect_err("partial payload must fail");
+        assert_eq!(err, Error::FileCorrupt);
+        assert!(reader.buf.capacity() <= 8 * METACACHE_READ_CHUNK_SIZE);
+        assert_eq!(reader.peek().await.expect_err("partial payload must leave a sticky error"), err);
+    }
+
+    /// The stream carries a whole xl.meta, whose aggregate size can exceed
+    /// the limit for an individual value inside its metadata.
     #[tokio::test]
     async fn test_reader_accepts_large_legitimate_metadata() {
+        for size in [16 << 20, (16 << 20) + 1] {
+            let entry = MetaCacheEntry {
+                name: "big-object".to_string(),
+                metadata: vec![0xab; size],
+                ..Default::default()
+            };
+
+            let mut f = Cursor::new(Vec::new());
+            let mut w = MetacacheWriter::new(&mut f);
+            w.write(std::slice::from_ref(&entry)).await.expect("large entry must encode");
+            w.close().await.expect("large-entry stream must close");
+
+            let mut r = MetacacheReader::new(Cursor::new(f.into_inner()));
+            let decoded = r.read_all().await.expect("large entry must decode");
+            assert_eq!(decoded, vec![entry]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reader_large_inline_version_history_remains_listable() {
+        const VERSIONS: u32 = 1700;
+        let payload = vec![0xab; 10 << 10];
+        let mut meta = FileMeta::new();
+        let mut inline = vec![1];
+        rmp::encode::write_map_len(&mut inline, VERSIONS).expect("inline version map must encode");
+        for i in 1..=VERSIONS {
+            let version_id = Uuid::from_u128(u128::from(i));
+            let mut fi = FileInfo {
+                version_id: Some(version_id),
+                mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i64::from(i))),
+                size: i64::try_from(payload.len()).expect("test payload size must fit"),
+                ..Default::default()
+            };
+            fi.set_inline_data();
+            meta.add_version(fi).expect("inline version metadata must be valid");
+            rmp::encode::write_str(&mut inline, &version_id.to_string()).expect("inline version ID must encode");
+            rmp::encode::write_bin(&mut inline, &payload).expect("inline payload must encode");
+        }
+        // Encode the inline map once; adding payload with each version would
+        // repeatedly copy the growing map while constructing this fixture.
+        meta.data.update(&inline);
+        let metadata = meta.marshal_msg().expect("large xl.meta must encode");
+        assert!(metadata.len() > 16 << 20);
         let entry = MetaCacheEntry {
-            name: "big-object".to_string(),
-            metadata: vec![0xab; 4 << 20],
-            cached: None,
-            reusable: false,
+            name: "versioned-object".to_string(),
+            metadata,
+            ..Default::default()
         };
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = MetacacheWriter::new(&mut output);
+        writer
+            .write(std::slice::from_ref(&entry))
+            .await
+            .expect("large xl.meta must enter the stream");
+        writer.close().await.expect("stream must close");
+        let mut reader = MetacacheReader::new(Cursor::new(output.into_inner()));
+        let decoded = reader
+            .peek()
+            .await
+            .expect("large xl.meta must decode")
+            .expect("object must be present");
+        assert_eq!(decoded.metadata, entry.metadata);
+        let versions = decoded
+            .file_info_versions("bucket")
+            .expect("version listing must decode xl.meta");
+        assert_eq!(versions.versions.len(), usize::try_from(VERSIONS).expect("version count must fit"));
+        let latest_id = Uuid::from_u128(u128::from(VERSIONS));
+        assert_eq!(versions.versions[0].version_id, Some(latest_id));
+        assert_eq!(versions.versions[0].size, i64::try_from(payload.len()).expect("payload size must fit"));
+        let loaded = FileMeta::load(&decoded.metadata).expect("stream must preserve valid xl.meta");
+        assert_eq!(
+            loaded.data.find(&latest_id.to_string()).expect("inline payload must decode"),
+            Some(payload)
+        );
+        assert!(reader.peek().await.expect("stream must terminate").is_none());
+    }
 
-        let mut f = Cursor::new(Vec::new());
-        let mut w = MetacacheWriter::new(&mut f);
-        w.write(std::slice::from_ref(&entry)).await.unwrap();
-        w.close().await.unwrap();
+    #[tokio::test]
+    async fn test_reader_skip_large_entries_preserves_alignment_with_bounded_buffer() {
+        // Fixed v1/v2 framing: uint8 version, bool, fixstr name, bin32 payload.
+        // Build independently of MetacacheWriter to pin the existing wire shape.
+        for version in [1, 2] {
+            let mut stream = vec![0xcc, version];
+            for size in [0, 2 * METACACHE_READ_CHUNK_SIZE, (16 << 20) + 1] {
+                stream.extend_from_slice(&[0xc3, 0xa1, b'x', 0xc6]);
+                stream.extend_from_slice(&u32::try_from(size).expect("payload length must fit bin32").to_be_bytes());
+                stream.resize(stream.len() + size, 0xab);
+            }
+            stream.extend_from_slice(&[0xc3, 0xa1, b'y', 0xc4, 1, 0x42, 0xc2]);
+            let mut reader = MetacacheReader::new(Cursor::new(stream));
+            reader.skip(3).await.expect("large entries must be skippable");
+            assert!(reader.buf.is_empty());
+            assert!(
+                reader.buf.capacity() <= METACACHE_READ_CHUNK_SIZE,
+                "skip must not retain discarded entries"
+            );
+            let entry = reader
+                .peek()
+                .await
+                .expect("following entry must decode")
+                .expect("following entry must exist");
+            assert_eq!(entry.name, "y");
+            assert_eq!(entry.metadata, vec![0x42]);
+            reader
+                .skip(0)
+                .await
+                .expect("skipping zero with a current entry must be a no-op");
+            reader.skip(1).await.expect("consume current entry without reading another");
+            assert!(reader.peek().await.expect("stream must terminate").is_none());
+        }
+    }
 
-        let mut r = MetacacheReader::new(Cursor::new(f.into_inner()));
-        let decoded = r.read_all().await.unwrap();
-        assert_eq!(decoded, vec![entry]);
+    /// rustfs/rustfs#9120: a listing stream made of many ordinary entries must
+    /// decode completely even when the aggregate stream exceeds the per-value
+    /// `MAX_MSGP_ELEMENT_SIZE` bound that release 1.0.4 applied to every
+    /// element.
+    #[tokio::test]
+    async fn test_reader_wide_listing_aggregate_exceeds_per_value_limit() {
+        // ~2.9 KiB of metadata per entry matches the per-entry cost observed in
+        // the #9120 production report; 6,000 entries push the stream past 16 MiB.
+        const ENTRIES: usize = 6_000;
+        let metadata = vec![0xab; 2_880];
+        let entries: Vec<MetaCacheEntry> = (0..ENTRIES)
+            .map(|i| MetaCacheEntry {
+                name: format!("bigdir/object-{i:05}"),
+                metadata: metadata.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = MetacacheWriter::new(&mut output);
+        writer.write(&entries).await.expect("wide listing must encode");
+        writer.close().await.expect("stream must close");
+        let bytes = output.into_inner();
+        assert!(
+            bytes.len() > 16 << 20,
+            "fixture must exceed the per-value limit, got {} bytes",
+            bytes.len()
+        );
+        let mut reader = MetacacheReader::new(Cursor::new(bytes));
+        let decoded = reader.read_all().await.expect("wide listing must decode");
+        assert_eq!(decoded, entries);
+    }
+
+    /// The #9120 failure shape seen in production: one entry whose metadata is
+    /// an xl.meta that grew past 16 MiB with its version history, listed among
+    /// ordinary neighbors and skipped past without losing the framing.
+    #[tokio::test]
+    async fn test_reader_oversized_entry_among_ordinary_neighbors_stays_listable() {
+        let small = |i: u8| MetaCacheEntry {
+            name: format!("bigdir/object-{i}"),
+            metadata: vec![i; 64],
+            ..Default::default()
+        };
+        let oversized = MetaCacheEntry {
+            name: "bigdir/huge-versions".to_string(),
+            metadata: vec![0xcd; (16 << 20) + 12_345],
+            ..Default::default()
+        };
+        let entries = vec![small(0), small(1), oversized.clone(), small(2), small(3)];
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = MetacacheWriter::new(&mut output);
+        writer.write(&entries).await.expect("mixed listing must encode");
+        writer.close().await.expect("stream must close");
+
+        let mut reader = MetacacheReader::new(Cursor::new(output.into_inner()));
+        assert_eq!(
+            reader.peek().await.expect("first entry").expect("present"),
+            entries[0],
+            "an ordinary entry before the oversized one must decode"
+        );
+        reader.skip(1).await.expect("skip the first entry");
+        assert_eq!(reader.peek().await.expect("second entry").expect("present"), entries[1]);
+        assert_eq!(
+            reader.peek().await.expect("oversized entry").expect("present"),
+            oversized,
+            "an entry past the per-value limit must round-trip whole"
+        );
+        reader.skip(1).await.expect("skipping the oversized entry must stay aligned");
+        assert_eq!(reader.read_all().await.expect("tail must decode"), entries[3..]);
     }
 
     #[test]
@@ -1761,17 +2637,6 @@ mod tests {
             cached: Some(meta),
             reusable: false,
         }
-    }
-
-    fn metacache_entry_without_header_ec(mut entry: MetaCacheEntry) -> MetaCacheEntry {
-        let mut cached = entry.cached.take().expect("test entry should have cached metadata");
-        for version in cached.versions.iter_mut() {
-            version.header.ec_m = 0;
-            version.header.ec_n = 0;
-        }
-        entry.metadata = cached.marshal_msg().expect("test file metadata should marshal");
-        entry.cached = Some(cached);
-        entry
     }
 
     fn metacache_dir_entry(name: &str) -> MetaCacheEntry {
@@ -2275,243 +3140,72 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rejects_low_parity_partial_latest_below_required_object_quorum() {
+    fn resolve_interrupted_null_overwrite_is_independent_of_reader_order() {
         let old_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
         let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        let old_entry = metacache_entry_with_erasure(old_mod_time, "old-etag", 7, 1);
-        let new_entry = metacache_entry_with_erasure(new_mod_time, "new-etag", 7, 1);
-
-        let resolved = MetaCacheEntries(vec![
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry),
-            Some(old_entry.clone()),
-            Some(old_entry),
-        ])
-        .resolve_with_write_quorum(MetadataResolutionParams {
-            obj_quorum: 5,
-            requested_versions: 1,
-            bucket: "bucket".to_string(),
-            strict: true,
-            ..Default::default()
-        });
-
-        assert!(resolved.is_none());
+        let old_entry = metacache_entry_with_mod_time(old_mod_time, "old-etag");
+        let new_entry = metacache_entry_with_mod_time(new_mod_time, "new-etag");
+        // Every placement of the new generation across four readers. Both
+        // generations share the null version id, so the most common header
+        // wins and a tie keeps the newer one.
+        for placement in 0_u32..16 {
+            let new_copies = placement.count_ones();
+            let entries = (0..4)
+                .map(|slot| {
+                    Some(if placement & (1 << slot) != 0 {
+                        new_entry.clone()
+                    } else {
+                        old_entry.clone()
+                    })
+                })
+                .collect();
+            let resolved = MetaCacheEntries(entries)
+                .resolve(MetadataResolutionParams {
+                    dir_quorum: 2,
+                    obj_quorum: 2,
+                    requested_versions: 1,
+                    bucket: "bucket".to_string(),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|| panic!("placement {placement:04b}: one generation always reaches quorum"));
+            let info = resolved.to_fileinfo("bucket").expect("resolved metadata should decode");
+            let expected = if new_copies >= 2 { "new-etag" } else { "old-etag" };
+            assert_eq!(info.metadata.get("etag").map(String::as_str), Some(expected), "placement {placement:04b}");
+        }
     }
 
     #[test]
-    fn resolve_rejects_zero_parity_partial_latest_below_required_object_quorum() {
-        let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        let new_entry = metacache_entry_with_erasure(new_mod_time, "new-etag", 7, 0);
-
-        let resolved = MetaCacheEntries(vec![
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry),
-        ])
-        .resolve_with_write_quorum(MetadataResolutionParams {
-            obj_quorum: 5,
-            requested_versions: 1,
-            bucket: "bucket".to_string(),
-            strict: true,
-            ..Default::default()
-        });
-
-        assert!(resolved.is_none());
-    }
-
-    #[test]
-    fn resolve_accepts_low_parity_latest_at_required_object_quorum() {
-        let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        let new_entry = metacache_entry_with_erasure(new_mod_time, "new-etag", 7, 1);
-
-        let resolved = MetaCacheEntries(vec![
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry.clone()),
-            Some(new_entry),
-        ])
-        .resolve_with_write_quorum(MetadataResolutionParams {
-            obj_quorum: 5,
-            requested_versions: 1,
-            bucket: "bucket".to_string(),
-            strict: true,
-            ..Default::default()
-        })
-        .expect("latest metadata should resolve after satisfying its own write quorum");
-
-        let info = resolved
-            .to_fileinfo("bucket")
-            .expect("resolved committed metadata should decode as file info");
-        assert_eq!(info.mod_time, Some(new_mod_time));
-        assert_eq!(info.metadata.get("etag").map(String::as_str), Some("new-etag"));
-    }
-
-    #[test]
-    fn resolve_skips_low_parity_partial_latest_and_returns_committed_previous_version() {
+    fn resolve_merge_keeps_the_newest_version_at_listing_quorum() {
         let old_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
         let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        let old_entry = metacache_entry_with_erasure(old_mod_time, "old-etag", 4, 4);
-        let new_and_old_entry =
-            metacache_entry_with_erasure_versions(&[(old_mod_time, "old-etag", 4, 4), (new_mod_time, "new-etag", 7, 1)]);
-
-        let resolved = MetaCacheEntries(vec![
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry),
-            Some(old_entry.clone()),
-            Some(old_entry),
-        ])
-        .resolve_with_write_quorum(MetadataResolutionParams {
-            obj_quorum: 5,
-            requested_versions: 1,
-            bucket: "bucket".to_string(),
-            strict: true,
-            ..Default::default()
-        })
-        .expect("previous committed metadata should resolve after rejecting partial latest");
-
-        let info = resolved
-            .to_fileinfo("bucket")
-            .expect("resolved committed metadata should decode as file info");
-        assert_eq!(info.mod_time, Some(old_mod_time));
-        assert_eq!(info.metadata.get("etag").map(String::as_str), Some("old-etag"));
-    }
-
-    #[test]
-    fn resolve_skips_legacy_header_low_parity_partial_latest_using_payload_quorum() {
-        let old_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
-        let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        let old_entry = metacache_entry_with_erasure(old_mod_time, "old-etag", 4, 4);
-        let new_and_old_entry = metacache_entry_without_header_ec(metacache_entry_with_erasure_versions(&[
-            (old_mod_time, "old-etag", 4, 4),
-            (new_mod_time, "new-etag", 7, 1),
-        ]));
-
-        let resolved = MetaCacheEntries(vec![
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry.clone()),
-            Some(new_and_old_entry),
-            Some(old_entry.clone()),
-            Some(old_entry),
-        ])
-        .resolve_with_write_quorum(MetadataResolutionParams {
-            obj_quorum: 5,
-            requested_versions: 1,
-            bucket: "bucket".to_string(),
-            strict: true,
-            ..Default::default()
-        })
-        .expect("previous committed metadata should resolve after rejecting legacy-header partial latest");
-
-        let info = resolved
-            .to_fileinfo("bucket")
-            .expect("resolved committed metadata should decode as file info");
-        assert_eq!(info.mod_time, Some(old_mod_time));
-        assert_eq!(info.metadata.get("etag").map(String::as_str), Some("old-etag"));
-    }
-
-    #[test]
-    fn resolve_with_write_quorum_relaxes_requirement_by_unreachable_drives() {
-        let mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        // EC 2+2 version, write quorum 3 of 4: committed with one holder drive
-        // now offline, so only 2 of the 3 reachable drives carry the metadata.
-        let entry = metacache_entry_with_erasure(mod_time, "etag", 2, 2);
-        let entries = || MetaCacheEntries(vec![Some(entry.clone()), Some(entry.clone()), None]);
-
-        let resolved = entries()
-            .resolve_with_write_quorum(MetadataResolutionParams {
-                obj_quorum: 2,
-                requested_versions: 1,
-                bucket: "bucket".to_string(),
-                strict: true,
-                write_quorum_slack: 1,
-                ..Default::default()
-            })
-            .expect("committed version should resolve when the missing copy sits on an unreachable drive");
-        let info = resolved
-            .to_fileinfo("bucket")
-            .expect("resolved committed metadata should decode as file info");
-        assert_eq!(info.mod_time, Some(mod_time));
-
-        // Without the slack the same sample is rejected outright.
-        let rejected = entries().resolve_with_write_quorum(MetadataResolutionParams {
-            obj_quorum: 3,
-            requested_versions: 1,
-            bucket: "bucket".to_string(),
-            strict: true,
-            ..Default::default()
-        });
-        assert!(rejected.is_none());
-    }
-
-    #[test]
-    fn resolve_with_write_quorum_slack_accepts_committed_latest_during_merge() {
-        let old_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
-        let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        // The newer EC 2+2 version committed at write quorum 3 of 4; one holder
-        // drive is offline, and a third reachable drive still carries only the
-        // previous version. The candidates disagree, so the merge path (not the
-        // all-agree branch) must honor the slack.
+        // The merge counts metadata copies only; the EC geometry of a version
+        // does not raise the quorum a listing needs (MinIO mergeXLV2Versions).
         let old_entry = metacache_entry_with_erasure(old_mod_time, "old-etag", 2, 2);
         let new_and_old_entry =
             metacache_entry_with_erasure_versions(&[(old_mod_time, "old-etag", 2, 2), (new_mod_time, "new-etag", 2, 2)]);
-
-        let resolved = MetaCacheEntries(vec![Some(new_and_old_entry.clone()), Some(new_and_old_entry), Some(old_entry)])
-            .resolve_with_write_quorum(MetadataResolutionParams {
-                obj_quorum: 2,
-                requested_versions: 1,
-                bucket: "bucket".to_string(),
-                strict: true,
-                write_quorum_slack: 1,
-                ..Default::default()
-            })
-            .expect("committed latest should survive the merge when its missing copy is on an unreachable drive");
-        let info = resolved
-            .to_fileinfo("bucket")
-            .expect("resolved committed metadata should decode as file info");
-        assert_eq!(info.mod_time, Some(new_mod_time));
-        assert_eq!(info.metadata.get("etag").map(String::as_str), Some("new-etag"));
-    }
-
-    #[test]
-    fn resolve_with_write_quorum_slack_keeps_partial_latest_hidden_during_merge() {
-        let old_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
-        let new_mod_time = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("valid timestamp");
-        // The newer EC 2+2 version (write quorum 3) reached only ONE drive: even
-        // with one drive unreachable (slack 1) it cannot prove the relaxed
-        // quorum of 2, so the committed previous version must win the merge.
-        let old_entry = metacache_entry_with_erasure(old_mod_time, "old-etag", 2, 2);
-        let new_and_old_entry =
-            metacache_entry_with_erasure_versions(&[(old_mod_time, "old-etag", 2, 2), (new_mod_time, "new-etag", 2, 2)]);
-
-        let resolved = MetaCacheEntries(vec![Some(new_and_old_entry), Some(old_entry.clone()), Some(old_entry)])
-            .resolve_with_write_quorum(MetadataResolutionParams {
-                obj_quorum: 2,
-                requested_versions: 1,
-                bucket: "bucket".to_string(),
-                strict: true,
-                write_quorum_slack: 1,
-                ..Default::default()
-            })
-            .expect("committed previous version should resolve after rejecting the partial latest");
-        let info = resolved
-            .to_fileinfo("bucket")
-            .expect("resolved committed metadata should decode as file info");
-        assert_eq!(info.mod_time, Some(old_mod_time));
-        assert_eq!(info.metadata.get("etag").map(String::as_str), Some("old-etag"));
+        for (new_copies, expected) in [(2, (new_mod_time, "new-etag")), (1, (old_mod_time, "old-etag"))] {
+            let mut entries = vec![Some(new_and_old_entry.clone()); new_copies];
+            entries.extend(vec![Some(old_entry.clone()); 3 - new_copies]);
+            let resolved = MetaCacheEntries(entries)
+                .resolve(MetadataResolutionParams {
+                    dir_quorum: 2,
+                    obj_quorum: 2,
+                    requested_versions: 1,
+                    bucket: "bucket".to_string(),
+                    strict: true,
+                    ..Default::default()
+                })
+                .expect("a version at listing quorum must resolve");
+            let info = resolved
+                .to_fileinfo("bucket")
+                .expect("resolved metadata should decode as file info");
+            assert_eq!(info.mod_time, Some(expected.0), "new copies: {new_copies}");
+            assert_eq!(
+                info.metadata.get("etag").map(String::as_str),
+                Some(expected.1),
+                "new copies: {new_copies}"
+            );
+        }
     }
 
     #[test]
@@ -2535,46 +3229,36 @@ mod tests {
         let mut object = metacache_entry_with_erasure(modified, "marker-etag", 2, 2);
         object.name = "folder/".to_string();
         let directory = metacache_dir_entry("folder/");
-        for enforce_write_quorum in [false, true] {
-            for (object_copies, directory_copies) in [(3, 1), (3, 3), (2, 3), (0, 3), (2, 2)] {
-                for reverse in [false, true] {
-                    let mut entries = vec![Some(object.clone()); object_copies];
-                    entries.extend(vec![Some(directory.clone()); directory_copies]);
-                    if reverse {
-                        entries.reverse();
-                    }
-                    let entries = MetaCacheEntries(entries);
-                    let params = MetadataResolutionParams {
-                        dir_quorum: 3,
-                        obj_quorum: 3,
-                        requested_versions: 1,
-                        bucket: "bucket".to_string(),
-                        strict: true,
-                        ..Default::default()
-                    };
-                    let resolved = if enforce_write_quorum {
-                        entries.resolve_with_write_quorum(params)
-                    } else {
-                        entries.resolve(params)
-                    };
-                    let context = format!(
-                        "objects={object_copies}, directories={directory_copies}, reverse={reverse}, write={enforce_write_quorum}"
+        for (object_copies, directory_copies) in [(3, 1), (3, 3), (2, 3), (0, 3), (2, 2)] {
+            for reverse in [false, true] {
+                let mut entries = vec![Some(object.clone()); object_copies];
+                entries.extend(vec![Some(directory.clone()); directory_copies]);
+                if reverse {
+                    entries.reverse();
+                }
+                let resolved = MetaCacheEntries(entries).resolve(MetadataResolutionParams {
+                    dir_quorum: 3,
+                    obj_quorum: 3,
+                    requested_versions: 1,
+                    bucket: "bucket".to_string(),
+                    strict: true,
+                    ..Default::default()
+                });
+                let context = format!("objects={object_copies}, directories={directory_copies}, reverse={reverse}");
+                if object_copies >= 3 {
+                    let resolved = resolved.expect("metadata at quorum must shadow a same-named prefix");
+                    assert!(resolved.is_object(), "{context}");
+                    assert_eq!(
+                        resolved
+                            .to_fileinfo("bucket")
+                            .expect("marker metadata should decode")
+                            .mod_time,
+                        Some(modified)
                     );
-                    if object_copies >= 3 {
-                        let resolved = resolved.expect("metadata at quorum must shadow a same-named prefix");
-                        assert!(resolved.is_object(), "{context}");
-                        assert_eq!(
-                            resolved
-                                .to_fileinfo("bucket")
-                                .expect("marker metadata should decode")
-                                .mod_time,
-                            Some(modified)
-                        );
-                    } else if directory_copies >= 3 {
-                        assert!(resolved.expect("prefix at quorum must remain a fallback").is_dir(), "{context}");
-                    } else {
-                        assert!(resolved.is_none(), "{context}");
-                    }
+                } else if directory_copies >= 3 {
+                    assert!(resolved.expect("prefix at quorum must remain a fallback").is_dir(), "{context}");
+                } else {
+                    assert!(resolved.is_none(), "{context}");
                 }
             }
         }
@@ -2983,5 +3667,949 @@ mod tests {
 
         assert_eq!(cached, uncached);
         assert!(cached.parts.iter().all(|part| part.checksums.is_none()));
+    }
+
+    #[test]
+    fn matches_strict_caches_self_and_matches_strict_tuple_contract() {
+        let now = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let mut base = metacache_entry_single_version(1, now, "etag-1");
+        base.cached = None;
+        let mut same = base.clone();
+        let mut different_etag = metacache_entry_single_version(1, now, "etag-2");
+        different_etag.cached = None;
+
+        let mut ec_variant_meta = FileMeta::load(&base.metadata).expect("decode base");
+        ec_variant_meta.versions[0].header.ec_n = 0;
+        ec_variant_meta.versions[0].header.ec_m = 0;
+        let ec_variant = MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: ec_variant_meta.marshal_msg().expect("marshal ec variant"),
+            cached: None,
+            reusable: false,
+        };
+
+        let corrupt = MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: b"not-xl-meta".to_vec(),
+            cached: None,
+            reusable: false,
+        };
+
+        assert!(base.matches_strict(&same));
+        assert!(base.cached.is_some(), "matches_strict must populate self.cached once");
+        same.cached = base.cached.clone();
+        assert!(base.matches_strict(&same));
+        assert!(base.matches_strict(&ec_variant));
+        assert!(!base.matches_strict(&different_etag));
+        assert!(!base.matches_strict(&corrupt));
+
+        for candidate in [&same, &ec_variant, &different_etag, &corrupt] {
+            assert_eq!(base.matches_strict(candidate), base.matches(Some(candidate), true).1);
+        }
+    }
+
+    #[test]
+    fn matches_strict_and_matches_buf_strict_cover_dir_empty_and_count_boundaries() {
+        let now = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let mut obj_a = metacache_entry_single_version(1, now, "etag-1");
+        obj_a.cached = None;
+
+        // Name mismatch short-circuits before decoding.
+        let mut different_name = obj_a.clone();
+        different_name.name = "other-object".to_string();
+        assert!(!obj_a.matches_strict(&different_name));
+        assert!(obj_a.cached.is_none(), "name mismatch must not decode self.metadata");
+
+        // Directory vs directory and directory vs object.
+        let mut dir_a = MetaCacheEntry {
+            name: "prefix/".to_string(),
+            metadata: Vec::new(),
+            cached: None,
+            reusable: false,
+        };
+        let dir_b = dir_a.clone();
+        let mut dir_obj = obj_a.clone();
+        dir_obj.name = "prefix/".to_string();
+        assert!(dir_a.matches_strict(&dir_b));
+        assert!(!dir_a.matches_strict(&dir_obj));
+        assert!(!dir_obj.matches_strict(&dir_a));
+
+        // Corrupt self.metadata returns false.
+        let mut corrupt_self = MetaCacheEntry {
+            name: obj_a.name.clone(),
+            metadata: b"corrupt-self".to_vec(),
+            cached: None,
+            reusable: false,
+        };
+        assert!(!corrupt_self.matches_strict(&obj_a));
+
+        // Version count mismatch in both uncached (matches_buf_strict) and cached paths.
+        let mut two_versions_meta = FileMeta::load(&obj_a.metadata).expect("decode single version");
+        let second = metacache_entry_single_version(2, now, "etag-2");
+        let second_meta = FileMeta::load(&second.metadata).expect("decode second version");
+        two_versions_meta.versions.extend(second_meta.versions);
+        let mut two_versions_entry = MetaCacheEntry {
+            name: obj_a.name.clone(),
+            metadata: two_versions_meta.marshal_msg().expect("marshal two versions"),
+            cached: None,
+            reusable: false,
+        };
+        assert!(!obj_a.matches_strict(&two_versions_entry));
+        two_versions_entry.cached = Some(two_versions_meta);
+        assert!(!obj_a.matches_strict(&two_versions_entry));
+
+        // Zero-length meta payload inside a valid XL2 envelope exercises the `meta.is_empty()`
+        // fast-path in `FileMeta::matches_buf_strict`.
+        let mut zero_meta_envelope = Vec::from(&b"XL2 "[..]);
+        zero_meta_envelope.extend_from_slice(&1u16.to_le_bytes());
+        zero_meta_envelope.extend_from_slice(&3u16.to_le_bytes());
+        zero_meta_envelope.extend_from_slice(&[0xc6, 0, 0, 0, 0]);
+        let empty_crc = u32::try_from(xxhash_rust::xxh64::xxh64(b"", 0) & 0xffff_ffff).expect("u32 crc");
+        zero_meta_envelope.push(0xce);
+        zero_meta_envelope.extend_from_slice(&empty_crc.to_be_bytes());
+        let empty_fm = FileMeta::load(&zero_meta_envelope).expect("load zero-meta xl.meta");
+        assert!(empty_fm.versions.is_empty());
+        assert!(empty_fm.matches_buf_strict(&zero_meta_envelope));
+        assert!(!empty_fm.matches_buf_strict(&obj_a.metadata));
+        assert!(
+            !obj_a
+                .cached
+                .as_ref()
+                .expect("obj_a cached")
+                .matches_buf_strict(&zero_meta_envelope)
+        );
+    }
+
+    #[test]
+    fn is_latest_delete_marker_covers_cached_indexed_and_corrupt_envelopes() {
+        let now = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let obj_entry = metacache_entry_single_version(1, now, "etag-1");
+
+        // Cached object -> false; uncached object -> false.
+        let mut cached_obj = obj_entry.clone();
+        assert!(cached_obj.cached.is_some());
+        assert!(!cached_obj.is_latest_delete_marker());
+
+        let mut uncached_obj = obj_entry.clone();
+        uncached_obj.cached = None;
+        assert!(!uncached_obj.is_latest_delete_marker());
+
+        let mut dm_fm = FileMeta::new();
+        dm_fm
+            .add_version(FileInfo {
+                version_id: Some(Uuid::from_u128(9)),
+                deleted: true,
+                mod_time: Some(now),
+                ..Default::default()
+            })
+            .expect("add delete marker");
+        let mut uncached_dm = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: dm_fm.marshal_msg().expect("marshal delete marker"),
+            cached: None,
+            reusable: false,
+        };
+        assert!(uncached_dm.is_latest_delete_marker());
+
+        // Cached empty versions -> true; cached delete marker -> true.
+        let mut cached_empty = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: Vec::new(),
+            cached: Some(FileMeta::new()),
+            reusable: false,
+        };
+        assert!(cached_empty.is_latest_delete_marker());
+        let mut cached_dm = uncached_dm.clone();
+        cached_dm.cached = Some(dm_fm);
+        assert!(cached_dm.is_latest_delete_marker());
+
+        // Minor version < 3 (e.g. v1.2) makes `is_indexed_meta` return `Ok((&[], &[]))` and
+        // exercises the `self.xl_meta()` fallback branch for both Object and Delete versions.
+        let mut v12_obj_bytes = obj_entry.metadata.clone();
+        v12_obj_bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+        let mut v12_obj = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: v12_obj_bytes,
+            cached: None,
+            reusable: false,
+        };
+        assert!(!v12_obj.is_latest_delete_marker());
+        assert!(v12_obj.cached.is_some(), "v1.2 fallback must populate self.cached");
+
+        let mut v12_dm_bytes = uncached_dm.metadata;
+        v12_dm_bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+        let mut v12_dm = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: v12_dm_bytes,
+            cached: None,
+            reusable: false,
+        };
+        assert!(v12_dm.is_latest_delete_marker());
+
+        // Non-XL2 magic -> false.
+        let mut non_xl2 = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: b"NOT_XL2_HEADER".to_vec(),
+            cached: None,
+            reusable: false,
+        };
+        assert!(!non_xl2.is_latest_delete_marker());
+
+        // Valid XL2 header with corrupt CRC in indexed meta -> true.
+        let mut corrupt_crc = obj_entry.metadata;
+        let last = corrupt_crc.len() - 1;
+        corrupt_crc[last] ^= 0xff;
+        let mut corrupt_crc_entry = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: corrupt_crc,
+            cached: None,
+            reusable: false,
+        };
+        assert!(corrupt_crc_entry.is_latest_delete_marker());
+    }
+
+    #[test]
+    fn scanner_and_list_select_same_non_free_version_after_cleanup_record() {
+        let mut fm = FileMeta::load(&crate::test_data::create_realistic_object_xlmeta().expect("realistic xl.meta"))
+            .expect("load realistic xl.meta");
+        let object = fm.versions[0].into_fileinfo("bucket", "object", true).expect("decode object");
+        let mut free_meta_sys = HashMap::new();
+        rustfs_utils::http::insert_bytes(&mut free_meta_sys, rustfs_utils::http::SUFFIX_FREE_VERSION, Vec::new());
+        let free = FileMetaShallowVersion::try_from(FileMetaVersion {
+            version_type: VersionType::Delete,
+            delete_marker: Some(MetaDeleteMarker {
+                version_id: Some(Uuid::from_u128(42)),
+                mod_time: Some(OffsetDateTime::from_unix_timestamp(2_000_000_000).expect("free timestamp")),
+                meta_sys: free_meta_sys,
+            }),
+            write_version: 1,
+            ..Default::default()
+        })
+        .expect("encode cleanup record");
+        fm.versions.insert(0, free);
+        let entry = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: fm.marshal_msg().expect("encode metadata"),
+            cached: None,
+            reusable: false,
+        };
+        let scanned = fm
+            .get_file_info_versions("bucket", "object", false)
+            .expect("scanner version decode");
+        assert_eq!(scanned.free_versions.len(), 1);
+        assert_eq!(scanned.versions.len(), 1);
+        assert!(!scanned.versions[0].is_latest, "free record occupies the original first position");
+        assert!(!entry.clone().is_latest_delete_marker(), "cleanup record is not a visible delete marker");
+        let listed = entry.to_fileinfo("bucket").expect("LIST version decode");
+        assert_eq!(listed.version_id, object.version_id);
+        assert_eq!(listed.version_id, scanned.versions[0].version_id);
+        assert_eq!(listed.mod_time, scanned.versions[0].mod_time);
+        assert_eq!(listed.size, scanned.versions[0].size);
+        assert!(!listed.deleted);
+
+        let marker_id = Uuid::from_u128(43);
+        fm.add_version(FileInfo {
+            volume: "bucket".to_string(),
+            name: "object".to_string(),
+            version_id: Some(marker_id),
+            deleted: true,
+            mod_time: Some(OffsetDateTime::from_unix_timestamp(2_100_000_000).expect("marker timestamp")),
+            ..Default::default()
+        })
+        .expect("add current delete marker");
+        let mut marker_entry = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: fm.marshal_msg().expect("encode marker metadata"),
+            cached: None,
+            reusable: false,
+        };
+        let scanned = fm
+            .get_file_info_versions("bucket", "object", false)
+            .expect("scan marker stack");
+        assert_eq!(scanned.versions.len(), 2);
+        assert_eq!(scanned.versions[0].version_id, Some(marker_id));
+        assert!(scanned.versions[0].deleted);
+        assert!(!scanned.versions[1].deleted, "older object must remain hidden by the current marker");
+        assert!(marker_entry.is_latest_delete_marker());
+        let listed = marker_entry.to_fileinfo("bucket").expect("LIST marker version");
+        assert_eq!(listed.version_id, scanned.versions[0].version_id);
+        assert!(listed.deleted);
+    }
+
+    #[test]
+    fn file_info_versions_and_borrowed_slice_decode_match_cached_and_full_decoders() {
+        let mut fm = FileMeta::load(&crate::test_data::create_realistic_object_xlmeta().expect("realistic xl.meta"))
+            .expect("load realistic xl.meta");
+        let mut obj = FileMetaVersion::try_from(fm.versions[0].meta.as_slice())
+            .expect("decode version")
+            .object
+            .expect("v2 object");
+        obj.meta_user.insert(
+            rustfs_utils::http::headers::AMZ_META_UNENCRYPTED_CONTENT_LENGTH.to_string(),
+            "128".to_string(),
+        );
+        obj.meta_user.insert(
+            rustfs_utils::http::headers::AMZ_META_UNENCRYPTED_CONTENT_MD5.to_string(),
+            "deadbeef".to_string(),
+        );
+        obj.meta_user
+            .insert(crate::metadata_keys::STORAGE_CLASS.to_string(), "STANDARD".to_string());
+        rustfs_utils::http::insert_bytes(&mut obj.meta_sys, rustfs_utils::http::SUFFIX_TIER_FV_MARKER, b"true".to_vec());
+        fm.versions[0] = FileMetaShallowVersion::try_from(FileMetaVersion {
+            version_type: VersionType::Object,
+            object: Some(obj),
+            write_version: 1,
+            ..Default::default()
+        })
+        .expect("re-encode object version");
+
+        let t1 = OffsetDateTime::from_unix_timestamp(1_705_312_100).expect("t1");
+        let mut free_meta_sys = HashMap::new();
+        rustfs_utils::http::insert_bytes(&mut free_meta_sys, rustfs_utils::http::SUFFIX_FREE_VERSION, Vec::new());
+        rustfs_utils::http::insert_bytes(&mut free_meta_sys, rustfs_utils::http::SUFFIX_TRANSITION_TIER, b"WARM".to_vec());
+        fm.versions.push(
+            FileMetaShallowVersion::try_from(FileMetaVersion {
+                version_type: VersionType::Delete,
+                delete_marker: Some(MetaDeleteMarker {
+                    version_id: Some(Uuid::from_u128(1)),
+                    mod_time: Some(t1),
+                    meta_sys: free_meta_sys,
+                }),
+                write_version: 1,
+                ..Default::default()
+            })
+            .expect("free version shallow"),
+        );
+
+        for sv in &fm.versions {
+            for all_parts in [true, false] {
+                let fast = sv.into_fileinfo("bucket", "object", all_parts).expect("borrowed decode");
+                let full = FileMetaVersion::try_from(sv.meta.as_slice())
+                    .expect("full try_from")
+                    .into_fileinfo("bucket", "object", all_parts)
+                    .expect("full into_fileinfo");
+                assert_eq!(fast, full);
+            }
+        }
+
+        let raw = fm.marshal_msg().expect("marshal multi-version xl.meta");
+        let cached_entry = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: Vec::new(),
+            cached: Some(fm),
+            reusable: false,
+        };
+        let uncached_entry = MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: raw,
+            cached: None,
+            reusable: false,
+        };
+
+        let cached_fi = cached_entry.to_fileinfo("bucket").expect("cached to_fileinfo");
+        let uncached_fi = uncached_entry.to_fileinfo("bucket").expect("uncached to_fileinfo");
+        assert_eq!(cached_fi, uncached_fi);
+        assert_eq!(cached_fi.num_versions, 1);
+        assert!(!cached_fi.metadata.contains_key(crate::metadata_keys::STORAGE_CLASS));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &cached_fi.metadata,
+            rustfs_utils::http::SUFFIX_TIER_FV_MARKER
+        ));
+
+        let cached_versions = cached_entry.file_info_versions("bucket").expect("cached versions");
+        let uncached_versions = uncached_entry.file_info_versions("bucket").expect("uncached versions");
+        assert_eq!(cached_versions.versions, uncached_versions.versions);
+        assert!(cached_versions.free_versions.is_empty());
+        assert_eq!(cached_versions.versions[0].num_versions, 1);
+
+        let cached_with_free = cached_entry
+            .file_info_versions_with_free_versions("bucket")
+            .expect("cached versions with free");
+        let uncached_with_free = uncached_entry
+            .file_info_versions_with_free_versions("bucket")
+            .expect("uncached versions with free");
+        assert_eq!(cached_with_free.versions, uncached_with_free.versions);
+        assert_eq!(cached_with_free.free_versions, uncached_with_free.free_versions);
+        assert_eq!(cached_with_free.free_versions.len(), 1);
+        assert_eq!(cached_with_free.free_versions[0].num_versions, 1);
+
+        let empty_fm = FileMeta::new();
+        let empty_raw = empty_fm.marshal_msg().expect("marshal empty xl.meta");
+        let empty_cached = MetaCacheEntry {
+            name: "empty".to_string(),
+            metadata: Vec::new(),
+            cached: Some(empty_fm),
+            reusable: false,
+        }
+        .file_info_versions("bucket")
+        .expect("empty cached versions");
+        let empty_uncached = MetaCacheEntry {
+            name: "empty".to_string(),
+            metadata: empty_raw,
+            cached: None,
+            reusable: false,
+        }
+        .file_info_versions("bucket")
+        .expect("empty uncached versions");
+        assert_eq!(empty_cached.versions, empty_uncached.versions);
+        assert_eq!(empty_cached.versions[0].num_versions, 1);
+
+        // Verify fallback cases (legacy V1Obj, >64 MetaSys keys, rmp_serde legacy format)
+        // and the 't'-prefixed internal key branches (`tier-free-marker` dropped,
+        // `tier-free-versionID` preserved, `transitioned-versionID` normalized).
+        let v1_fm = FileMeta::load(&crate::test_data::create_legacy_v1_object_xlmeta().expect("v1 xl.meta")).expect("load v1");
+        assert_eq!(
+            v1_fm.versions[0].into_fileinfo("bucket", "object", true).expect("v1 fast"),
+            FileMetaVersion::try_from(v1_fm.versions[0].meta.as_slice())
+                .expect("v1 try_from")
+                .into_fileinfo("bucket", "object", true)
+                .expect("v1 full"),
+        );
+
+        let mut large_obj = FileMetaVersion::try_from(cached_entry.cached.as_ref().expect("cached").versions[0].meta.as_slice())
+            .expect("decode obj")
+            .object
+            .expect("v2 obj");
+        for i in 0..65 {
+            large_obj.meta_sys.insert(format!("x-rustfs-internal-custom-{i}"), vec![b'v']);
+        }
+        large_obj
+            .meta_sys
+            .insert("X-Rustfs-Internal-Tier-Free-Marker".to_string(), b"1".to_vec());
+        rustfs_utils::http::insert_bytes(&mut large_obj.meta_sys, rustfs_utils::http::SUFFIX_TIER_FV_ID, b"keep-id".to_vec());
+        rustfs_utils::http::insert_bytes(
+            &mut large_obj.meta_sys,
+            rustfs_utils::http::SUFFIX_TRANSITIONED_VERSION_ID,
+            b"null".to_vec(),
+        );
+        rustfs_utils::http::insert_bytes(
+            &mut large_obj.meta_sys,
+            rustfs_utils::http::SUFFIX_TRANSITIONED_VERSION_STATE,
+            b"suspended-null".to_vec(),
+        );
+        let large_ver = FileMetaVersion {
+            version_type: VersionType::Object,
+            object: Some(large_obj),
+            write_version: 1,
+            ..Default::default()
+        };
+        let native_large_sv = FileMetaShallowVersion::try_from(large_ver.clone()).expect("native >64 MetaSys shallow");
+        assert_eq!(
+            native_large_sv
+                .into_fileinfo("bucket", "object", true)
+                .expect("native >64 fallback"),
+            FileMetaVersion::try_from(native_large_sv.meta.as_slice())
+                .expect("native >64 try_from")
+                .into_fileinfo("bucket", "object", true)
+                .expect("native >64 full"),
+        );
+        let rmp_legacy_bytes = rmp_serde::to_vec_named(&large_ver).expect("rmp_serde named");
+        let rmp_legacy_fi = FileMetaShallowVersion {
+            header: large_ver.header(),
+            meta: rmp_legacy_bytes,
+        }
+        .into_fileinfo("bucket", "object", true)
+        .expect("rmp_serde fallback");
+        assert!(rmp_legacy_fi.uses_legacy_checksum);
+        assert!(!rmp_legacy_fi.metadata.contains_key("X-Rustfs-Internal-Tier-Free-Marker"));
+        assert!(rustfs_utils::http::contains_key_str(
+            &rmp_legacy_fi.metadata,
+            rustfs_utils::http::SUFFIX_TIER_FV_ID
+        ));
+        assert_eq!(rmp_legacy_fi.transition_version.as_deref(), Some("null"));
+    }
+
+    #[test]
+    fn resolve_inner_borrowed_matches_distinct_ec_non_strict_and_multi_version_cases() {
+        let now = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("timestamp");
+        let base = metacache_entry_single_version(1, now, "etag-1");
+        let base_fm = FileMeta::load(&base.metadata).expect("load base");
+
+        // 1. Distinct erasure_index per disk (different raw metadata bytes, identical version headers).
+        let mut distinct_ec_entries = Vec::with_capacity(4);
+        for disk_idx in 1..=4usize {
+            let mut fm = base_fm.clone();
+            let mut ver = FileMetaVersion::try_from(fm.versions[0].meta.as_slice()).expect("decode version");
+            ver.object.as_mut().expect("object").erasure_index = disk_idx;
+            fm.versions[0].meta = ver.marshal_msg().expect("marshal version");
+            distinct_ec_entries.push(Some(MetaCacheEntry {
+                name: base.name.clone(),
+                metadata: fm.marshal_msg().expect("marshal fm"),
+                cached: if disk_idx == 2 { Some(fm) } else { None },
+                reusable: false,
+            }));
+        }
+        let resolved_ec = MetaCacheEntries(distinct_ec_entries)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 2,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve distinct ec");
+        assert!(resolved_ec.cached.is_some());
+        let resolved_ver =
+            FileMetaVersion::try_from(resolved_ec.cached.as_ref().expect("cached").versions[0].meta.as_slice()).expect("ver");
+        assert_eq!(resolved_ver.object.expect("obj").erasure_index, 4);
+
+        // 2. Multi-version (> 2 versions, exercising BorrowedVersions::Multi) with non-strict signature preference.
+        let mut multi_a = FileMeta::new();
+        for v_idx in 1..=4u128 {
+            let entry = metacache_entry_single_version(
+                v_idx,
+                now + time::Duration::seconds(i64::try_from(v_idx).expect("i64")),
+                &format!("etag-{v_idx}"),
+            );
+            multi_a
+                .versions
+                .extend(FileMeta::load(&entry.metadata).expect("load v").versions);
+        }
+        let mut multi_b = multi_a.clone();
+        multi_a.versions[0].header.signature = [1, 1, 1, 1];
+        multi_b.versions[0].header.signature = [9, 9, 9, 9];
+        let raw_a = multi_a.marshal_msg().expect("marshal multi_a");
+        let raw_b = multi_b.marshal_msg().expect("marshal multi_b");
+
+        // When higher-signature `multi_b` is first and `multi_a` is second, `!strict` keeps `multi_b`.
+        let keep_first = MetaCacheEntries(vec![
+            Some(MetaCacheEntry {
+                name: "multi".to_string(),
+                metadata: raw_b.clone(),
+                cached: None,
+                reusable: false,
+            }),
+            Some(MetaCacheEntry {
+                name: "multi".to_string(),
+                metadata: raw_a.clone(),
+                cached: None,
+                reusable: false,
+            }),
+        ])
+        .resolve(MetadataResolutionParams {
+            dir_quorum: 1,
+            obj_quorum: 2,
+            requested_versions: 0,
+            bucket: "bucket".to_string(),
+            strict: false,
+            candidates: Vec::new(),
+        })
+        .expect("resolve keep_first");
+        assert_eq!(keep_first.cached.as_ref().expect("cached").versions[0].header.signature, [9, 9, 9, 9]);
+
+        // When lower-signature `multi_a` is first and `multi_b` is second, `!strict` prefers `multi_b`.
+        let prefer_second = MetaCacheEntries(vec![
+            Some(MetaCacheEntry {
+                name: "multi".to_string(),
+                metadata: raw_a,
+                cached: None,
+                reusable: false,
+            }),
+            Some(MetaCacheEntry {
+                name: "multi".to_string(),
+                metadata: raw_b,
+                cached: None,
+                reusable: false,
+            }),
+        ])
+        .resolve(MetadataResolutionParams {
+            dir_quorum: 1,
+            obj_quorum: 2,
+            requested_versions: 0,
+            bucket: "bucket".to_string(),
+            strict: false,
+            candidates: Vec::new(),
+        })
+        .expect("resolve prefer_second");
+        assert_eq!(prefer_second.cached.as_ref().expect("cached").versions[0].header.signature, [9, 9, 9, 9]);
+
+        // 3. Exhaustive truth table for headers_match_strict over (ec_n, ec_m) pairs, including zero-parity headers.
+        let base_hdr = base_fm.versions[0].header.clone();
+        for s_m in [0u8, 1, 4, 7] {
+            for s_n in [0u8, 1, 2] {
+                for o_m in [0u8, 1, 4, 8] {
+                    for o_n in [0u8, 1, 2] {
+                        let mut s_hdr = base_hdr.clone();
+                        s_hdr.ec_m = s_m;
+                        s_hdr.ec_n = s_n;
+                        let mut o_hdr = base_hdr.clone();
+                        o_hdr.ec_m = o_m;
+                        o_hdr.ec_n = o_n;
+
+                        let actual = FileMeta::headers_match_strict(&s_hdr, &o_hdr);
+                        let expected = {
+                            let mut s_cmp = s_hdr;
+                            let mut o_cmp = o_hdr;
+                            if s_cmp.has_ec() != o_cmp.has_ec() {
+                                s_cmp.ec_m = 0;
+                                s_cmp.ec_n = 0;
+                                o_cmp.ec_m = 0;
+                                o_cmp.ec_n = 0;
+                            }
+                            s_cmp == o_cmp
+                        };
+                        assert_eq!(actual, expected, "mismatch for s=({s_m},{s_n}) vs o=({o_m},{o_n})");
+                    }
+                }
+            }
+        }
+
+        // Zero-parity unequal EC fields ((7, 0) vs (0, 0)) must disagree in strict mode (both cached and uncached).
+        let mut fm_ec_7_0 = base_fm.clone();
+        fm_ec_7_0.versions[0].header.ec_m = 7;
+        fm_ec_7_0.versions[0].header.ec_n = 0;
+        let mut fm_ec_0_0 = base_fm.clone();
+        fm_ec_0_0.versions[0].header.ec_m = 0;
+        fm_ec_0_0.versions[0].header.ec_n = 0;
+        let mut e_7_0 = MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: fm_ec_7_0.marshal_msg().expect("marshal 7_0"),
+            cached: None,
+            reusable: false,
+        };
+        let e_0_0_uncached = MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: fm_ec_0_0.marshal_msg().expect("marshal 0_0"),
+            cached: None,
+            reusable: false,
+        };
+        let e_0_0_cached = MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: e_0_0_uncached.metadata.clone(),
+            cached: Some(fm_ec_0_0),
+            reusable: false,
+        };
+        assert!(!e_7_0.matches_strict(&e_0_0_uncached));
+        assert!(!e_7_0.matches_strict(&e_0_0_cached));
+
+        // 4. Differential test: uncached vs cached disagreement merge (with distinct per-disk EC index and corrupt entry).
+        let newer = metacache_entry_single_version(2, now + time::Duration::seconds(10), "etag-2");
+        let newer_fm = FileMeta::load(&newer.metadata).expect("load newer");
+        let mut uncached_disagree = Vec::with_capacity(6);
+        let mut cached_disagree = Vec::with_capacity(6);
+        for disk_idx in 0..5usize {
+            let mut fm = if disk_idx == 0 { base_fm.clone() } else { newer_fm.clone() };
+            let mut ver = FileMetaVersion::try_from(fm.versions[0].meta.as_slice()).expect("decode ver");
+            ver.object.as_mut().expect("obj").erasure_index = disk_idx + 1;
+            fm.versions[0].meta = ver.marshal_msg().expect("marshal ver");
+            let raw = fm.marshal_msg().expect("marshal fm");
+            uncached_disagree.push(Some(MetaCacheEntry {
+                name: base.name.clone(),
+                metadata: raw.clone(),
+                cached: None,
+                reusable: false,
+            }));
+            cached_disagree.push(Some(MetaCacheEntry {
+                name: base.name.clone(),
+                metadata: raw,
+                cached: Some(fm),
+                reusable: false,
+            }));
+        }
+        // Append one corrupt uncached entry to both sets.
+        let mut corrupt_raw = base.metadata.clone();
+        if let Some(last) = corrupt_raw.last_mut() {
+            *last ^= 0xff;
+        }
+        uncached_disagree.push(Some(MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: corrupt_raw.clone(),
+            cached: None,
+            reusable: false,
+        }));
+        cached_disagree.push(Some(MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: corrupt_raw.clone(),
+            cached: None,
+            reusable: false,
+        }));
+
+        let res_uncached = MetaCacheEntries(uncached_disagree)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 3,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve uncached disagree");
+        let res_cached = MetaCacheEntries(cached_disagree)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 3,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve cached disagree");
+        let fm_uncached = res_uncached.cached.expect("uncached fm");
+        let fm_cached = res_cached.cached.expect("cached fm");
+        assert_eq!(fm_uncached.versions[0].header.version_id, Some(Uuid::from_u128(2)));
+        assert_eq!(fm_uncached.meta_ver, fm_cached.meta_ver);
+        assert_eq!(fm_uncached.versions, fm_cached.versions);
+        assert_eq!(res_uncached.metadata, res_cached.metadata);
+
+        // An all-agree set with one corrupt entry must still take the fast agree path (`reusable == false`).
+        let mut agree_with_corrupt: Vec<Option<MetaCacheEntry>> = (0..4)
+            .map(|_| {
+                Some(MetaCacheEntry {
+                    name: base.name.clone(),
+                    metadata: newer.metadata.clone(),
+                    cached: None,
+                    reusable: false,
+                })
+            })
+            .collect();
+        agree_with_corrupt.push(Some(MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: corrupt_raw,
+            cached: None,
+            reusable: false,
+        }));
+        let res_agree_corrupt = MetaCacheEntries(agree_with_corrupt)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 3,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve agree with corrupt");
+        assert!(!res_agree_corrupt.reusable);
+        assert_eq!(res_agree_corrupt.metadata, newer.metadata);
+
+        // Identical-byte supplement replicas + one divergent entry (exercising `entry.metadata == selected_ref.metadata` and `last_loaded`).
+        let mut supplement_entries: Vec<Option<MetaCacheEntry>> = (0..4)
+            .map(|_| {
+                Some(MetaCacheEntry {
+                    name: base.name.clone(),
+                    metadata: newer.metadata.clone(),
+                    cached: None,
+                    reusable: false,
+                })
+            })
+            .collect();
+        for _ in 0..2 {
+            supplement_entries.push(Some(MetaCacheEntry {
+                name: base.name.clone(),
+                metadata: base.metadata.clone(),
+                cached: None,
+                reusable: false,
+            }));
+        }
+        let res_supplement = MetaCacheEntries(supplement_entries)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 3,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve supplement");
+        assert!(res_supplement.reusable);
+        assert_eq!(
+            res_supplement.cached.expect("cached").versions[0].header.version_id,
+            Some(Uuid::from_u128(2))
+        );
+
+        // 5. Duplicate-header stream removal preserves remaining duplicates per stream.
+        let dup_ver = base_fm.versions[0].clone();
+        let dup_candidates = vec![vec![dup_ver.clone(), dup_ver.clone()]; 3];
+        let merged_dups = crate::merge_file_meta_versions(2, true, 0, &dup_candidates);
+        assert_eq!(merged_dups.len(), 2);
+        assert_eq!(merged_dups[0].header, dup_ver.header);
+        assert_eq!(merged_dups[1].header, dup_ver.header);
+
+        // 6. Outlier last (drives 0..4 agree with distinct EC index, drive 1 cached, drive 4 disagrees),
+        // exercising `stream_from_prevalidated_matching_buf` and `compare_cached` displaced-entry retention.
+        let mut outlier_last = Vec::with_capacity(5);
+        for disk_idx in 0..5usize {
+            let mut fm = if disk_idx == 4 { base_fm.clone() } else { newer_fm.clone() };
+            let mut ver = FileMetaVersion::try_from(fm.versions[0].meta.as_slice()).expect("decode ver");
+            ver.object.as_mut().expect("obj").erasure_index = disk_idx + 1;
+            fm.versions[0].meta = ver.marshal_msg().expect("marshal ver");
+            let raw = fm.marshal_msg().expect("marshal fm");
+            outlier_last.push(Some(MetaCacheEntry {
+                name: base.name.clone(),
+                metadata: raw,
+                cached: if disk_idx == 1 { Some(fm) } else { None },
+                reusable: false,
+            }));
+        }
+        let res_outlier_last = MetaCacheEntries(outlier_last)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 3,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve outlier_last");
+        assert_eq!(
+            res_outlier_last.cached.expect("cached").versions[0].header.version_id,
+            Some(Uuid::from_u128(2))
+        );
+
+        // 7. Canonical 38-byte header unmarshal_msg and matches_buf_strict across negative, zero, and subsecond timestamps.
+        for nanos in [-1_705_312_300_123_456_789i128, -1, 0, 1, 1_705_312_300_987_654_321] {
+            let mut fm = base_fm.clone();
+            let ts = OffsetDateTime::from_unix_timestamp_nanos(nanos).expect("valid ts");
+            fm.versions[0].header.mod_time = (ts != OffsetDateTime::UNIX_EPOCH).then_some(ts);
+            let encoded = fm.versions[0].header.marshal_msg().expect("marshal hdr");
+            assert_eq!(encoded.len(), 38);
+            assert!(crate::filemeta::parse_canonical_v3_header_fields(&encoded).is_some());
+            let mut decoded = crate::FileMetaVersionHeader::default();
+            assert_eq!(decoded.unmarshal_msg(&encoded).expect("unmarshal 38B"), 38);
+            assert_eq!(decoded, fm.versions[0].header);
+            let fm_raw = fm.marshal_msg().expect("marshal fm");
+            assert!(fm.matches_buf_strict(&fm_raw));
+            assert_eq!(
+                fm.matches_buf_strict(&base.metadata),
+                fm.versions[0].header.mod_time == base_fm.versions[0].header.mod_time
+            );
+        }
+
+        // 8. Mixed empty V3 (`versions_len == 0`) and zero-meta-payload envelope preserve stream 0 during fallback merge.
+        let empty_v3_raw = FileMeta::new().marshal_msg().expect("marshal empty v3");
+        let mut zero_meta_envelope = Vec::from(&b"XL2 "[..]);
+        zero_meta_envelope.extend_from_slice(&1u16.to_le_bytes());
+        zero_meta_envelope.extend_from_slice(&3u16.to_le_bytes());
+        zero_meta_envelope.extend_from_slice(&[0xc6, 0, 0, 0, 0]);
+        let zero_crc = xxhash_rust::xxh64::xxh64(&[], 0) as u32;
+        zero_meta_envelope.push(0xce);
+        zero_meta_envelope.extend_from_slice(&zero_crc.to_be_bytes());
+
+        let mut two_ver_fm = newer_fm;
+        two_ver_fm.versions.push(base_fm.versions[0].clone());
+        let two_ver_raw = two_ver_fm.marshal_msg().expect("marshal two_ver_fm");
+
+        let mut mixed_empty_entries = vec![Some(MetaCacheEntry {
+            name: base.name.clone(),
+            metadata: empty_v3_raw,
+            cached: None,
+            reusable: false,
+        })];
+        for _ in 0..4 {
+            mixed_empty_entries.push(Some(MetaCacheEntry {
+                name: base.name.clone(),
+                metadata: two_ver_raw.clone(),
+                cached: None,
+                reusable: false,
+            }));
+        }
+        mixed_empty_entries.push(Some(MetaCacheEntry {
+            name: base.name,
+            metadata: zero_meta_envelope,
+            cached: None,
+            reusable: false,
+        }));
+        let res_mixed_empty = MetaCacheEntries(mixed_empty_entries)
+            .resolve(MetadataResolutionParams {
+                dir_quorum: 2,
+                obj_quorum: 4,
+                requested_versions: 1,
+                bucket: "bucket".to_string(),
+                strict: true,
+                candidates: Vec::new(),
+            })
+            .expect("resolve mixed empty");
+        assert_eq!(res_mixed_empty.cached.expect("cached").versions.len(), 1);
+    }
+
+    #[test]
+    fn matches_strict_borrowed_matches_shallow_headers_and_rejects_corrupt_or_divergent_buffers() {
+        let base_bytes = create_real_xlmeta().expect("create real xlmeta");
+        let mut peer_fm = FileMeta::load(&base_bytes).expect("load base xlmeta");
+        // Mutate inner version payload (ver.meta) without changing shallow header.
+        let mut ver = FileMetaVersion::try_from(peer_fm.versions[1].meta.as_slice()).expect("decode version");
+        ver.object.as_mut().expect("object version").erasure_index += 1;
+        peer_fm.versions[1].meta = ver.marshal_msg().expect("marshal peer version");
+        let peer_bytes = peer_fm.marshal_msg().expect("marshal peer xlmeta");
+        assert_ne!(base_bytes, peer_bytes, "peer shard has distinct erasure index payload");
+
+        let mut e1 = MetaCacheEntry {
+            name: "obj-a".to_owned(),
+            metadata: base_bytes.clone(),
+            cached: None,
+            reusable: false,
+        };
+        let e1_clone = e1.clone();
+        let e2 = MetaCacheEntry {
+            name: "obj-a".to_owned(),
+            metadata: peer_bytes,
+            cached: None,
+            reusable: false,
+        };
+        assert!(e1.matches_strict_borrowed(&e2));
+        assert!(e1.matches_strict_borrowed(&e1_clone));
+
+        // Different shallow header must not match.
+        let mut newer_fm = FileMeta::load(&base_bytes).expect("load base xlmeta");
+        newer_fm.versions[0].header.version_id = Some(Uuid::new_v4());
+        let newer_entry = MetaCacheEntry {
+            name: "obj-a".to_owned(),
+            metadata: newer_fm.marshal_msg().expect("marshal newer xlmeta"),
+            cached: None,
+            reusable: false,
+        };
+        assert!(!e1.matches_strict_borrowed(&newer_entry));
+
+        // Identical corrupt buffers must return false, never true via byte-equality shortcut.
+        let mut corrupt = MetaCacheEntry {
+            name: "obj-a".to_owned(),
+            metadata: b"XL2 corrupt-payload".to_vec(),
+            cached: None,
+            reusable: false,
+        };
+        let corrupt_peer = corrupt.clone();
+        assert!(!corrupt.matches_strict_borrowed(&corrupt_peer));
+    }
+
+    #[tokio::test]
+    async fn try_peek_buffered_and_skip_current_match_async_peek_and_skip() {
+        let entries: Vec<_> = (0..5)
+            .map(|i| MetaCacheEntry {
+                name: format!("buffered-key-{i}"),
+                metadata: vec![i as u8; 16],
+                cached: None,
+                reusable: false,
+            })
+            .collect();
+        let mut buf = Cursor::new(Vec::new());
+        let mut writer = MetacacheWriter::new(&mut buf);
+        writer.write(&entries).await.expect("write entries");
+        writer.close_with_limit_reached(false).await.expect("close stream");
+
+        let mut reader = MetacacheReader::new(Cursor::new(buf.into_inner()));
+        assert!(reader.try_peek_buffered().is_none(), "uninitialized reader must defer to async peek");
+        assert!(!reader.skip_current(), "no current entry before first peek");
+
+        let first = reader.peek().await.expect("first peek").expect("entry 0");
+        assert_eq!(first, entries[0]);
+        assert!(reader.skip_current(), "skip_current must consume the peeked entry");
+        assert!(!reader.skip_current(), "second skip_current without peek must return false");
+
+        for expected in &entries[1..] {
+            let next = reader
+                .try_peek_buffered()
+                .expect("remaining entries are already buffered")
+                .expect("valid entry")
+                .expect("present entry");
+            assert_eq!(&next, expected);
+            assert!(reader.skip_current());
+        }
+
+        assert!(
+            reader.try_peek_buffered().is_none(),
+            "stream terminator must defer to async peek for trailer handling"
+        );
+        assert!(reader.peek().await.expect("eof peek").is_none());
+        assert_eq!(reader.limit_reached(), Some(false));
     }
 }

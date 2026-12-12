@@ -21,7 +21,7 @@
 use crate::error::{KmsError, Result};
 use crate::persisted_observability::{BoundedUnknownFieldName, UnknownFieldSummary};
 use async_trait::async_trait;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use rand::Rng;
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -66,7 +66,7 @@ pub struct DataKeyEnvelope {
     pub nonce: Vec<u8>,
     pub encryption_context: HashMap<String, String>,
     #[serde(with = "crate::time_serde::zoned")]
-    pub created_at: Zoned,
+    pub created_at: ZonedDateTime,
     /// KEK version that wrapped `encrypted_key`; `None` on pre-versioning envelopes.
     ///
     /// Optional and omitted when `None` so envelopes from non-rotating backends stay
@@ -128,19 +128,37 @@ pub fn desired_context_binding(existing: Option<u8>) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_ENVELOPE_AAD_OVERRIDE: bool;
+}
+
+/// Scope an override of [`envelope_aad_write_enabled`] to a single async test
+/// task so parallel `cargo test` threads never race on process-global env vars.
+#[cfg(test)]
+pub(crate) async fn with_envelope_aad_write_enabled<F, R>(enabled: bool, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    TEST_ENVELOPE_AAD_OVERRIDE.scope(enabled, fut).await
+}
+
 /// Whether newly wrapped DEK envelopes bind their encryption context as AAD.
 ///
 /// Default off for one release: an envelope written with the binding cannot be
 /// opened by a node that predates it (the unwrap fails authentication), so the
 /// switch must only be enabled once every node in the cluster runs a release
 /// that understands `context_binding`. Reading bound envelopes needs no switch.
+// RUSTFS_COMPAT_TODO(backlog-1667-kms-envelope-aad): keep Local and Vault KV2 DEK envelope AAD writes off by default during rolling upgrades while older nodes lack context_binding support. Remove after the minimum supported release understands CONTEXT_BINDING_AAD_V1 and the default flips to true.
 pub fn envelope_aad_write_enabled() -> bool {
     use crate::config::ENV_KMS_ENVELOPE_AAD;
     use rustfs_utils::get_env_bool;
 
     #[cfg(test)]
     {
-        get_env_bool(ENV_KMS_ENVELOPE_AAD, false)
+        TEST_ENVELOPE_AAD_OVERRIDE
+            .try_with(|enabled| *enabled)
+            .unwrap_or_else(|_| get_env_bool(ENV_KMS_ENVELOPE_AAD, false))
     }
     #[cfg(not(test))]
     {
@@ -205,7 +223,7 @@ impl<'de> Deserialize<'de> for DataKeyEnvelope {
         }
 
         #[derive(Deserialize)]
-        struct ZonedValue(#[serde(with = "crate::time_serde::zoned")] Zoned);
+        struct ZonedValue(#[serde(with = "crate::time_serde::zoned")] ZonedDateTime);
 
         struct DataKeyEnvelopeVisitor;
 
@@ -320,6 +338,9 @@ struct DataKeyEnvelopeMarker {
 /// is exactly how the object layer ended up serializing a `HashMap` directly
 /// while the Static backend was already canonicalizing.
 pub fn context_aad(context: &HashMap<String, String>) -> Result<Vec<u8>> {
+    if context.len() <= 1 {
+        return serde_json::to_vec(context).map_err(Into::into);
+    }
     let canonical: BTreeMap<&str, &str> = context.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
     serde_json::to_vec(&canonical).map_err(Into::into)
 }
@@ -591,7 +612,7 @@ mod tests {
             encrypted_key: vec![1, 2, 3, 4],
             nonce: vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             encryption_context: HashMap::from([("bucket".to_string(), "b".to_string())]),
-            created_at: Zoned::now(),
+            created_at: ZonedDateTime::now(),
             master_key_version: None,
             context_binding: None,
         };
@@ -625,7 +646,7 @@ mod tests {
             encrypted_key: vec![1, 2, 3, 4],
             nonce: vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             encryption_context: HashMap::new(),
-            created_at: Zoned::now(),
+            created_at: ZonedDateTime::now(),
             master_key_version: None,
             context_binding: Some(CONTEXT_BINDING_AAD_V1),
         };
@@ -676,7 +697,7 @@ mod tests {
                 map.insert("bucket".to_string(), "test-bucket".to_string());
                 map
             },
-            created_at: Zoned::now(),
+            created_at: ZonedDateTime::now(),
             master_key_version: None,
             context_binding: None,
         };
@@ -694,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_data_key_envelope_backward_compatibility() {
-        // Test deserialization with current Zoned format (with timezone annotation)
+        // Test deserialization with current ZonedDateTime format (with timezone annotation)
         let envelope_json = r#"{
             "key_id": "test-key-id",
             "master_key_id": "master-key-id",
@@ -812,7 +833,7 @@ mod tests {
             encrypted_key: vec![1, 2, 3, 4],
             nonce: vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             encryption_context: HashMap::new(),
-            created_at: Zoned::now(),
+            created_at: ZonedDateTime::now(),
             master_key_version: None,
             context_binding: None,
         };
@@ -832,7 +853,7 @@ mod tests {
             encrypted_key: vec![1, 2, 3, 4],
             nonce: vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             encryption_context: HashMap::new(),
-            created_at: Zoned::now(),
+            created_at: ZonedDateTime::now(),
             master_key_version: Some(7),
             context_binding: None,
         };
@@ -896,5 +917,30 @@ mod tests {
                 "missing {required_field} must not classify as a KMS envelope"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_envelope_aad_write_override_is_task_local() {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let enabled_barrier = std::sync::Arc::clone(&barrier);
+        let enabled_task = tokio::spawn(with_envelope_aad_write_enabled(true, async move {
+            assert!(envelope_aad_write_enabled());
+            enabled_barrier.wait().await;
+            assert!(envelope_aad_write_enabled());
+            assert_eq!(desired_context_binding(None), Some(CONTEXT_BINDING_AAD_V1));
+            enabled_barrier.wait().await;
+        }));
+
+        let default_barrier = std::sync::Arc::clone(&barrier);
+        let default_task = tokio::spawn(async move {
+            default_barrier.wait().await;
+            assert!(!envelope_aad_write_enabled());
+            assert_eq!(desired_context_binding(None), None);
+            default_barrier.wait().await;
+        });
+
+        enabled_task.await.expect("enabled task must not panic");
+        default_task.await.expect("default task must not panic");
     }
 }

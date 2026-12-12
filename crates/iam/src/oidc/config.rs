@@ -11,15 +11,20 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
 use base64_simd::URL_SAFE_NO_PAD;
 use rustfs_config::oidc::*;
 use rustfs_config::server_config::{Config as ServerConfig, KVS};
-use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, EnableState};
-use rustfs_utils::egress::{OutboundUrlError, validate_outbound_url};
+use rustfs_config::{
+    CONSOLE_OIDC_SESSION_DURATION_MAX_SECS, DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS, DEFAULT_DELIMITER, ENABLE_KEY,
+    ENV_CONSOLE_OIDC_SESSION_DURATION, EnableState,
+};
+use rustfs_utils::egress::{OutboundPolicy, OutboundPolicyError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
+use tracing::warn;
 use url::Url;
 
 pub(super) const REDACTED_SECRET: &str = "***redacted***";
@@ -200,11 +205,15 @@ pub enum OidcConfigError {
     OpenidScopeRequired,
     #[error("{0} must be an absolute http/https URL")]
     InvalidAbsoluteUrl(&'static str),
+    #[error(
+        "{field} must use https:// for non-loopback hosts (set {ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT}=true to opt in for development)"
+    )]
+    InsecureHttpNotAllowed { field: &'static str },
     #[error("{field} is not allowed: {source}")]
     ForbiddenOutbound {
         field: &'static str,
         #[source]
-        source: OutboundUrlError,
+        source: OutboundPolicyError,
     },
 }
 
@@ -374,13 +383,46 @@ fn or_default(value: &str, default: &str) -> String {
     }
 }
 
+/// Returns true when the operator explicitly opted into plaintext `http://` OIDC URLs
+/// for non-loopback hosts via `RUSTFS_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT`.
+pub(super) fn oidc_insecure_transport_allowed() -> bool {
+    rustfs_utils::get_env_bool(ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT, false)
+}
+
+/// True only for canonical loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
+pub(super) fn is_loopback_oidc_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Enforce HTTPS for non-loopback OIDC URLs unless `RUSTFS_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT`
+/// is explicitly enabled.
+pub(super) fn ensure_oidc_url_transport_security(url: &Url) -> Result<(), String> {
+    if url.scheme().eq_ignore_ascii_case("https") || is_loopback_oidc_url(url) || oidc_insecure_transport_allowed() {
+        return Ok(());
+    }
+    Err(format!(
+        "plaintext http:// OIDC URLs are forbidden for non-loopback hosts; use https:// or set {ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT}=true for development"
+    ))
+}
+
 fn validate_absolute_http_url(value: &str, field: &'static str, check_outbound: bool) -> Result<(), OidcConfigError> {
     let parsed = Url::parse(value).map_err(|_| OidcConfigError::InvalidAbsoluteUrl(field))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(OidcConfigError::InvalidAbsoluteUrl(field));
     }
     if check_outbound {
-        validate_outbound_url(&parsed).map_err(|source| OidcConfigError::ForbiddenOutbound { field, source })?;
+        let policy = OutboundPolicy::from_env_cached().map_err(|source| OidcConfigError::ForbiddenOutbound { field, source })?;
+        policy
+            .validate_url(&parsed)
+            .map_err(|source| OidcConfigError::ForbiddenOutbound { field, source })?;
+    }
+    if ensure_oidc_url_transport_security(&parsed).is_err() {
+        return Err(OidcConfigError::InsecureHttpNotAllowed { field });
     }
     Ok(())
 }
@@ -813,6 +855,38 @@ pub(super) fn parse_single_persisted_provider(kvs: &KVS, id: &str) -> Option<Oid
 
 pub fn load_oidc_provider_configs_from_env() -> Vec<OidcProviderConfig> {
     parse_env_configs()
+}
+
+/// Credential lifetime, in seconds, for Console credentials issued by the OIDC callback.
+///
+/// `RUSTFS_CONSOLE_OIDC_SESSION_DURATION` overrides the default for every provider. An unset,
+/// unparseable, or zero value keeps [`DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS`], so a
+/// misconfigured variable can never issue credentials that are already expired. Values above
+/// [`CONSOLE_OIDC_SESSION_DURATION_MAX_SECS`] are clamped to that maximum with a warning.
+///
+/// Both the credential lifetime and the Console logout-token retention derive from this single
+/// value, so they stay in step whichever way the variable is set.
+pub fn console_session_duration_secs() -> usize {
+    let configured = rustfs_utils::get_env_opt_u64(ENV_CONSOLE_OIDC_SESSION_DURATION)
+        .and_then(|seconds| usize::try_from(seconds).ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_CONSOLE_OIDC_SESSION_DURATION_SECS);
+
+    if configured > CONSOLE_OIDC_SESSION_DURATION_MAX_SECS {
+        warn!(
+            event = EVENT_OIDC_DIAGNOSTICS,
+            component = LOG_COMPONENT_IAM,
+            subsystem = LOG_SUBSYSTEM_OIDC,
+            state = "console_session_duration_clamped",
+            config_key = ENV_CONSOLE_OIDC_SESSION_DURATION,
+            configured,
+            max = CONSOLE_OIDC_SESSION_DURATION_MAX_SECS,
+            "Console OIDC session duration exceeds the maximum"
+        );
+        return CONSOLE_OIDC_SESSION_DURATION_MAX_SECS;
+    }
+
+    configured
 }
 
 pub fn load_oidc_provider_configs_from_server_config(cfg: &ServerConfig) -> Vec<OidcProviderConfig> {

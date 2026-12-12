@@ -14,13 +14,14 @@
 
 use futures::future::BoxFuture;
 use hashbrown::HashSet as HbHashSet;
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
 use rustfs_config::server_config::{Config, KVS};
 use rustfs_config::{
     AMQP_QUEUE_DIR, ENABLE_KEY, EnableState, KAFKA_BROKERS, KAFKA_QUEUE_DIR, KAFKA_TOPIC, MQTT_BROKER, MQTT_PASSWORD, MQTT_QOS,
     MQTT_TLS_CA, MQTT_TLS_CLIENT_CERT, MQTT_TLS_CLIENT_KEY, MQTT_TLS_POLICY, MQTT_TLS_TRUST_LEAF_AS_CA, MQTT_TOPIC,
     MQTT_USERNAME, MQTT_WS_PATH_ALLOWLIST, MYSQL_QUEUE_DIR, POSTGRES_QUEUE_DIR, REDIS_QUEUE_DIR,
 };
+use rustfs_s3_types::{S3Result, s3_error};
 use rustfs_targets::{
     BuiltinTargetAdminDescriptor, SharedTarget, TargetAdminMetadata, TargetDomain, TargetError, TargetHealthReason,
     TargetHealthState, TargetRequestValidator, check_amqp_broker_available, check_kafka_broker_available,
@@ -35,7 +36,6 @@ use rustfs_targets::{
     target::{TargetType, mqtt::MQTTTlsConfig},
 };
 use rustfs_utils::egress::OutboundPolicy;
-use s3s::{Body, S3Response, S3Result, header::CONTENT_TYPE, s3_error};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -105,6 +105,7 @@ pub(crate) struct TargetInstanceReadModel {
     pub health_state: String,
     pub health_reason: String,
     pub runtime_present: bool,
+    pub has_env_default: bool,
     pub source: TargetEndpointSource,
     pub enabled: bool,
     pub config: KVS,
@@ -173,9 +174,7 @@ fn domain_request_validator(domain: TargetDomain, validator: DomainScopedValidat
 }
 
 fn redis_request_validator(domain: TargetDomain, default_channel: &'static str) -> AdminRequestValidatorFn {
-    Arc::new(move |kv_map, default_queue_dir| {
-        Box::pin(validate_redis_request(kv_map, default_queue_dir, domain, default_channel))
-    })
+    Arc::new(move |kv_map, default_queue_dir| validate_redis_request(kv_map, default_queue_dir, domain, default_channel))
 }
 
 impl std::fmt::Debug for AdminTargetSpec {
@@ -189,8 +188,12 @@ impl std::fmt::Debug for AdminTargetSpec {
 }
 
 impl AdminTargetSpec {
-    pub(crate) async fn validate_request(&self, kv_map: &HashMap<String, String>, default_queue_dir: &str) -> S3Result<()> {
-        (self.validator)(kv_map, default_queue_dir).await
+    pub(crate) fn validate_request<'a>(
+        &'a self,
+        kv_map: &'a HashMap<String, String>,
+        default_queue_dir: &'a str,
+    ) -> BoxFuture<'a, S3Result<()>> {
+        (self.validator)(kv_map, default_queue_dir)
     }
 }
 
@@ -287,37 +290,44 @@ pub(crate) fn target_module_disabled_reason(module_name: &str, env_key: &str, en
     })
 }
 
-pub(crate) fn build_json_response(
+/// Wrap an already-serialized JSON `body` as an admin response: `Content-Type:
+/// application/json`, plus the caller's `x-request-id` echoed back when the
+/// request carried one.
+pub(crate) fn owned_build_json_response(
     status: StatusCode,
-    body: Body,
+    body: rustfs_s3_types::Body,
     request_id: Option<&HeaderValue>,
-) -> S3Response<(StatusCode, Body)> {
+) -> crate::admin::operation::AdminResponse {
     let mut header = HeaderMap::new();
     header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Some(v) = request_id {
         header.insert("x-request-id", v.clone());
     }
-    S3Response::with_headers((status, body), header)
+    crate::admin::operation::AdminResponse::with_headers(status, body, header)
 }
 
-pub(crate) async fn collect_runtime_statuses<E>(targets: Vec<SharedTarget<E>>) -> HashMap<EndpointKey, RuntimeHealthStatus>
+pub(crate) fn collect_runtime_statuses<'a, E>(
+    targets: Vec<SharedTarget<E>>,
+) -> BoxFuture<'a, HashMap<EndpointKey, RuntimeHealthStatus>>
 where
-    E: rustfs_targets::PluginEvent,
+    E: rustfs_targets::PluginEvent + 'a,
 {
-    rustfs_targets::health_snapshots_for_targets(targets)
-        .await
-        .into_iter()
-        .map(|snapshot| {
-            (
-                (snapshot.account_id, snapshot.target_type),
-                RuntimeHealthStatus {
-                    status: snapshot.state.status().to_string(),
-                    state: snapshot.state.as_str().to_string(),
-                    reason: snapshot.reason.as_str().to_string(),
-                },
-            )
-        })
-        .collect()
+    Box::pin(async move {
+        rustfs_targets::health_snapshots_for_targets(targets)
+            .await
+            .into_iter()
+            .map(|snapshot| {
+                (
+                    (snapshot.account_id, snapshot.target_type),
+                    RuntimeHealthStatus {
+                        status: snapshot.state.status().to_string(),
+                        state: snapshot.state.as_str().to_string(),
+                        reason: snapshot.reason.as_str().to_string(),
+                    },
+                )
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn merge_target_endpoints(
@@ -391,6 +401,31 @@ pub(crate) fn merge_target_endpoints(
     Ok(endpoints)
 }
 
+fn runtime_target_plugin_id(specs: &[AdminTargetSpec], service: &str) -> &'static str {
+    target_spec_by_service(specs, service)
+        .map(|spec| builtin_target_manifest(spec.service).plugin_id)
+        .unwrap_or("custom:target")
+}
+
+pub(crate) fn collect_instance_runtime_statuses<'a, E>(
+    targets: Vec<SharedTarget<E>>,
+    specs: &[AdminTargetSpec],
+    domain: TargetDomain,
+    instance_id: &str,
+) -> BoxFuture<'a, HashMap<EndpointKey, RuntimeHealthStatus>>
+where
+    E: rustfs_targets::PluginEvent + 'a,
+{
+    let targets = targets
+        .into_iter()
+        .filter(|target| {
+            let id = target.id();
+            canonical_target_instance_id(runtime_target_plugin_id(specs, &id.name), domain, &id.id) == instance_id
+        })
+        .collect();
+    collect_runtime_statuses(targets)
+}
+
 pub(crate) fn canonical_target_instance_id(plugin_id: &str, domain: TargetDomain, instance_id: &str) -> String {
     format!("{plugin_id}:{}:{}", canonical_domain_label(domain), instance_id.to_lowercase())
 }
@@ -444,6 +479,7 @@ pub(crate) fn collect_target_instances(
             health_state: health.state,
             health_reason: health.reason,
             runtime_present,
+            has_env_default: instance.source_hints.has_env_default,
             source,
             enabled: instance.enabled,
             config: instance.effective_config,
@@ -455,9 +491,10 @@ pub(crate) fn collect_target_instances(
             continue;
         }
 
-        let (plugin_id, subsystem): (String, String) = target_spec_by_service(specs, &service)
-            .map(|spec| (builtin_target_manifest(spec.service).plugin_id.to_string(), spec.subsystem.to_string()))
-            .unwrap_or_else(|| ("custom:target".to_string(), format!("{}_{}", canonical_domain_label(domain), service)));
+        let plugin_id = runtime_target_plugin_id(specs, &service).to_owned();
+        let subsystem = target_spec_by_service(specs, &service)
+            .map(|spec| spec.subsystem.to_string())
+            .unwrap_or_else(|| format!("{}_{}", canonical_domain_label(domain), service));
         instances.push(TargetInstanceReadModel {
             canonical_id: canonical_target_instance_id(&plugin_id, domain, &account_id),
             plugin_id,
@@ -469,6 +506,7 @@ pub(crate) fn collect_target_instances(
             health_state: status.state,
             health_reason: status.reason,
             runtime_present: true,
+            has_env_default: false,
             source: TargetEndpointSource::Runtime,
             enabled: true,
             config: KVS::new(),
@@ -530,59 +568,79 @@ where
     Ok(kv_map)
 }
 
-pub(crate) async fn validate_queue_dir(queue_dir: &str) -> S3Result<()> {
-    if !queue_dir.is_empty() {
-        if !Path::new(queue_dir).is_absolute() {
-            return Err(s3_error!(InvalidArgument, "queue_dir must be an absolute path"));
+pub(crate) fn validate_queue_dir(queue_dir: &str) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let queue_dir = rustfs_targets::store::resolve_queue_dir(queue_dir);
+        let queue_dir = queue_dir.as_ref();
+        if !queue_dir.is_empty() {
+            if !Path::new(queue_dir).is_absolute() {
+                return Err(s3_error!(InvalidArgument, "queue_dir must be an absolute path"));
+            }
+            rustfs_utils::retry::retry_with_backoff(
+                || async { tokio::fs::metadata(queue_dir).await.map(|_| ()) },
+                3,
+                Duration::from_millis(100),
+                rustfs_utils::retry::DEFAULT_RETRY_CAP,
+            )
+            .await
+            .map_err(|e| match e.kind() {
+                ErrorKind::NotFound => s3_error!(InvalidArgument, "queue_dir does not exist"),
+                ErrorKind::PermissionDenied => s3_error!(InvalidArgument, "queue_dir exists but permission is denied"),
+                _ => s3_error!(InvalidArgument, "failed to access queue_dir: {}", e),
+            })?;
         }
-        rustfs_utils::retry::retry_with_backoff(
-            || async { tokio::fs::metadata(queue_dir).await.map(|_| ()) },
-            3,
-            Duration::from_millis(100),
-            rustfs_utils::retry::DEFAULT_RETRY_CAP,
-        )
-        .await
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => s3_error!(InvalidArgument, "queue_dir does not exist"),
-            ErrorKind::PermissionDenied => s3_error!(InvalidArgument, "queue_dir exists but permission is denied"),
-            _ => s3_error!(InvalidArgument, "failed to access queue_dir: {}", e),
-        })?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-pub(crate) async fn validate_target_request(
-    spec: &AdminTargetSpec,
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
-) -> S3Result<()> {
-    spec.validate_request(kv_map, default_queue_dir).await
+pub(crate) fn validate_target_request<'a>(
+    spec: &'a AdminTargetSpec,
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    spec.validate_request(kv_map, default_queue_dir)
 }
 
-pub(crate) async fn build_enabled_target_kvs<'a, I>(
-    specs: &[AdminTargetSpec],
+pub(crate) fn build_enabled_target_kvs<'a, 'b, I>(
+    specs: &'a [AdminTargetSpec],
     key_values: I,
     target_type: &str,
-    default_queue_dir: &str,
+    default_queue_dir: &'a str,
     target_label: &str,
-) -> S3Result<KVS>
+) -> BoxFuture<'a, S3Result<KVS>>
 where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
+    I: IntoIterator<Item = (&'b str, &'b str)>,
 {
     let allowed_keys = allowed_target_keys(specs, target_type);
-    let kv_map = collect_validated_key_values(key_values, &allowed_keys, target_type, target_label)?;
-    let spec = target_spec(specs, target_type)
-        .ok_or_else(|| s3_error!(InvalidArgument, "unsupported target type: '{}'", target_type))?;
-    timeout(Duration::from_secs(10), validate_target_request(spec, &kv_map, default_queue_dir))
-        .await
-        .map_err(|_| s3_error!(InvalidArgument, "target validation timed out after 10s"))??;
+    let prepared = collect_validated_key_values(key_values, &allowed_keys, target_type, target_label).and_then(|kv_map| {
+        let spec = target_spec(specs, target_type)
+            .ok_or_else(|| s3_error!(InvalidArgument, "unsupported target type: '{}'", target_type))?;
+        Ok((spec, kv_map))
+    });
+    Box::pin(async move {
+        let (spec, kv_map) = prepared?;
+        build_validated_target_kvs(spec, kv_map, default_queue_dir).await
+    })
+}
 
-    let mut kvs = KVS::new();
-    for (key, value) in kv_map {
-        kvs.insert(key, value);
-    }
-    kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
-    Ok(kvs)
+/// Validate and build from keys already checked against the target descriptor.
+pub(crate) fn build_validated_target_kvs<'a>(
+    spec: &'a AdminTargetSpec,
+    kv_map: HashMap<String, String>,
+    default_queue_dir: &'a str,
+) -> BoxFuture<'a, S3Result<KVS>> {
+    Box::pin(async move {
+        timeout(Duration::from_secs(10), validate_target_request(spec, &kv_map, default_queue_dir))
+            .await
+            .map_err(|_| s3_error!(InvalidArgument, "target validation timed out after 10s"))??;
+
+        let mut kvs = KVS::new();
+        for (key, value) in kv_map {
+            kvs.insert(key, value);
+        }
+        kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+        Ok(kvs)
+    })
 }
 
 fn instance_has_config_entry(instance: &TargetPluginInstanceRecord) -> bool {
@@ -666,92 +724,96 @@ fn collect_endpoint_snapshot(specs: &[AdminTargetSpec], route_prefix: &str, conf
     })
 }
 
-async fn validate_webhook_request(kv_map: &HashMap<String, String>) -> S3Result<()> {
-    let endpoint = kv_map
-        .get("endpoint")
-        .map(String::as_str)
-        .ok_or_else(|| s3_error!(InvalidArgument, "endpoint is required"))?;
-    let parsed_endpoint = Url::parse(endpoint).map_err(|e| s3_error!(InvalidArgument, "invalid endpoint URL: {}", e))?;
-    match parsed_endpoint.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(s3_error!(
-                InvalidArgument,
-                "unsupported endpoint scheme '{}'; only http and https are allowed",
-                other
-            ));
+fn validate_webhook_request(kv_map: &HashMap<String, String>) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let endpoint = kv_map
+            .get("endpoint")
+            .map(String::as_str)
+            .ok_or_else(|| s3_error!(InvalidArgument, "endpoint is required"))?;
+        let parsed_endpoint = Url::parse(endpoint).map_err(|e| s3_error!(InvalidArgument, "invalid endpoint URL: {}", e))?;
+        match parsed_endpoint.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "unsupported endpoint scheme '{}'; only http and https are allowed",
+                    other
+                ));
+            }
         }
-    }
-    let outbound_policy =
-        OutboundPolicy::from_env_cached().map_err(|e| s3_error!(InvalidArgument, "invalid outbound policy: {}", e))?;
-    outbound_policy
-        .validate_url(&parsed_endpoint)
-        .map_err(|err| s3_error!(InvalidArgument, "{}", format_outbound_http_url_error("endpoint", &parsed_endpoint, &err)))?;
-    if let Some(queue_dir) = kv_map.get("queue_dir") {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
-    if kv_map.contains_key("client_cert") != kv_map.contains_key("client_key") {
-        return Err(s3_error!(InvalidArgument, "client_cert and client_key must be specified as a pair"));
-    }
-    Ok(())
+        let outbound_policy =
+            OutboundPolicy::from_env_cached().map_err(|e| s3_error!(InvalidArgument, "invalid outbound policy: {}", e))?;
+        outbound_policy.validate_url(&parsed_endpoint).map_err(|err| {
+            s3_error!(InvalidArgument, "{}", format_outbound_http_url_error("endpoint", &parsed_endpoint, &err))
+        })?;
+        if let Some(queue_dir) = kv_map.get("queue_dir") {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
+        if kv_map.contains_key("client_cert") != kv_map.contains_key("client_key") {
+            return Err(s3_error!(InvalidArgument, "client_cert and client_key must be specified as a pair"));
+        }
+        Ok(())
+    })
 }
 
 fn validate_webhook_request_entry<'a>(
     kv_map: &'a HashMap<String, String>,
     _default_queue_dir: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(validate_webhook_request(kv_map))
+    validate_webhook_request(kv_map)
 }
 
-async fn validate_mqtt_request(kv_map: &HashMap<String, String>) -> S3Result<()> {
-    let endpoint = kv_map
-        .get(MQTT_BROKER)
-        .map(String::as_str)
-        .ok_or_else(|| s3_error!(InvalidArgument, "broker URL is required"))?;
-    let topic = kv_map
-        .get(MQTT_TOPIC)
-        .map(String::as_str)
-        .ok_or_else(|| s3_error!(InvalidArgument, "topic is required"))?;
-    let username = kv_map.get(MQTT_USERNAME).map(String::as_str);
-    let password = kv_map.get(MQTT_PASSWORD).map(String::as_str);
-    let tls = MQTTTlsConfig::from_values(
-        kv_map.get(MQTT_TLS_POLICY).map(String::as_str),
-        kv_map.get(MQTT_TLS_CA).map(String::as_str),
-        kv_map.get(MQTT_TLS_CLIENT_CERT).map(String::as_str),
-        kv_map.get(MQTT_TLS_CLIENT_KEY).map(String::as_str),
-        kv_map.get(MQTT_TLS_TRUST_LEAF_AS_CA).map(String::as_str),
-        kv_map.get(MQTT_WS_PATH_ALLOWLIST).map(String::as_str),
-    )
-    .map_err(|e| s3_error!(InvalidArgument, "invalid MQTT TLS settings: {}", e))?;
-    let parsed_broker = Url::parse(endpoint).map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
-    rustfs_targets::target::mqtt::validate_mqtt_broker_url(&parsed_broker, &tls)
-        .map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
-    check_mqtt_broker_available_with_tls(parsed_broker.as_str(), topic, username, password, &tls)
-        .await
-        .map_err(|e| match e {
-            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid MQTT configuration: {}", e),
-            _ => s3_error!(InvalidArgument, "mqtt connectivity check failed: {}", e),
-        })?;
+fn validate_mqtt_request(kv_map: &HashMap<String, String>) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let endpoint = kv_map
+            .get(MQTT_BROKER)
+            .map(String::as_str)
+            .ok_or_else(|| s3_error!(InvalidArgument, "broker URL is required"))?;
+        let topic = kv_map
+            .get(MQTT_TOPIC)
+            .map(String::as_str)
+            .ok_or_else(|| s3_error!(InvalidArgument, "topic is required"))?;
+        let username = kv_map.get(MQTT_USERNAME).map(String::as_str);
+        let password = kv_map.get(MQTT_PASSWORD).map(String::as_str);
+        let tls = MQTTTlsConfig::from_values(
+            kv_map.get(MQTT_TLS_POLICY).map(String::as_str),
+            kv_map.get(MQTT_TLS_CA).map(String::as_str),
+            kv_map.get(MQTT_TLS_CLIENT_CERT).map(String::as_str),
+            kv_map.get(MQTT_TLS_CLIENT_KEY).map(String::as_str),
+            kv_map.get(MQTT_TLS_TRUST_LEAF_AS_CA).map(String::as_str),
+            kv_map.get(MQTT_WS_PATH_ALLOWLIST).map(String::as_str),
+        )
+        .map_err(|e| s3_error!(InvalidArgument, "invalid MQTT TLS settings: {}", e))?;
+        let parsed_broker = Url::parse(endpoint).map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
+        rustfs_targets::target::mqtt::validate_mqtt_broker_url(&parsed_broker, &tls)
+            .map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
+        check_mqtt_broker_available_with_tls(parsed_broker.as_str(), topic, username, password, &tls)
+            .await
+            .map_err(|e| match e {
+                TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid MQTT configuration: {}", e),
+                _ => s3_error!(InvalidArgument, "mqtt connectivity check failed: {}", e),
+            })?;
 
-    if let Some(queue_dir) = kv_map.get("queue_dir") {
-        validate_queue_dir(queue_dir.as_str()).await?;
-        if let Some(qos) = kv_map.get(MQTT_QOS) {
-            match qos.parse::<u8>() {
-                Ok(1) | Ok(2) => {}
-                Ok(0) => return Err(s3_error!(InvalidArgument, "qos should be 1 or 2 if queue_dir is set")),
-                _ => return Err(s3_error!(InvalidArgument, "qos must be an integer 0, 1, or 2")),
+        if let Some(queue_dir) = kv_map.get("queue_dir") {
+            validate_queue_dir(queue_dir.as_str()).await?;
+            if let Some(qos) = kv_map.get(MQTT_QOS) {
+                match qos.parse::<u8>() {
+                    Ok(1) | Ok(2) => {}
+                    Ok(0) => return Err(s3_error!(InvalidArgument, "qos should be 1 or 2 if queue_dir is set")),
+                    _ => return Err(s3_error!(InvalidArgument, "qos must be an integer 0, 1, or 2")),
+                }
             }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_mqtt_request_entry<'a>(
     kv_map: &'a HashMap<String, String>,
     _default_queue_dir: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(validate_mqtt_request(kv_map))
+    validate_mqtt_request(kv_map)
 }
 
 fn validate_mysql_request_entry<'a>(
@@ -759,7 +821,7 @@ fn validate_mysql_request_entry<'a>(
     default_queue_dir: &'a str,
     target_type: TargetType,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(validate_mysql_request(kv_map, default_queue_dir, target_type))
+    validate_mysql_request(kv_map, default_queue_dir, target_type)
 }
 
 fn validate_nats_request<'a>(
@@ -767,22 +829,24 @@ fn validate_nats_request<'a>(
     default_queue_dir: &'a str,
     domain: TargetDomain,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move { validate_nats_request_impl(kv_map, default_queue_dir, domain).await })
+    validate_nats_request_impl(kv_map, default_queue_dir, domain)
 }
 
-async fn validate_nats_request_impl(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_nats_request_impl<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     domain: TargetDomain,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get("queue_dir") {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
-    let args = build_nats_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
-        .map_err(|e| s3_error!(InvalidArgument, "invalid NATS configuration: {}", e))?;
-    check_nats_server_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid NATS configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "nats connectivity check failed: {}", e),
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get("queue_dir") {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
+        let args = build_nats_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
+            .map_err(|e| s3_error!(InvalidArgument, "invalid NATS configuration: {}", e))?;
+        check_nats_server_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid NATS configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "nats connectivity check failed: {}", e),
+        })
     })
 }
 
@@ -791,30 +855,32 @@ fn validate_kafka_request<'a>(
     default_queue_dir: &'a str,
     domain: TargetDomain,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move { validate_kafka_request_impl(kv_map, default_queue_dir, domain).await })
+    validate_kafka_request_impl(kv_map, default_queue_dir, domain)
 }
 
-async fn validate_kafka_request_impl(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_kafka_request_impl<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     domain: TargetDomain,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get(KAFKA_QUEUE_DIR) {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get(KAFKA_QUEUE_DIR) {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
 
-    if !kv_map.contains_key(KAFKA_BROKERS) {
-        return Err(s3_error!(InvalidArgument, "kafka brokers are required"));
-    }
-    if !kv_map.contains_key(KAFKA_TOPIC) {
-        return Err(s3_error!(InvalidArgument, "kafka topic is required"));
-    }
+        if !kv_map.contains_key(KAFKA_BROKERS) {
+            return Err(s3_error!(InvalidArgument, "kafka brokers are required"));
+        }
+        if !kv_map.contains_key(KAFKA_TOPIC) {
+            return Err(s3_error!(InvalidArgument, "kafka topic is required"));
+        }
 
-    let args = build_kafka_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
-        .map_err(|e| s3_error!(InvalidArgument, "invalid Kafka configuration: {}", e))?;
-    check_kafka_broker_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Kafka configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "kafka connectivity check failed: {}", e),
+        let args = build_kafka_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
+            .map_err(|e| s3_error!(InvalidArgument, "invalid Kafka configuration: {}", e))?;
+        check_kafka_broker_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Kafka configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "kafka connectivity check failed: {}", e),
+        })
     })
 }
 
@@ -823,22 +889,24 @@ fn validate_amqp_request<'a>(
     default_queue_dir: &'a str,
     domain: TargetDomain,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move { validate_amqp_request_impl(kv_map, default_queue_dir, domain).await })
+    validate_amqp_request_impl(kv_map, default_queue_dir, domain)
 }
 
-async fn validate_amqp_request_impl(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_amqp_request_impl<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     domain: TargetDomain,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get(AMQP_QUEUE_DIR) {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
-    let args = build_amqp_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
-        .map_err(|e| s3_error!(InvalidArgument, "invalid AMQP configuration: {}", e))?;
-    check_amqp_broker_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid AMQP configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "amqp connectivity check failed: {}", e),
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get(AMQP_QUEUE_DIR) {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
+        let args = build_amqp_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
+            .map_err(|e| s3_error!(InvalidArgument, "invalid AMQP configuration: {}", e))?;
+        check_amqp_broker_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid AMQP configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "amqp connectivity check failed: {}", e),
+        })
     })
 }
 
@@ -847,39 +915,43 @@ fn validate_pulsar_request<'a>(
     default_queue_dir: &'a str,
     domain: TargetDomain,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move { validate_pulsar_request_impl(kv_map, default_queue_dir, domain).await })
+    validate_pulsar_request_impl(kv_map, default_queue_dir, domain)
 }
 
-async fn validate_pulsar_request_impl(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_pulsar_request_impl<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     domain: TargetDomain,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get("queue_dir") {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
-    let args = build_pulsar_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
-        .map_err(|e| s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e))?;
-    check_pulsar_broker_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "pulsar connectivity check failed: {}", e),
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get("queue_dir") {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
+        let args = build_pulsar_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
+            .map_err(|e| s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e))?;
+        check_pulsar_broker_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "pulsar connectivity check failed: {}", e),
+        })
     })
 }
 
-async fn validate_mysql_request(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_mysql_request<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     target_type: TargetType,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get(MYSQL_QUEUE_DIR) {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get(MYSQL_QUEUE_DIR) {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
 
-    let args = build_mysql_args(&to_kvs(kv_map), default_queue_dir, target_type)
-        .map_err(|e| s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e))?;
-    check_mysql_server_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "mysql connectivity check failed: {}", e),
+        let args = build_mysql_args(&to_kvs(kv_map), default_queue_dir, target_type)
+            .map_err(|e| s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e))?;
+        check_mysql_server_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "mysql connectivity check failed: {}", e),
+        })
     })
 }
 
@@ -888,43 +960,47 @@ fn validate_postgres_request<'a>(
     default_queue_dir: &'a str,
     domain: TargetDomain,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move { validate_postgres_request_impl(kv_map, default_queue_dir, domain).await })
+    validate_postgres_request_impl(kv_map, default_queue_dir, domain)
 }
 
-async fn validate_postgres_request_impl(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_postgres_request_impl<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     domain: TargetDomain,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get(POSTGRES_QUEUE_DIR) {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
-    let args = build_postgres_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
-        .map_err(|e| s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e))?;
-    check_postgres_server_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "postgres connectivity check failed: {}", e),
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get(POSTGRES_QUEUE_DIR) {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
+        let args = build_postgres_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
+            .map_err(|e| s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e))?;
+        check_postgres_server_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "postgres connectivity check failed: {}", e),
+        })
     })
 }
 
-async fn validate_redis_request(
-    kv_map: &HashMap<String, String>,
-    default_queue_dir: &str,
+fn validate_redis_request<'a>(
+    kv_map: &'a HashMap<String, String>,
+    default_queue_dir: &'a str,
     domain: TargetDomain,
-    default_channel: &str,
-) -> S3Result<()> {
-    if let Some(queue_dir) = kv_map.get(REDIS_QUEUE_DIR) {
-        validate_queue_dir(queue_dir.as_str()).await?;
-    }
+    default_channel: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(queue_dir) = kv_map.get(REDIS_QUEUE_DIR) {
+            validate_queue_dir(queue_dir.as_str()).await?;
+        }
 
-    validate_redis_config(&to_kvs(kv_map), default_queue_dir, default_channel)
-        .map_err(|e| s3_error!(InvalidArgument, "invalid Redis configuration: {}", e))?;
+        validate_redis_config(&to_kvs(kv_map), default_queue_dir, default_channel)
+            .map_err(|e| s3_error!(InvalidArgument, "invalid Redis configuration: {}", e))?;
 
-    let args = build_redis_args(&to_kvs(kv_map), default_queue_dir, default_channel, domain.runtime_target_type())
-        .map_err(|e| s3_error!(InvalidArgument, "invalid Redis configuration: {}", e))?;
-    check_redis_server_available(&args).await.map_err(|e| match e {
-        TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Redis configuration: {}", e),
-        _ => s3_error!(InvalidArgument, "redis connectivity check failed: {}", e),
+        let args = build_redis_args(&to_kvs(kv_map), default_queue_dir, default_channel, domain.runtime_target_type())
+            .map_err(|e| s3_error!(InvalidArgument, "invalid Redis configuration: {}", e))?;
+        check_redis_server_available(&args).await.map_err(|e| match e {
+            TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Redis configuration: {}", e),
+            _ => s3_error!(InvalidArgument, "redis connectivity check failed: {}", e),
+        })
     })
 }
 
@@ -980,5 +1056,137 @@ mod webhook_request_tests {
         validate_webhook_request(&config)
             .await
             .expect("a public HTTPS webhook should pass outbound preflight");
+    }
+}
+
+#[cfg(test)]
+mod owned_response_tests {
+    use super::owned_build_json_response;
+
+    #[tokio::test]
+    async fn owned_build_json_response_sets_json_content_type_and_echoes_the_request_id() {
+        let request_id = http::HeaderValue::from_static("req-42");
+        for id in [None, Some(&request_id)] {
+            let (status, headers, mut body) =
+                owned_build_json_response(http::StatusCode::ACCEPTED, rustfs_s3_types::Body::from("{\"ok\":true}"), id)
+                    .into_parts();
+            assert_eq!(status, http::StatusCode::ACCEPTED);
+            assert_eq!(
+                headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            assert_eq!(headers.get("x-request-id"), id);
+            assert_eq!(headers.len(), 1 + usize::from(id.is_some()));
+            assert_eq!(body.store_all_limited(64).await.expect("body reads").as_ref(), b"{\"ok\":true}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod instance_runtime_status_tests {
+    use super::{admin_target_spec_from_builtin, collect_instance_runtime_statuses};
+    use rustfs_targets::{
+        SharedTarget, TargetDomain, catalog::builtin::builtin_notify_target_admin_descriptors, testkit::MockTarget,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn instance_health_only_probes_matching_canonical_targets() {
+        let specs: Vec<_> = builtin_notify_target_admin_descriptors()
+            .iter()
+            .map(admin_target_spec_from_builtin)
+            .collect();
+        let wanted = MockTarget::new("Primary", "webhook");
+        let unrelated = MockTarget::new("Primary", "nats").with_health_gate(Arc::new(Notify::new()));
+        let unrelated_started = unrelated.health_started();
+        let targets: Vec<SharedTarget<rustfs_notify::Event>> = vec![Arc::new(wanted), Arc::new(unrelated)];
+        let statuses = tokio::time::timeout(
+            Duration::from_secs(1),
+            collect_instance_runtime_statuses(targets, &specs, TargetDomain::Notify, "builtin:webhook:notify:primary"),
+        )
+        .await
+        .expect("unrelated blocked health must not delay instance detail");
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses.contains_key(&("Primary".into(), "webhook".into())));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), unrelated_started.notified())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_health_preserves_unknown_runtime_identity_collisions() {
+        let specs: Vec<_> = builtin_notify_target_admin_descriptors()
+            .iter()
+            .map(admin_target_spec_from_builtin)
+            .collect();
+        let targets: Vec<SharedTarget<rustfs_notify::Event>> = vec![
+            Arc::new(MockTarget::new("Primary", "custom-one")),
+            Arc::new(MockTarget::new("PRIMARY", "custom-two")),
+            Arc::new(MockTarget::new("Primary", "webhook")),
+        ];
+        let statuses =
+            collect_instance_runtime_statuses(targets, &specs, TargetDomain::Notify, "custom:target:notify:primary").await;
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.contains_key(&("Primary".into(), "custom-one".into())));
+        assert!(statuses.contains_key(&("PRIMARY".into(), "custom-two".into())));
+    }
+}
+
+#[cfg(test)]
+mod queue_dir_resolution_tests {
+    use super::validate_queue_dir;
+    use rustfs_config::server_config::KVS;
+    use rustfs_config::{AUDIT_DEFAULT_DIR, ENV_TARGET_STORE_DIR, EVENT_DEFAULT_DIR, REDIS_QUEUE_DIR, REDIS_URL};
+    use rustfs_targets::{config::build_redis_args, target::TargetType};
+    use serial_test::serial;
+
+    fn redis_config() -> KVS {
+        let mut config = KVS::new();
+        config.insert(REDIS_URL.to_string(), "redis://127.0.0.1:6379/".to_string());
+        config
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn default_queue_dirs_follow_the_target_store_root() {
+        let root = tempfile::tempdir().expect("queue store root");
+        let root_text = root.path().to_str().expect("UTF-8 queue store root").to_owned();
+        temp_env::async_with_vars([(ENV_TARGET_STORE_DIR, Some(root_text.as_str()))], async {
+            let notify = build_redis_args(&redis_config(), EVENT_DEFAULT_DIR, "events", TargetType::NotifyEvent)
+                .expect("default notify queue");
+            assert_eq!(notify.queue_dir, root.path().join("events").to_string_lossy());
+            let audit =
+                build_redis_args(&redis_config(), AUDIT_DEFAULT_DIR, "audit", TargetType::AuditLog).expect("default audit queue");
+            assert_eq!(audit.queue_dir, root.path().join("audit").to_string_lossy());
+
+            let explicit = root.path().join("operator-queue").to_string_lossy().into_owned();
+            let mut config = redis_config();
+            config.insert(REDIS_QUEUE_DIR.to_string(), explicit.clone());
+            let args = build_redis_args(&config, EVENT_DEFAULT_DIR, "events", TargetType::NotifyEvent).expect("explicit queue");
+            assert_eq!(args.queue_dir, explicit, "an operator path must not be relocated");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn explicit_logical_default_is_validated_at_its_resolved_directory() {
+        let root = tempfile::tempdir().expect("queue store root");
+        let root_text = root.path().to_str().expect("UTF-8 queue store root").to_owned();
+        temp_env::async_with_vars([(ENV_TARGET_STORE_DIR, Some(root_text.as_str()))], async {
+            let missing = validate_queue_dir(EVENT_DEFAULT_DIR)
+                .await
+                .expect_err("the resolved queue directory does not exist yet");
+            assert!(missing.message().is_some_and(|message| message.contains("does not exist")));
+            std::fs::create_dir(root.path().join("events")).expect("resolved queue directory");
+            validate_queue_dir(EVENT_DEFAULT_DIR)
+                .await
+                .expect("the logical default must be checked where this node stores it");
+        })
+        .await;
     }
 }

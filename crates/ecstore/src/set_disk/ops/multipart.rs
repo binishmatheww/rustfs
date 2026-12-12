@@ -31,23 +31,28 @@ use super::super::MetadataCacheInvalidationProbe;
 use super::super::capacity_scope_from_disks;
 use super::super::{
     Arc, Bytes, CompletePart, Cursor, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, EVENT_SET_DISK_MULTIPART, Error,
-    FileInfo, GLOBAL_MIN_PART_SIZE, HashAlgorithm, HashMap, HashReader, HashSet, HealChannelPriority, Instant,
+    FileInfo, FileMeta, GLOBAL_MIN_PART_SIZE, HashAlgorithm, HashMap, HashReader, HashSet, HealChannelPriority, Instant,
     LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_SET_DISK, ListMultipartsInfo, ListPartsInfo, MAX_PARTS_COUNT,
-    MULTIPART_WRITE_QUORUM_RENAME_PART, MULTIPART_WRITE_QUORUM_UPLOAD_METADATA, MULTIPART_WRITE_QUORUM_WRITER_SETUP,
-    MultipartInfo, MultipartUploadResult, MultipartWriteQuorumContext, NamespaceLockFence, OBJECT_OP_IGNORED_ERRS, ObjectInfo,
-    ObjectLockDiagGuard, ObjectOptions, ObjectPartInfo, OffsetDateTime, PartInfo, PutObjReader, RUSTFS_META_MULTIPART_BUCKET,
-    RUSTFS_META_TMP_BUCKET, RUSTFS_MULTIPART_BUCKET_KEY, RUSTFS_MULTIPART_OBJECT_KEY, Result, SLASH_SEPARATOR,
-    SUFFIX_ACTUAL_OBJECT_SIZE_CAP, SUFFIX_ACTUAL_SIZE, SUFFIX_BUCKET_INCARNATION_ID, SUFFIX_COMPRESSION_SIZE,
-    SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK, SetDisks, SmallWritePath, StorageError,
-    Uuid, WriteLayout, check_object_lock_for_deletion_with_state, classify_multipart_part_write_path, coding,
-    complete_multipart_part_error, complete_multipart_part_error_result, complete_part_checksum, completed_multipart_object_part,
-    contains_key_str, create_bitrot_writer, debug, disk, error, get_complete_multipart_md5, get_header_map, get_str, insert_str,
+    MULTIPART_GENERATED_VERSION_SUFFIX, MULTIPART_WRITE_QUORUM_RENAME_PART, MULTIPART_WRITE_QUORUM_UPLOAD_METADATA,
+    MULTIPART_WRITE_QUORUM_WRITER_SETUP, MultipartInfo, MultipartUploadResult, MultipartWriteQuorumContext, NamespaceLockFence,
+    OBJECT_OP_IGNORED_ERRS, ObjectInfo, ObjectLockDiagGuard, ObjectOptions, ObjectPartInfo, OffsetDateTime, PartInfo,
+    PutObjReader, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, RUSTFS_MULTIPART_BUCKET_KEY,
+    RUSTFS_MULTIPART_OBJECT_KEY, Result, SLASH_SEPARATOR, SUFFIX_ACTUAL_OBJECT_SIZE_CAP, SUFFIX_ACTUAL_SIZE,
+    SUFFIX_BUCKET_INCARNATION_ID, SUFFIX_COMPRESSION_SIZE, SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_RESTORE_COPYBACK,
+    SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK, SetDisks, SmallWritePath, StorageError, Uuid, WriteLayout,
+    check_object_lock_for_deletion_with_state, classify_multipart_part_write_path, coding, complete_multipart_part_error,
+    complete_multipart_part_error_result, complete_part_checksum, contains_key_str, create_bitrot_writer_with_orig_volume, debug,
+    disk, error, file_info_is_valid_for_metadata, get_complete_multipart_md5, get_header_map, get_str, insert_str,
     is_err_object_not_found, is_err_version_not_found, is_min_allowed_part_size, log_multipart_write_quorum_failure,
-    parts_after_marker, path_join_buf, record_compression_total_memory, reduce_read_quorum_errs, reduce_write_quorum_errs,
-    remove_header_map, resolve_write_layout, restore_commit_operation_id_from_metadata, should_persist_encryption_original_size,
+    multipart_part_logical_size, parts_after_marker, path_join_buf, prepare_complete_multipart_parts,
+    record_compression_total_memory, record_multipart_write_quorum_failure, reduce_read_quorum_errs, reduce_write_quorum_errs,
+    remove_header_map, replication_write_may_pass_worm_gate_with_inbound_metadata, resolve_write_layout,
+    restore_commit_operation_id_from_metadata, restore_operation_id_from_metadata, should_persist_encryption_original_size,
     strip_internal_multipart_metadata, to_object_err, warn,
 };
-use super::bitrot_self_verify::{BitrotSelfVerifyTarget, drop_failed_writer_disks, verify_written_bitrot_shards};
+use super::bitrot_self_verify::{
+    BitrotSelfVerifyTarget, WrittenBitrotShards, drop_failed_writer_disks, verify_written_bitrot_shards,
+};
 #[cfg(test)]
 use super::object::old_data_cleanup_receipt_path;
 use super::object::{
@@ -55,30 +60,57 @@ use super::object::{
     object_transaction_fencing_requested, read_object_transaction_epoch_fence, verify_object_transaction_epoch_fence,
 };
 use crate::api::config::storageclass;
-#[cfg(test)]
 use crate::bucket::metadata_sys::ObjectLockConfigState;
 use crate::bucket::quota::reservation;
+#[cfg(test)]
 use crate::bucket::replication::ReplicationStatusType;
 use crate::crash_inject::{self, CrashPoint};
-use crate::disk::DiskAPI;
 #[cfg(test)]
 use crate::disk::DiskOption;
 use crate::disk::STORAGE_FORMAT_FILE;
+use crate::disk::multipart_source::{
+    SourceGeometry, bind_multipart_proof_snapshot, capture_source_condition, copy_publication_controls, is_active_source,
+    is_initial_native_source, mark_initial_native_source, multipart_metadata_discovery_quorum, multipart_metadata_read_quorum,
+    native_source_protocol, publication_identity, recognized_native_source_controls, strip_native_controls,
+};
 #[cfg(test)]
 use crate::disk::new_disk;
+use crate::disk::{DiskAPI, MULTIPART_COMMIT_METADATA_FILE, MULTIPART_RECOVERY_DIR};
 use crate::erasure::coding::BitrotWriterWrapper;
 use crate::multipart_listing::paginate_multipart_listing;
 #[cfg(test)]
 use crate::object_api::ObjectLockConfigSnapshot;
+use crate::set_disk::core::multipart_source::{
+    DeleteMultipartSourceOutcome, MultipartListingCandidateDisposition, SourceCleanupAuthority, SourceRecovery,
+    classify_multipart_listing_candidate, cleanup_source_metadata, confirm_target, delete_closed_source,
+    is_bucket_absence_candidate_retired, is_offline_or_unreachable_disk_error, prepare_source_cleanup, recover_source,
+    upgrade_legacy_source, verify_aborted_replay_sources,
+};
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
 use crate::set_disk::runtime_sources;
 #[cfg(test)]
 use crate::storage_api_contracts::multipart::MultipartOperations;
+use crate::storage_api_contracts::multipart::{ListPartsOwner, MultipartOwner};
 #[cfg(test)]
 use crate::storage_api_contracts::object::HTTPPreconditions;
 use crate::storage_api_contracts::object::ObjectOperations;
-use futures::{StreamExt, future::join_all, stream};
+
+// Keep the large SetDisks multipart part-upload future off the trait wrapper's polling frame.
+#[inline(never)]
+fn box_set_disk_multipart_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+use futures::{
+    FutureExt as _, StreamExt,
+    future::join_all,
+    stream::{self, FuturesUnordered},
+};
 #[cfg(test)]
 use http::HeaderMap;
 use rustfs_filemeta::metadata_keys;
@@ -88,18 +120,22 @@ use rustfs_rio::TryGetIndex;
 use rustfs_utils::http::SSEC_ALGORITHM_HEADER;
 #[cfg(test)]
 use rustfs_utils::http::SUFFIX_COMPRESSION;
-use rustfs_utils::http::{SUFFIX_MAX_TOTAL_OBJECT_SIZE, get_consistent_str};
+use rustfs_utils::http::{SUFFIX_INLINE_DATA, SUFFIX_MAX_TOTAL_OBJECT_SIZE, get_consistent_str};
+use rustfs_utils::path::{decode_dir_object, encode_dir_object, encode_dir_object_ref};
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-#[cfg(any(test, feature = "test-util"))]
+use std::sync::{Mutex, OnceLock, Weak};
 use std::time::Duration;
 #[cfg(test)]
 use tokio::io::AsyncReadExt;
 use tokio::task::JoinSet;
+
+#[cfg(test)]
+#[path = "multipart_quorum_tests.rs"]
+mod multipart_writer_test_hook;
 
 // The erasure-set width bounds fan-out. Await every opener so errors retain
 // their disk slots and every successful writer remains owned until quorum is checked.
@@ -107,19 +143,27 @@ async fn create_part_writers(
     disks: &[Option<DiskStore>],
     path: &str,
     length: i64,
-    shard_size: usize,
+    frame_size: usize,
 ) -> (Vec<Option<BitrotWriterWrapper>>, Vec<Option<DiskError>>) {
     join_all(disks.iter().map(|disk| async move {
         let Some(disk) = disk else {
             return (None, Some(DiskError::DiskNotFound));
         };
-        match create_bitrot_writer(
+        #[cfg(test)]
+        if let Some(result) = multipart_writer_test_hook::create_writer(disk, path, length, frame_size).await {
+            return match result {
+                Ok(writer) => (Some(writer), None),
+                Err(error) => (None, Some(error)),
+            };
+        }
+        match create_bitrot_writer_with_orig_volume(
             false,
             Some(disk),
+            RUSTFS_META_MULTIPART_BUCKET,
             RUSTFS_META_TMP_BUCKET,
             path,
             length,
-            shard_size,
+            frame_size,
             HashAlgorithm::HighwayHash256S,
         )
         .await
@@ -145,6 +189,705 @@ async fn create_part_writers(
 }
 
 const MULTIPART_LIST_IO_CONCURRENCY: usize = 16;
+const STAGED_QUOTA_SCAN_PAGE_SIZE: usize = 1000;
+const STAGED_QUOTA_RESCAN_COST_FACTOR: u32 = 10;
+const STAGED_QUOTA_MAX_RESCAN_COOLDOWN: Duration = Duration::from_millis(250);
+const MULTIPART_ABORTED_RECORD_PREFIX: &str = "multipart-aborted";
+const MULTIPART_ABORTED_LEGACY_PAYLOAD: &[u8] = b"aborted";
+const MULTIPART_ABORTED_STAGED_PREFIX: &str = "aborted-staged-v1:";
+const MULTIPART_ABORTED_COMMITTED_PREFIX: &str = "aborted-committed-v1:";
+const INTERNAL_ALLOW_QUORUM_ABORT_KEY: &str = "x-rustfs-internal-allow-quorum-abort";
+const DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS: u64 = 0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AbortedMarkerProbe {
+    /// Confirmed no abort record exists on this disk (`FileNotFound` / `PathNotFound` / `VolumeNotFound`).
+    Absent,
+    /// Uncommitted Phase-1 staged marker; not terminal by itself and does not rule out
+    /// a concurrent or crashed Phase-2 commit on another disk.
+    Staged,
+    /// Legacy single-phase `b"aborted"` payload without commit evidence; requires
+    /// `write_quorum` copies across the set.
+    Legacy,
+    /// Verified Phase-2 committed abort record carrying write-quorum prepare evidence for
+    /// this exact upload path; immediately terminal even after tolerated drive loss.
+    Committed,
+    /// Disk unavailable or returned a non-absence I/O or format error; cannot confirm absence.
+    Unreadable,
+}
+
+fn multipart_aborted_record_path(upload_id_path: &str) -> String {
+    format!("{MULTIPART_ABORTED_RECORD_PREFIX}/{upload_id_path}")
+}
+
+fn min_multipart_write_quorum(total_disks: usize) -> usize {
+    if total_disks == 0 { 0 } else { (total_disks / 2) + 1 }
+}
+
+fn encode_staged_aborted_record(round: Uuid, write_quorum: usize, slot: usize, upload_id_path: &str) -> Bytes {
+    Bytes::from(format!(
+        "{MULTIPART_ABORTED_STAGED_PREFIX}round={round}:quorum={write_quorum}:slot={slot}:path={upload_id_path}"
+    ))
+}
+
+fn encode_committed_aborted_record(round: Uuid, write_quorum: usize, prepared_slots: &[usize], upload_id_path: &str) -> Bytes {
+    let slots = prepared_slots.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+    Bytes::from(format!(
+        "{MULTIPART_ABORTED_COMMITTED_PREFIX}round={round}:quorum={write_quorum}:slots={slots}:path={upload_id_path}"
+    ))
+}
+
+fn parse_multipart_aborted_record(
+    bytes: &[u8],
+    expected_upload_id_path: &str,
+    total_disks: usize,
+    min_write_quorum: usize,
+    required_slots: &[usize],
+) -> AbortedMarkerProbe {
+    if total_disks == 0 {
+        return AbortedMarkerProbe::Unreadable;
+    }
+    if bytes == MULTIPART_ABORTED_LEGACY_PAYLOAD {
+        return if required_slots.is_empty() {
+            AbortedMarkerProbe::Legacy
+        } else {
+            AbortedMarkerProbe::Unreadable
+        };
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    if let Some(rest) = text.strip_prefix(MULTIPART_ABORTED_STAGED_PREFIX) {
+        let valid_staged = rest
+            .strip_prefix("round=")
+            .and_then(|s| s.split_once(":quorum="))
+            .and_then(|(round_str, s)| {
+                let _round = Uuid::parse_str(round_str).ok().filter(|id| !id.is_nil())?;
+                let (quorum_str, s) = s.split_once(":slot=")?;
+                let _quorum = quorum_str.parse::<usize>().ok().filter(|&q| q > 0 && q <= total_disks)?;
+                let (slot_str, path) = s.split_once(":path=")?;
+                let _slot = slot_str.parse::<usize>().ok().filter(|&idx| idx < total_disks)?;
+                (path == expected_upload_id_path).then_some(())
+            })
+            .is_some();
+        return if valid_staged {
+            AbortedMarkerProbe::Staged
+        } else {
+            AbortedMarkerProbe::Unreadable
+        };
+    }
+    let Some(rest) = text.strip_prefix(MULTIPART_ABORTED_COMMITTED_PREFIX) else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    let Some(rest) = rest.strip_prefix("round=") else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    let Some((round_str, rest)) = rest.split_once(":quorum=") else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    if Uuid::parse_str(round_str).ok().is_none_or(|id| id.is_nil()) {
+        return AbortedMarkerProbe::Unreadable;
+    }
+    let Some((quorum_str, rest)) = rest.split_once(":slots=") else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    let Ok(record_quorum) = quorum_str.parse::<usize>() else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    let required_quorum = min_write_quorum.min(min_multipart_write_quorum(total_disks)).max(1);
+    if record_quorum < required_quorum || record_quorum > total_disks {
+        return AbortedMarkerProbe::Unreadable;
+    }
+    let Some((slots_str, path)) = rest.split_once(":path=") else {
+        return AbortedMarkerProbe::Unreadable;
+    };
+    if path != expected_upload_id_path || slots_str.is_empty() {
+        return AbortedMarkerProbe::Unreadable;
+    }
+    let mut prev_slot: Option<usize> = None;
+    let mut slot_count = 0usize;
+    let mut covered_slots = 0;
+    for token in slots_str.split(',') {
+        let Ok(slot) = token.parse::<usize>() else {
+            return AbortedMarkerProbe::Unreadable;
+        };
+        if slot >= total_disks || prev_slot.is_some_and(|prev| slot <= prev) {
+            return AbortedMarkerProbe::Unreadable;
+        }
+        if required_slots.get(covered_slots) == Some(&slot) {
+            covered_slots += 1;
+        }
+        prev_slot = Some(slot);
+        slot_count += 1;
+    }
+    if slot_count < record_quorum || covered_slots != required_slots.len() {
+        return AbortedMarkerProbe::Unreadable;
+    }
+    AbortedMarkerProbe::Committed
+}
+
+fn allow_quorum_abort(opts: &ObjectOptions) -> bool {
+    opts.eval_metadata
+        .as_ref()
+        .and_then(|meta| meta.get(INTERNAL_ALLOW_QUORUM_ABORT_KEY))
+        .is_some_and(|value| value == "1")
+}
+
+fn staged_part_budget_bytes(physical_size: usize, actual_size: i64) -> u64 {
+    let physical = u64::try_from(physical_size).unwrap_or(u64::MAX);
+    let logical = u64::try_from(actual_size).unwrap_or(0);
+    physical.max(logical)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct BucketStagingBudgetKey {
+    ctx_ptr: usize,
+    bucket: String,
+}
+
+struct BucketStagingBudgetEntry {
+    ctx: Weak<crate::runtime::instance::InstanceContext>,
+    budget: Arc<BucketStagingBudget>,
+}
+
+static BUCKET_STAGING_BUDGETS: OnceLock<Mutex<HashMap<BucketStagingBudgetKey, BucketStagingBudgetEntry>>> = OnceLock::new();
+
+#[derive(Debug)]
+enum StagingScanEvent {
+    Commit {
+        upload_path: String,
+        part_id: usize,
+        bytes: u64,
+    },
+    RemoveUpload(String),
+}
+
+#[derive(Default)]
+struct BucketStagingState {
+    epoch: u64,
+    incarnation: Option<Uuid>,
+    initialized_from_disk: bool,
+    truncated_above_limit: bool,
+    last_reconciled: Option<(Instant, Duration)>,
+    reconcile_seq: u64,
+    rescan_hint: bool,
+    uploads: HashMap<String, HashMap<usize, u64>>,
+    upload_activity: HashMap<String, Instant>,
+    scanned_activity: HashMap<String, Instant>,
+    upload_in_flight: HashMap<String, usize>,
+    staged_total: u64,
+    in_flight: u64,
+    scan_active: bool,
+    scan_events: Vec<StagingScanEvent>,
+}
+
+impl BucketStagingState {
+    fn sync_incarnation(&mut self, incarnation: Option<Uuid>) {
+        if let Some(incarnation) = incarnation
+            && self.incarnation.is_some_and(|existing| existing != incarnation)
+        {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.incarnation = Some(incarnation);
+            self.initialized_from_disk = false;
+            self.truncated_above_limit = false;
+            self.last_reconciled = None;
+            self.rescan_hint = false;
+            self.uploads.clear();
+            self.upload_activity.clear();
+            self.scanned_activity.clear();
+            self.upload_in_flight.clear();
+            self.staged_total = 0;
+            self.in_flight = 0;
+            self.scan_active = false;
+            self.scan_events.clear();
+        } else if self.incarnation.is_none() {
+            self.incarnation = incarnation;
+        }
+    }
+
+    fn decrement_upload_in_flight(&mut self, upload_path: &str) {
+        if let Some(count) = self.upload_in_flight.get_mut(upload_path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.upload_in_flight.remove(upload_path);
+            }
+        }
+    }
+
+    fn replaced_bytes(&self, upload_path: &str, part_id: usize) -> u64 {
+        self.uploads
+            .get(upload_path)
+            .and_then(|parts| parts.get(&part_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn needs_scan(&self, limit: u64, upload_path: &str, part_id: usize, bytes: u64) -> bool {
+        if !self.initialized_from_disk {
+            return true;
+        }
+        let replaced = self.replaced_bytes(upload_path, part_id);
+        let effective = self
+            .staged_total
+            .saturating_sub(replaced)
+            .saturating_add(self.in_flight)
+            .saturating_add(bytes);
+        if effective <= limit {
+            return false;
+        }
+        if self.staged_total == 0 {
+            return false;
+        }
+        if self.rescan_hint {
+            return true;
+        }
+        self.last_reconciled.is_none_or(|(finished, cost)| {
+            let cooldown = cost
+                .saturating_mul(STAGED_QUOTA_RESCAN_COST_FACTOR)
+                .min(STAGED_QUOTA_MAX_RESCAN_COOLDOWN);
+            finished.elapsed() >= cooldown
+        })
+    }
+
+    fn record_committed_part(&mut self, upload_path: String, part_id: usize, bytes: u64) {
+        let prev = self
+            .uploads
+            .entry(upload_path.clone())
+            .or_default()
+            .insert(part_id, bytes)
+            .unwrap_or(0);
+        self.upload_activity.insert(upload_path.clone(), Instant::now());
+        self.staged_total = self.staged_total.saturating_sub(prev).saturating_add(bytes);
+        if self.scan_active {
+            self.scan_events.push(StagingScanEvent::Commit {
+                upload_path,
+                part_id,
+                bytes,
+            });
+        }
+    }
+
+    fn remove_upload(&mut self, upload_path: &str) {
+        self.upload_activity.remove(upload_path);
+        self.scanned_activity.remove(upload_path);
+        if let Some(parts) = self.uploads.remove(upload_path) {
+            let upload_bytes = parts.values().copied().fold(0_u64, u64::saturating_add);
+            self.staged_total = self.staged_total.saturating_sub(upload_bytes);
+            if self.truncated_above_limit {
+                self.rescan_hint = true;
+            }
+        } else if self.staged_total > 0 || self.truncated_above_limit {
+            self.rescan_hint = true;
+        }
+        if self.scan_active {
+            self.scan_events.push(StagingScanEvent::RemoveUpload(upload_path.to_owned()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct BucketStagingBudget {
+    scan_gate: tokio::sync::Mutex<()>,
+    state: Mutex<BucketStagingState>,
+}
+
+struct StagingScanActiveGuard<'a> {
+    budget: &'a BucketStagingBudget,
+    epoch: u64,
+    finished: bool,
+}
+
+impl Drop for StagingScanActiveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut state = self.budget.lock_state();
+            if state.epoch == self.epoch {
+                state.scan_active = false;
+                state.scan_events.clear();
+                state.scanned_activity.clear();
+            }
+        }
+    }
+}
+
+impl BucketStagingBudget {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, BucketStagingState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_scanned_activity(&self, upload_path: &str, activity: Instant) {
+        let mut state = self.lock_state();
+        state
+            .scanned_activity
+            .entry(upload_path.to_owned())
+            .and_modify(|existing| {
+                if activity > *existing {
+                    *existing = activity;
+                }
+            })
+            .or_insert(activity);
+    }
+
+    fn record_upload_activity(&self, upload_path: &str, activity: Instant) {
+        let mut state = self.lock_state();
+        state
+            .upload_activity
+            .entry(upload_path.to_owned())
+            .and_modify(|existing| {
+                if activity > *existing {
+                    *existing = activity;
+                }
+            })
+            .or_insert(activity);
+    }
+
+    fn is_upload_idle_for_eviction(&self, upload_path: &str, idle_threshold: Duration) -> bool {
+        if idle_threshold.is_zero() || upload_path.starts_with(DATA_MOVEMENT_MULTIPART_PREFIX) {
+            return false;
+        }
+        let state = self.lock_state();
+        if state.upload_in_flight.get(upload_path).copied().unwrap_or(0) > 0 {
+            return false;
+        }
+        let Some(parts) = state.uploads.get(upload_path) else {
+            return false;
+        };
+        if parts.values().copied().fold(0_u64, u64::saturating_add) == 0 {
+            return false;
+        }
+        state
+            .upload_activity
+            .get(upload_path)
+            .is_some_and(|activity| activity.elapsed() >= idle_threshold)
+    }
+
+    fn idle_reclaim_candidates(&self, current_upload_path: &str, idle_threshold: Duration) -> Vec<(String, u64)> {
+        if idle_threshold.is_zero() {
+            return Vec::new();
+        }
+        let state = self.lock_state();
+        let mut candidates = Vec::new();
+        for (upload_path, parts) in &state.uploads {
+            if upload_path == current_upload_path || upload_path.starts_with(DATA_MOVEMENT_MULTIPART_PREFIX) {
+                continue;
+            }
+            if state.upload_in_flight.get(upload_path).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let bytes = parts.values().copied().fold(0_u64, u64::saturating_add);
+            if bytes == 0 {
+                continue;
+            }
+            let idle = state
+                .upload_activity
+                .get(upload_path)
+                .map_or(Duration::ZERO, Instant::elapsed);
+            if idle >= idle_threshold {
+                candidates.push((upload_path.clone(), bytes, idle));
+            }
+        }
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        candidates.into_iter().map(|(path, bytes, _)| (path, bytes)).collect()
+    }
+
+    #[cfg(test)]
+    async fn refresh_for<F, Fut>(
+        &self,
+        incarnation: Option<Uuid>,
+        limit: u64,
+        upload_path: &str,
+        part_id: usize,
+        bytes: u64,
+        scan: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(HashMap<String, HashMap<usize, u64>>, bool)>>,
+    {
+        self.refresh_for_with_force(incarnation, limit, upload_path, part_id, bytes, false, scan)
+            .await
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_for_with_force<F, Fut>(
+        &self,
+        incarnation: Option<Uuid>,
+        limit: u64,
+        upload_path: &str,
+        part_id: usize,
+        bytes: u64,
+        force: bool,
+        scan: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(HashMap<String, HashMap<usize, u64>>, bool)>>,
+    {
+        let seq_before = {
+            let mut state = self.lock_state();
+            state.sync_incarnation(incarnation);
+            if force {
+                if state.initialized_from_disk && state.staged_total == 0 {
+                    return Ok(false);
+                }
+            } else if !state.needs_scan(limit, upload_path, part_id, bytes) {
+                return Ok(false);
+            }
+            state.reconcile_seq
+        };
+
+        let _scan_gate = self.scan_gate.lock().await;
+        let scan_epoch = {
+            let mut state = self.lock_state();
+            state.sync_incarnation(incarnation);
+            if force {
+                if state.reconcile_seq != seq_before {
+                    return Ok(true);
+                }
+                if state.initialized_from_disk && state.staged_total == 0 {
+                    return Ok(false);
+                }
+            } else if !state.needs_scan(limit, upload_path, part_id, bytes) {
+                return Ok(state.reconcile_seq != seq_before);
+            }
+            state.scan_active = true;
+            state.scan_events.clear();
+            state.scanned_activity.clear();
+            state.rescan_hint = false;
+            state.epoch
+        };
+
+        let mut active_guard = StagingScanActiveGuard {
+            budget: self,
+            epoch: scan_epoch,
+            finished: false,
+        };
+        let started = Instant::now();
+        let (mut scanned_uploads, truncated_above_limit) = scan().await?;
+
+        let mut state = self.lock_state();
+        active_guard.finished = true;
+        if state.epoch != scan_epoch {
+            return Ok(true);
+        }
+        state.scan_active = false;
+        let mut scanned_activity = std::mem::take(&mut state.scanned_activity);
+        let now = Instant::now();
+        let events = std::mem::take(&mut state.scan_events);
+        for event in events {
+            match event {
+                StagingScanEvent::Commit {
+                    upload_path,
+                    part_id,
+                    bytes,
+                } => {
+                    scanned_uploads.entry(upload_path.clone()).or_default().insert(part_id, bytes);
+                    state.upload_activity.insert(upload_path, now);
+                }
+                StagingScanEvent::RemoveUpload(upload_path) => {
+                    scanned_uploads.remove(&upload_path);
+                    scanned_activity.remove(&upload_path);
+                    state.upload_activity.remove(&upload_path);
+                }
+            }
+        }
+        for upload_path in scanned_uploads.keys() {
+            let activity = match (state.upload_activity.get(upload_path).copied(), scanned_activity.remove(upload_path)) {
+                (Some(existing), Some(scanned)) => existing.max(scanned),
+                (Some(existing), None) => existing,
+                (None, Some(scanned)) => scanned,
+                (None, None) => now,
+            };
+            state.upload_activity.insert(upload_path.clone(), activity);
+        }
+        let in_flight_snapshot = state.upload_in_flight.clone();
+        state
+            .upload_activity
+            .retain(|path, _| scanned_uploads.contains_key(path) || in_flight_snapshot.contains_key(path));
+        let staged_total = scanned_uploads
+            .values()
+            .flat_map(|parts| parts.values().copied())
+            .fold(0_u64, u64::saturating_add);
+        state.uploads = scanned_uploads;
+        state.staged_total = staged_total;
+        state.truncated_above_limit = truncated_above_limit;
+        state.initialized_from_disk = true;
+        state.reconcile_seq = state.reconcile_seq.wrapping_add(1);
+        state.last_reconciled = Some((now, started.elapsed()));
+        Ok(true)
+    }
+
+    fn try_admit(
+        self: &Arc<Self>,
+        incarnation: Option<Uuid>,
+        limit: u64,
+        upload_path: &str,
+        part_id: usize,
+        declared_bytes: u64,
+    ) -> Result<StagedPartReservation> {
+        let mut state = self.lock_state();
+        state.sync_incarnation(incarnation);
+        let current = state.staged_total.saturating_add(state.in_flight);
+        if declared_bytes > limit {
+            return Err(StorageError::QuotaExceeded { current, limit });
+        }
+        let replaced = state.replaced_bytes(upload_path, part_id);
+        let effective = state
+            .staged_total
+            .saturating_sub(replaced)
+            .saturating_add(state.in_flight)
+            .saturating_add(declared_bytes);
+        if effective > limit {
+            return Err(StorageError::QuotaExceeded { current, limit });
+        }
+        state.in_flight = state.in_flight.saturating_add(declared_bytes);
+        *state.upload_in_flight.entry(upload_path.to_owned()).or_insert(0) += 1;
+        state.upload_activity.insert(upload_path.to_owned(), Instant::now());
+        Ok(StagedPartReservation {
+            budget: Arc::clone(self),
+            epoch: state.epoch,
+            upload_path: upload_path.to_owned(),
+            part_id,
+            reserved_bytes: declared_bytes,
+            committed: false,
+            in_flight_tracked: true,
+        })
+    }
+}
+
+/// In-flight multipart staging reservation owned by `put_object_part` and moved
+/// into its detached commit task so a client disconnect after staging cannot
+/// refund bytes that subsequently rename into `.rustfs.sys/multipart`.
+struct StagedPartReservation {
+    budget: Arc<BucketStagingBudget>,
+    epoch: u64,
+    upload_path: String,
+    part_id: usize,
+    reserved_bytes: u64,
+    committed: bool,
+    in_flight_tracked: bool,
+}
+
+impl StagedPartReservation {
+    fn prepare_commit(&mut self, limit: u64, committed_bytes: u64) -> Result<()> {
+        let mut state = self.budget.lock_state();
+        if state.epoch != self.epoch {
+            return Err(StorageError::QuotaExceeded {
+                current: state.staged_total.saturating_add(state.in_flight),
+                limit,
+            });
+        }
+        let other_in_flight = state.in_flight.saturating_sub(self.reserved_bytes);
+        let current = state.staged_total.saturating_add(other_in_flight);
+        if committed_bytes > limit {
+            return Err(StorageError::QuotaExceeded { current, limit });
+        }
+        let replaced = state.replaced_bytes(&self.upload_path, self.part_id);
+        let effective = state
+            .staged_total
+            .saturating_sub(replaced)
+            .saturating_add(other_in_flight)
+            .saturating_add(committed_bytes);
+        if effective > limit {
+            return Err(StorageError::QuotaExceeded { current, limit });
+        }
+        if committed_bytes > self.reserved_bytes {
+            let extra = committed_bytes.saturating_sub(self.reserved_bytes);
+            state.in_flight = state.in_flight.saturating_add(extra);
+            self.reserved_bytes = committed_bytes;
+        }
+        Ok(())
+    }
+
+    fn commit(mut self, committed_bytes: u64) {
+        self.committed = true;
+        let tracked = std::mem::take(&mut self.in_flight_tracked);
+        let reserved = std::mem::take(&mut self.reserved_bytes);
+        let upload_path = std::mem::take(&mut self.upload_path);
+        let mut state = self.budget.lock_state();
+        if state.epoch == self.epoch {
+            state.in_flight = state.in_flight.saturating_sub(reserved);
+            if tracked {
+                state.decrement_upload_in_flight(&upload_path);
+            }
+            state.record_committed_part(upload_path, self.part_id, committed_bytes);
+        }
+    }
+}
+
+impl Drop for StagedPartReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = self.budget.lock_state();
+            if state.epoch == self.epoch {
+                if self.reserved_bytes > 0 {
+                    state.in_flight = state.in_flight.saturating_sub(self.reserved_bytes);
+                }
+                if self.in_flight_tracked {
+                    state.decrement_upload_in_flight(&self.upload_path);
+                }
+            }
+        }
+    }
+}
+
+fn bucket_staging_budget(ctx: &Arc<crate::runtime::instance::InstanceContext>, bucket: &str) -> Arc<BucketStagingBudget> {
+    let key = BucketStagingBudgetKey {
+        ctx_ptr: Arc::as_ptr(ctx) as usize,
+        bucket: bucket.to_owned(),
+    };
+    let mut budgets = BUCKET_STAGING_BUDGETS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = budgets.get(&key)
+        && entry.ctx.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, ctx))
+    {
+        return Arc::clone(&entry.budget);
+    }
+    budgets.retain(|_, entry| entry.ctx.strong_count() > 0);
+    let budget = Arc::new(BucketStagingBudget::default());
+    budgets.insert(
+        key,
+        BucketStagingBudgetEntry {
+            ctx: Arc::downgrade(ctx),
+            budget: Arc::clone(&budget),
+        },
+    );
+    budget
+}
+
+fn release_multipart_staging_upload(ctx: &Arc<crate::runtime::instance::InstanceContext>, bucket: &str, upload_path: &str) {
+    let Some(map) = BUCKET_STAGING_BUDGETS.get() else {
+        return;
+    };
+    let key = BucketStagingBudgetKey {
+        ctx_ptr: Arc::as_ptr(ctx) as usize,
+        bucket: bucket.to_owned(),
+    };
+    let budget = {
+        let budgets = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        budgets
+            .get(&key)
+            .filter(|entry| entry.ctx.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, ctx)))
+            .map(|entry| Arc::clone(&entry.budget))
+    };
+    if let Some(budget) = budget {
+        budget.lock_state().remove_upload(upload_path);
+    }
+}
+
+#[cfg(test)]
+fn reset_bucket_staging_budget_for_test(ctx: &Arc<crate::runtime::instance::InstanceContext>, bucket: &str) {
+    if let Some(map) = BUCKET_STAGING_BUDGETS.get() {
+        let key = BucketStagingBudgetKey {
+            ctx_ptr: Arc::as_ptr(ctx) as usize,
+            bucket: bucket.to_owned(),
+        };
+        map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    }
+}
 
 static CAPPED_MULTIPART_STAGING: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> = OnceLock::new();
 
@@ -159,6 +902,67 @@ impl Drop for CappedMultipartStagingGuard {
         // Abort/Complete cleanup can remove the now-unused map entry.
         self.permit.take();
         remove_capped_multipart_staging_semaphore(&self.upload_id_path);
+    }
+}
+
+/// Interim local pre-commit RAII cleanup owner for staged multipart part
+/// artifacts under `.rustfs.sys/tmp/<tmp_part>`.
+///
+/// Armed right before opening part writers and transferred/disarmed once commit
+/// takes ownership. If a `put_object_part` future is dropped or cancelled
+/// before commit handoff (for example on client disconnect), `Drop` runs after
+/// the inner future's writers have already dropped (LIFO order) and schedules
+/// prompt cleanup of `.rustfs.sys/tmp/<tmp_part>` instead of leaving orphans
+/// until the 24h stale-tmp sweep.
+struct PreCommitPartStagingCleanupGuard {
+    state: Option<(SetDisks, String)>,
+}
+
+impl PreCommitPartStagingCleanupGuard {
+    fn disarmed() -> Self {
+        Self { state: None }
+    }
+
+    fn arm(&mut self, set: SetDisks, tmp_part: String) {
+        self.state = Some((set, tmp_part));
+    }
+
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+
+    fn take_for_transfer(&mut self) -> Option<(SetDisks, String)> {
+        self.state.take()
+    }
+
+    fn armed_target(&self) -> Option<(&SetDisks, &str)> {
+        self.state.as_ref().map(|(set, tmp)| (set, tmp.as_str()))
+    }
+}
+
+impl Drop for PreCommitPartStagingCleanupGuard {
+    fn drop(&mut self) {
+        let Some((set, tmp_part)) = self.state.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                // Yield once so any just-dropped local file writer handles finish
+                // unwinding before recursive staging deletion runs.
+                tokio::task::yield_now().await;
+                if let Err(err) = set.delete_all(RUSTFS_META_TMP_BUCKET, &tmp_part).await {
+                    warn!(
+                        event = EVENT_SET_DISK_MULTIPART,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        result = "drop_cleanup_failed",
+                        tmp_part = %tmp_part,
+                        error = ?err,
+                        "Set disk multipart staging drop cleanup failed"
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -221,6 +1025,20 @@ fn admitted_multipart_size(current: u64, candidate: u64, limit: u64) -> Result<u
         return Err(Error::EntityTooLarge(total, limit));
     }
     Ok(total)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultipartMetadataQuorum {
+    Read,
+    BindingRead,
+    Write,
+    Cleanup,
+}
+
+impl From<bool> for MultipartMetadataQuorum {
+    fn from(write: bool) -> Self {
+        if write { Self::Write } else { Self::Read }
+    }
 }
 
 pub(crate) struct StaleMultipartCleanupGuard {
@@ -286,6 +1104,7 @@ impl OrphanMultipartCleanupGuard {
 
 pub(crate) struct DataMovementMultipartAbortGuard {
     upload_path: String,
+    file_info: Option<FileInfo>,
     write_quorum: Option<usize>,
     lock_guard: ObjectLockDiagGuard,
 }
@@ -314,8 +1133,43 @@ impl DataMovementMultipartAbortGuard {
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         if let Some(write_quorum) = self.write_quorum {
-            set.delete_all_with_quorum(RUSTFS_META_MULTIPART_BUCKET, &self.upload_path, write_quorum)
+            let original = self.file_info.as_ref().ok_or(StorageError::FileCorrupt)?;
+            let disks = set.get_disks_internal().await;
+            let cleanup = prepare_source_cleanup(
+                &disks,
+                set.cohort_disk_ids()?,
+                bucket,
+                object,
+                &self.upload_path,
+                recognized_native_source_controls(original)?,
+                &set.multipart_proof_verification_context(),
+            )
+            .await?;
+            fence_commit_on_lock_loss(Some(&self.lock_guard), "abort_multipart_upload_commit", &self.upload_path)?;
+            if opts
+                .namespace_lock_fence
+                .as_ref()
+                .is_some_and(NamespaceLockFence::is_lock_lost)
+            {
+                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                    mode: "abort_multipart_upload_outer_lock",
+                    bucket: bucket.to_owned(),
+                    object: object.to_owned(),
+                    required: 1,
+                    achieved: 0,
+                });
+            }
+            ensure_data_movement_upload_access(original, bucket, object, "", opts)?;
+            ensure_multipart_bucket_incarnation(&set.ctx, original, bucket, object, "", opts.expected_bucket_incarnation_id)
                 .await?;
+            ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+            let outcome = set
+                .delete_multipart_source_with_authority(&disks, (bucket, object, &self.upload_path), cleanup, write_quorum)
+                .await?;
+            if !outcome.all_disks_clean {
+                SetDisks::persist_committed_aborted_record(&disks, &self.upload_path, write_quorum).await?;
+            }
+            release_multipart_staging_upload(&set.ctx, bucket, &self.upload_path);
             #[cfg(any(test, feature = "test-util"))]
             pause_multipart_commit(bucket, object, MultipartCommitPause::AbortAfterDelete).await;
         }
@@ -334,13 +1188,40 @@ impl StaleMultipartCleanupGuard {
 
     pub(crate) async fn delete(self, set: &SetDisks) -> Result<()> {
         fence_commit_on_lock_loss(Some(&self.lock_guard), "stale_multipart_cleanup", &self.upload_path)?;
+        let bucket = self
+            .file_info
+            .metadata
+            .get(RUSTFS_MULTIPART_BUCKET_KEY)
+            .ok_or(StorageError::FileCorrupt)?;
+        let object = self
+            .file_info
+            .metadata
+            .get(RUSTFS_MULTIPART_OBJECT_KEY)
+            .ok_or(StorageError::FileCorrupt)?;
+        let disks = set.get_disks_internal().await;
+        let cleanup = prepare_source_cleanup(
+            &disks,
+            set.cohort_disk_ids()?,
+            bucket,
+            object,
+            &self.upload_path,
+            recognized_native_source_controls(&self.file_info)?,
+            &set.multipart_proof_verification_context(),
+        )
+        .await?;
+        fence_commit_on_lock_loss(Some(&self.lock_guard), "stale_multipart_cleanup", &self.upload_path)?;
+        ensure_multipart_bucket_incarnation(&set.ctx, &self.file_info, bucket, object, "", None).await?;
         let result = set
-            .delete_all_with_quorum(RUSTFS_META_MULTIPART_BUCKET, &self.upload_path, self.write_quorum)
+            .delete_multipart_source_with_authority(&disks, (bucket, object, &self.upload_path), cleanup, self.write_quorum)
             .await;
-        if result.is_ok() {
+        if let Ok(outcome) = &result {
+            if outcome.all_disks_clean && SetDisks::all_disks_missing_upload_path(&disks, &self.upload_path).await {
+                SetDisks::delete_multipart_aborted_record(&disks, &self.upload_path).await;
+            }
             remove_capped_multipart_staging_semaphore(&self.upload_path);
+            release_multipart_staging_upload(&set.ctx, bucket, &self.upload_path);
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -348,12 +1229,18 @@ impl StaleMultipartCleanupGuard {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MultipartCommitPause {
     NewUploadBeforeLockLost,
+    #[cfg(test)]
+    ListPartsAfterMetadata,
+    #[cfg(test)]
+    PartBindingAfterMetadata,
     PutPartBeforeLockAcquire,
     PutPartBeforeLockLost,
     PutPartAfterCapacityAdmission,
     PutPartAfterRename,
     AbortBeforeDelete,
     AbortAfterDelete,
+    #[cfg(test)]
+    BeforeConditionalNamespace,
     BeforeLockLost,
     BeforeQuotaRename,
     BeforeTransactionEpochVerify,
@@ -503,6 +1390,23 @@ impl Drop for NewMultipartUploadCommitObservation {
     }
 }
 
+#[cfg(feature = "dst")]
+fn should_dst_crash_multipart(
+    disks: &[Option<DiskStore>],
+    point: rustfs_dst_faults::crash::CrashPoint,
+    bucket: &str,
+    object: &str,
+) -> bool {
+    let full_key = format!("{bucket}/{object}");
+    disks.iter().flatten().any(|disk| match disk.as_ref() {
+        crate::disk::Disk::Sim(sim) => {
+            let registry = sim.crash_registry();
+            registry.take_if_armed(point, object) || registry.take_if_armed(point, &full_key)
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 fn observe_new_multipart_upload_commit(bucket: &str, object: &str) {
     let state = NEW_MULTIPART_UPLOAD_COMMIT_OBSERVATION
@@ -592,6 +1496,22 @@ fn fence_commit_on_lock_loss(guard: Option<&ObjectLockDiagGuard>, mode: &'static
     Ok(())
 }
 
+fn recorded_multipart_owner(
+    metadata: &HashMap<String, String>,
+    bucket: &str,
+    encoded_object: &str,
+) -> Option<crate::storage_api_contracts::multipart::MultipartOwner> {
+    let recorded_bucket = get_consistent_str(metadata, "multipart-bucket")?;
+    let recorded_object = get_consistent_str(metadata, "multipart-object")?;
+    if recorded_bucket != bucket || recorded_object != encoded_object {
+        return None;
+    }
+    Some(crate::storage_api_contracts::multipart::MultipartOwner {
+        bucket: recorded_bucket.to_owned(),
+        object: decode_dir_object(recorded_object),
+    })
+}
+
 fn multipart_bucket_incarnation_id(metadata: &HashMap<String, String>) -> Result<Option<Uuid>> {
     let Some(value) = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, SUFFIX_BUCKET_INCARNATION_ID) else {
         if rustfs_utils::http::metadata_compat::contains_key_str(metadata, SUFFIX_BUCKET_INCARNATION_ID) {
@@ -638,6 +1558,13 @@ fn orphan_multipart_upload_id_is_canonical(upload_id: &str) -> bool {
     OffsetDateTime::from_unix_timestamp_nanos(timestamp_ns).is_ok()
 }
 
+fn legacy_multipart_upload_is_current(upload_initiated: Option<OffsetDateTime>, bucket_created: Option<OffsetDateTime>) -> bool {
+    matches!(
+        (upload_initiated, bucket_created),
+        (Some(upload_initiated), Some(bucket_created)) if upload_initiated >= bucket_created
+    )
+}
+
 fn validate_multipart_bucket_incarnation(
     metadata: &HashMap<String, String>,
     bucket: &str,
@@ -652,14 +1579,7 @@ fn validate_multipart_bucket_incarnation(
     };
     match multipart_bucket_incarnation_id(metadata) {
         Ok(Some(actual)) if actual == expected => return Ok(()),
-        Ok(None)
-            if matches!(
-                (upload_initiated, bucket_created),
-                (Some(upload_initiated), Some(bucket_created)) if upload_initiated >= bucket_created
-            ) =>
-        {
-            return Ok(());
-        }
+        Ok(None) if legacy_multipart_upload_is_current(upload_initiated, bucket_created) => return Ok(()),
         _ => {}
     }
     Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
@@ -724,9 +1644,16 @@ fn empty_upload_fallback_possible(successful_responses: usize, errs: &[Option<Di
         })
 }
 
+#[derive(Clone, Copy)]
+enum MissingPartDirectoryPolicy {
+    RequireAllDisks,
+    StagingQuota,
+}
+
 async fn collect_list_parts_results<F>(
     tasks: Vec<F>,
     read_quorum: usize,
+    missing_dir_policy: MissingPartDirectoryPolicy,
 ) -> disk::error::Result<(Vec<Option<DiskError>>, Vec<Vec<String>>)>
 where
     F: Future<Output = disk::error::Result<Vec<String>>> + Send + 'static,
@@ -762,7 +1689,19 @@ where
     }
 
     if successful_responses < read_quorum {
-        if empty_upload_fallback_possible(successful_responses, &errs) {
+        let file_not_found = errs.iter().filter(|err| matches!(err, Some(DiskError::FileNotFound))).count();
+        let all_absent = file_not_found == errs.len();
+        // The staging quota scan counts readable parts and must still admit a
+        // fresh upload on a degraded set. A client listing cannot take that
+        // shortcut: an unavailable disk may still hold a part to recover.
+        let quota_scan_absent = matches!(missing_dir_policy, MissingPartDirectoryPolicy::StagingQuota)
+            && errs.len().saturating_sub(file_not_found) < read_quorum
+            && errs.iter().all(|err| match err {
+                Some(DiskError::FileNotFound) => true,
+                Some(err) => OBJECT_OP_IGNORED_ERRS.contains(err),
+                None => false,
+            });
+        if file_not_found >= read_quorum && (all_absent || quota_scan_absent) {
             return Err(DiskError::FileNotFound);
         }
 
@@ -770,6 +1709,51 @@ where
     }
 
     Ok((errs, object_parts))
+}
+
+// Size-dependent decisions must not discard a part merely because only a
+// minority of its files was observed. All participants must answer, and each
+// observed part must have a complete file/metadata pair on a read quorum.
+fn validate_part_size_observations(
+    errs: &[Option<DiskError>],
+    object_parts: &[Vec<String>],
+    read_quorum: usize,
+) -> disk::error::Result<Vec<usize>> {
+    if errs.iter().any(Option::is_some) {
+        return Err(DiskError::ErasureReadQuorum);
+    }
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    for entries in object_parts {
+        let mut observed: HashMap<usize, u8> = HashMap::new();
+        for entry in entries {
+            let Some(name) = entry.strip_prefix("part.") else {
+                continue;
+            };
+            let (number, flag) = match name.strip_suffix(".meta") {
+                Some(number) => (number, 2),
+                None => (name, 1),
+            };
+            let parsed = number.parse::<usize>().map_err(|_| DiskError::FileCorrupt)?;
+            if !(1..=MAX_PARTS_COUNT).contains(&parsed)
+                || !number.as_bytes().first().is_some_and(|digit| (b'1'..=b'9').contains(digit))
+            {
+                return Err(DiskError::FileCorrupt);
+            }
+            *observed.entry(parsed).or_default() |= flag;
+        }
+        for (number, flags) in observed {
+            if flags != 3 {
+                return Err(DiskError::FileCorrupt);
+            }
+            *counts.entry(number).or_default() += 1;
+        }
+    }
+    if counts.values().any(|&count| count < read_quorum) {
+        return Err(DiskError::ErasureReadQuorum);
+    }
+    let mut part_numbers: Vec<_> = counts.into_keys().collect();
+    part_numbers.sort_unstable();
+    Ok(part_numbers)
 }
 
 fn reduce_quorum_part_numbers(object_parts: Vec<Vec<String>>, read_quorum: usize) -> Vec<usize> {
@@ -844,12 +1828,52 @@ fn is_corrupt_upload_metadata_error(err: &DiskError) -> bool {
     )
 }
 
+fn multipart_upload_leaf_is_safe(leaf: &str) -> bool {
+    !leaf.is_empty() && leaf != "." && leaf != ".." && !leaf.contains(['/', '\\', '\0'])
+}
+
+#[cfg(test)]
+static MULTIPART_DISCOVERY_DIRECTORIES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn observe_multipart_discovery_directory(bucket: &str, directory: &str) {
+    if let Some(directories) = MULTIPART_DISCOVERY_DIRECTORIES
+        .lock()
+        .expect("multipart discovery observer lock")
+        .get_mut(bucket)
+    {
+        directories.push(directory.to_owned());
+    }
+}
+
+async fn multipart_index_roots_on_disk(disk: DiskStore, bucket: &str) -> disk::error::Result<(Uuid, Vec<String>)> {
+    if !disk.is_online().await {
+        return Err(DiskError::DiskNotFound);
+    }
+    let identity = disk
+        .get_disk_id()
+        .await?
+        .filter(|id| !id.is_nil())
+        .ok_or(DiskError::DiskNotFound)?;
+    let query_bucket = bucket.to_owned();
+    let roots = crate::disk::multipart_index::collect_pages(bucket, identity, move |marker| {
+        let disk = disk.clone();
+        let bucket = query_bucket.clone();
+        async move { disk.list_multipart_index_roots(&bucket, marker.as_deref()).await }
+    })
+    .await?;
+    Ok((identity, roots))
+}
+
 async fn multipart_upload_paths_on_disk(disk: DiskStore, bucket: &str, root_prefix: &str) -> disk::error::Result<Vec<String>> {
     if !disk.is_online().await {
         return Err(DiskError::DiskNotFound);
     }
 
-    if !root_prefix.is_empty() {
+    if !root_prefix.is_empty() && root_prefix != DATA_MOVEMENT_MULTIPART_PREFIX {
+        #[cfg(test)]
+        observe_multipart_discovery_directory(bucket, root_prefix);
         let upload_dirs = match disk.list_dir(bucket, RUSTFS_META_MULTIPART_BUCKET, root_prefix, -1).await {
             Ok(entries) => entries,
             Err(DiskError::FileNotFound | DiskError::VolumeNotFound) => return Ok(Vec::new()),
@@ -858,13 +1882,14 @@ async fn multipart_upload_paths_on_disk(disk: DiskStore, bucket: &str, root_pref
         return Ok(upload_dirs
             .into_iter()
             .filter_map(|upload_dir| {
-                let upload_dir = upload_dir.trim_end_matches('/');
-                (!upload_dir.is_empty() && upload_dir != "." && upload_dir != ".." && !upload_dir.contains(['/', '\\']))
-                    .then(|| format!("{root_prefix}/{upload_dir}"))
+                let upload_dir = upload_dir.strip_suffix('/')?;
+                multipart_upload_leaf_is_safe(upload_dir).then(|| format!("{root_prefix}/{upload_dir}"))
             })
             .collect());
     }
 
+    #[cfg(test)]
+    observe_multipart_discovery_directory(bucket, root_prefix);
     let sha_dirs = match disk.list_dir(bucket, RUSTFS_META_MULTIPART_BUCKET, root_prefix, -1).await {
         Ok(entries) => entries,
         Err(DiskError::FileNotFound | DiskError::VolumeNotFound) => return Ok(Vec::new()),
@@ -875,11 +1900,20 @@ async fn multipart_upload_paths_on_disk(disk: DiskStore, bucket: &str, root_pref
         .into_iter()
         .map(|sha_dir| sha_dir.trim_end_matches('/').to_owned())
         .filter(|sha_dir| sha_dir.len() == 64 && sha_dir.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(|sha_dir| {
+            if root_prefix.is_empty() {
+                sha_dir
+            } else {
+                format!("{root_prefix}/{sha_dir}")
+            }
+        })
         .collect::<Vec<_>>();
     let listed_upload_dirs = stream::iter(sha_dirs)
         .map(|sha_dir| {
             let disk = disk.clone();
             async move {
+                #[cfg(test)]
+                observe_multipart_discovery_directory(bucket, &sha_dir);
                 match disk.list_dir(bucket, RUSTFS_META_MULTIPART_BUCKET, &sha_dir, -1).await {
                     Ok(entries) => Ok((sha_dir, entries)),
                     Err(DiskError::FileNotFound) => Ok((sha_dir, Vec::new())),
@@ -896,16 +1930,134 @@ async fn multipart_upload_paths_on_disk(disk: DiskStore, bucket: &str, root_pref
         let (sha_dir, upload_dirs) = listed_upload_dirs?;
         upload_paths.reserve(upload_dirs.len());
         upload_paths.extend(upload_dirs.into_iter().filter_map(|upload_dir| {
-            let upload_dir = upload_dir.trim_end_matches('/');
-            (!upload_dir.is_empty() && upload_dir != "." && upload_dir != ".." && !upload_dir.contains(['/', '\\']))
-                .then(|| format!("{sha_dir}/{upload_dir}"))
+            let upload_dir = upload_dir.strip_suffix('/')?;
+            multipart_upload_leaf_is_safe(upload_dir).then(|| format!("{sha_dir}/{upload_dir}"))
         }));
     }
 
     Ok(upload_paths)
 }
 
+struct MultipartUploadListScope<'a> {
+    bucket: &'a str,
+    prefix: &'a str,
+    exact_key: bool,
+}
+
+async fn probe_multipart_aborted_marker_quorum<F, Fut>(
+    total_disks: usize,
+    online_count: usize,
+    write_quorum: usize,
+    mut probe: F,
+) -> bool
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = AbortedMarkerProbe>,
+{
+    if total_disks == 0 || online_count == 0 || write_quorum == 0 || write_quorum > total_disks {
+        return false;
+    }
+    let max_absent_for_committed = total_disks - write_quorum;
+    let mut in_flight = FuturesUnordered::new();
+    for idx in 0..online_count {
+        in_flight.push(probe(idx));
+    }
+    let mut legacy_count = 0usize;
+    let mut confirmed_absent = 0usize;
+    let mut remaining = online_count;
+    while let Some(outcome) = in_flight.next().await {
+        remaining = remaining.saturating_sub(1);
+        match outcome {
+            AbortedMarkerProbe::Committed => return true,
+            AbortedMarkerProbe::Legacy => {
+                legacy_count += 1;
+                if legacy_count >= write_quorum {
+                    return true;
+                }
+            }
+            AbortedMarkerProbe::Absent => {
+                confirmed_absent += 1;
+                if confirmed_absent > max_absent_for_committed && legacy_count + remaining < write_quorum {
+                    return false;
+                }
+            }
+            AbortedMarkerProbe::Staged | AbortedMarkerProbe::Unreadable => {}
+        }
+    }
+    legacy_count >= write_quorum
+}
+
 impl SetDisks {
+    async fn read_multipart_info<const INCLUDE_OWNER: bool>(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<(MultipartInfo, Option<MultipartOwner>)> {
+        let _upload_guard = self
+            .acquire_multipart_upload_read_lock("get_multipart_info", bucket, object, upload_id, opts)
+            .await?;
+        let (mut fi, _) = self
+            .check_upload_id_exists_with_opts(bucket, object, upload_id, false, opts)
+            .await
+            .map_err(|e| to_object_err(e, vec![bucket, object, upload_id]))?;
+        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
+            .await?;
+        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+
+        #[cfg(test)]
+        if INCLUDE_OWNER {
+            pause_multipart_commit(bucket, object, MultipartCommitPause::PartBindingAfterMetadata).await;
+        }
+        let owner = if INCLUDE_OWNER {
+            recorded_multipart_owner(&fi.metadata, bucket, object)
+        } else {
+            None
+        };
+        let info = MultipartInfo {
+            bucket: bucket.to_owned(),
+            object: decode_dir_object(object),
+            upload_id: upload_id.to_owned(),
+            user_defined: {
+                strip_internal_multipart_metadata(&mut fi.metadata);
+                rustfs_utils::http::metadata_compat::remove_str(
+                    &mut fi.metadata,
+                    crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX,
+                );
+                fi.metadata.clone()
+            },
+            ..Default::default()
+        };
+        Ok((info, owner))
+    }
+
+    pub(crate) async fn lookup_multipart_part_binding(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<(MultipartInfo, Option<MultipartOwner>)> {
+        self.read_multipart_info::<true>(bucket, object, upload_id, opts).await
+    }
+
+    fn validated_multipart_upload_path(bucket: &str, object: &str, upload_id: &str, data_movement: bool) -> Result<String> {
+        let path = Self::get_upload_id_dir(bucket, object, upload_id);
+        if !path
+            .split_once('/')
+            .is_some_and(|(_, leaf)| multipart_upload_leaf_is_safe(leaf))
+        {
+            return Err(Error::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
+        Ok(if data_movement {
+            format!("{DATA_MOVEMENT_MULTIPART_PREFIX}/{path}")
+        } else {
+            path
+        })
+    }
+
     async fn current_multipart_logical_size(
         &self,
         bucket: &str,
@@ -925,11 +2077,14 @@ impl SetDisks {
             ]),
             SLASH_SEPARATOR
         );
-        let part_numbers = match Self::list_parts(&online_disks, &part_path, read_quorum).await {
-            Ok(parts) => parts,
-            Err(DiskError::FileNotFound) => return Ok(0),
-            Err(err) => return Err(to_object_err(err.into(), vec![bucket, object, upload_id])),
-        };
+        let part_numbers =
+            match Self::list_parts(&online_disks, &part_path, read_quorum, true, MissingPartDirectoryPolicy::RequireAllDisks)
+                .await
+            {
+                Ok(parts) => parts,
+                Err(DiskError::FileNotFound) => return Ok(0),
+                Err(err) => return Err(to_object_err(err.into(), vec![bucket, object, upload_id])),
+            };
         if part_numbers.is_empty() {
             return Ok(0);
         }
@@ -937,28 +2092,45 @@ impl SetDisks {
             .iter()
             .map(|number| format!("{part_path}part.{number}.meta"))
             .collect::<Vec<_>>();
-        let existing_parts =
-            Self::read_parts(&online_disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum)
-                .await
-                .map_err(|err| to_object_err(err.into(), vec![bucket, object, upload_id]))?;
+        let existing_parts = Self::read_parts(
+            &online_disks,
+            RUSTFS_META_MULTIPART_BUCKET,
+            &part_meta_paths,
+            &part_numbers,
+            fi.write_quorum(self.default_write_quorum()),
+        )
+        .await
+        .map_err(|err| to_object_err(err.into(), vec![bucket, object, upload_id]))?;
 
-        existing_parts.into_iter().try_fold(0_u64, |total, part| {
-            if part.error.is_some() || part.number == replacing_part {
-                return if part.error.is_some() {
-                    Err(Error::PartMissingOrCorrupt)
-                } else {
-                    Ok(total)
-                };
-            }
-            let part_size = u64::try_from(part.actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
-            total.checked_add(part_size).ok_or_else(|| {
-                Error::InvalidArgument(
-                    "multipart upload".to_string(),
-                    SUFFIX_MAX_TOTAL_OBJECT_SIZE.to_string(),
-                    "logical size overflow".to_string(),
-                )
+        if existing_parts.len() != part_numbers.len() {
+            return Err(Error::PartMissingOrCorrupt);
+        }
+        let transformed = fi.is_compressed() || should_persist_encryption_original_size(&fi.metadata);
+        existing_parts
+            .into_iter()
+            .zip(part_numbers)
+            .try_fold(0_u64, |total, (part, number)| {
+                if part.number != number {
+                    return Err(Error::PartMissingOrCorrupt);
+                }
+                if part.error.is_some() || part.number == replacing_part {
+                    return if part.error.is_some() {
+                        Err(Error::PartMissingOrCorrupt)
+                    } else {
+                        Ok(total)
+                    };
+                }
+                let part_size = multipart_part_logical_size(part.size, part.actual_size, transformed)
+                    .and_then(|size| u64::try_from(size).ok())
+                    .ok_or(Error::PartMissingOrCorrupt)?;
+                total.checked_add(part_size).ok_or_else(|| {
+                    Error::InvalidArgument(
+                        "multipart upload".to_string(),
+                        SUFFIX_MAX_TOTAL_OBJECT_SIZE.to_string(),
+                        "logical size overflow".to_string(),
+                    )
+                })
             })
-        })
     }
 
     async fn discover_multipart_upload_paths(
@@ -966,16 +2138,40 @@ impl SetDisks {
         orig_bucket: &str,
         error_path: &str,
         root_prefix: &str,
+        require_all_disks: bool,
     ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
         let disks = self.disks.read().await.clone();
-        if disks.is_empty() {
+        self.discover_multipart_upload_paths_on_disks(disks, orig_bucket, error_path, root_prefix, require_all_disks)
+            .await
+    }
+
+    async fn discover_multipart_upload_paths_on_disks(
+        &self,
+        disks: Vec<Option<DiskStore>>,
+        orig_bucket: &str,
+        error_path: &str,
+        root_prefix: &str,
+        require_all_disks: bool,
+    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
+        let (disks, candidate_paths, minority_paths, discovery_quorum) = self
+            .discover_multipart_upload_paths_with_minorities(disks, orig_bucket, error_path, root_prefix, require_all_disks)
+            .await?;
+        let has_minority_candidate = !minority_paths.is_empty();
+        Ok((disks, candidate_paths, discovery_quorum, has_minority_candidate))
+    }
+
+    async fn discover_multipart_upload_paths_with_minorities(
+        &self,
+        disks: Vec<Option<DiskStore>>,
+        orig_bucket: &str,
+        error_path: &str,
+        root_prefix: &str,
+        require_all_disks: bool,
+    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, Vec<String>, usize)> {
+        if disks.len() != self.set_drive_count || self.set_drive_count == 0 {
             return Err(Error::ErasureReadQuorum);
         }
-        let discovery_quorum = if self.default_parity_count == 0 {
-            disks.len()
-        } else {
-            (disks.len() / 2).max(1)
-        };
+        let discovery_quorum = multipart_metadata_discovery_quorum(self.set_drive_count, self.default_parity_count);
         let mut discovery_errors = (0..disks.len()).map(|_| Some(DiskError::DiskNotFound)).collect::<Vec<_>>();
         let mut candidate_counts = HashMap::<String, usize>::new();
         let mut discovery_tasks = JoinSet::new();
@@ -1007,31 +2203,577 @@ impl SetDisks {
             }
         }
 
-        if let Some(err) = reduce_read_quorum_errs(&discovery_errors, OBJECT_OP_IGNORED_ERRS, discovery_quorum) {
+        let required_discoveries = if require_all_disks { disks.len() } else { discovery_quorum };
+        if let Some(err) = reduce_read_quorum_errs(&discovery_errors, OBJECT_OP_IGNORED_ERRS, required_discoveries) {
             return Err(to_object_err(err.into(), vec![orig_bucket, error_path]));
         }
 
-        let mut has_minority_candidate = false;
-        let mut candidate_paths = candidate_counts
-            .into_iter()
-            .filter_map(|(path, count)| {
-                if count >= discovery_quorum {
-                    Some(path)
-                } else {
-                    has_minority_candidate = true;
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut candidate_paths = Vec::new();
+        let mut minority_paths = Vec::new();
+        for (path, count) in candidate_counts {
+            if count >= discovery_quorum {
+                candidate_paths.push(path);
+            } else {
+                minority_paths.push(path);
+            }
+        }
         candidate_paths.sort_unstable();
-        Ok((disks, candidate_paths, discovery_quorum, has_minority_candidate))
+        minority_paths.sort_unstable();
+        Ok((disks, candidate_paths, minority_paths, discovery_quorum))
     }
 
     pub(crate) async fn first_multipart_upload_path_for_decommission(&self, bucket: &str) -> Result<Option<String>> {
-        let (_, paths, _, _) = self
-            .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "")
+        let (disks, paths, _, _) = self
+            .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", false)
             .await?;
-        Ok(paths.into_iter().next())
+        let write_quorum = self.default_write_quorum();
+        for path in paths {
+            if !Self::has_multipart_aborted_marker(&disks, &path, write_quorum).await {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns `true` when any reachable disk carries a verified Phase-2
+    /// committed abort record for `upload_id_path` (which embeds write-quorum
+    /// prepare evidence and remains terminal after tolerated drive loss), or
+    /// when at least `write_quorum` disks carry a legacy `b"aborted"` marker.
+    ///
+    /// Uses early-return quorum termination over `total_disks`: on a healthy
+    /// upload, returning `false` requires only `total_disks - write_quorum + 1`
+    /// fast confirmed-absent replies (never waiting on up to `write_quorum - 1`
+    /// slow disks), while never falsely returning `false` after a committed
+    /// `write_quorum`-of-`total_disks` abort followed by tolerated drive loss.
+    async fn has_multipart_aborted_marker(disks: &[Option<DiskStore>], upload_id_path: &str, write_quorum: usize) -> bool {
+        Self::has_multipart_aborted_marker_covering(disks, upload_id_path, write_quorum, &[]).await
+    }
+
+    async fn has_multipart_aborted_marker_covering(
+        disks: &[Option<DiskStore>],
+        upload_id_path: &str,
+        write_quorum: usize,
+        required_slots: &[usize],
+    ) -> bool {
+        let total_disks = disks.len();
+        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks {
+            return false;
+        }
+        let online: Vec<DiskStore> = disks.iter().flatten().cloned().collect();
+        if online.is_empty() {
+            return false;
+        }
+        let record_path = multipart_aborted_record_path(upload_id_path);
+        probe_multipart_aborted_marker_quorum(total_disks, online.len(), write_quorum, |idx| {
+            let disk = Arc::clone(&online[idx]);
+            let record_path = record_path.clone();
+            let upload_id_path = upload_id_path.to_owned();
+            async move {
+                match disk.read_all_control_metadata(RUSTFS_META_BUCKET, &record_path).await {
+                    Ok(bytes) => {
+                        parse_multipart_aborted_record(bytes.as_ref(), &upload_id_path, total_disks, write_quorum, required_slots)
+                    }
+                    Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {
+                        AbortedMarkerProbe::Absent
+                    }
+                    Err(_) => AbortedMarkerProbe::Unreadable,
+                }
+            }
+        })
+        .await
+    }
+
+    async fn all_disks_missing_upload_path(disks: &[Option<DiskStore>], upload_id_path: &str) -> bool {
+        if disks.is_empty() || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let results = join_all(disks.iter().map(|disk| {
+            let upload_id_path = upload_id_path.to_owned();
+            async move {
+                let Some(disk) = disk else {
+                    return false;
+                };
+                matches!(
+                    disk.list_dir("", RUSTFS_META_MULTIPART_BUCKET, &upload_id_path, 1).await,
+                    Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound)
+                )
+            }
+        }))
+        .await;
+        results.into_iter().all(std::convert::identity)
+    }
+
+    async fn delete_multipart_aborted_record(disks: &[Option<DiskStore>], upload_id_path: &str) {
+        let record_path = multipart_aborted_record_path(upload_id_path);
+        let _ = join_all(disks.iter().map(|disk| {
+            let record_path = record_path.clone();
+            async move {
+                let Some(disk) = disk else {
+                    return;
+                };
+                let _ = disk
+                    .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
+                    .await;
+            }
+        }))
+        .await;
+    }
+
+    async fn retire_aborted_upload_path_on_disk(disk: &DiskStore, upload_id_path: &str) -> bool {
+        match disk
+            .delete(
+                RUSTFS_META_MULTIPART_BUCKET,
+                upload_id_path,
+                crate::disk::DeleteOptions {
+                    recursive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(()) | Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => return true,
+            Err(_) => {}
+        }
+
+        // Fallback when recursive root deletion is rejected (for example, non-canonical
+        // upload IDs or roots with `.mpu-*` native control entries): delete `xl.meta` and
+        // staging entries individually so upload-metadata quorum is also broken for any
+        // previous binary that does not read `multipart-aborted/` records.
+        let xl_meta_path = format!("{upload_id_path}/{STORAGE_FORMAT_FILE}");
+        let _ = disk
+            .delete(RUSTFS_META_MULTIPART_BUCKET, &xl_meta_path, crate::disk::DeleteOptions::default())
+            .await;
+        let commit_meta_path = format!("{upload_id_path}/{MULTIPART_COMMIT_METADATA_FILE}");
+        let _ = disk
+            .delete(RUSTFS_META_MULTIPART_BUCKET, &commit_meta_path, crate::disk::DeleteOptions::default())
+            .await;
+        if let Ok(entries) = disk.list_dir("", RUSTFS_META_MULTIPART_BUCKET, upload_id_path, -1).await {
+            for raw_entry in entries {
+                let entry = raw_entry.trim_end_matches('/');
+                if entry.is_empty() {
+                    continue;
+                }
+                if entry.starts_with("part.") || entry == MULTIPART_RECOVERY_DIR || Uuid::parse_str(entry).is_ok() {
+                    let target = format!("{upload_id_path}/{entry}");
+                    let _ = disk
+                        .delete(
+                            RUSTFS_META_MULTIPART_BUCKET,
+                            &target,
+                            crate::disk::DeleteOptions {
+                                recursive: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+        let _ = disk
+            .delete(RUSTFS_META_MULTIPART_BUCKET, upload_id_path, crate::disk::DeleteOptions::default())
+            .await;
+
+        matches!(
+            disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &xl_meta_path).await,
+            Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound)
+        )
+    }
+
+    async fn persist_committed_aborted_record(
+        disks: &[Option<DiskStore>],
+        upload_id_path: &str,
+        write_quorum: usize,
+    ) -> Result<()> {
+        let total_disks = disks.len();
+        let online_count = disks.iter().filter(|d| d.is_some()).count();
+        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks || online_count < write_quorum {
+            return Err(Error::ErasureWriteQuorum);
+        }
+        let record_path = multipart_aborted_record_path(upload_id_path);
+        let round_id = Uuid::new_v4();
+
+        // Phase 1: Stage uncommitted abort markers across reachable disks without
+        // downgrading any existing committed abort record.
+        let stage_results = join_all(disks.iter().enumerate().map(|(slot, disk)| {
+            let record_path = record_path.clone();
+            let upload_id_path = upload_id_path.to_owned();
+            async move {
+                let Some(disk) = disk else {
+                    return None;
+                };
+                if let Ok(existing) = disk.read_all(RUSTFS_META_BUCKET, &record_path).await
+                    && parse_multipart_aborted_record(existing.as_ref(), &upload_id_path, total_disks, write_quorum, &[])
+                        == AbortedMarkerProbe::Committed
+                {
+                    return Some((slot, Arc::clone(disk), true));
+                }
+                let staged = encode_staged_aborted_record(round_id, write_quorum, slot, &upload_id_path);
+                disk.write_all(RUSTFS_META_BUCKET, &record_path, staged)
+                    .await
+                    .is_ok()
+                    .then(|| (slot, Arc::clone(disk), false))
+            }
+        }))
+        .await;
+
+        let prepared: Vec<(usize, DiskStore, bool)> = stage_results.into_iter().flatten().collect();
+        if prepared.len() < write_quorum {
+            // Roll back any newly staged minority markers so a failed below-quorum
+            // abort does not leave stray tombstones behind or touch upload metadata.
+            let _ = join_all(
+                prepared
+                    .into_iter()
+                    .filter_map(|(_, disk, already_committed)| (!already_committed).then_some(disk))
+                    .map(|disk| {
+                        let record_path = record_path.clone();
+                        async move {
+                            let _ = disk
+                                .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
+                                .await;
+                        }
+                    }),
+            )
+            .await;
+            return Err(Error::ErasureWriteQuorum);
+        }
+
+        // Phase 2: Persist committed abort evidence recording the write-quorum
+        // prepare cohort. Any surviving committed copy remains recognizable as
+        // terminal after subsequent tolerated drive losses.
+        let prepared_slots: Vec<usize> = prepared.iter().map(|(slot, _, _)| *slot).collect();
+        let committed_payload = encode_committed_aborted_record(round_id, write_quorum, &prepared_slots, upload_id_path);
+        let already_committed_slots: HashSet<usize> = prepared
+            .iter()
+            .filter_map(|(slot, _, already_committed)| (*already_committed).then_some(*slot))
+            .collect();
+        let commit_results = join_all(disks.iter().enumerate().map(|(slot, disk)| {
+            let record_path = record_path.clone();
+            let payload = committed_payload.clone();
+            let already_committed = already_committed_slots.contains(&slot);
+            async move {
+                let Some(disk) = disk else {
+                    return false;
+                };
+                disk.write_all(RUSTFS_META_BUCKET, &record_path, payload).await.is_ok() || already_committed
+            }
+        }))
+        .await;
+        let committed_count = commit_results.into_iter().filter(|&ok| ok).count();
+        if committed_count == 0 {
+            let _ = join_all(
+                prepared
+                    .into_iter()
+                    .filter_map(|(_, disk, already_committed)| (!already_committed).then_some(disk))
+                    .map(|disk| {
+                        let record_path = record_path.clone();
+                        async move {
+                            let _ = disk
+                                .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
+                                .await;
+                        }
+                    }),
+            )
+            .await;
+            return Err(Error::ErasureWriteQuorum);
+        }
+        if committed_count < write_quorum {
+            return Err(Error::ErasureWriteQuorum);
+        }
+
+        Ok(())
+    }
+
+    async fn write_aborted_marker_and_sweep_parts(
+        disks: &[Option<DiskStore>],
+        upload_id_path: &str,
+        write_quorum: usize,
+    ) -> Result<()> {
+        Self::persist_committed_aborted_record(disks, upload_id_path, write_quorum).await?;
+        // Phase 3: Remove upload metadata (`xl.meta`) and staging entries on at
+        // least `write_quorum` disks so a previous binary that ignores
+        // `multipart-aborted/` records also sees below-quorum upload metadata
+        // even after a marker-bearing disk fails and the fourth disk returns.
+        let retire_results = join_all(disks.iter().map(|disk| {
+            let upload_id_path = upload_id_path.to_owned();
+            async move {
+                let Some(disk) = disk else {
+                    return false;
+                };
+                Self::retire_aborted_upload_path_on_disk(disk, &upload_id_path).await
+            }
+        }))
+        .await;
+        let retired_count = retire_results.into_iter().filter(|&ok| ok).count();
+        if retired_count < write_quorum {
+            return Err(Error::ErasureWriteQuorum);
+        }
+        Ok(())
+    }
+
+    async fn read_quorum_abort_fallback_fileinfo(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        upload_id_path: &str,
+    ) -> Result<FileInfo> {
+        let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, upload_id_path, self.default_write_quorum()).await {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
+        let (mut parts_metadata, mut errs) =
+            Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, upload_id_path, "", false, false, false)
+                .await?;
+        match cleanup_source_metadata(
+            &disks,
+            (bucket, object, upload_id_path),
+            parts_metadata.clone(),
+            errs.clone(),
+            &self.multipart_proof_verification_context(),
+        )
+        .await
+        {
+            Ok(observed) => {
+                if let Some(original) = observed.certified_original {
+                    return Ok(original);
+                }
+                parts_metadata = observed.metadata;
+                errs = observed.errors;
+            }
+            Err(DiskError::ErasureWriteQuorum | DiskError::ErasureReadQuorum) => {
+                for (slot, disk) in disks.iter().enumerate() {
+                    if errs[slot].is_none() {
+                        continue;
+                    }
+                    let Some(disk) = disk else {
+                        continue;
+                    };
+                    if let Ok(crate::disk::multipart_source::MultipartSourceResponse::Inspected(inspection)) = disk
+                        .recover_multipart_source(crate::disk::multipart_source::MultipartSourceRequest {
+                            protocol_version: crate::disk::multipart_source::MULTIPART_SOURCE_PROTOCOL_VERSION,
+                            path: upload_id_path.to_owned(),
+                            operation: crate::disk::multipart_source::MultipartSourceOperation::Inspect { lineage: None },
+                        })
+                        .await
+                        && let Some(raw) = inspection.original
+                        && let Ok(original) = rustfs_filemeta::get_file_info(
+                            &raw,
+                            RUSTFS_META_MULTIPART_BUCKET,
+                            upload_id_path,
+                            "",
+                            rustfs_filemeta::FileInfoOpts {
+                                data: false,
+                                include_free_versions: false,
+                                include_part_checksums: true,
+                            },
+                        )
+                    {
+                        parts_metadata[slot] = original;
+                        errs[slot] = None;
+                    }
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let mut reachable = 0_usize;
+        let mut candidate: Option<FileInfo> = None;
+        for (info, err) in parts_metadata.into_iter().zip(&errs) {
+            match err {
+                None => {
+                    reachable += 1;
+                    if candidate.is_none() && file_info_is_valid_for_metadata(&info) {
+                        candidate = Some(info);
+                    }
+                }
+                Some(
+                    DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::VolumeNotFound
+                    | DiskError::ErasureWriteQuorum,
+                ) => {
+                    reachable += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(fi) = candidate {
+            let write_quorum = fi.write_quorum(self.default_write_quorum());
+            if reachable < write_quorum {
+                return Err(Error::ErasureWriteQuorum);
+            }
+            return Ok(fi);
+        }
+        if reachable >= self.default_read_quorum() {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
+        Err(Error::ErasureWriteQuorum)
+    }
+
+    async fn try_evict_idle_staged_upload_on_set(&self, bucket: &str, candidate_path: &str, idle_threshold: Duration) -> bool {
+        if idle_threshold.is_zero() || candidate_path.starts_with(DATA_MOVEMENT_MULTIPART_PREFIX) {
+            return false;
+        }
+        let has_capped_in_flight = || {
+            CAPPED_MULTIPART_STAGING.get().is_some_and(|map| {
+                map.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(candidate_path)
+                    .is_some_and(|sem| sem.available_permits() == 0)
+            })
+        };
+        if has_capped_in_flight() {
+            return false;
+        }
+        let budget = bucket_staging_budget(&self.ctx, bucket);
+        if !budget.is_upload_idle_for_eviction(candidate_path, idle_threshold) {
+            return false;
+        }
+        let default_write_quorum = self.default_write_quorum();
+        let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, candidate_path, default_write_quorum).await {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        let Ok(ns_lock) = <Self as crate::storage_api_contracts::namespace::NamespaceLocking>::new_ns_lock(
+            self,
+            RUSTFS_META_MULTIPART_BUCKET,
+            candidate_path,
+        )
+        .await
+        else {
+            return false;
+        };
+        let Ok(lock_guard) = ns_lock.get_write_lock(Duration::from_millis(150)).await else {
+            return false;
+        };
+        // Revalidate authoritative activity after acquiring the upload write lock so
+        // an upload that started or committed a part while we waited is never evicted.
+        if has_capped_in_flight() || !budget.is_upload_idle_for_eviction(candidate_path, idle_threshold) {
+            return false;
+        }
+        let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, candidate_path, default_write_quorum).await {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        let Ok((parts_metadata, errs)) =
+            Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, candidate_path, "", false, false, false).await
+        else {
+            return false;
+        };
+        let mut valid_info: Option<&FileInfo> = None;
+        let mut latest_mod_time: Option<OffsetDateTime> = None;
+        for (info, err) in parts_metadata.iter().zip(&errs) {
+            if err.is_none() && file_info_is_valid_for_metadata(info) {
+                if rustfs_utils::http::contains_key_str(&info.metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD) {
+                    return false;
+                }
+                if info
+                    .metadata
+                    .get(RUSTFS_MULTIPART_BUCKET_KEY)
+                    .is_some_and(|owner_bucket| owner_bucket != bucket)
+                {
+                    return false;
+                }
+                if let Some(mod_time) = info.mod_time
+                    && latest_mod_time.is_none_or(|prev| mod_time > prev)
+                {
+                    latest_mod_time = Some(mod_time);
+                }
+                if valid_info.is_none() {
+                    valid_info = Some(info);
+                }
+            }
+        }
+        let Some(fi) = valid_info else {
+            return false;
+        };
+        let write_quorum = fi.write_quorum(default_write_quorum);
+        let read_quorum = fi.read_quorum(self.default_read_quorum());
+        if write_quorum < default_write_quorum && Self::has_multipart_aborted_marker(&disks, candidate_path, write_quorum).await {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        let part_path = format!(
+            "{}{}",
+            path_join_buf(&[
+                candidate_path,
+                fi.data_dir.map(|v| v.to_string()).unwrap_or_default().as_str(),
+            ]),
+            SLASH_SEPARATOR
+        );
+        match Self::list_parts(&disks, &part_path, read_quorum, false, MissingPartDirectoryPolicy::StagingQuota).await {
+            Ok(part_numbers) if !part_numbers.is_empty() => {
+                let part_meta_paths = part_numbers
+                    .iter()
+                    .map(|v| format!("{part_path}part.{v}.meta"))
+                    .collect::<Vec<String>>();
+                let Ok(object_parts) =
+                    Self::read_parts(&disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum).await
+                else {
+                    return false;
+                };
+                for part in object_parts {
+                    if let Some(mod_time) = part.mod_time
+                        && latest_mod_time.is_none_or(|prev| mod_time > prev)
+                    {
+                        latest_mod_time = Some(mod_time);
+                    }
+                }
+            }
+            Ok(_) | Err(DiskError::FileNotFound) => {}
+            Err(_) => return false,
+        }
+        if let Some(latest_mod) = latest_mod_time {
+            let age_nanos = (OffsetDateTime::now_utc() - latest_mod).whole_nanoseconds();
+            if age_nanos < 0 || (age_nanos as u128) < idle_threshold.as_nanos() {
+                let refreshed = u64::try_from(age_nanos.max(0))
+                    .ok()
+                    .and_then(|ns| Instant::now().checked_sub(Duration::from_nanos(ns)))
+                    .unwrap_or_else(Instant::now);
+                budget.record_upload_activity(candidate_path, refreshed);
+                return false;
+            }
+        }
+        if lock_guard.is_lock_lost()
+            || has_capped_in_flight()
+            || !budget.is_upload_idle_for_eviction(candidate_path, idle_threshold)
+        {
+            return false;
+        }
+        if Self::write_aborted_marker_and_sweep_parts(&disks, candidate_path, write_quorum)
+            .await
+            .is_ok()
+        {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        false
+    }
+
+    async fn try_evict_idle_staged_upload(&self, bucket: &str, candidate_path: &str, idle_threshold: Duration) -> bool {
+        if idle_threshold.is_zero() {
+            return false;
+        }
+        if let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await {
+            for pool in &store.pools {
+                for set in &pool.disk_set {
+                    if set
+                        .try_evict_idle_staged_upload_on_set(bucket, candidate_path, idle_threshold)
+                        .await
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            self.try_evict_idle_staged_upload_on_set(bucket, candidate_path, idle_threshold)
+                .await
+        }
     }
 
     pub(crate) async fn data_movement_multipart_upload_ids(
@@ -1042,8 +2784,9 @@ impl SetDisks {
         upload_identity: &str,
     ) -> Result<Vec<String>> {
         let expected_parent = format!("{DATA_MOVEMENT_MULTIPART_PREFIX}/{}", Self::get_multipart_sha_dir(bucket, object));
-        let (_, candidate_paths, _, has_minority_candidate) =
-            self.discover_multipart_upload_paths(bucket, object, &expected_parent).await?;
+        let (_, candidate_paths, _, has_minority_candidate) = self
+            .discover_multipart_upload_paths(bucket, object, &expected_parent, false)
+            .await?;
         if has_minority_candidate {
             return Err(Error::DecommissionCapacityBlocked {
                 message: "data movement multipart cleanup found an upload path on fewer than the discovery quorum of disks"
@@ -1060,7 +2803,7 @@ impl SetDisks {
             }
             let upload_id = runtime_sources::deployment_upload_id(raw_upload_id);
             let file_info = match self
-                .check_multipart_upload_path_exists(bucket, object, &upload_id, &upload_path, false)
+                .check_multipart_upload_path_exists(bucket, object, &upload_id, &upload_path, MultipartMetadataQuorum::Read, true)
                 .await
             {
                 Ok((file_info, _)) => file_info,
@@ -1110,7 +2853,7 @@ impl SetDisks {
             return Ok(None);
         }
 
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, opts.data_movement);
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
         self.acquire_read_lock_diag(op, RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
             .await
             .map(Some)
@@ -1128,7 +2871,7 @@ impl SetDisks {
             return Ok(None);
         }
 
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, opts.data_movement);
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
         self.acquire_write_lock_diag(op, RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
             .await
             .map(Some)
@@ -1142,18 +2885,19 @@ impl SetDisks {
         expected_upload_identity: Option<&str>,
         opts: &ObjectOptions,
     ) -> Result<Option<DataMovementMultipartAbortGuard>> {
-        let upload_path = Self::get_multipart_upload_dir(bucket, object, upload_id, true);
+        let upload_path = Self::validated_multipart_upload_path(bucket, object, upload_id, true)?;
         let lock_guard = self
             .acquire_write_lock_diag("abort_data_movement_multipart", RUSTFS_META_MULTIPART_BUCKET, &upload_path)
             .await?;
         let file_info = match self
-            .check_multipart_upload_path_exists(bucket, object, upload_id, &upload_path, true)
+            .check_multipart_upload_path_exists(bucket, object, upload_id, &upload_path, MultipartMetadataQuorum::Write, true)
             .await
         {
             Ok((file_info, _)) => file_info,
             Err(err) if crate::error::is_err_invalid_upload_id(&err) || crate::error::is_err_object_not_found(&err) => {
                 return Ok(Some(DataMovementMultipartAbortGuard {
                     upload_path,
+                    file_info: None,
                     write_quorum: None,
                     lock_guard,
                 }));
@@ -1176,17 +2920,21 @@ impl SetDisks {
         )
         .await?;
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        let write_quorum = file_info.write_quorum(self.default_write_quorum());
         Ok(Some(DataMovementMultipartAbortGuard {
             upload_path,
-            write_quorum: Some(file_info.write_quorum(self.default_write_quorum())),
+            file_info: Some(file_info),
+            write_quorum: Some(write_quorum),
             lock_guard,
         }))
     }
 
-    pub(super) async fn list_parts(
+    async fn list_parts(
         disks: &[Option<DiskStore>],
         part_path: &str,
         read_quorum: usize,
+        strict_size: bool,
+        missing_dir_policy: MissingPartDirectoryPolicy,
     ) -> disk::error::Result<Vec<usize>> {
         let mut futures = Vec::with_capacity(disks.len());
         let part_path = part_path.to_string();
@@ -1195,26 +2943,220 @@ impl SetDisks {
             let part_path = part_path.clone();
             futures.push(async move {
                 if let Some(disk) = disk {
-                    disk.list_dir(RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_MULTIPART_BUCKET, part_path.as_str(), -1)
+                    match disk
+                        .list_dir(RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_MULTIPART_BUCKET, part_path.as_str(), -1)
                         .await
+                    {
+                        Err(DiskError::FileNotFound) if strict_size => Ok(Vec::new()),
+                        result => result,
+                    }
                 } else {
                     Err(DiskError::DiskNotFound)
                 }
             });
         }
 
-        let mut errs = Vec::with_capacity(disks.len());
-        let mut object_parts = Vec::with_capacity(disks.len());
+        let (errs, object_parts) = collect_list_parts_results(futures, read_quorum, missing_dir_policy).await?;
 
-        let (collected_errs, collected_parts) = collect_list_parts_results(futures, read_quorum).await?;
-        errs.extend(collected_errs);
-        object_parts.extend(collected_parts);
-
+        if strict_size {
+            return validate_part_size_observations(&errs, &object_parts, read_quorum);
+        }
         if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
             return Err(err);
         }
 
-        Ok(reduce_quorum_part_numbers(object_parts, read_quorum))
+        let parts = reduce_quorum_part_numbers(object_parts, read_quorum);
+        if parts.is_empty()
+            && matches!(missing_dir_policy, MissingPartDirectoryPolicy::RequireAllDisks)
+            && errs.iter().flatten().any(|err| *err != DiskError::FileNotFound)
+        {
+            return Err(DiskError::ErasureReadQuorum);
+        }
+        Ok(parts)
+    }
+
+    async fn list_object_parts_with_policy(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        page: (Option<usize>, usize),
+        opts: &ObjectOptions,
+        missing_dir_policy: MissingPartDirectoryPolicy,
+    ) -> Result<ListPartsInfo> {
+        let (part_number_marker, mut max_parts) = page;
+        let _upload_guard = self
+            .acquire_multipart_upload_read_lock("list_object_parts", bucket, object, upload_id, opts)
+            .await?;
+        let (fi, _) = self
+            .check_upload_id_exists_with_opts(bucket, object, upload_id, false, opts)
+            .await?;
+        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
+            .await?;
+        #[cfg(test)]
+        pause_multipart_commit(bucket, object, MultipartCommitPause::ListPartsAfterMetadata).await;
+
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
+
+        if max_parts > MAX_PARTS_COUNT {
+            max_parts = MAX_PARTS_COUNT;
+        }
+
+        let part_number_marker = part_number_marker.unwrap_or_default();
+
+        // Extract storage class from metadata, default to STANDARD if not found
+        let storage_class = fi
+            .metadata
+            .get(metadata_keys::STORAGE_CLASS)
+            .cloned()
+            .unwrap_or_else(|| storageclass::STANDARD.to_string());
+
+        // Use the same metadata snapshot that produced the page.
+        let recorded_owner = recorded_multipart_owner(&fi.metadata, bucket, object).map(|owner| ListPartsOwner {
+            bucket: owner.bucket,
+            object: owner.object,
+        });
+        // The upload records its checksum algorithm and type at CreateMultipartUpload.
+        // ListParts echoes them like CreateMultipartUpload and CompleteMultipartUpload do,
+        // so a client that resumes an upload can state the same checksum contract.
+        let checksum_algorithm = fi
+            .metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+            .cloned()
+            .unwrap_or_default();
+        let checksum_type = fi
+            .metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
+            .cloned()
+            .unwrap_or_default();
+        let mut ret = ListPartsInfo {
+            recorded_owner,
+            bucket: bucket.to_owned(),
+            object: decode_dir_object(object),
+            upload_id: upload_id.to_owned(),
+            storage_class,
+            max_parts,
+            part_number_marker,
+            checksum_algorithm,
+            checksum_type,
+            user_defined: {
+                let mut metadata = fi.metadata.clone();
+                strip_internal_multipart_metadata(&mut metadata);
+                rustfs_utils::http::metadata_compat::remove_str(
+                    &mut metadata,
+                    crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX,
+                );
+                metadata
+            },
+            ..Default::default()
+        };
+
+        if max_parts == 0 {
+            return Ok(ret);
+        }
+
+        let online_disks = self.get_disks_internal().await;
+
+        let read_quorum = fi.read_quorum(self.default_read_quorum());
+
+        let part_path = format!(
+            "{}{}",
+            path_join_buf(&[
+                &upload_id_path,
+                fi.data_dir.map(|v| v.to_string()).unwrap_or_default().as_str(),
+            ]),
+            SLASH_SEPARATOR
+        );
+
+        let mut part_numbers = match Self::list_parts(
+            &online_disks,
+            &part_path,
+            read_quorum,
+            opts.strict_multipart_part_sizes,
+            missing_dir_policy,
+        )
+        .await
+        {
+            Ok(parts) => parts,
+            Err(err) => {
+                if err == DiskError::FileNotFound {
+                    return Ok(ret);
+                }
+
+                return Err(to_object_err(err.into(), vec![bucket, object]));
+            }
+        };
+
+        if part_numbers.is_empty() {
+            return Ok(ret);
+        }
+        let Some(remaining_part_numbers) = parts_after_marker(&part_numbers, part_number_marker) else {
+            return Ok(ret);
+        };
+        part_numbers = remaining_part_numbers.to_vec();
+
+        let mut parts = Vec::with_capacity(part_numbers.len());
+
+        let part_meta_paths = part_numbers
+            .iter()
+            .map(|v| format!("{part_path}part.{v}.meta"))
+            .collect::<Vec<String>>();
+
+        let object_parts = Self::read_parts(
+            &online_disks,
+            RUSTFS_META_MULTIPART_BUCKET,
+            &part_meta_paths,
+            &part_numbers,
+            if opts.strict_multipart_part_sizes {
+                fi.write_quorum(self.default_write_quorum())
+            } else {
+                read_quorum
+            },
+        )
+        .await
+        .map_err(|e| to_object_err(e.into(), vec![bucket, object, upload_id]))?;
+
+        if opts.strict_multipart_part_sizes
+            && (object_parts.len() != part_numbers.len()
+                || object_parts
+                    .iter()
+                    .zip(&part_numbers)
+                    .any(|(part, number)| part.number != *number || part.error.is_some() || part.etag.is_empty()))
+        {
+            return Err(Error::PartMissingOrCorrupt);
+        }
+        let mut count = max_parts;
+
+        for part in object_parts.iter() {
+            if let Some(err) = &part.error {
+                warn!("list_object_parts part error: {:?}", &err);
+            }
+
+            parts.push(PartInfo {
+                etag: Some(part.etag.clone()),
+                part_num: part.number,
+                last_mod: part.mod_time,
+                size: part.size,
+                actual_size: part.actual_size,
+                checksums: part.checksums.clone(),
+            });
+
+            count -= 1;
+            if count == 0 {
+                break;
+            }
+        }
+
+        ret.parts = parts;
+
+        if object_parts.len() > ret.parts.len() {
+            ret.is_truncated = true;
+            ret.next_part_number_marker = ret.parts.last().map(|v| v.part_num);
+        }
+
+        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        Ok(ret)
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -1250,9 +3192,46 @@ impl SetDisks {
         write: bool,
         data_movement: bool,
     ) -> Result<(FileInfo, Vec<FileInfo>)> {
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, data_movement);
-        self.check_multipart_upload_path_exists(bucket, object, upload_id, &upload_id_path, write)
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, data_movement)?;
+        self.check_multipart_upload_path_exists(bucket, object, upload_id, &upload_id_path, write.into(), false)
             .await
+    }
+
+    async fn delete_multipart_source_with_authority(
+        &self,
+        disks: &[Option<DiskStore>],
+        scope: (&str, &str, &str),
+        authority: SourceCleanupAuthority,
+        write_quorum: usize,
+    ) -> Result<DeleteMultipartSourceOutcome> {
+        let (bucket, object, path) = scope;
+        match authority {
+            SourceCleanupAuthority::Legacy => {
+                let all_disks_clean = self
+                    .delete_all_with_quorum_on_disks(disks, RUSTFS_META_MULTIPART_BUCKET, path, write_quorum)
+                    .await?;
+                Ok(DeleteMultipartSourceOutcome { all_disks_clean })
+            }
+            SourceCleanupAuthority::Native {
+                certificate,
+                snapshots,
+                confirmed_missing_slots,
+            } => {
+                let result = delete_closed_source(
+                    disks,
+                    path,
+                    &certificate,
+                    snapshots,
+                    &confirmed_missing_slots,
+                    &self.multipart_proof_verification_context(),
+                    write_quorum,
+                )
+                .await
+                .map_err(|error| to_object_err(error.into(), vec![bucket, object]));
+                self.record_capacity_scope_if_needed(None, disks);
+                result
+            }
+        }
     }
 
     async fn check_multipart_upload_path_exists(
@@ -1261,18 +3240,133 @@ impl SetDisks {
         object: &str,
         upload_id: &str,
         upload_id_path: &str,
-        write: bool,
+        quorum_mode: MultipartMetadataQuorum,
+        include_recovery: bool,
     ) -> Result<(FileInfo, Vec<FileInfo>)> {
-        let disks = self.disks.read().await;
+        // Slow metadata I/O must not hold the topology registry's read lock.
+        let disks = self.get_disks_internal().await;
+        let default_write_quorum = self.default_write_quorum();
+        if quorum_mode != MultipartMetadataQuorum::Cleanup
+            && Self::has_multipart_aborted_marker(&disks, upload_id_path, default_write_quorum).await
+        {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
 
-        let disks = disks.clone();
-
-        let (parts_metadata, errs) =
+        let (mut parts_metadata, mut errs) =
             Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, upload_id_path, "", false, false, false)
                 .await?;
+        for (info, error) in parts_metadata.iter().zip(&mut errs) {
+            if error.is_none() {
+                match is_active_source(info) {
+                    Ok(true) => {}
+                    Ok(false) => *error = Some(DiskError::ErasureWriteQuorum),
+                    Err(err) => *error = Some(err),
+                }
+            }
+        }
+        let mut inspection_error = None;
+        let mut quorum_retired = false;
+        if include_recovery {
+            let observed = cleanup_source_metadata(
+                &disks,
+                (bucket, object, upload_id_path),
+                parts_metadata,
+                errs,
+                &self.multipart_proof_verification_context(),
+            )
+            .await?;
+            parts_metadata = observed.metadata;
+            errs = observed.errors;
+            inspection_error = observed.inspection_error;
+            if let Some(original) = observed.certified_original {
+                return Ok((original, parts_metadata));
+            }
+            if let Some(original) = observed.quorum_retired_original {
+                if quorum_mode == MultipartMetadataQuorum::Cleanup {
+                    return Ok((original, parts_metadata));
+                }
+                quorum_retired = true;
+            }
+        }
+        let mut recovery_seen = false;
+        if include_recovery
+            && errs.iter().any(|error| {
+                matches!(
+                    error,
+                    Some(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+                )
+            })
+        {
+            let recovery_disks = disks
+                .iter()
+                .zip(&errs)
+                .map(|(disk, error)| {
+                    if matches!(
+                        error,
+                        Some(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+                    ) {
+                        disk.clone()
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let recovery_path = format!("{upload_id_path}/{MULTIPART_RECOVERY_DIR}");
+            let (mut recovered, recovery_errors) = Self::read_all_fileinfo(
+                &recovery_disks,
+                bucket,
+                RUSTFS_META_MULTIPART_BUCKET,
+                &recovery_path,
+                "",
+                false,
+                false,
+                false,
+            )
+            .await?;
+            for (index, error) in recovery_errors.into_iter().enumerate() {
+                if recovery_disks[index].is_none() {
+                    continue;
+                }
+                if error.is_none() {
+                    recovery_seen = true;
+                    if recognized_native_source_controls(&recovered[index])? {
+                        errs[index] = Some(DiskError::ErasureWriteQuorum);
+                        continue;
+                    }
+                    recovered[index].name = upload_id_path.to_owned();
+                    parts_metadata[index] = std::mem::take(&mut recovered[index]);
+                    errs[index] = None;
+                } else if !matches!(
+                    error,
+                    Some(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+                ) {
+                    recovery_seen |= error.as_ref().is_some_and(is_corrupt_upload_metadata_error);
+                    errs[index] = error;
+                }
+            }
+        }
+        // A partial Abort can leave only primary metadata below identity
+        // quorum. Recovery callers must preserve that uncertainty just as
+        // they do for retained publication authority, without authorizing GC,
+        // except when write_quorum verified missing roots prove retirement.
+        let authority_seen = !quorum_retired && (recovery_seen || (include_recovery && errs.iter().any(Option::is_none)));
+        let map_error = |error| {
+            let error = map_upload_id_metadata_error(bucket, object, upload_id, error);
+            if quorum_mode == MultipartMetadataQuorum::BindingRead
+                && crate::error::is_err_invalid_upload_id(&error)
+                && let Some(inspection_error) = &inspection_error
+            {
+                return inspection_error.clone().into();
+            }
+            if authority_seen && crate::error::is_err_invalid_upload_id(&error) {
+                Error::ErasureWriteQuorum
+            } else {
+                error
+            }
+        };
 
-        let (read_quorum, write_quorum) = Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
-            .map_err(|err| map_upload_id_metadata_error(bucket, object, upload_id, err))?;
+        let (read_quorum, write_quorum) =
+            Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count).map_err(map_error)?;
 
         if read_quorum < 0 {
             error!("check_upload_id_exists: read_quorum < 0, errs={:?}", errs);
@@ -1284,31 +3378,54 @@ impl SetDisks {
         }
 
         let mut quorum = read_quorum as usize;
-        if write {
-            quorum = write_quorum as usize;
+        let meta_write_quorum = write_quorum as usize;
+        if !matches!(quorum_mode, MultipartMetadataQuorum::Read | MultipartMetadataQuorum::BindingRead) {
+            quorum = meta_write_quorum;
 
             if let Some(err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum) {
-                log_multipart_write_quorum_failure(
-                    MultipartWriteQuorumContext {
-                        stage: MULTIPART_WRITE_QUORUM_UPLOAD_METADATA,
-                        bucket,
-                        object,
-                        upload_id,
-                        part_number: None,
-                    },
-                    &errs,
-                    quorum,
-                    &err,
-                );
-                return Err(map_upload_id_metadata_error(bucket, object, upload_id, err));
+                if quorum_mode != MultipartMetadataQuorum::Cleanup
+                    && meta_write_quorum < default_write_quorum
+                    && Self::has_multipart_aborted_marker(&disks, upload_id_path, meta_write_quorum).await
+                {
+                    return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+                }
+                if quorum_mode == MultipartMetadataQuorum::Write {
+                    log_multipart_write_quorum_failure(
+                        MultipartWriteQuorumContext {
+                            stage: MULTIPART_WRITE_QUORUM_UPLOAD_METADATA,
+                            bucket,
+                            object,
+                            upload_id,
+                            part_number: None,
+                        },
+                        &errs,
+                        quorum,
+                        &err,
+                    );
+                } else {
+                    record_multipart_write_quorum_failure(MULTIPART_WRITE_QUORUM_UPLOAD_METADATA, &errs, quorum);
+                }
+                return Err(map_error(err));
             }
         } else if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum) {
-            return Err(map_upload_id_metadata_error(bucket, object, upload_id, err));
+            if meta_write_quorum < default_write_quorum
+                && Self::has_multipart_aborted_marker(&disks, upload_id_path, meta_write_quorum).await
+            {
+                return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+            }
+            return Err(map_error(err));
         }
 
         let (_, mod_time, etag) = Self::list_online_disks(&disks, &parts_metadata, &errs, quorum);
 
         let fi = Self::pick_valid_fileinfo(&parts_metadata, mod_time, etag, quorum)?;
+        let fi_write_quorum = fi.write_quorum(default_write_quorum);
+        if quorum_mode != MultipartMetadataQuorum::Cleanup
+            && fi_write_quorum < default_write_quorum
+            && Self::has_multipart_aborted_marker(&disks, upload_id_path, fi_write_quorum).await
+        {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
 
         Ok((fi, parts_metadata))
     }
@@ -1317,7 +3434,9 @@ impl SetDisks {
         let lock_guard = self
             .acquire_write_lock_diag("stale_multipart_cleanup", RUSTFS_META_MULTIPART_BUCKET, upload_path)
             .await?;
-        let (file_info, _) = self.check_multipart_upload_path_exists("", "", "", upload_path, true).await?;
+        let (file_info, _) = self
+            .check_multipart_upload_path_exists("", "", "", upload_path, MultipartMetadataQuorum::Cleanup, true)
+            .await?;
         let write_quorum = file_info.write_quorum(self.default_write_quorum());
         Ok(StaleMultipartCleanupGuard {
             file_info,
@@ -1404,6 +3523,21 @@ impl SetDisks {
                 // Even one valid metadata copy may still be recoverable. Never
                 // convert a partial, corrupt, or unreachable upload into debris.
                 None => return Err(invalid_upload()),
+                Some(error) => {
+                    return Err(to_object_err(error.into(), vec![bucket, object, upload_id]));
+                }
+            }
+        }
+        let recovery_path = format!("{upload_path}/{MULTIPART_RECOVERY_DIR}");
+        let (_, recovery_errors) =
+            Self::read_all_raw_file_info(&disks, RUSTFS_META_MULTIPART_BUCKET, &recovery_path, false).await;
+        if recovery_errors.len() != disks.len() {
+            return Err(Error::ErasureReadQuorum);
+        }
+        for error in recovery_errors {
+            match error {
+                Some(DiskError::FileNotFound | DiskError::VolumeNotFound) => {}
+                None => return Err(invalid_upload()),
                 Some(error) => return Err(to_object_err(error.into(), vec![bucket, object, upload_id])),
             }
         }
@@ -1417,13 +3551,19 @@ impl SetDisks {
                     // Raw metadata reads report a directory named xl.meta as
                     // FileNotFound. Its physical presence is unknown/corrupt
                     // metadata, not proof that this staging can be deleted.
-                    if entries.iter().any(|entry| entry.trim_end_matches('/') == STORAGE_FORMAT_FILE) {
+                    if entries.iter().any(|entry| {
+                        let entry = entry.trim_end_matches('/');
+                        entry.starts_with(".mpu-")
+                            || matches!(entry, STORAGE_FORMAT_FILE | MULTIPART_RECOVERY_DIR | MULTIPART_COMMIT_METADATA_FILE)
+                    }) {
                         return Err(to_object_err(DiskError::FileCorrupt.into(), vec![bucket, object, upload_id]));
                     }
                     exists = true;
                 }
                 Err(DiskError::FileNotFound | DiskError::VolumeNotFound) => {}
-                Err(error) => return Err(to_object_err(error.into(), vec![bucket, object, upload_id])),
+                Err(error) => {
+                    return Err(to_object_err(error.into(), vec![bucket, object, upload_id]));
+                }
             }
         }
         Ok(OrphanMultipartCleanupGuard {
@@ -1433,6 +3573,102 @@ impl SetDisks {
             lock_guard,
             exists,
         })
+    }
+
+    pub(crate) async fn ensure_no_multipart_uploads(&self, bucket: &str) -> Result<()> {
+        // Every disk must confirm absence in both namespaces before cleanup can
+        // remove catalog protection from the bucket.
+        let authority = self.multipart_proof_verification_context();
+        for root_prefix in ["", DATA_MOVEMENT_MULTIPART_PREFIX] {
+            let disks = self.disks.read().await.clone();
+            let (disks, paths, minority_paths, _) = self
+                .discover_multipart_upload_paths_with_minorities(disks, bucket, "", root_prefix, true)
+                .await?;
+            for upload_path in minority_paths {
+                let (sha_dir, _) = upload_path
+                    .rsplit_once('/')
+                    .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
+                    .ok_or(DiskError::CorruptedFormat)?;
+                let expected_sha_dir = sha_dir
+                    .strip_prefix(DATA_MOVEMENT_MULTIPART_PREFIX)
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    .unwrap_or(sha_dir);
+                let (metadata, errors) =
+                    Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", false, false, false)
+                        .await?;
+                let retired = is_bucket_absence_candidate_retired(
+                    &disks,
+                    bucket,
+                    expected_sha_dir,
+                    &upload_path,
+                    metadata,
+                    errors,
+                    &authority,
+                )
+                .await
+                .map_err(|err| to_object_err(err.into(), vec![bucket, &upload_path]))?;
+                if !retired {
+                    return Err(Error::ErasureReadQuorum);
+                }
+            }
+            let write_quorum = self.default_write_quorum();
+            let metadata_read_quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
+            for upload_path in paths {
+                if Self::has_multipart_aborted_marker(&disks, &upload_path, write_quorum).await {
+                    continue;
+                }
+                let (sha_dir, _) = upload_path
+                    .rsplit_once('/')
+                    .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
+                    .ok_or(DiskError::CorruptedFormat)?;
+                let expected_sha_dir = sha_dir
+                    .strip_prefix(DATA_MOVEMENT_MULTIPART_PREFIX)
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    .unwrap_or(sha_dir);
+                let (metadata, errors) =
+                    Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", false, false, false)
+                        .await?;
+                if errors.iter().filter(|err| err.is_none()).count() < metadata_read_quorum {
+                    let retired = is_bucket_absence_candidate_retired(
+                        &disks,
+                        bucket,
+                        expected_sha_dir,
+                        &upload_path,
+                        metadata.clone(),
+                        errors.clone(),
+                        &authority,
+                    )
+                    .await
+                    .map_err(|err| to_object_err(err.into(), vec![bucket, &upload_path]))?;
+                    if retired {
+                        continue;
+                    }
+                }
+                let (read_quorum, _) = Self::object_quorum_from_meta(&metadata, &errors, self.default_parity_count)?;
+                let read_quorum = usize::try_from(read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
+                if let Some(error) = reduce_read_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, read_quorum) {
+                    return Err(to_object_err(error.into(), vec![bucket, &upload_path]));
+                }
+                let (_, modified, etag) = Self::list_online_disks(&disks, &metadata, &errors, read_quorum);
+                let file = Self::pick_valid_fileinfo(&metadata, modified, etag, read_quorum)?;
+                let (Some(owner_bucket), Some(owner_object)) = (
+                    file.metadata.get(RUSTFS_MULTIPART_BUCKET_KEY),
+                    file.metadata.get(RUSTFS_MULTIPART_OBJECT_KEY),
+                ) else {
+                    return Err(to_object_err(DiskError::CorruptedFormat.into(), vec![bucket, &upload_path]));
+                };
+                if owner_bucket.is_empty()
+                    || owner_object.is_empty()
+                    || Self::get_multipart_sha_dir(owner_bucket, owner_object) != expected_sha_dir
+                {
+                    return Err(to_object_err(DiskError::CorruptedFormat.into(), vec![bucket, &upload_path]));
+                }
+                if owner_bucket == bucket {
+                    return Err(Error::BucketNotEmpty(bucket.to_string()));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1446,15 +3682,339 @@ impl SetDisks {
         max_uploads: usize,
         expected_incarnation_id: Option<Uuid>,
     ) -> Result<ListMultipartsInfo> {
-        let (disks, candidate_paths, discovery_quorum, _) = self.discover_multipart_upload_paths(bucket, prefix, "").await?;
+        self.list_multipart_uploads_in_scope(
+            MultipartUploadListScope {
+                bucket,
+                prefix,
+                exact_key: false,
+            },
+            key_marker,
+            upload_id_marker,
+            delimiter,
+            max_uploads,
+            expected_incarnation_id,
+        )
+        .await
+    }
+
+    /// Probe only the legacy staging directory belonging to this encoded key.
+    pub(crate) async fn has_multipart_upload_for_key(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected_incarnation_id: Option<Uuid>,
+    ) -> Result<bool> {
+        let key = decode_dir_object(object);
+        let result = self
+            .list_multipart_uploads_in_scope(
+                MultipartUploadListScope {
+                    bucket,
+                    prefix: &key,
+                    exact_key: true,
+                },
+                None,
+                None,
+                None,
+                1,
+                expected_incarnation_id,
+            )
+            .await?;
+        Ok(!result.uploads.is_empty())
+    }
+
+    /// Scan staged multipart part sizes belonging to `bucket` in this set without
+    /// acquiring upload or object locks, stopping early once `total` exceeds `limit`.
+    pub(crate) async fn scan_set_staged_multipart_parts(
+        &self,
+        bucket: &str,
+        expected_incarnation_id: Option<Uuid>,
+        bucket_lifecycle_lock_fence: Option<&NamespaceLockFence>,
+        limit: u64,
+        uploads: &mut HashMap<String, HashMap<usize, u64>>,
+        total: &mut u64,
+    ) -> Result<bool> {
+        let no_lock_opts = ObjectOptions {
+            no_lock: true,
+            expected_bucket_incarnation_id: bucket_lifecycle_lock_fence.and(expected_incarnation_id),
+            bucket_lifecycle_lock_fence: bucket_lifecycle_lock_fence.cloned(),
+            ..Default::default()
+        };
+        let mut key_marker = None;
+        let mut upload_id_marker = None;
+        loop {
+            let page = self
+                .list_multipart_uploads_for_incarnation(
+                    bucket,
+                    "",
+                    key_marker,
+                    upload_id_marker,
+                    None,
+                    STAGED_QUOTA_SCAN_PAGE_SIZE,
+                    expected_incarnation_id,
+                )
+                .await?;
+            for upload in &page.uploads {
+                let encoded_object = encode_dir_object_ref(&upload.object);
+                let upload_path =
+                    Self::validated_multipart_upload_path(bucket, encoded_object.as_ref(), &upload.upload_id, false)?;
+                let mut part_marker = None;
+                loop {
+                    let parts = match self
+                        .list_object_parts_with_policy(
+                            bucket,
+                            encoded_object.as_ref(),
+                            &upload.upload_id,
+                            (part_marker, STAGED_QUOTA_SCAN_PAGE_SIZE),
+                            &no_lock_opts,
+                            MissingPartDirectoryPolicy::StagingQuota,
+                        )
+                        .await
+                    {
+                        Ok(parts) => parts,
+                        Err(err) if crate::error::is_err_invalid_upload_id(&err) => break,
+                        Err(err) => return Err(err),
+                    };
+                    let upload_parts = uploads.entry(upload_path.clone()).or_default();
+                    let mut latest_mod = upload.initiated;
+                    for part in &parts.parts {
+                        if let Some(last_mod) = part.last_mod
+                            && latest_mod.is_none_or(|prev| last_mod > prev)
+                        {
+                            latest_mod = Some(last_mod);
+                        }
+                        let bytes = staged_part_budget_bytes(part.size, part.actual_size);
+                        let prev = upload_parts.insert(part.part_num, bytes).unwrap_or(0);
+                        *total = total.saturating_sub(prev).saturating_add(bytes);
+                        if *total > limit {
+                            if let Some(ts) = latest_mod {
+                                let age_ms = (OffsetDateTime::now_utc() - ts).whole_milliseconds().max(0);
+                                let age = Duration::from_millis(u64::try_from(age_ms).unwrap_or(u64::MAX));
+                                let activity = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                                bucket_staging_budget(&self.ctx, bucket).record_scanned_activity(&upload_path, activity);
+                            }
+                            return Ok(true);
+                        }
+                    }
+                    if let Some(ts) = latest_mod {
+                        let age_ms = (OffsetDateTime::now_utc() - ts).whole_milliseconds().max(0);
+                        let age = Duration::from_millis(u64::try_from(age_ms).unwrap_or(u64::MAX));
+                        let activity = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                        bucket_staging_budget(&self.ctx, bucket).record_scanned_activity(&upload_path, activity);
+                    }
+                    if !parts.is_truncated || parts.next_part_number_marker.is_none() {
+                        break;
+                    }
+                    part_marker = parts.next_part_number_marker;
+                }
+            }
+            if !page.is_truncated || page.next_key_marker.is_none() {
+                return Ok(false);
+            }
+            key_marker = page.next_key_marker;
+            upload_id_marker = page.next_upload_id_marker;
+        }
+    }
+
+    async fn admit_bucket_staging_part(
+        &self,
+        bucket: &str,
+        incarnation: Option<Uuid>,
+        opts: &ObjectOptions,
+        part: (&str, usize, u64, u64),
+    ) -> Result<StagedPartReservation> {
+        let idle_secs =
+            rustfs_utils::get_env_u64("RUSTFS_MULTIPART_STAGING_IDLE_EVICT_SECS", DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS);
+        self.admit_bucket_staging_part_with_idle_evict(bucket, incarnation, opts, part, Duration::from_secs(idle_secs))
+            .await
+    }
+
+    async fn admit_bucket_staging_part_with_idle_evict(
+        &self,
+        bucket: &str,
+        incarnation: Option<Uuid>,
+        opts: &ObjectOptions,
+        part: (&str, usize, u64, u64),
+        idle_evict_threshold: Duration,
+    ) -> Result<StagedPartReservation> {
+        let (upload_path, part_id, declared_bytes, limit) = part;
+        let bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.as_ref();
+        let budget = bucket_staging_budget(&self.ctx, bucket);
+        if declared_bytes > limit {
+            let current = {
+                let mut state = budget.lock_state();
+                state.sync_incarnation(incarnation);
+                state.staged_total.saturating_add(state.in_flight)
+            };
+            return Err(StorageError::QuotaExceeded { current, limit });
+        }
+        let scan_disk_staging = || async {
+            if let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await {
+                store
+                    .scan_bucket_staged_multipart_parts(bucket, incarnation, bucket_lifecycle_lock_fence, limit)
+                    .await
+            } else {
+                let mut uploads = HashMap::new();
+                let mut total = 0_u64;
+                let truncated = self
+                    .scan_set_staged_multipart_parts(
+                        bucket,
+                        incarnation,
+                        bucket_lifecycle_lock_fence,
+                        limit,
+                        &mut uploads,
+                        &mut total,
+                    )
+                    .await?;
+                Ok((uploads, truncated))
+            }
+        };
+        let scanned = budget
+            .refresh_for_with_force(incarnation, limit, upload_path, part_id, declared_bytes, false, &scan_disk_staging)
+            .await?;
+        let admit_result = match budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes) {
+            Ok(reservation) => Ok(reservation),
+            Err(StorageError::QuotaExceeded { .. }) if !scanned && budget.lock_state().staged_total > 0 => {
+                // Force one unthrottled disk rescan before rejecting or evicting so
+                // cross-node completions/aborts are observed immediately.
+                let _ = budget
+                    .refresh_for_with_force(incarnation, limit, upload_path, part_id, declared_bytes, true, &scan_disk_staging)
+                    .await?;
+                budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes)
+            }
+            Err(err) => Err(err),
+        };
+        match admit_result {
+            Ok(reservation) => Ok(reservation),
+            Err(StorageError::QuotaExceeded { current, limit }) => {
+                if !idle_evict_threshold.is_zero() {
+                    let candidates = budget.idle_reclaim_candidates(upload_path, idle_evict_threshold);
+                    if !candidates.is_empty() {
+                        let replaced = budget.lock_state().replaced_bytes(upload_path, part_id);
+                        let needed_to_free = current
+                            .saturating_sub(replaced)
+                            .saturating_add(declared_bytes)
+                            .saturating_sub(limit);
+                        let mut freed = 0_u64;
+                        for (candidate_path, candidate_bytes) in candidates {
+                            if freed >= needed_to_free && needed_to_free > 0 {
+                                break;
+                            }
+                            if self
+                                .try_evict_idle_staged_upload(bucket, &candidate_path, idle_evict_threshold)
+                                .await
+                            {
+                                freed = freed.saturating_add(candidate_bytes);
+                            }
+                        }
+                        if freed > 0 {
+                            return budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes);
+                        }
+                    }
+                }
+                Err(StorageError::QuotaExceeded { current, limit })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Index coverage only locates candidates. Every candidate still traverses
+    /// the original directory and metadata quorum checks on this disk snapshot.
+    async fn multipart_index_roots(
+        &self,
+        bucket: &str,
+    ) -> Option<(Vec<Option<DiskStore>>, std::collections::BTreeSet<String>, usize)> {
+        let disks = self.disks.read().await.clone();
+        // Coverage describes configured physical slots, not the size of a
+        // transient inventory. Missing slots must remain explicit None entries.
+        if disks.len() != self.set_drive_count || self.set_drive_count == 0 {
+            return None;
+        }
+        let quorum = multipart_metadata_discovery_quorum(self.set_drive_count, self.default_parity_count);
+        let required = self.set_drive_count.checked_sub(quorum)?.checked_add(1)?.max(quorum);
+        let mut tasks = JoinSet::new();
+        for disk in disks.iter().flatten().cloned() {
+            let bucket = bucket.to_owned();
+            tasks.spawn(async move { multipart_index_roots_on_disk(disk, &bucket).await });
+        }
+        let mut covered_ids = HashSet::new();
+        let mut roots = std::collections::BTreeSet::new();
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(Ok((disk_id, candidates))) = result {
+                // Duplicate physical identities cannot count as independent slots.
+                if !covered_ids.insert(disk_id) {
+                    return None;
+                }
+                roots.extend(candidates);
+            }
+        }
+        // Every returnable metadata read quorum has at least `quorum` slots.
+        // N-D+1 independently indexed slots intersect every such quorum, even
+        // when an old coordinator wrote the upload without knowing this index.
+        (covered_ids.len() >= required).then_some((disks, roots, quorum))
+    }
+
+    async fn list_multipart_uploads_in_scope(
+        &self,
+        scope: MultipartUploadListScope<'_>,
+        key_marker: Option<String>,
+        upload_id_marker: Option<String>,
+        delimiter: Option<String>,
+        max_uploads: usize,
+        expected_incarnation_id: Option<Uuid>,
+    ) -> Result<ListMultipartsInfo> {
+        let MultipartUploadListScope {
+            bucket,
+            prefix,
+            exact_key,
+        } = scope;
+        let root = if exact_key {
+            Self::get_multipart_sha_dir(bucket, &encode_dir_object(prefix))
+        } else {
+            String::new()
+        };
+        let covered = if exact_key {
+            None
+        } else {
+            self.multipart_index_roots(bucket).await
+        };
+        let (disks, candidate_paths, _, _) = if let Some((disks, mut roots, quorum)) = covered {
+            // Legacy no-incarnation callers can list an exact-prefix orphan after
+            // completion moved xl.meta. Its SHA is known without foreign scanning.
+            if expected_incarnation_id.is_none() && !prefix.is_empty() {
+                roots.insert(Self::get_multipart_sha_dir(bucket, &encode_dir_object(prefix)));
+            }
+            let mut candidates = Vec::new();
+            let mut discoveries = futures::stream::iter(roots.into_iter().map(|root| {
+                let disks = disks.clone();
+                async move {
+                    self.discover_multipart_upload_paths_on_disks(disks, bucket, prefix, &root, false)
+                        .await
+                }
+            }))
+            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY);
+            while let Some(discovered) = discoveries.next().await {
+                let (_, paths, _, _) = discovered?;
+                candidates.extend(paths);
+            }
+            drop(discoveries);
+            (disks, candidates, quorum, false)
+        } else {
+            self.discover_multipart_upload_paths(bucket, prefix, &root, false).await?
+        };
+        let default_write_quorum = self.default_write_quorum();
+        let bucket_created = tokio::sync::OnceCell::new();
         let listed_uploads = stream::iter(candidate_paths)
             .map(|upload_path| {
                 let disks = &disks;
+                let bucket_created = &bucket_created;
                 async move {
                     let (sha_dir, raw_upload_id) = upload_path
                         .rsplit_once('/')
                         .filter(|(sha_dir, upload_id)| !sha_dir.is_empty() && !upload_id.is_empty())
                         .ok_or(DiskError::CorruptedFormat)?;
+                    if Self::has_multipart_aborted_marker(disks, &upload_path, default_write_quorum).await {
+                        return Ok(None);
+                    }
                     let (parts_metadata, errs) = Self::read_all_fileinfo(
                         disks,
                         bucket,
@@ -1466,71 +4026,70 @@ impl SetDisks {
                         false,
                     )
                     .await?;
-                    let missing_metadata = errs
-                        .iter()
-                        .filter(|err| matches!(err, Some(DiskError::FileNotFound | DiskError::VolumeNotFound)))
-                        .count();
-                    if missing_metadata >= discovery_quorum {
-                        if expected_incarnation_id.is_some() {
+                    let metadata_read_quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
+                    match classify_multipart_listing_candidate(
+                        disks.len(),
+                        self.default_parity_count,
+                        &parts_metadata,
+                        &errs,
+                        is_corrupt_upload_metadata_error,
+                    ) {
+                        MultipartListingCandidateDisposition::QuorumRetiredNative => return Ok(None),
+                        MultipartListingCandidateDisposition::AbsentOrPostCompletion => {
+                            if expected_incarnation_id.is_some() {
+                                return Ok(None);
+                            }
+                            // Completion moves the authoritative upload metadata into the
+                            // committed object before it removes the staging directory. A
+                            // crash in that window intentionally leaves a reclaimable
+                            // upload directory whose object name can still be proven for
+                            // an exact-key listing by matching the namespace hash.
+                            if !prefix.is_empty() && sha_dir == Self::get_multipart_sha_dir(bucket, &encode_dir_object(prefix)) {
+                                let initiated = raw_upload_id
+                                    .rsplit_once('x')
+                                    .and_then(|(_, timestamp)| timestamp.parse::<i128>().ok())
+                                    .and_then(|timestamp| OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok());
+                                return Ok(Some(MultipartInfo {
+                                    bucket: bucket.to_owned(),
+                                    object: prefix.to_owned(),
+                                    upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
+                                    initiated,
+                                    ..Default::default()
+                                }));
+                            }
                             return Ok(None);
                         }
-                        // Completion moves the authoritative upload metadata into the
-                        // committed object before it removes the staging directory. A
-                        // crash in that window intentionally leaves a reclaimable
-                        // upload directory whose object name can still be proven for
-                        // an exact-key listing by matching the namespace hash.
-                        if !prefix.is_empty() && sha_dir == Self::get_multipart_sha_dir(bucket, prefix) {
-                            let initiated = raw_upload_id
-                                .rsplit_once('x')
-                                .and_then(|(_, timestamp)| timestamp.parse::<i128>().ok())
-                                .and_then(|timestamp| OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok());
-                            return Ok(Some(MultipartInfo {
-                                bucket: bucket.to_owned(),
-                                object: prefix.to_owned(),
-                                upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
-                                initiated,
-                                ..Default::default()
-                            }));
+                        MultipartListingCandidateDisposition::CorruptBelowQuorum => {
+                            debug!(
+                                bucket,
+                                upload_path = %upload_path,
+                                "skipping multipart upload directory with corrupt metadata during listing"
+                            );
+                            return Ok(None);
                         }
-                        return Ok(None);
-                    }
-                    // Affirmative per-upload damage (issue #5716): the staging
-                    // namespace is one flat set of sha256(bucket/object)
-                    // directories shared by every bucket, so a directory whose
-                    // metadata is torn or undecodable must degrade to that
-                    // upload alone. Erroring out instead turns one damaged
-                    // directory into a permanent InternalError for every
-                    // ListMultipartUploads of the bucket. Only the corrupt
-                    // error family counts as damage — transient faults (offline
-                    // disks, timeouts, IO churn) keep failing the listing below
-                    // so clients retry instead of silently losing entries.
-                    let corrupt_metadata = errs
-                        .iter()
-                        .filter(|err| err.as_ref().is_some_and(is_corrupt_upload_metadata_error))
-                        .count();
-                    if corrupt_metadata > 0 && missing_metadata + corrupt_metadata >= discovery_quorum {
-                        debug!(
-                            bucket,
-                            upload_path = %upload_path,
-                            missing_metadata,
-                            corrupt_metadata,
-                            "skipping multipart upload directory with corrupt metadata during listing"
-                        );
-                        return Ok(None);
+                        MultipartListingCandidateDisposition::InsufficientReadQuorum => {
+                            return Err(Error::ErasureReadQuorum);
+                        }
+                        MultipartListingCandidateDisposition::ReadQuorumCandidate => {}
                     }
                     let decoded: disk::error::Result<Option<(FileInfo, String)>> = (|| {
-                        let (read_quorum, _) = Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)?;
-                        let read_quorum = usize::try_from(read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
+                        // Upload `xl.meta` is replicated zero-size metadata whose listing
+                        // read quorum is `multipart_metadata_read_quorum` (`ceil(N / 2)`
+                        // when parity > 0). Validate parity consistency across healthy
+                        // replies via `object_quorum_from_meta`, but do not fail a
+                        // healthy mid-create/abort/complete candidate whose live copies
+                        // sit between `metadata_read_quorum` and `data_blocks` (e.g.
+                        // `8..=14` heads on a 16-drive `EC:1` set).
+                        match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count) {
+                            Ok(_) | Err(DiskError::ErasureReadQuorum) => {}
+                            Err(err) => return Err(err),
+                        }
+                        let read_quorum = metadata_read_quorum;
                         if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
                             return Err(err);
                         }
                         let (_, mod_time, etag) = Self::list_online_disks(disks, &parts_metadata, &errs, read_quorum);
                         let file_info = Self::pick_valid_fileinfo(&parts_metadata, mod_time, etag, read_quorum)?;
-                        if expected_incarnation_id
-                            .is_some_and(|expected| !multipart_bucket_incarnation_matches(&file_info.metadata, expected))
-                        {
-                            return Ok(None);
-                        }
                         if rustfs_utils::http::contains_key_str(
                             &file_info.metadata,
                             rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
@@ -1543,7 +4102,7 @@ impl SetDisks {
                             file_info.metadata.get(RUSTFS_MULTIPART_OBJECT_KEY),
                         ) {
                             (Some(stored_bucket), Some(object)) if stored_bucket == bucket && !object.is_empty() => {
-                                object.clone()
+                                decode_dir_object(object)
                             }
                             // A healthy upload that belongs to another bucket:
                             // not ours to list, and not corruption.
@@ -1552,7 +4111,7 @@ impl SetDisks {
                         };
                         Ok(Some((file_info, object)))
                     })();
-                    let (file_info, object) = match decoded {
+                    let (mut file_info, object) = match decoded {
                         Ok(Some(decoded)) => decoded,
                         Ok(None) => return Ok(None),
                         // Deterministic damage (undecodable metadata that still
@@ -1571,9 +4130,31 @@ impl SetDisks {
                         // timeouts, transport errors — can hide uploads that are
                         // actually fine; keep failing the listing so clients
                         // retry instead of silently losing entries.
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(err.into()),
                     };
-                    if !object.starts_with(prefix) {
+                    if (exact_key && object != prefix) || !object.starts_with(prefix) {
+                        return Ok(None);
+                    }
+                    if let Some(expected) = expected_incarnation_id {
+                        let current = match multipart_bucket_incarnation_id(&file_info.metadata) {
+                            Ok(Some(stored)) => stored == expected,
+                            Ok(None) if file_info.mod_time.is_some() => {
+                                // Use the same bucket-lifetime proof as an exact UploadID lookup.
+                                let created = bucket_created
+                                    .get_or_try_init(|| metadata_sys::created_at_in(&self.ctx, bucket))
+                                    .await?;
+                                legacy_multipart_upload_is_current(file_info.mod_time, Some(*created))
+                            }
+                            _ => false,
+                        };
+                        if !current {
+                            return Ok(None);
+                        }
+                    }
+                    let fi_write_quorum = file_info.write_quorum(default_write_quorum);
+                    if fi_write_quorum < default_write_quorum
+                        && Self::has_multipart_aborted_marker(disks, &upload_path, fi_write_quorum).await
+                    {
                         return Ok(None);
                     }
 
@@ -1588,34 +4169,35 @@ impl SetDisks {
                         object,
                         upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
                         initiated,
-                        ..Default::default()
+                        user_defined: file_info
+                            .metadata
+                            .remove_entry(metadata_keys::STORAGE_CLASS)
+                            .into_iter()
+                            .collect(),
                     }))
                 }
             })
-            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY)
-            .collect::<Vec<disk::error::Result<Option<MultipartInfo>>>>()
-            .await;
-
-        let mut uploads = Vec::with_capacity(listed_uploads.len());
-        for result in listed_uploads {
-            if let Some(upload) = result.map_err(Error::from)? {
-                uploads.push(upload);
-            }
-        }
+            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY);
 
         let mut common_prefixes = HashSet::new();
-        let mut unfolded_uploads = Vec::with_capacity(uploads.len());
+        let mut unfolded_uploads = Vec::new();
         let delimiter_value = delimiter.as_deref().filter(|delimiter| !delimiter.is_empty());
-        for upload in uploads {
-            let Some(delimiter) = delimiter_value else {
-                unfolded_uploads.push(upload);
-                continue;
-            };
-            let suffix = upload.object.strip_prefix(prefix).ok_or(DiskError::CorruptedFormat)?;
-            if let Some((common_prefix, _)) = suffix.split_once(delimiter) {
-                common_prefixes.insert(format!("{prefix}{common_prefix}{delimiter}"));
-            } else {
-                unfolded_uploads.push(upload);
+        {
+            tokio::pin!(listed_uploads);
+            while let Some(result) = listed_uploads.next().await {
+                let Some(upload) = result? else {
+                    continue;
+                };
+                let Some(delimiter) = delimiter_value else {
+                    unfolded_uploads.push(upload);
+                    continue;
+                };
+                let suffix = upload.object.strip_prefix(prefix).ok_or(DiskError::CorruptedFormat)?;
+                if let Some((common_prefix, _)) = suffix.split_once(delimiter) {
+                    common_prefixes.insert(format!("{prefix}{common_prefix}{delimiter}"));
+                } else {
+                    unfolded_uploads.push(upload);
+                }
             }
         }
 
@@ -1642,77 +4224,421 @@ impl SetDisks {
         })
     }
 
-    /// Answer a CompleteMultipartUpload whose staging upload is already gone.
-    ///
-    /// AWS keeps Complete idempotent for the same upload id and part list while
-    /// the completed object is still the result of that upload (the first 200
-    /// can be lost, and SDK retries depend on a second 200 with the same ETag).
-    /// Returns `Ok(None)` when this key has no such object, so the caller keeps
-    /// `InvalidUploadID`. A matching upload id with a different part list is
-    /// `InvalidPart` and must not fall through to `NoSuchUpload`.
+    pub(crate) async fn lookup_recorded_multipart_completion(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<Option<crate::object_api::MultipartCompletionBinding>> {
+        let path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
+        // Match completion's lock order: namespace, then upload, inside the
+        // caller's bucket lifecycle fence. Neither guard escapes this observation.
+        let _namespace = if opts.no_lock {
+            None
+        } else {
+            Some(
+                self.acquire_read_lock_diag("multipart_completion_binding", bucket, object)
+                    .await?,
+            )
+        };
+        let _upload = self
+            .acquire_multipart_upload_read_lock("multipart_completion_binding", bucket, object, upload_id, opts)
+            .await?;
+        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        let completed = self
+            .discover_completed_multipart_binding(bucket, object, upload_id, opts)
+            .await;
+        if matches!(completed, Ok(true)) {
+            ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+            return Ok(Some(crate::object_api::MultipartCompletionBinding::recorded(bucket, object)));
+        }
+        let retained = self
+            .check_multipart_upload_path_exists(bucket, object, upload_id, &path, MultipartMetadataQuorum::BindingRead, true)
+            .await;
+        // A target minority does not negate a quorum-validated original, and
+        // absent staging does not negate a completed target. Preserve uncertainty
+        // when neither independent observation supplies a validated record.
+        let retained_error = match retained {
+            Ok((fi, _)) => {
+                ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+                ensure_multipart_bucket_incarnation(
+                    &self.ctx,
+                    &fi,
+                    bucket,
+                    object,
+                    upload_id,
+                    opts.expected_bucket_incarnation_id,
+                )
+                .await?;
+                for (suffix, expected) in [("multipart-bucket", bucket), ("multipart-object", object)] {
+                    if rustfs_utils::http::contains_key_str(&fi.metadata, suffix)
+                        && rustfs_utils::http::get_consistent_str(&fi.metadata, suffix) != Some(expected)
+                    {
+                        return Err(DiskError::FileCorrupt.into());
+                    }
+                }
+                ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+                return Ok(Some(crate::object_api::MultipartCompletionBinding::recorded(bucket, object)));
+            }
+            Err(error) => error,
+        };
+        completed?;
+        if crate::error::is_err_invalid_upload_id(&retained_error) {
+            Ok(None)
+        } else {
+            Err(retained_error)
+        }
+    }
+
+    async fn discover_completed_multipart_binding(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<bool> {
+        if opts.data_movement || upload_id.is_empty() {
+            return Ok(false);
+        }
+        let disks = self.get_disks_internal().await;
+        let mut uncertain = false;
+        for version in [Some(""), None] {
+            if version.is_none() && !(opts.versioned || opts.version_suspended) {
+                break;
+            }
+            let (candidates, unreadable) = self
+                .read_completed_multipart_candidates(&disks, bucket, object, upload_id, version)
+                .await?;
+            let matching_target = candidates.iter().flatten().any(|fi| {
+                rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                    == Some(upload_id)
+            });
+            if matching_target {
+                uncertain = true;
+            } else if unreadable.0 > 0 && !uncertain {
+                // The S3 binding lookup runs before completion. Use the same abort
+                // evidence here so a covered offline slot does not stop a terminal retry.
+                uncertain = !box_set_disk_multipart_future(|| {
+                    self.has_terminal_multipart_abort(&disks, (bucket, object, upload_id), &unreadable, false)
+                })
+                .await
+                .unwrap_or(false);
+            }
+            for (fi, count) in self.completed_multipart_physical_groups(candidates, None, opts) {
+                if rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                    != Some(upload_id)
+                {
+                    continue;
+                }
+                if count < fi.write_quorum(self.default_write_quorum()) {
+                    uncertain = true;
+                    continue;
+                }
+                Self::validate_completed_multipart_publication(bucket, object, upload_id, &fi)?;
+                ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+                return Ok(true);
+            }
+        }
+        if uncertain {
+            return Err(DiskError::ErasureWriteQuorum.into());
+        }
+        Ok(false)
+    }
+
+    async fn read_completed_multipart_candidates(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        version: Option<&str>,
+    ) -> Result<(Vec<Option<FileInfo>>, (usize, Vec<usize>))> {
+        fn unreadable_counts(disks: &[Option<DiskStore>], errors: &[Option<DiskError>]) -> (usize, Vec<usize>) {
+            let mut total = 0;
+            let mut offline_or_unreachable_slots = Vec::new();
+            for (slot, (disk, error)) in disks.iter().zip(errors).enumerate() {
+                let Some(error) = error else {
+                    continue;
+                };
+                if matches!(
+                    error,
+                    DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
+                ) {
+                    continue;
+                }
+                total += 1;
+                if disk.is_none() || is_offline_or_unreachable_disk_error(error) {
+                    offline_or_unreachable_slots.push(slot);
+                }
+            }
+            (total, offline_or_unreachable_slots)
+        }
+        if let Some(version) = version {
+            let (metadata, errors) = Self::read_all_fileinfo(disks, bucket, bucket, object, version, false, false, false).await?;
+            let unreadable_copies = unreadable_counts(disks, &errors);
+            let candidates = metadata
+                .into_iter()
+                .zip(errors)
+                .map(|(fi, error)| error.is_none().then_some(fi))
+                .collect();
+            return Ok((candidates, unreadable_copies));
+        }
+        let object_path = rustfs_utils::path::encode_dir_object(object);
+        let (raw, errors) = Self::read_all_raw_file_info(disks, bucket, &object_path, false).await;
+        let mut unreadable_copies = unreadable_counts(disks, &errors);
+        let mut candidates = Vec::with_capacity(disks.len());
+        for raw in raw {
+            let Some(raw) = raw else {
+                candidates.push(None);
+                continue;
+            };
+            let versions = match FileMeta::load(&raw.buf).and_then(|meta| meta.get_all_file_info_versions(bucket, object, true)) {
+                Ok(versions) => versions,
+                Err(_) => {
+                    unreadable_copies.0 += 1;
+                    candidates.push(None);
+                    continue;
+                }
+            };
+            let mut matched = versions.versions.into_iter().filter(|fi| {
+                !fi.deleted
+                    && !fi.tier_free_version()
+                    && rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                        == Some(upload_id)
+            });
+            let candidate = matched.next();
+            if matched.next().is_some() {
+                // Multiple matching versions on one disk are ambiguous,
+                // never extra votes or evidence of definite absence.
+                unreadable_copies.0 += 1;
+                candidates.push(None);
+                continue;
+            }
+            candidates.push(candidate);
+        }
+        Ok((candidates, unreadable_copies))
+    }
+
+    async fn has_terminal_multipart_abort(
+        &self,
+        disks: &[Option<DiskStore>],
+        upload: (&str, &str, &str),
+        unreadable: &(usize, Vec<usize>),
+        matching_minority: bool,
+    ) -> Result<bool> {
+        let (bucket, object, upload_id) = upload;
+        let (unreadable_total, offline_slots) = unreadable;
+        let quorum = min_multipart_write_quorum(disks.len());
+        // An unreachable disk that acknowledged the abort is covered by the surviving
+        // marker. A corrupt or unaccounted-for target still needs a retry.
+        if *unreadable_total > 0 && (*unreadable_total != offline_slots.len() || *unreadable_total >= quorum || matching_minority)
+        {
+            return Ok(false);
+        }
+        let path = Self::validated_multipart_upload_path(bucket, object, upload_id, false)?;
+        if !Self::has_multipart_aborted_marker_covering(disks, &path, quorum, offline_slots).await {
+            return Ok(false);
+        }
+        let authority = self.multipart_proof_verification_context();
+        verify_aborted_replay_sources(disks, (bucket, object, &path), &authority, *unreadable_total == 0).await?;
+        Ok(true)
+    }
+
+    /// Prove an earlier completion before acknowledging or reclaiming an
+    /// upload. Retained or absent staging never turns a read-quorum minority
+    /// into proof that the completion reached its required write quorum.
     async fn replay_completed_multipart_upload(
         &self,
         bucket: &str,
         object: &str,
         upload_id: &str,
         uploaded_parts: &[CompletePart],
+        source: Option<&FileInfo>,
         opts: &ObjectOptions,
     ) -> Result<Option<ObjectInfo>> {
-        if upload_id.is_empty() {
+        if opts.data_movement || upload_id.is_empty() {
             return Ok(None);
         }
+        let disks = self.get_disks_internal().await;
+        let stable_version = source
+            .filter(|_| opts.versioned)
+            .and_then(|source| source.version_id.filter(|version| !version.is_nil()));
+        // A normal versioned Create already assigned the completion UUID.
+        // Otherwise try latest first, keeping the usual lost-response retry
+        // on a single metadata fanout rather than decoding all versions.
+        let version = stable_version.map(|version| version.to_string()).unwrap_or_default();
+        let (candidates, mut unreadable_copies) = self
+            .read_completed_multipart_candidates(&disks, bucket, object, upload_id, Some(&version))
+            .await?;
+        let (completed, mut matching_minority) = self
+            .completed_multipart_write_quorum_candidate((bucket, object), upload_id, uploaded_parts, source, candidates, opts)
+            .await?;
+        if let Some(completed) = completed {
+            return self
+                .acknowledge_completed_multipart(&disks, bucket, object, upload_id, completed, opts)
+                .await
+                .map(Some);
+        }
+        if (opts.versioned || opts.version_suspended) && stable_version.is_none() {
+            // A missing source or legacy nil-version upload cannot name the
+            // historical completed version. Do not merge these fresh physical
+            // votes with the preceding latest-version observation.
+            let (candidates, historical_unreadable) = self
+                .read_completed_multipart_candidates(&disks, bucket, object, upload_id, None)
+                .await?;
+            unreadable_copies = historical_unreadable;
+            let (completed, historical_minority) = self
+                .completed_multipart_write_quorum_candidate((bucket, object), upload_id, uploaded_parts, source, candidates, opts)
+                .await?;
+            matching_minority |= historical_minority;
+            if let Some(completed) = completed {
+                return self
+                    .acknowledge_completed_multipart(&disks, bucket, object, upload_id, completed, opts)
+                    .await
+                    .map(Some);
+            }
+        }
+        if source.is_none()
+            && box_set_disk_multipart_future(|| {
+                self.has_terminal_multipart_abort(&disks, (bucket, object, upload_id), &unreadable_copies, matching_minority)
+            })
+            .await?
+        {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
+        if source.is_none() && unreadable_copies.0 > 0 {
+            return Err(DiskError::ErasureWriteQuorum.into());
+        }
+        if source.is_none() && matching_minority {
+            return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
+        }
+        Ok(None)
+    }
 
-        let read_opts = ObjectOptions {
-            no_lock: true,
-            metadata_cache_safe: false,
-            versioned: opts.versioned,
-            version_suspended: opts.version_suspended,
-            ..Default::default()
-        };
-        match self.get_object_info(bucket, object, &read_opts).await {
-            Ok(info) => {
-                match completed_multipart_upload_matches(
-                    &info.user_defined,
-                    info.parts.as_ref(),
-                    info.delete_marker,
+    fn validate_completed_multipart_publication(bucket: &str, object: &str, upload_id: &str, completed: &FileInfo) -> Result<()> {
+        if let Some(publication) = publication_identity(completed)?
+            && (publication.lineage.bucket != bucket
+                || publication.lineage.object != object
+                || publication.lineage.path != Self::get_upload_id_dir(bucket, object, upload_id)
+                || completed.data_dir != Some(publication.final_data_dir)
+                || completed.version_id.filter(|version| !version.is_nil())
+                    != publication.version_id.filter(|version| !version.is_nil()))
+        {
+            return Err(DiskError::FileCorrupt.into());
+        }
+        Ok(())
+    }
+
+    async fn acknowledge_completed_multipart(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        completed: FileInfo,
+        opts: &ObjectOptions,
+    ) -> Result<ObjectInfo> {
+        Self::validate_completed_multipart_publication(bucket, object, upload_id, &completed)?;
+        if opts.restore_copyback {
+            require_multipart_restore_target(opts, completed.version_id)?;
+        }
+        if let Some(publication) = publication_identity(&completed)? {
+            confirm_target(disks, &publication, &self.multipart_proof_verification_context()).await?;
+        }
+        // Legacy objects predate native source capabilities. They still need
+        // the same physical write-quorum proof, but have no rights to revoke.
+        Ok(mark_multipart_completion_replayed(ObjectInfo::from_file_info(
+            &completed,
+            bucket,
+            object,
+            opts.versioned || opts.version_suspended,
+        )))
+    }
+
+    fn completed_multipart_physical_groups(
+        &self,
+        candidates: Vec<Option<FileInfo>>,
+        source: Option<&FileInfo>,
+        opts: &ObjectOptions,
+    ) -> Vec<(FileInfo, usize)> {
+        let disk_count = candidates.len();
+        let stable_version = source
+            .filter(|_| opts.versioned)
+            .and_then(|source| source.version_id.filter(|version| !version.is_nil()));
+        let mut groups: HashMap<[u8; 32], (FileInfo, usize)> = HashMap::new();
+        for (physical_index, candidate) in candidates.into_iter().enumerate() {
+            let Some(fi) = candidate else { continue };
+            if !file_info_is_valid_for_metadata(&fi)
+                || fi.deleted
+                || fi.tier_free_version()
+                || fi.data_dir.is_none_or(|directory| directory.is_nil())
+                || !fi.has_valid_erasure_geometry()
+                || source.is_some_and(|source| fi.erasure.algorithm != source.erasure.algorithm
+                    || fi.erasure.block_size != source.erasure.block_size
+                    || fi.erasure.data_blocks != source.erasure.data_blocks
+                    || fi.erasure.parity_blocks != source.erasure.parity_blocks
+                    || fi.erasure.distribution != source.erasure.distribution)
+                || fi.erasure.distribution.len() != disk_count
+                // The content hash deliberately excludes per-shard index.
+                // Only the shard assigned to this physical slot can vote.
+                || fi.erasure.distribution.get(physical_index) != Some(&fi.erasure.index)
+                || (opts.versioned && stable_version.is_some() && fi.version_id != stable_version)
+            {
+                continue;
+            }
+            let hash = Self::file_info_quorum_hash(&fi);
+            let group = groups.entry(hash).or_insert((fi, 0));
+            group.1 += 1;
+        }
+        groups.into_values().collect()
+    }
+
+    /// Count exact completion identities once per physical slot. Each call
+    /// evaluates one complete fanout; observations from different reads never
+    /// combine to manufacture a write quorum.
+    async fn completed_multipart_write_quorum_candidate(
+        &self,
+        target: (&str, &str),
+        upload_id: &str,
+        uploaded_parts: &[CompletePart],
+        source: Option<&FileInfo>,
+        candidates: Vec<Option<FileInfo>>,
+        opts: &ObjectOptions,
+    ) -> Result<(Option<FileInfo>, bool)> {
+        let (bucket, object) = target;
+        let groups = self.completed_multipart_physical_groups(candidates, source, opts);
+        let mut matching_minority = false;
+        for (fi, count) in groups {
+            let required = fi.write_quorum(self.default_write_quorum());
+            matching_minority |= count < required
+                && rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                    == Some(upload_id);
+            // Select a write-quorum candidate belonging to this upload before
+            // authorizing it; never compare requested parts or confirm/reclaim a
+            // completed object using a different upload's authorization evidence.
+            if count >= required
+                && rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                    == Some(upload_id)
+                && let Some(authorization) = &opts.multipart_completion_authorization
+            {
+                authorization.authorize(&fi.metadata).await?;
+            }
+            if count >= required
+                && completed_multipart_upload_matches(
+                    &fi.metadata,
+                    &fi.parts,
+                    fi.deleted,
                     upload_id,
                     uploaded_parts,
                     bucket,
                     object,
-                ) {
-                    Ok(true) => return Ok(Some(mark_multipart_completion_replayed(info))),
-                    Ok(false) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
-            Err(err) => return Err(err),
-        }
-
-        // Unversioned overwrite replaces the only slot. A versioned bucket can
-        // keep the completed version under a newer one; that version is still
-        // the result of this upload until it is deleted.
-        if !(opts.versioned || opts.version_suspended) {
-            return Ok(None);
-        }
-
-        let Some(versions) = self.load_file_info_versions_exact(bucket, object).await? else {
-            return Ok(None);
-        };
-        for fi in versions.versions {
-            if fi.deleted || fi.tier_free_version() || fi.is_canonical_delete_marker() {
-                continue;
-            }
-            match completed_multipart_upload_matches(&fi.metadata, &fi.parts, false, upload_id, uploaded_parts, bucket, object) {
-                Ok(true) => {
-                    let info = ObjectInfo::from_file_info(&fi, bucket, object, true);
-                    return Ok(Some(mark_multipart_completion_replayed(info)));
-                }
-                Ok(false) => {}
-                Err(err) => return Err(err),
+                )?
+            {
+                return Ok((Some(fi), false));
             }
         }
-        Ok(None)
+        Ok((None, matching_minority))
     }
 
     /// Best-effort removal of staging left behind when commit succeeded and the
@@ -1753,7 +4679,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object_part(
         &self,
         _src_bucket: &str,
@@ -1781,16 +4707,20 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<PartInfo> {
+        box_set_disk_multipart_future(move || async move {
         crate::hp_guard!("SetDisks::put_object_part");
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, opts.data_movement);
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
 
-        let (fi, _) = match self
+        let upload_check_started = rustfs_io_metrics::put_stage_timer();
+        let upload_check = self
             .check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
-            .await
-        {
+            .await;
+        rustfs_io_metrics::record_put_object_stage_duration_from("multipart_set_disk_upload_check", upload_check_started);
+        let (fi, _) = match upload_check {
             Ok(value) => value,
             Err(err @ Error::InvalidUploadID(..)) => {
                 remove_capped_multipart_staging_semaphore(&upload_id_path);
+                release_multipart_staging_upload(&self.ctx, bucket, &upload_id_path);
                 return Err(err);
             }
             Err(err) => return Err(err),
@@ -1800,17 +4730,48 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
             .await?;
 
-        let write_quorum = fi.write_quorum(self.default_write_quorum());
-
-        if let Some(checksum) = fi.metadata.get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
-            && !checksum.is_empty()
-            && data
-                .as_hash_reader()
-                .content_crc_type()
-                .is_none_or(|v| v.to_string() != *checksum)
+        if let Some(checksum) = fi
+            .metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+            .filter(|value| !value.is_empty())
         {
-            return Err(Error::other(format!("checksum mismatch: {checksum}")));
+            let required = rustfs_rio::ChecksumType::from_string(checksum);
+            let header = required
+                .key()
+                .ok_or_else(|| Error::other("Invalid stored multipart checksum algorithm"))?;
+            if data.as_hash_reader().content_crc_type().map(rustfs_rio::ChecksumType::base) != Some(required) {
+                return Err(Error::other(crate::error::MultipartPartChecksumRequired { header }));
+            }
         }
+
+        // Enforce bucket hard quota against staged multipart bytes before writing
+        // temp shards. The reservation guard moves into the detached commit task
+        // below so a client disconnect after staging cannot drop it uncounted.
+        let mut staged_quota_reservation = if !opts.data_movement && !crate::bucket::utils::is_meta_bucketname(bucket) {
+            if let Some((quota_limit, bucket_incarnation)) =
+                metadata_sys::get_bucket_quota_limit_and_incarnation_in(&self.ctx, bucket).await?
+            {
+                let incarnation = opts.expected_bucket_incarnation_id.or(bucket_incarnation);
+                let declared_bytes = u64::try_from(data.size())
+                    .unwrap_or(0)
+                    .max(u64::try_from(data.actual_size()).unwrap_or(0));
+                Some(
+                    self.admit_bucket_staging_part(
+                        bucket,
+                        incarnation,
+                        opts,
+                        (&upload_id_path, part_id, declared_bytes, quota_limit),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let write_quorum = fi.write_quorum(self.default_write_quorum());
 
         let disks = self.get_disks_internal().await;
         // let (disks, filtered_online) = self.filter_online_disks(disks_snapshot).await;
@@ -1836,14 +4797,18 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         // it is reacquired for the short final rename, so Complete/Abort are
         // not blocked behind a slow body upload.
         let _capped_staging_guard = if multipart_size_limit.is_some() {
+            let semaphore = capped_multipart_staging_semaphore(&upload_id_path);
+            let permit = if opts.multipart_copy_source_locked {
+                semaphore.try_acquire_owned().map_err(|_| Error::SlowDown)?
+            } else {
+                semaphore
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::other("capped multipart staging semaphore closed"))?
+            };
             Some(CappedMultipartStagingGuard {
                 upload_id_path: upload_id_path.clone(),
-                permit: Some(
-                    capped_multipart_staging_semaphore(&upload_id_path)
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| Error::other("capped multipart staging semaphore closed"))?,
-                ),
+                permit: Some(permit),
             })
         } else {
             None
@@ -1868,17 +4833,29 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         }
 
         let mut commit_owns_cleanup = false;
+        // Declared before the inner async block so LIFO drop order closes all
+        // opened part writers first before `Drop` schedules tmp reclamation.
+        let mut staging_cleanup = PreCommitPartStagingCleanupGuard::disarmed();
         let result: Result<PartInfo> = async {
             let erasure =
                 Arc::new(coding::Erasure::try_new(fi.erasure.data_blocks, fi.erasure.parity_blocks, fi.erasure.block_size)
                     .map_err(Error::from)?);
+            let frame_size = crate::object_api::persisted_ec_read_quantum(
+                &fi.metadata,
+                erasure.block_size,
+                erasure.data_shards,
+                erasure.shard_size(),
+            )
+            .map_err(|error| Error::other(error.to_string()))?
+            .unwrap_or_else(|| erasure.shard_size());
             let writer_setup_stage_start = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
 
+            staging_cleanup.arm(self.clone(), tmp_part.clone());
             let (mut writers, errors) = create_part_writers(
                 &shuffle_disks,
                 &tmp_part_path,
                 erasure.shard_file_size(data.size()),
-                erasure.shard_size(),
+                frame_size,
             )
             .await;
 
@@ -1914,7 +4891,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             let multipart_part_size = data.size();
             let stream = mem::replace(
                 &mut data.stream,
-                HashReader::from_stream(Cursor::new(Vec::new()), 0, 0, None, None, false)?,
+                HashReader::from_stream(Cursor::new(Vec::new()), 0, 0, None, None, true)?,
             );
 
             let write_path = classify_multipart_part_write_path(multipart_part_size, fi.erasure.block_size);
@@ -1937,8 +4914,19 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 SmallWritePath::PipelineBatchedLarge => IntegrityEncodeMode::Batched,
                 SmallWritePath::Inline | SmallWritePath::Pipeline => IntegrityEncodeMode::Streaming,
             };
+            let shard_write_policy = crate::erasure::coding::encode::ShardWritePolicy::multipart(write_quorum);
+            #[cfg(test)]
+            let shard_write_policy = multipart_writer_test_hook::write_policy(&shuffle_disks, write_quorum)
+                .unwrap_or(shard_write_policy);
             let (reader, w_size, _, integrity) = Arc::clone(&erasure)
-                .encode_with_shard_integrity(stream, &mut writers, write_quorum, part_id, mode, protected_upload)
+                .encode_with_shard_integrity(
+                    stream,
+                    &mut writers,
+                    shard_write_policy,
+                    part_id,
+                    mode,
+                    protected_upload,
+                )
                 .await?;
 
             if let Some(stage_start) = encode_stage_start {
@@ -1977,9 +4965,20 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 )))?;
             }
 
+            let integrity_started = rustfs_io_metrics::put_stage_timer();
             let part_integrity = if let Some(integrity) = integrity {
-                Some(integrity.write(&mut shuffle_disks, bucket, RUSTFS_META_TMP_BUCKET, &tmp_part).await?)
+                Some(
+                    integrity
+                        .write(
+                            &mut shuffle_disks,
+                            RUSTFS_META_MULTIPART_BUCKET,
+                            RUSTFS_META_TMP_BUCKET,
+                            &tmp_part,
+                        )
+                        .await?,
+                )
             } else { None };
+            rustfs_io_metrics::record_put_object_stage_duration_from("multipart_set_disk_integrity_write", integrity_started);
             if shuffle_disks.iter().filter(|disk| disk.is_some()).count() < write_quorum {
                 return Err(Error::ErasureWriteQuorum);
             }
@@ -1990,6 +4989,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 .map(crate::io_support::rio::compression_index_storage_bytes);
 
             let mut etag = data.stream.try_resolve_etag().unwrap_or_default();
+            let encrypted_etag = data.stream.encrypted_etag
+                && !etag.is_empty()
+                && opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &etag);
 
             if let Some(ref tag) = opts.preserve_etag {
                 etag = tag.clone();
@@ -2010,6 +5012,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
             let part_info = ObjectPartInfo {
                 etag: etag.clone(),
+                encrypted_etag,
                 number: part_id,
                 size: w_size,
                 mod_time: Some(OffsetDateTime::now_utc()),
@@ -2030,16 +5033,14 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     .map_err(|_| Error::other("put_object_part shard size overflows usize"))?;
                 verify_written_bitrot_shards(
                     &shuffle_disks,
-                    None,
+                    WrittenBitrotShards::Staged { directory: &tmp_part, layout: &fi.erasure, part_size: w_size },
                     BitrotSelfVerifyTarget {
                         operation: "put_object_part",
                         bucket,
                         object,
                         part_number: Some(part_id),
-                        volume: RUSTFS_META_TMP_BUCKET,
-                        path: &tmp_part_path,
                         logical_shard_size,
-                        shard_size: erasure.shard_size(),
+                        shard_size: frame_size,
                         write_quorum,
                     },
                 )
@@ -2048,6 +5049,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
             #[cfg(test)]
             pause_multipart_commit(bucket, object, MultipartCommitPause::PutPartBeforeLockAcquire).await;
+            let commit_lock_started = rustfs_io_metrics::put_stage_timer();
             // Capped uploads reacquire the upload-wide write lock for the
             // final durable check and rename. Uncapped uploads retain the
             // concurrent encode path and only serialize the final same-part
@@ -2074,6 +5076,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // Only guards owned by this operation may outlive its caller. Internal
             // data-movement and borrowed-lock callers retain their synchronous
             // lifetime; a fence by itself cannot transfer the outer lock lease.
+            rustfs_io_metrics::record_put_object_stage_duration_from("multipart_set_disk_commit_lock", commit_lock_started);
             let detach_commit_owner = _upload_commit_guard.is_some()
                 && opts.namespace_lock_fence.is_none()
                 && (opts.bucket_lifecycle_lock_fence.is_none() || opts.bucket_lifecycle_lock_owner.is_some());
@@ -2084,7 +5087,23 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             let commit_upload_id_path = upload_id_path.clone();
             let commit_tmp_part = tmp_part.clone();
             let commit_opts = opts.clone();
+            let commit_staged_quota_reservation = staged_quota_reservation.take();
             commit_owns_cleanup = true;
+            // Transfer pre-commit cleanup ownership exactly once at commit handoff:
+            // - Detached commit runs to completion and owns tmp cleanup exclusively.
+            // - Inline commit (`!detach_commit_owner`) retains the guard only until
+            //   `rename_part` begins so pre-rename cancellation still cleans tmp
+            //   while post-rename/committed artifacts can never be touched.
+            let mut commit_staging_cleanup = if detach_commit_owner {
+                staging_cleanup.disarm();
+                PreCommitPartStagingCleanupGuard::disarmed()
+            } else {
+                let mut transferred = PreCommitPartStagingCleanupGuard::disarmed();
+                if let Some((set, tmp)) = staging_cleanup.take_for_transfer() {
+                    transferred.arm(set, tmp);
+                }
+                transferred
+            };
             // The body is already staged. Keep every commit guard through the
             // prepare, publish, settlement/rollback and temporary cleanup I/O,
             // even when the HTTP request stops awaiting this task.
@@ -2092,15 +5111,59 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 let _upload_commit_guard = _upload_commit_guard;
                 let _part_commit_guard = _part_commit_guard;
                 let _capped_staging_guard = _capped_staging_guard;
+                let mut staged_quota_reservation = commit_staged_quota_reservation;
                 let bucket = commit_bucket.as_str();
                 let object = commit_object.as_str();
                 let upload_id = commit_upload_id.as_str();
                 let upload_id_path = commit_upload_id_path;
                 let opts = &commit_opts;
                 let result: Result<PartInfo> = async {
-                    let (commit_fi, _) = commit_set
-                        .check_upload_id_exists_with_opts(bucket, object, upload_id, multipart_size_limit.is_some(), opts)
-                        .await?;
+                    let commit_check_started = rustfs_io_metrics::put_stage_timer();
+                    let (fast_commit_head_verified, fast_part_clean_verified) =
+                        if _upload_commit_guard.is_some() && multipart_size_limit.is_none() {
+                            let commit_disks = commit_set.get_disks_internal().await;
+                            if commit_disks.len() == commit_set.set_drive_count {
+                                let mut all_head_matched = true;
+                                let mut all_part_clean = true;
+                                for disk in &commit_disks {
+                                    let Some(disk) = disk.as_ref() else {
+                                        all_head_matched = false;
+                                        all_part_clean = false;
+                                        break;
+                                    };
+                                    let (head_matched, part_clean) = disk
+                                        .check_active_multipart_source_matching_and_clean_part(
+                                            &upload_id_path,
+                                            fi.data_dir,
+                                            fi.mod_time,
+                                            part_id,
+                                        );
+                                    if !head_matched {
+                                        all_head_matched = false;
+                                        all_part_clean = false;
+                                        break;
+                                    }
+                                    all_part_clean &= part_clean;
+                                }
+                                (all_head_matched, all_part_clean)
+                            } else {
+                                (false, false)
+                            }
+                        } else {
+                            (false, false)
+                        };
+                    let commit_fi = if fast_commit_head_verified {
+                        fi.clone()
+                    } else {
+                        let (commit_fi, _) = commit_set
+                            .check_upload_id_exists_with_opts(bucket, object, upload_id, multipart_size_limit.is_some(), opts)
+                            .await?;
+                        commit_fi
+                    };
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        "multipart_set_disk_commit_upload_check",
+                        commit_check_started,
+                    );
                     let commit_size_limit = multipart_size_limit_from_metadata(&commit_fi.metadata)?;
                     if commit_size_limit != multipart_size_limit {
                         return Err(Error::InvalidArgument(
@@ -2146,6 +5209,27 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         admitted_multipart_size(current_size, candidate_size, limit)?;
                     }
 
+                    let committed_staged_bytes = staged_part_budget_bytes(w_size, actual_size);
+                    if !opts.data_movement
+                        && !crate::bucket::utils::is_meta_bucketname(bucket)
+                        && let Some((quota_limit, bucket_incarnation)) =
+                            metadata_sys::get_bucket_quota_limit_and_incarnation_in(&commit_set.ctx, bucket).await?
+                    {
+                        let incarnation = opts.expected_bucket_incarnation_id.or(bucket_incarnation);
+                        if let Some(reservation) = staged_quota_reservation.as_mut() {
+                            reservation.prepare_commit(quota_limit, committed_staged_bytes)?;
+                        } else {
+                            let budget = bucket_staging_budget(&commit_set.ctx, bucket);
+                            staged_quota_reservation = Some(budget.try_admit(
+                                incarnation,
+                                quota_limit,
+                                &upload_id_path,
+                                part_id,
+                                committed_staged_bytes,
+                            )?);
+                        }
+                    }
+
                     let decommission_capacity_guard = if let Some(store) = opts.decommission_capacity_admission.as_ref() {
                         Some(
                             store
@@ -2169,8 +5253,17 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                             achieved: 0,
                         });
                     }
+                    if let Some(store) = opts.decommission_capacity_admission.as_ref()
+                        && store.is_pool_rebalancing(commit_set.pool_index).await
+                    {
+                        return Err(Error::SlowDown);
+                    }
+                    // Disarm before rename_part so a Drop guard can never race
+                    // with rename or touch committed multipart staging.
+                    commit_staging_cleanup.disarm();
+                    let rename_started = rustfs_io_metrics::put_stage_timer();
                     let rename_result = commit_set
-                        .rename_part(
+                        .rename_part_with_clean_hint(
                             &shuffle_disks,
                             RUSTFS_META_TMP_BUCKET,
                             &tmp_part_path,
@@ -2185,10 +5278,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                                 upload_id,
                                 part_number: Some(part_id),
                             }),
+                            fast_part_clean_verified,
                         )
                         .await;
+                    rustfs_io_metrics::record_put_object_stage_duration_from("multipart_set_disk_rename_part", rename_started);
                     drop(decommission_capacity_guard);
                     let _ = rename_result?;
+                    if let Some(reservation) = staged_quota_reservation.take() {
+                        reservation.commit(committed_staged_bytes);
+                    }
                     #[cfg(test)]
                     observe_multipart_commit(bucket, object, MultipartCommitPause::PutPartBeforeLockLost);
 
@@ -2201,6 +5299,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         last_mod: Some(OffsetDateTime::now_utc()),
                         size: w_size,
                         actual_size,
+                        checksums: part_info.checksums,
                     };
 
                     // error!("put_object_part ret {:?}", &ret);
@@ -2222,6 +5321,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         "failed to clean multipart commit staging"
                     );
                 }
+                // Disarm only after inline error cleanup completes so dropping
+                // mid-cleanup still triggers Drop-backed reclamation.
+                commit_staging_cleanup.disarm();
                 result
             };
             if detach_commit_owner {
@@ -2234,147 +5336,50 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         }
         .await;
 
-        if !commit_owns_cleanup
-            && result.is_err()
-            && let Err(err) = self.delete_all(RUSTFS_META_TMP_BUCKET, &tmp_part).await
-        {
-            warn!(tmp_part = %tmp_part, error = ?err, "failed to cleanup multipart temporary data");
+        if !commit_owns_cleanup && result.is_err() {
+            if let Some((set, tmp)) = staging_cleanup.armed_target()
+                && let Err(err) = set.delete_all(RUSTFS_META_TMP_BUCKET, tmp).await
+            {
+                warn!(
+                    event = EVENT_SET_DISK_MULTIPART,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    result = "cleanup_failed",
+                    tmp_part = %tmp,
+                    error = ?err,
+                    "failed to cleanup multipart temporary data"
+                );
+            }
+            staging_cleanup.disarm();
         }
 
         result
+        })
+        .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_object_parts(
         &self,
         bucket: &str,
         object: &str,
         upload_id: &str,
         part_number_marker: Option<usize>,
-        mut max_parts: usize,
+        max_parts: usize,
         opts: &ObjectOptions,
     ) -> Result<ListPartsInfo> {
-        let _upload_guard = self
-            .acquire_multipart_upload_read_lock("list_object_parts", bucket, object, upload_id, opts)
-            .await?;
-        let (fi, _) = self
-            .check_upload_id_exists_with_opts(bucket, object, upload_id, false, opts)
-            .await?;
-        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
-        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
-            .await?;
-
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, opts.data_movement);
-
-        if max_parts > MAX_PARTS_COUNT {
-            max_parts = MAX_PARTS_COUNT;
-        }
-
-        let part_number_marker = part_number_marker.unwrap_or_default();
-
-        // Extract storage class from metadata, default to STANDARD if not found
-        let storage_class = fi
-            .metadata
-            .get(metadata_keys::STORAGE_CLASS)
-            .cloned()
-            .unwrap_or_else(|| storageclass::STANDARD.to_string());
-
-        let mut ret = ListPartsInfo {
-            bucket: bucket.to_owned(),
-            object: object.to_owned(),
-            upload_id: upload_id.to_owned(),
-            storage_class,
-            max_parts,
-            part_number_marker,
-            user_defined: {
-                let mut metadata = fi.metadata.clone();
-                strip_internal_multipart_metadata(&mut metadata);
-                metadata
-            },
-            ..Default::default()
-        };
-
-        if max_parts == 0 {
-            return Ok(ret);
-        }
-
-        let online_disks = self.get_disks_internal().await;
-
-        let read_quorum = fi.read_quorum(self.default_read_quorum());
-
-        let part_path = format!(
-            "{}{}",
-            path_join_buf(&[
-                &upload_id_path,
-                fi.data_dir.map(|v| v.to_string()).unwrap_or_default().as_str(),
-            ]),
-            SLASH_SEPARATOR
-        );
-
-        let mut part_numbers = match Self::list_parts(&online_disks, &part_path, read_quorum).await {
-            Ok(parts) => parts,
-            Err(err) => {
-                if err == DiskError::FileNotFound {
-                    return Ok(ret);
-                }
-
-                return Err(to_object_err(err.into(), vec![bucket, object]));
-            }
-        };
-
-        if part_numbers.is_empty() {
-            return Ok(ret);
-        }
-        let Some(remaining_part_numbers) = parts_after_marker(&part_numbers, part_number_marker) else {
-            return Ok(ret);
-        };
-        part_numbers = remaining_part_numbers.to_vec();
-
-        let mut parts = Vec::with_capacity(part_numbers.len());
-
-        let part_meta_paths = part_numbers
-            .iter()
-            .map(|v| format!("{part_path}part.{v}.meta"))
-            .collect::<Vec<String>>();
-
-        let object_parts =
-            Self::read_parts(&online_disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum)
-                .await
-                .map_err(|e| to_object_err(e.into(), vec![bucket, object, upload_id]))?;
-
-        let mut count = max_parts;
-
-        for part in object_parts.iter() {
-            if let Some(err) = &part.error {
-                warn!("list_object_parts part error: {:?}", &err);
-            }
-
-            parts.push(PartInfo {
-                etag: Some(part.etag.clone()),
-                part_num: part.number,
-                last_mod: part.mod_time,
-                size: part.size,
-                actual_size: part.actual_size,
-            });
-
-            count -= 1;
-            if count == 0 {
-                break;
-            }
-        }
-
-        ret.parts = parts;
-
-        if object_parts.len() > ret.parts.len() {
-            ret.is_truncated = true;
-            ret.next_part_number_marker = ret.parts.last().map(|v| v.part_num);
-        }
-
-        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
-        Ok(ret)
+        self.list_object_parts_with_policy(
+            bucket,
+            object,
+            upload_id,
+            (part_number_marker, max_parts),
+            opts,
+            MissingPartDirectoryPolicy::RequireAllDisks,
+        )
+        .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -2424,7 +5429,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         result
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn new_multipart_upload(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<MultipartUploadResult> {
         crate::hp_guard!("SetDisks::new_multipart_upload");
         let protect_upload = opts.shard_integrity_write_enabled();
@@ -2444,11 +5449,13 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
         }
 
-        let disks = self.disks.read().await;
-
-        let disks = disks.clone();
+        let disks = self.get_disks_internal().await;
 
         let mut user_defined = opts.user_defined.clone();
+        let requested_ec_block_size = crate::object_api::take_ec_block_size_hint(&mut user_defined);
+        strip_native_controls(&mut user_defined);
+        rustfs_utils::http::remove_str(&mut user_defined, SUFFIX_INLINE_DATA);
+        rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
         rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
         if protect_upload {
             rustfs_utils::http::insert_str(
@@ -2460,6 +5467,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         rustfs_utils::http::remove_str(&mut user_defined, rustfs_utils::http::SUFFIX_PART_CHECKSUMS);
         if !opts.data_movement {
             rustfs_utils::http::remove_str(&mut user_defined, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD);
+            rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
         }
         rustfs_utils::http::metadata_compat::remove_str(
             &mut user_defined,
@@ -2494,19 +5502,34 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         )?;
 
         let mut fi = FileInfo::new([bucket, object].join("/").as_str(), data_drives, parity_drives);
+        if let Some(block_size) = requested_ec_block_size {
+            fi.erasure.block_size = block_size;
+        }
 
-        fi.version_id = if let Some(vid) = &opts.version_id {
-            Some(Uuid::parse_str(vid)?)
-        } else {
-            None
-        };
-
-        if opts.versioned && opts.version_id.is_none() {
-            fi.version_id = Some(Uuid::new_v4());
+        if !protect_upload && crate::object_api::ec_read_quantum_write_enabled() {
+            let erasure = coding::Erasure::try_new(fi.erasure.data_blocks, fi.erasure.parity_blocks, fi.erasure.block_size)
+                .map_err(Error::from)?;
+            if let Some(frame_size) =
+                crate::object_api::select_ec_read_quantum(fi.erasure.block_size, erasure.data_shards, erasure.shard_size())
+                && frame_size != erasure.shard_size()
+            {
+                crate::object_api::insert_ec_read_quantum(&mut user_defined, frame_size);
+            }
         }
 
         let data_dir = Uuid::new_v4();
         fi.data_dir = Some(data_dir);
+        rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, MULTIPART_GENERATED_VERSION_SUFFIX);
+        fi.version_id = match &opts.version_id {
+            Some(id) => Some(Uuid::parse_str(id)?),
+            None if opts.versioned => {
+                let id = Uuid::new_v4();
+                insert_str(&mut user_defined, MULTIPART_GENERATED_VERSION_SUFFIX, format!("{data_dir}/{id}"));
+                Some(id)
+            }
+            None => None,
+        };
+
         if crate::object_api::legacy_encrypted_range_seek_enabled()
             && !opts.no_lock
             && should_persist_encryption_original_size(&user_defined)
@@ -2518,7 +5541,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             );
         }
 
-        if let Some(cssum) = get_header_map(&user_defined, SUFFIX_REPLICATION_SSEC_CRC)
+        if (opts.replication_request || opts.data_movement)
+            && let Some(cssum) = get_header_map(&user_defined, SUFFIX_REPLICATION_SSEC_CRC)
             && !cssum.is_empty()
         {
             fi.checksum = base64_simd::STANDARD.decode_to_vec(&cssum).ok().map(Bytes::from);
@@ -2556,6 +5580,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
         for f in parts_metadatas.iter_mut() {
             f.metadata = user_defined.clone();
+            mark_initial_native_source(f);
             f.mod_time = Some(mod_time);
             f.fresh = true;
         }
@@ -2566,7 +5591,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
         let upload_id = runtime_sources::deployment_upload_id(&upload_uuid);
 
-        let upload_path = Self::get_multipart_upload_dir(bucket, object, upload_uuid.as_str(), opts.data_movement);
+        let upload_path = Self::get_multipart_upload_dir(bucket, object, &upload_id, opts.data_movement);
 
         #[cfg(any(test, feature = "test-util"))]
         pause_multipart_commit(bucket, object, MultipartCommitPause::NewUploadBeforeLockLost).await;
@@ -2615,10 +5640,13 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             upload_id,
             checksum_algo: user_defined.get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM).cloned(),
             checksum_type: user_defined.get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE).cloned(),
+            effective_ec_block_size: Some(
+                u64::try_from(fi.erasure.block_size).map_err(|_| Error::other("invalid EC block size"))?,
+            ),
         })
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
@@ -2626,59 +5654,18 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         upload_id: &str,
         opts: &ObjectOptions,
     ) -> Result<MultipartInfo> {
-        let _upload_guard = self
-            .acquire_multipart_upload_read_lock("get_multipart_info", bucket, object, upload_id, opts)
-            .await?;
-        let (mut fi, _) = self
-            .check_upload_id_exists_with_opts(bucket, object, upload_id, false, opts)
+        self.read_multipart_info::<false>(bucket, object, upload_id, opts)
             .await
-            .map_err(|e| to_object_err(e, vec![bucket, object, upload_id]))?;
-        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
-        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
-            .await?;
-        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
-
-        Ok(MultipartInfo {
-            bucket: bucket.to_owned(),
-            object: object.to_owned(),
-            upload_id: upload_id.to_owned(),
-            user_defined: {
-                strip_internal_multipart_metadata(&mut fi.metadata);
-                fi.metadata.clone()
-            },
-            ..Default::default()
-        })
+            .map(|(info, _)| info)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
-        let _upload_guard = self
-            .acquire_multipart_upload_write_lock("abort_multipart_upload", bucket, object, upload_id, opts)
-            .await?;
-        let (fi, _) = self
-            .check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
-            .await?;
-        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
-        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
-            .await?;
-        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, opts.data_movement);
-
-        let result = self
-            .delete_all_with_quorum(
-                RUSTFS_META_MULTIPART_BUCKET,
-                &upload_id_path,
-                fi.write_quorum(self.default_write_quorum()),
-            )
-            .await;
-        if result.is_ok() {
-            remove_capped_multipart_staging_semaphore(&upload_id_path);
-        }
-        result
+        self.abort_multipart_upload_with_store(bucket, object, upload_id, opts, None)
+            .await
     }
 
-    // complete_multipart_upload finished
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -2687,78 +5674,356 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         uploaded_parts: Vec<CompletePart>,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        self.complete_multipart_upload_with_store(bucket, object, upload_id, uploaded_parts, opts, None)
+            .await
+    }
+}
+
+impl SetDisks {
+    pub(crate) async fn abort_multipart_upload_with_store(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+        routing_store: Option<&crate::store::ECStore>,
+    ) -> Result<()> {
+        let _upload_guard = self
+            .acquire_multipart_upload_write_lock("abort_multipart_upload", bucket, object, upload_id, opts)
+            .await?;
+        // A failed completion can consume staging metadata on some disks.
+        // Identify the upload with read quorum; deletion below still requires
+        // its full write quorum and the upload's incarnation/lifecycle fences.
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
+        let quorum_abort = allow_quorum_abort(opts);
+        let fi = match self
+            .check_multipart_upload_path_exists(bucket, object, upload_id, &upload_id_path, MultipartMetadataQuorum::Read, true)
+            .await
+        {
+            Ok((fi, _)) => fi,
+            Err(err)
+                if quorum_abort
+                    && matches!(
+                        err,
+                        Error::ErasureWriteQuorum
+                            | Error::ErasureReadQuorum
+                            | Error::InsufficientWriteQuorum(..)
+                            | Error::InsufficientReadQuorum(..)
+                    ) =>
+            {
+                self.read_quorum_abort_fallback_fileinfo(bucket, object, upload_id, &upload_id_path)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
+            .await?;
+        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        if let Some(authorization) = &opts.multipart_abort_authorization {
+            let owner = recorded_multipart_owner(&fi.metadata, bucket, object);
+            authorization.authorize(owner.as_ref())?;
+        }
+        if let Some(store) = routing_store
+            && store.is_pool_rebalancing(self.pool_index).await
+        {
+            return Err(Error::SlowDown);
+        }
+        let disks = self.get_disks_internal().await;
+        let write_quorum = fi.write_quorum(self.default_write_quorum());
+        let cleanup = match prepare_source_cleanup(
+            &disks,
+            self.cohort_disk_ids()?,
+            bucket,
+            object,
+            &upload_id_path,
+            recognized_native_source_controls(&fi)?,
+            &self.multipart_proof_verification_context(),
+        )
+        .await
+        {
+            Ok(cleanup) => Some(cleanup),
+            Err(DiskError::ErasureWriteQuorum) if quorum_abort => None,
+            Err(err) => return Err(err.into()),
+        };
+        fence_commit_on_lock_loss(_upload_guard.as_ref(), "abort_multipart_upload_commit", &upload_id_path)?;
+        ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+        ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
+            .await?;
+        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        let result = match cleanup {
+            Some(cleanup) => {
+                match self
+                    .delete_multipart_source_with_authority(&disks, (bucket, object, &upload_id_path), cleanup, write_quorum)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if !outcome.all_disks_clean {
+                            // Persist committed abort evidence across the surviving write-quorum
+                            // disks so the abort remains recognizable as terminal if one of the
+                            // aborted disks later fails while the offline/unreachable disk rejoins.
+                            Self::persist_committed_aborted_record(&disks, &upload_id_path, write_quorum).await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(err) if quorum_abort && matches!(err, Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(..)) => {
+                        Self::write_aborted_marker_and_sweep_parts(&disks, &upload_id_path, write_quorum).await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            None => Self::write_aborted_marker_and_sweep_parts(&disks, &upload_id_path, write_quorum).await,
+        };
+        if result.is_ok() {
+            remove_capped_multipart_staging_semaphore(&upload_id_path);
+            release_multipart_staging_upload(&self.ctx, bucket, &upload_id_path);
+            #[cfg(any(test, feature = "test-util"))]
+            pause_multipart_commit(bucket, object, MultipartCommitPause::AbortAfterDelete).await;
+        }
+        result
+    }
+
+    pub(crate) async fn complete_multipart_upload_with_store(
+        self: Arc<Self>,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        uploaded_parts: Vec<CompletePart>,
+        opts: &ObjectOptions,
+        routing: Option<(&crate::store::ECStore, bool)>,
+    ) -> Result<ObjectInfo> {
         crate::hp_guard!("SetDisks::complete_multipart_upload");
+        let multipool_store = routing.and_then(|(store, uses_multipool_commit)| uses_multipool_commit.then_some(store));
         let write_context = WriteCommitContext::from_options(opts, bucket, object, false)?;
         self.invalidate_get_object_metadata_cache(bucket, object).await;
 
-        let upload_id_path = Self::get_multipart_upload_dir(bucket, object, upload_id, opts.data_movement);
+        let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
         let range_seek_rollout_enabled =
             crate::object_api::legacy_encrypted_range_seek_enabled() && write_context.acquires_namespace();
         let mut object_lock_guard = None;
-        let mut decommission_object_lock_guard = None;
-        let mut decommission_target_lock_covered = false;
+        let mut store_object_guards: Option<Arc<[crate::store::ObjectLockDiagGuard]>> = None;
+        let has_lost_store_lock =
+            |guards: &[crate::store::ObjectLockDiagGuard]| guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost);
         let mut decommission_capacity_guard = None;
 
-        if opts.http_preconditions.is_some() {
-            if write_context.acquires_namespace() {
-                object_lock_guard = Some(
-                    self.acquire_write_lock_diag("complete_multipart_upload_precondition", bucket, object)
-                        .await?,
-                );
-            }
+        // Lock order: lifecycle -> metadata transaction -> object namespace -> upload.
+        // Capture the metadata-transaction snapshot before taking any object write
+        // lock so reservation::begin reuses it without acquiring new_ns_lock(bucket, bucket).
+        let commit_snapshot_opts;
+        let opts = if write_context.acquires_namespace() && metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts)
+        {
+            commit_snapshot_opts = metadata_sys::capture_commit_metadata_snapshot_for_options_in(
+                &self.ctx,
+                bucket,
+                opts.expected_bucket_incarnation_id,
+                opts.clone(),
+            )
+            .await?;
+            &commit_snapshot_opts
+        } else {
+            opts
+        };
 
-            if let Some(err) = self.check_write_precondition(bucket, object, opts).await {
-                return Err(err);
-            }
-        }
-
-        if let Some(store) = opts.decommission_capacity_admission.as_ref() {
+        // Conditional publication requires namespace locking. Ordinary writes retain
+        // the selected set's namespace when deployment-wide locking is disabled.
+        let multipool_locks =
+            multipool_store.filter(|_| opts.http_preconditions.is_some() || !self.ctx.lock_manager().is_disabled());
+        let target_covered = if let Some(store) = multipool_locks.or(opts.decommission_capacity_admission.as_deref()) {
             #[cfg(test)]
             {
                 crate::core::pools::notify_decommission_external_object_commit_phase_started(store.id);
                 crate::core::pools::wait_for_decommission_external_object_commit_phase_release(store.id).await;
             }
-            let (object_guard, target_lock_covered, capacity_guard) = store
-                .acquire_external_decommission_commit_guards(
-                    self.pool_index,
-                    bucket,
-                    object,
-                    !write_context.acquires_namespace() || object_lock_guard.is_some(),
-                    DecommissionCapacityAdmission::ExistingMultipart,
-                )
-                .await?;
-            decommission_object_lock_guard = object_guard;
-            decommission_target_lock_covered = target_lock_covered;
-            decommission_capacity_guard = capacity_guard;
-        }
-        if write_context.acquires_namespace() && object_lock_guard.is_none() && !decommission_target_lock_covered {
+            if multipool_locks.is_some() {
+                #[cfg(test)]
+                if opts.http_preconditions.is_some() {
+                    pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeConditionalNamespace).await;
+                }
+                store_object_guards = Some(
+                    store
+                        .acquire_physical_object_write_locks(
+                            "complete_multipart_upload_commit",
+                            bucket,
+                            object,
+                            write_context.borrowed_write_guards(bucket, object),
+                        )
+                        .boxed()
+                        .await?
+                        .into(),
+                );
+                true
+            } else if write_context.acquires_namespace() {
+                let guard = store.acquire_external_commit_namespace(bucket, object, &self).await?;
+                store_object_guards = Some(Arc::new([guard]));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if write_context.acquires_namespace() && !target_covered {
             object_lock_guard = Some(
                 self.acquire_write_lock_diag("complete_multipart_upload_commit", bucket, object)
                     .await?,
             );
         }
-        let upload_guard = self
+        let conditional_current = match multipool_store {
+            Some(store) if opts.http_preconditions.is_some() => store.read_current_for_put(bucket, object, opts).boxed().await?,
+            Some(_) => None,
+            None => {
+                if opts.http_preconditions.is_some()
+                    && let Some(err) = self.check_write_precondition(bucket, object, opts).await
+                {
+                    return Err(err);
+                }
+                None
+            }
+        };
+        let mut upload_guard = self
             .acquire_multipart_upload_write_lock("complete_multipart_upload_commit", bucket, object, upload_id, opts)
             .await?;
 
         let expected_restore_operation_id = restore_commit_operation_id_from_metadata(&opts.user_defined)?;
-        let (mut fi, files_metas) = match self
-            .check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
-            .await
+        if opts.restore_copyback
+            && !crate::bucket::utils::is_meta_bucketname(bucket)
+            && opts
+                .object_lock_config_snapshot
+                .as_deref()
+                .is_none_or(|snapshot| matches!(snapshot.state(), ObjectLockConfigState::Fabricated))
         {
+            return Err(Error::other("multipart restore requires an authoritative Object Lock snapshot"));
+        }
+        let rebalancing = match routing {
+            Some((store, _)) => store.is_pool_rebalancing(self.pool_index).await,
+            None => false,
+        };
+        // A guarded source can establish ownership or an already-published replay,
+        // but must not recover staging or publish a new object.
+        let source = if rebalancing {
+            self.check_multipart_upload_path_exists(
+                bucket,
+                object,
+                upload_id,
+                &upload_id_path,
+                MultipartMetadataQuorum::BindingRead,
+                true,
+            )
+            .await
+        } else {
+            self.check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
+                .await
+        };
+        let (mut fi, mut files_metas) = match source {
             Ok(found) => found,
-            Err(err) if crate::error::is_err_invalid_upload_id(&err) => {
-                match self
-                    .replay_completed_multipart_upload(bucket, object, upload_id, &uploaded_parts, opts)
-                    .await
+            Err(err)
+                if crate::error::is_err_invalid_upload_id(&err)
+                    || matches!(err, Error::ErasureReadQuorum | Error::ErasureWriteQuorum) =>
+            {
+                match box_set_disk_multipart_future(|| {
+                    self.replay_completed_multipart_upload(bucket, object, upload_id, &uploaded_parts, None, opts)
+                })
+                .await
                 {
                     Ok(Some(existing)) => {
-                        self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
-                            .await;
+                        if !rebalancing {
+                            self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
+                                .await;
+                        }
                         return Ok(existing);
                     }
-                    Ok(None) => return Err(err),
-                    Err(replay_err) => return Err(replay_err),
+                    Ok(None) | Err(StorageError::InsufficientWriteQuorum(..)) => {}
+                    Err(replay_error) => return Err(replay_error),
+                }
+                if rebalancing || !orphan_multipart_upload_id_is_canonical(upload_id) {
+                    return Err(err);
+                }
+                let disks = self.get_disks_internal().await;
+                if opts.data_movement
+                    && Self::has_multipart_aborted_marker(&disks, &upload_id_path, min_multipart_write_quorum(disks.len())).await
+                {
+                    return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+                }
+                // An interrupted legacy marker upgrade can split the normal
+                // source quorum before it selects a FileInfo. Resume its exact
+                // source CAS here; native recovery states are not upgraded.
+                let recovery = match upgrade_legacy_source(
+                    &disks,
+                    bucket,
+                    object,
+                    &upload_id_path,
+                    &self.multipart_proof_verification_context(),
+                )
+                .await
+                {
+                    Ok(()) => SourceRecovery::Active,
+                    Err(DiskError::FileCorrupt) => return Err(StorageError::FileCorrupt),
+                    Err(_) => {
+                        let storage_class_config = self.storage_class_config_snapshot();
+                        let WriteLayout {
+                            data_drives,
+                            parity_drives,
+                            ..
+                        } = resolve_write_layout(
+                            &storage_class_config,
+                            self.pool_index,
+                            disks.len(),
+                            self.default_parity_count,
+                            opts.user_defined
+                                .get(metadata_keys::STORAGE_CLASS)
+                                .filter(|sc| sc.as_str() != storageclass::STANDARD)
+                                .map(String::as_str),
+                            opts.max_parity,
+                        )?;
+                        let template = FileInfo::new([bucket, object].join("/").as_str(), data_drives, parity_drives);
+                        let fallback_geometry = SourceGeometry {
+                            data_blocks: template.erasure.data_blocks,
+                            parity_blocks: template.erasure.parity_blocks,
+                            block_size: template.erasure.block_size,
+                            distribution: template.erasure.distribution,
+                        };
+                        let authority = self.multipart_proof_verification_context();
+                        box_set_disk_multipart_future(|| {
+                            recover_source(&disks, &fallback_geometry, (bucket, object, &upload_id_path), None, &authority, None)
+                        })
+                        .await?
+                    }
+                };
+                match recovery {
+                    SourceRecovery::Terminal => {
+                        self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
+                            .await;
+                        return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+                    }
+                    SourceRecovery::Missing => {
+                        return match self
+                            .check_multipart_upload_path_exists(
+                                bucket,
+                                object,
+                                upload_id,
+                                &upload_id_path,
+                                MultipartMetadataQuorum::Read,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(_) => Err(Error::ErasureWriteQuorum),
+                            Err(recovery_error) if !crate::error::is_err_invalid_upload_id(&recovery_error) => {
+                                Err(recovery_error)
+                            }
+                            Err(_) => {
+                                Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
+                            }
+                        };
+                    }
+                    SourceRecovery::Active | SourceRecovery::Activated => {
+                        // Recovery does not authorize publication. Repeat the
+                        // ordinary source quorum, access, incarnation and part
+                        // validation under the original object/upload guards.
+                        self.check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
+                            .await?
+                    }
                 }
             }
             Err(err) => return Err(err),
@@ -2766,6 +6031,58 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
             .await?;
+        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        // Recovery can restore a source after the request's metadata preflight
+        // missed it. Reauthorize that exact source before checksum comparison or
+        // publication while retaining the original object/upload locks.
+        if let Some(authorization) = &opts.multipart_completion_authorization {
+            authorization.authorize(&fi.metadata).await?;
+        }
+        if !initial_multipart_source_observations(&fi, &files_metas)
+            && let Some(completed) = box_set_disk_multipart_future(|| {
+                self.replay_completed_multipart_upload(bucket, object, upload_id, &uploaded_parts, Some(&fi), opts)
+            })
+            .await?
+        {
+            if !rebalancing {
+                self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
+                    .await;
+            }
+            return Ok(completed);
+        }
+        if rebalancing {
+            return Err(Error::SlowDown);
+        }
+        let mut needs_upgrade = !native_source_protocol(&fi)?;
+        for source in &files_metas {
+            if file_info_is_valid_for_metadata(source) && !native_source_protocol(source)? {
+                needs_upgrade = true;
+            }
+        }
+        if needs_upgrade {
+            let disks = self.get_disks_internal().await;
+            upgrade_legacy_source(&disks, bucket, object, &upload_id_path, &self.multipart_proof_verification_context()).await?;
+            (fi, files_metas) = self
+                .check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
+                .await?;
+            ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
+            ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
+                .await?;
+            ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        }
+        let source_condition = capture_source_condition(bucket, object, &upload_id_path, &fi, Uuid::new_v4())?;
+        // A marker copied from a prior object cannot establish how this upload's version was assigned.
+        let generated_version = get_consistent_str(&fi.metadata, MULTIPART_GENERATED_VERSION_SUFFIX).and_then(|marker| {
+            source_condition
+                .lineage
+                .original_version_id
+                .filter(|id| marker == format!("{}/{id}", source_condition.lineage.original_data_dir))
+        });
+        let preserved_encrypted_etag = preserves_staged_encrypted_etag_proof(&fi, opts, expected_restore_operation_id);
+        let upload_data_dir = source_condition.lineage.original_data_dir.to_string();
+        // The source generation remains in the captured precondition. Its
+        // ACTIVE/recovery controls are not final user-object metadata.
+        strip_native_controls(&mut fi.metadata);
         // The request layer computes replication admission immediately before
         // completion. Apply that metadata only after the staged upload and its
         // bucket incarnation are validated, while the object/upload commit
@@ -2786,9 +6103,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // and heterogeneous replication clients can send an authorized
             // REPLICA status on Complete without repeating the source-request
             // marker, so either authenticated parser result is sufficient.
-            let authorized_inbound_replica =
-                opts.replication_request || opts.delete_marker_replication_status() == ReplicationStatusType::Replica;
-            if !authorized_inbound_replica {
+            if !opts.is_inbound_multipart_replica() {
                 fi.metadata
                     .retain(|key, _| !key.eq_ignore_ascii_case(metadata_keys::REPLICATION_STATUS));
                 for suffix in [
@@ -2834,37 +6149,85 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX,
         );
         rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX);
-        if expected_restore_operation_id.is_some() {
+        // Pending copy-back keeps its recovery identity until finalization.
+        if expected_restore_operation_id.is_some()
+            && !fi
+                .metadata
+                .get(metadata_keys::RESTORE)
+                .and_then(|value| rustfs_filemeta::parse_restore_obj_status(value).ok())
+                .is_some_and(|status| status.is_restore_in_progress == Some(true))
+        {
             rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, SUFFIX_RESTORE_OPERATION_ID);
             rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, SUFFIX_RESTORE_WORKER_LOCK);
         }
-        if opts.versioned {
-            fi.version_id = Some(
-                fi.version_id
-                    .filter(|version_id| !version_id.is_nil())
-                    .unwrap_or_else(Uuid::new_v4),
-            );
+        // A versioned create stages a concrete version unless the request
+        // named the null version (`versionId=null`), whose nil id reads back
+        // as absent. Authorized inbound replication uses that to land the
+        // source's null version, so its completion keeps the null version,
+        // exactly like the single-PUT path (rustfs/rustfs#8747). Any other
+        // completion in a versioned bucket gets a concrete version.
+        let replicated_null_version =
+            fi.version_id.is_none_or(|version_id| version_id.is_nil()) && opts.is_inbound_multipart_replica();
+        if opts.restore_copyback {
+            require_multipart_restore_target(opts, fi.version_id)?;
+        } else if opts.versioned && replicated_null_version {
+            fi.version_id = Some(Uuid::nil());
+        } else if opts.versioned {
+            fi.version_id = Some(match fi.version_id.filter(|version_id| !version_id.is_nil()) {
+                Some(version) => version,
+                None if opts.data_movement => Uuid::new_v4(),
+                // Legacy uploads did not always stage a concrete version UUID.
+                // Their random source directory is stable across retries, so a
+                // minority publication cannot strand a different ghost version.
+                None => fi
+                    .data_dir
+                    .filter(|directory| !directory.is_nil())
+                    .ok_or(DiskError::FileCorrupt)?,
+            });
         } else {
             fi.version_id = None;
         }
+        let predecessors = match multipool_store {
+            Some(store) => {
+                let current = if opts.http_preconditions.is_some() {
+                    conditional_current
+                } else {
+                    // An unconditional replay returns before it needs the current head.
+                    store.read_current_for_put(bucket, object, opts).boxed().await?
+                };
+                // A version already visible under this UUID is an overwrite, even
+                // if Create generated it. Legacy uploads can also name a historical version.
+                let target = fi.version_id.unwrap_or_default();
+                let matches_head = current.as_ref().is_some_and(|info| info.version_id == Some(target));
+                let replaced = (matches_head || Some(target) != generated_version).then_some(target);
+                Some(
+                    store
+                        .resolve_put_predecessors(bucket, object, opts, current, replaced)
+                        .boxed()
+                        .await?,
+                )
+            }
+            None => None,
+        };
         let write_quorum = fi.write_quorum(self.default_write_quorum());
         let read_quorum = fi.read_quorum(self.default_read_quorum());
 
         // Release the registry guard before recovery and cleanup read it again:
         // a queued topology writer would otherwise deadlock those nested reads.
         let disks = self.get_disks_internal().await;
+        bind_multipart_proof_snapshot(&disks, &self.multipart_proof_verification_context())?;
 
         let part_path = format!("{}/{}/", upload_id_path, fi.data_dir.unwrap_or(Uuid::nil()));
-        self.recover_part_transactions(&part_path, read_quorum, write_quorum)
-            .await
-            .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
-
         let part_meta_paths = uploaded_parts
             .iter()
             .map(|v| format!("{part_path}part.{0}.meta", v.part_num))
             .collect::<Vec<String>>();
 
         let part_numbers = uploaded_parts.iter().map(|v| v.part_num).collect::<Vec<usize>>();
+
+        self.recover_part_transactions(&part_path, read_quorum, write_quorum)
+            .await
+            .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
 
         let object_parts = Self::read_parts(&disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum)
             .await
@@ -2894,6 +6257,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
             rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, SUFFIX_MAX_TOTAL_OBJECT_SIZE);
         }
+        // The upload's pinned ETag algorithm is upload state, not object metadata.
+        rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_ETAG_ALGORITHM);
 
         let mut checksum_type = rustfs_rio::ChecksumType::NONE;
 
@@ -2904,9 +6269,27 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
             checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type(cs, ct);
             if let Some(want) = opts.want_checksum.as_ref()
-                && !want.checksum_type.is(checksum_type)
+                && (want.checksum_type.base() != checksum_type.base()
+                    || (want.checksum_type.is(rustfs_rio::ChecksumType::FULL_OBJECT) && !checksum_type.full_object_requested()))
             {
-                return Err(Error::other(format!("checksum type mismatch, got {:?}, want {:?}", want, checksum_type)));
+                debug!(
+                    target: "rustfs_ecstore::set_disk",
+                    event = EVENT_SET_DISK_MULTIPART,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    result = "checksum_type_mismatch",
+                    op = "complete_multipart_upload",
+                    bucket = %bucket,
+                    object = %object,
+                    upload_id = %upload_id,
+                    want = %want.checksum_type,
+                    got = %checksum_type,
+                    "Set disk multipart completion checksum algorithm mismatch"
+                );
+                return Err(Error::other(rustfs_rio::ChecksumMismatch {
+                    want: want.checksum_type.to_string(),
+                    got: checksum_type.to_string(),
+                }));
             }
         }
 
@@ -2961,29 +6344,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 );
                 return Err(Error::InvalidPart(uploaded_parts[i].part_num, bucket.to_owned(), object.to_owned()));
             }
-
-            fi.add_object_part(
-                part.number,
-                part.etag.clone(),
-                part.size,
-                part.mod_time,
-                part.actual_size,
-                part.index.clone(),
-                part.checksums.clone(),
-            );
-            let inserted = fi
-                .parts
-                .iter_mut()
-                .find(|entry| entry.number == part.number)
-                .ok_or(Error::FileCorrupt)?;
-            inserted.integrity.clone_from(&part.integrity);
         }
 
         let (shuffle_disks, mut parts_metadatas) = Self::shuffle_disks_and_parts_metadata_by_index(&disks, &files_metas, &fi);
 
-        let curr_fi = fi.clone();
-
-        fi.parts = Vec::with_capacity(uploaded_parts.len());
+        let staged_part_numbers = prepare_complete_multipart_parts(&mut fi, object_parts);
 
         let quota_context = reservation::begin(&self.ctx, bucket, object, opts, self.pool_index, self.set_index).await?;
         let quota_mutation_fence = quota_context.is_enforced() || opts.quota_admission.is_some();
@@ -3020,19 +6385,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             ..Default::default()
         };
 
-        // Build a lookup map for O(1) part resolution instead of O(n) find() in the loop
-        // This optimizes from O(n^2) to O(n) when processing many parts
-        use std::collections::{HashMap, HashSet};
-        let part_lookup: HashMap<usize, &ObjectPartInfo> = curr_fi.parts.iter().map(|part| (part.number, part)).collect();
-
-        for (i, p) in uploaded_parts.iter().enumerate() {
-            let Some(ext_part) = part_lookup.get(&p.part_num) else {
-                error!(
-                    "complete_multipart_upload part not found: part_id={}, bucket={}, object={}",
-                    p.part_num, bucket, object
-                );
-                return Err(Error::InvalidPart(p.part_num, "".to_owned(), p.etag.clone().unwrap_or_default()));
-            };
+        for (i, (p, ext_part)) in uploaded_parts.iter().zip(fi.parts.iter_mut()).enumerate() {
             debug!(
                 target:"rustfs_ecstore::set_disk",
                 event = EVENT_SET_DISK_MULTIPART,
@@ -3045,9 +6398,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 "Set disk multipart part validated"
             );
 
-            // Normalize ETags by removing quotes before comparison (PR #592 compatibility)
-            let client_etag = p.etag.as_ref().map(|e| rustfs_utils::path::trim_etag(e));
-            let stored_etag = Some(rustfs_utils::path::trim_etag(&ext_part.etag));
+            let client_etag = p.etag.as_deref().map(|etag| etag.trim_matches('"'));
+            let stored_etag = Some(ext_part.etag.trim_matches('"'));
             if client_etag != stored_etag {
                 error!(
                     "complete_multipart_upload etag err client={:?}, stored={:?}, part_id={}, bucket={}, object={}",
@@ -3153,48 +6505,89 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             object_actual_size = object_actual_size
                 .checked_add(normalized_actual_size)
                 .ok_or(Error::PartMissingOrCorrupt)?;
-            let mut completed_part = completed_multipart_object_part(p.part_num, ext_part);
-            completed_part.actual_size = normalized_actual_size;
-            fi.parts.push(completed_part);
+            ext_part.actual_size = normalized_actual_size;
         }
         if !transformed_object && data_movement_actual_size.is_some_and(|actual_size| actual_size < object_actual_size) {
             return Err(Error::PartMissingOrCorrupt);
         }
+        // Zero-length parts leave the CRC accumulator uninitialized. Materialize
+        // the empty digest before checking a client value or writing the record.
+        if checksum_type.full_object_requested() && checksum.raw.is_empty() && !checksum_combined.is_empty() {
+            if object_actual_size != 0 {
+                return Err(Error::PartMissingOrCorrupt);
+            }
+            checksum = rustfs_rio::Checksum::new_from_data(checksum_type, b"").ok_or(Error::PartMissingOrCorrupt)?;
+        }
         if let Some(wtcs) = opts.want_checksum.as_ref() {
             if checksum_type.full_object_requested() {
-                if wtcs.encoded != checksum.encoded {
-                    error!(
-                        "complete_multipart_upload checksum mismatch want={}, got={}",
-                        wtcs.encoded, checksum.encoded
+                // A wire `-N` suffix (including `-0`) sets MULTIPART without INCLUDES_MULTIPART;
+                // stored multipart records carry both flags and are not suffixed claims.
+                let has_part_suffix = wtcs.want_parts != 0
+                    || (wtcs.checksum_type.is(rustfs_rio::ChecksumType::MULTIPART)
+                        && !wtcs.checksum_type.is(rustfs_rio::ChecksumType::INCLUDES_MULTIPART));
+                if (!wtcs.encoded.is_empty() && wtcs.encoded != checksum.encoded) || has_part_suffix {
+                    let want = if has_part_suffix {
+                        format!("{}-{}", wtcs.encoded, wtcs.want_parts)
+                    } else {
+                        wtcs.encoded.clone()
+                    };
+                    debug!(
+                        target: "rustfs_ecstore::set_disk",
+                        event = EVENT_SET_DISK_MULTIPART,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        result = "checksum_mismatch",
+                        op = "complete_multipart_upload",
+                        bucket = %bucket,
+                        object = %object,
+                        upload_id = %upload_id,
+                        want = %want,
+                        got = %checksum.encoded,
+                        "Set disk multipart full-object checksum mismatch"
                     );
-                    return Err(Error::other(format!(
-                        "complete_multipart_upload checksum mismatch want={}, got={}",
-                        wtcs.encoded, checksum.encoded
-                    )));
+                    return Err(Error::other(rustfs_rio::ChecksumMismatch {
+                        want,
+                        got: checksum.encoded,
+                    }));
                 }
             } else if let Err(err) = wtcs.matches(&checksum_combined, uploaded_parts.len() as i32) {
-                error!(
-                    "complete_multipart_upload checksum matches failed want={}, got={}, err={}",
-                    wtcs.encoded, checksum.encoded, err
+                debug!(
+                    target: "rustfs_ecstore::set_disk",
+                    event = EVENT_SET_DISK_MULTIPART,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    result = "checksum_mismatch",
+                    op = "complete_multipart_upload",
+                    bucket = %bucket,
+                    object = %object,
+                    upload_id = %upload_id,
+                    want = %err.want,
+                    got = %err.got,
+                    "Set disk multipart composite checksum mismatch"
                 );
-                return Err(Error::other(format!(
-                    "complete_multipart_upload checksum matches failed want={}, got={}",
-                    wtcs.encoded, checksum.encoded
-                )));
+                return Err(Error::other(err));
             }
         }
 
+        // Validate caller-declared replication actual size unconditionally as a
+        // non-negative i64 before persisting it to object metadata, since readers
+        // and the usage scanner require a valid non-negative i64 regardless of
+        // whether a bucket quota is enforced.
         let declared_replication_actual_size = opts
             .replication_request
             .then(|| get_str(&opts.user_defined, SUFFIX_ACTUAL_OBJECT_SIZE_CAP))
-            .flatten();
+            .flatten()
+            .map(|value| {
+                value
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or(Error::PartMissingOrCorrupt)
+            })
+            .transpose()?;
         let replication_actual_size = if opts.replication_request && quota_context.is_enforced() {
             let observed_size = u64::try_from(object_actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
-            let declared_cap = declared_replication_actual_size
-                .as_deref()
-                .map(|value| value.parse::<u64>().map_err(|_| Error::PartMissingOrCorrupt))
-                .transpose()?
-                .unwrap_or(0);
+            let declared_cap = declared_replication_actual_size.unwrap_or(0);
             let declared_encryption_size = rustfs_utils::http::get_object_encryption_original_size(&fi.metadata)
                 .map_err(Error::other)?
                 .map(u64::try_from)
@@ -3203,17 +6596,22 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 .unwrap_or(0);
             Some(observed_size.max(declared_cap).max(declared_encryption_size))
         } else {
-            None
+            declared_replication_actual_size
         };
         let data_movement_quota_size = data_movement_actual_size_u64.filter(|_| quota_context.is_enforced());
-        let quota_new_size = match data_movement_quota_size.or(replication_actual_size) {
-            Some(size) => size.max(u64::try_from(object_size).map_err(|_| Error::PartMissingOrCorrupt)?),
-            None if quota_context.is_enforced() => u64::try_from(object_actual_size)
-                .map_err(|_| Error::PartMissingOrCorrupt)?
-                .max(u64::try_from(object_size).map_err(|_| Error::PartMissingOrCorrupt)?),
-            None => 0,
+        let quota_new_size = if quota_context.is_enforced() {
+            match data_movement_quota_size.or(replication_actual_size) {
+                Some(size) => size.max(u64::try_from(object_size).map_err(|_| Error::PartMissingOrCorrupt)?),
+                None => u64::try_from(object_actual_size)
+                    .map_err(|_| Error::PartMissingOrCorrupt)?
+                    .max(u64::try_from(object_size).map_err(|_| Error::PartMissingOrCorrupt)?),
+            }
+        } else {
+            0
         };
-        if let Some(rc_crc) = get_header_map(&opts.user_defined, SUFFIX_REPLICATION_SSEC_CRC) {
+        if (opts.replication_request || opts.data_movement)
+            && let Some(rc_crc) = get_header_map(&opts.user_defined, SUFFIX_REPLICATION_SSEC_CRC)
+        {
             if let Ok(rc_crc_bytes) = base64_simd::STANDARD.decode_to_vec(&rc_crc) {
                 fi.checksum = Some(Bytes::from(rc_crc_bytes));
             } else {
@@ -3235,25 +6633,54 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         fi.metadata.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM);
         fi.metadata.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE);
         strip_internal_multipart_metadata(&mut fi.metadata);
+        if !opts.data_movement {
+            rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+        }
+        if opts.restore_copyback {
+            insert_str(
+                &mut fi.metadata,
+                SUFFIX_RESTORE_COPYBACK,
+                rustfs_utils::http::metadata_compat::RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
+            );
+        }
 
+        // A previous coordinator can stop after a minority publication without
+        // undo. A fresh final directory keeps this attempt separate from old
+        // targets; only the certified source generation can publish it.
+        let final_data_dir = Uuid::new_v4();
+        fi.data_dir = Some(final_data_dir);
         fi.size = object_size as i64;
         fi.mod_time = opts.mod_time;
         if fi.mod_time.is_none() {
-            fi.mod_time = Some(OffsetDateTime::now_utc());
+            let now = OffsetDateTime::now_utc();
+            fi.mod_time = Some(match &predecessors {
+                Some(predecessors) => predecessors.commit_time(now)?,
+                None => now,
+            });
         }
 
         // etag
-        let etag = resolve_complete_etag(opts, &uploaded_parts);
+        let (etag, encrypted_etag) = resolve_complete_etag(opts, &uploaded_parts, &fi.parts);
+        let encrypted_etag = encrypted_etag
+            || preserved_encrypted_etag
+                && fi.version_id.filter(|version| !version.is_nil()) == source_condition.lineage.original_version_id;
 
-        // An upload can contain parts from an older writer or a peer. Until
-        // every part's format is attested, keep its ETag out of keyless lists.
+        // New writes attest their selected parts. Same-version internal moves
+        // and restores can retain the proof from quorum-validated source metadata.
         rustfs_utils::http::metadata_compat::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG);
+        if encrypted_etag {
+            insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
+        }
 
         fi.metadata.insert("etag".to_owned(), etag);
 
         let persist_encryption_original_size = should_persist_encryption_original_size(&fi.metadata);
-        if persist_encryption_original_size && let Some(layout_token) = quorum_validated_layout_token {
-            insert_str(&mut fi.metadata, crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX, layout_token);
+        if persist_encryption_original_size && quorum_validated_layout_token.is_some() {
+            insert_str(
+                &mut fi.metadata,
+                crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
+                final_data_dir.to_string(),
+            );
         } else {
             rustfs_utils::http::metadata_compat::remove_str(
                 &mut fi.metadata,
@@ -3273,12 +6700,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if persist_encryption_original_size {
                     fi.metadata
                         .insert("x-rustfs-encryption-original-size".to_string(), actual_size.to_string());
-                }
-            } else if let Some(actual_size) = declared_replication_actual_size {
-                insert_str(&mut fi.metadata, SUFFIX_ACTUAL_SIZE, actual_size.clone());
-                if persist_encryption_original_size {
-                    fi.metadata
-                        .insert("x-rustfs-encryption-original-size".to_string(), actual_size);
                 }
             }
         } else {
@@ -3313,30 +6734,176 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         // recently. Only an absent version has no local state to compare;
         // other read failures must leave the upload retryable rather than
         // committing inbound metadata without the LWW check.
-        if crate::set_disk::ops::object::replication_lww_applicable(opts)
-            && let Some(version_id) = fi.version_id
+        //
+        // Create can name the version to replace without repeating it at Complete.
+        // Reuse the locked cross-pool predecessor when available. Replication
+        // judges the destination set's version and metadata together.
+        let snapshot_state = opts.object_lock_config_snapshot.as_deref().map(|snapshot| snapshot.state());
+        let need_worm_lookup = !opts.data_movement
+            && !opts.restore_copyback
+            && !crate::bucket::utils::is_meta_bucketname(bucket)
+            && snapshot_state.is_some_and(|state| !matches!(state, ObjectLockConfigState::ConfirmedAbsent));
+        let replication_lww_applicable = crate::set_disk::ops::object::replication_lww_applicable(opts);
+        let target_version_id = fi.version_id.or_else(|| need_worm_lookup.then(Uuid::nil));
+        if (need_worm_lookup || replication_lww_applicable)
+            && let Some(version_id) = target_version_id
         {
-            match self
-                .get_object_info(
-                    bucket,
-                    object,
-                    &ObjectOptions {
-                        version_id: Some(version_id.to_string()),
-                        no_lock: true,
-                        metadata_cache_safe: false,
-                        versioned: opts.versioned,
-                        version_suspended: opts.version_suspended,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(existing) => {
-                    let stored = crate::set_disk::ops::object::stored_replication_category_metadata(&existing);
-                    crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, &stored, opts);
+            let local;
+            let existing = match &predecessors {
+                Some(predecessors) => Ok(predecessors.replaced().filter(|info| !info.delete_marker)),
+                None => {
+                    local = self
+                        .get_object_info(
+                            bucket,
+                            object,
+                            &ObjectOptions {
+                                version_id: Some(version_id.to_string()),
+                                no_lock: true,
+                                metadata_cache_safe: false,
+                                versioned: opts.versioned,
+                                version_suspended: opts.version_suspended,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    local.as_ref().map(Some).map_err(Clone::clone)
                 }
-                // Version absent: first replication of this version, nothing
-                // local to compare — the normal path, not a degraded one.
+            };
+            match existing {
+                Ok(Some(existing)) => {
+                    if !opts.data_movement && !opts.restore_copyback && !crate::bucket::utils::is_meta_bucketname(bucket) {
+                        let effective_state = snapshot_state.unwrap_or(&ObjectLockConfigState::ConfirmedAbsent);
+                        if check_object_lock_for_deletion_with_state(effective_state, existing, false)?.is_some() {
+                            if !replication_write_may_pass_worm_gate_with_inbound_metadata(
+                                effective_state,
+                                existing,
+                                opts,
+                                &fi.metadata,
+                            )? {
+                                return Err(StorageError::PrefixAccessDenied(bucket.to_string(), object.to_string()));
+                            }
+
+                            // A WORM-locked existing version's payload, `data_dir`,
+                            // ETag, and `mod_time` are immutable. Commit only the
+                            // LWW-judged metadata categories via
+                            // `update_object_meta_with_opts` instead of `rename_data`.
+                            let metadata_lookup_opts = ObjectOptions {
+                                version_id: Some(version_id.to_string()),
+                                no_lock: true,
+                                metadata_cache_safe: false,
+                                versioned: opts.versioned,
+                                version_suspended: opts.version_suspended,
+                                include_part_checksums: true,
+                                ..Default::default()
+                            };
+                            let (mut existing_fi, _, existing_disks) = self
+                                .get_object_fileinfo_for_metadata_update(bucket, object, &metadata_lookup_opts)
+                                .await?
+                                .into_owned();
+                            let metadata_changed =
+                                crate::set_disk::ops::object::apply_replication_lww_categories_to_locked_metadata(
+                                    &mut existing_fi.metadata,
+                                    &fi.metadata,
+                                    opts,
+                                );
+
+                            #[cfg(test)]
+                            pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeLockLost).await;
+                            if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                                || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
+                            {
+                                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                                    mode: "complete_multipart_upload_commit",
+                                    bucket: bucket.to_string(),
+                                    object: object.to_string(),
+                                    required: 1,
+                                    achieved: 0,
+                                });
+                            }
+                            if opts
+                                .namespace_lock_fence
+                                .as_ref()
+                                .is_some_and(NamespaceLockFence::is_lock_lost)
+                            {
+                                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                                    mode: "complete_multipart_upload_outer_lock",
+                                    bucket: bucket.to_string(),
+                                    object: object.to_string(),
+                                    required: 1,
+                                    achieved: 0,
+                                });
+                            }
+                            if upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                                    mode: "complete_multipart_upload_commit",
+                                    bucket: RUSTFS_META_MULTIPART_BUCKET.to_string(),
+                                    object: upload_id_path.clone(),
+                                    required: 1,
+                                    achieved: 0,
+                                });
+                            }
+                            ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+                            self.require_current_restore_operation_id(
+                                bucket,
+                                object,
+                                opts,
+                                expected_restore_operation_id,
+                                "complete_multipart_upload_commit",
+                            )
+                            .await?;
+
+                            if metadata_changed {
+                                self.update_object_meta_with_opts(
+                                    bucket,
+                                    object,
+                                    &existing_fi,
+                                    &existing_disks,
+                                    &crate::disk::UpdateMetadataOpts {
+                                        replace_user_metadata: true,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
+                                self.invalidate_get_object_metadata_cache(bucket, object).await;
+                            }
+
+                            drop(object_lock_guard.take());
+                            drop(store_object_guards.take());
+                            drop(decommission_capacity_guard.take());
+                            if let Err(err) = self
+                                .delete_all_with_quorum(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path, write_quorum)
+                                .await
+                            {
+                                warn!(
+                                    bucket = %bucket,
+                                    object = %object,
+                                    upload_id = %upload_id,
+                                    error = ?err,
+                                    "completed multipart upload staging cleanup did not reach write quorum"
+                                );
+                            }
+                            drop(upload_guard.take());
+                            remove_capped_multipart_staging_semaphore(&upload_id_path);
+
+                            return Ok(ObjectInfo::from_file_info(
+                                &existing_fi,
+                                bucket,
+                                object,
+                                opts.versioned || opts.version_suspended,
+                            ));
+                        }
+                    }
+                    if replication_lww_applicable {
+                        crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, Some(existing), opts);
+                    }
+                }
+                Ok(None) => {}
+                // A null delete marker has no protected payload to replace.
+                Err(StorageError::MethodNotAllowed) if version_id.is_nil() => {}
+                // Version absent: a fresh version id or the first replication
+                // of this version, nothing local to judge or compare — the
+                // normal path, not a degraded one.
                 Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
                 Err(err) => return Err(err),
             }
@@ -3362,6 +6929,10 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID, upload_id.to_owned());
         }
 
+        // Multipart parts are physical files even when a legacy migration
+        // inherited an inline marker. Normalize after all metadata merges,
+        // preserving the captured original FI/backup identity unchanged.
+        rustfs_utils::http::remove_str(&mut fi.metadata, SUFFIX_INLINE_DATA);
         for meta in parts_metadatas.iter_mut() {
             if meta.has_valid_erasure_geometry() {
                 meta.size = fi.size;
@@ -3371,27 +6942,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 meta.replication_state_internal = fi.replication_state_internal.clone();
                 meta.versioned = opts.versioned || opts.version_suspended;
                 meta.version_id = fi.version_id;
+                meta.data_dir = fi.data_dir;
                 meta.checksum = fi.checksum.clone();
-            }
-        }
-
-        let completed_part_numbers = fi.parts.iter().map(|part| part.number).collect::<HashSet<_>>();
-        let upload_data_dir = curr_fi.data_dir.unwrap_or(Uuid::nil()).to_string();
-        let mut parts = Vec::with_capacity(curr_fi.parts.len());
-
-        for p in curr_fi.parts.iter() {
-            parts.push(path_join_buf(&[
-                &upload_id_path,
-                upload_data_dir.as_str(),
-                format!("part.{}.meta", p.number).as_str(),
-            ]));
-
-            if !completed_part_numbers.contains(&p.number) {
-                parts.push(path_join_buf(&[
-                    &upload_id_path,
-                    upload_data_dir.as_str(),
-                    format!("part.{}", p.number).as_str(),
-                ]));
             }
         }
 
@@ -3404,9 +6956,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         #[cfg(test)]
         pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeLockLost).await;
         if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-            || decommission_object_lock_guard
-                .as_ref()
-                .is_some_and(|guard| guard.is_lock_lost())
+            || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
         {
             return Err(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "complete_multipart_upload_commit",
@@ -3449,6 +6999,39 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         )
         .await?;
 
+        if (opts.restore_copyback || !opts.versioned)
+            && !crate::bucket::utils::is_meta_bucketname(bucket)
+            && let Some(snapshot) = opts.object_lock_config_snapshot.as_deref()
+            && !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)
+        {
+            // Check the physical replacement, not necessarily the latest version.
+            let current = self
+                .get_object_info(
+                    bucket,
+                    object,
+                    &ObjectOptions {
+                        version_id: Some(fi.version_id.unwrap_or_default().to_string()),
+                        no_lock: true,
+                        metadata_cache_safe: false,
+                        versioned: opts.versioned,
+                        version_suspended: opts.version_suspended,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            match current {
+                Ok(existing) => {
+                    if check_object_lock_for_deletion_with_state(snapshot.state(), &existing, false)?.is_some() {
+                        return Err(StorageError::PrefixAccessDenied(bucket.to_string(), object.to_string()));
+                    }
+                }
+                // A null delete marker has no protected payload to replace.
+                Err(StorageError::MethodNotAllowed) if !opts.restore_copyback => {}
+                Err(err) if !opts.restore_copyback && (is_err_object_not_found(&err) || is_err_version_not_found(&err)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
         if opts.data_movement
             && opts.http_preconditions.is_some()
             && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -3485,9 +7068,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
         }
         if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-            || decommission_object_lock_guard
-                .as_ref()
-                .is_some_and(|guard| guard.is_lock_lost())
+            || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
         {
             return Err(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "complete_multipart_upload_commit",
@@ -3523,9 +7104,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
         // Complete has already acquired the object and upload-id namespaces.
         // Recheck decommission capacity only after those locks, and retain the
-        // guard through the durable rename below.
+        // pool metadata guard through the Rebalance check and durable rename.
         if decommission_capacity_guard.is_none()
-            && let Some(store) = opts.decommission_capacity_admission.as_ref()
+            && let Some(store) = multipool_store.or(opts.decommission_capacity_admission.as_deref())
         {
             decommission_capacity_guard = Some(
                 store
@@ -3535,6 +7116,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     )
                     .await?,
             );
+        }
+        if let Some((store, _)) = routing
+            && store.is_pool_rebalancing(self.pool_index).await
+        {
+            return Err(Error::SlowDown);
         }
 
         let transaction_fencing_proof = object_transaction_fencing_fleet_proof();
@@ -3547,9 +7133,27 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             None
         };
 
+        let transaction_epoch =
+            transaction_epoch_fence.map(|_| assign_object_transaction_epoch(&shuffle_disks, &mut parts_metadatas));
+        if let Some(epoch) = transaction_epoch {
+            fi.set_object_transaction_epoch(epoch);
+        }
+        // Hash the final common metadata after every publication field is set;
+        // quota tokens are per disk and excluded by the native normalizer.
+        source_condition.attach(&mut fi)?;
+        for metadata in parts_metadatas
+            .iter_mut()
+            .filter(|metadata| metadata.has_valid_erasure_geometry())
+        {
+            copy_publication_controls(&fi.metadata, &mut metadata.metadata)?;
+        }
+
+        let put_usage = predecessors.as_deref().map(|previous| previous.usage_receipt()).transpose()?;
         let quota_old_size = if quota_context.is_enforced() {
             if opts.data_movement {
                 quota_new_size
+            } else if let Some(usage) = &put_usage {
+                usage.replaced_size()
             } else {
                 reservation::replaced_logical_size(&self, bucket, object, opts).await?
             }
@@ -3577,11 +7181,33 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 }
             }
         } else {
-            (shuffle_disks.clone(), vec![None; shuffle_disks.len()])
+            (shuffle_disks, Vec::new())
         };
-        let transaction_epoch =
-            transaction_epoch_fence.map(|_| assign_object_transaction_epoch(&commit_disks, &mut parts_metadatas));
-
+        let can_skip_part_cleanup = !needs_upgrade
+            && commit_disks
+                .iter()
+                .all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()));
+        let parts = if can_skip_part_cleanup {
+            Vec::new()
+        } else {
+            let completed_part_numbers = fi.parts.iter().map(|part| part.number).collect::<HashSet<_>>();
+            let mut parts = Vec::with_capacity(staged_part_numbers.len());
+            for part_number in staged_part_numbers {
+                parts.push(path_join_buf(&[
+                    &upload_id_path,
+                    upload_data_dir.as_str(),
+                    format!("part.{part_number}.meta").as_str(),
+                ]));
+                if !completed_part_numbers.contains(&part_number) {
+                    parts.push(path_join_buf(&[
+                        &upload_id_path,
+                        upload_data_dir.as_str(),
+                        format!("part.{part_number}").as_str(),
+                    ]));
+                }
+            }
+            parts
+        };
         let commit_set = self.clone();
         let commit_bucket = bucket.to_owned();
         let commit_object = object.to_owned();
@@ -3594,9 +7220,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
         let commit_is_versioned = opts.versioned || opts.version_suspended;
         let commit_capacity_scope_token = opts.capacity_scope_token;
-        let commit_object_lock_guard = object_lock_guard.take();
-        let commit_decommission_object_lock_guard = decommission_object_lock_guard.take();
-        let commit_decommission_capacity_guard = decommission_capacity_guard.take();
+        let commit_object_lock_guard = object_lock_guard.take().map(Arc::new);
+        let commit_object_lock_config_snapshot = opts.object_lock_config_snapshot.clone();
+        let commit_store_object_guards = store_object_guards;
+        let multipool_publication = multipool_locks.is_some();
+        let commit_decommission_capacity_guard = decommission_capacity_guard.take().map(Arc::new);
         // CompleteMultipartUpload is an S3 publication boundary: after a
         // successful response, the object must be immediately readable and
         // usable as a CopyObject source. Do not return on rename quorum while
@@ -3605,10 +7233,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         let detach_commit_owner =
             write_context.has_borrowed_owner() || commit_allows_early_ack || upload_guard.is_some() || quota_mutation_fence;
         let commit = async move {
-            let write_context = write_context;
+            let write_context = Arc::new(write_context);
             let mut _object_lock_guard = commit_object_lock_guard;
-            let mut _decommission_object_lock_guard = commit_decommission_object_lock_guard;
-            let mut _upload_guard = upload_guard;
+            let _object_lock_config_snapshot = commit_object_lock_config_snapshot;
+            let mut _store_object_guards = commit_store_object_guards;
+            let mut _upload_guard = upload_guard.map(Arc::new);
             let mut _decommission_capacity_guard = commit_decommission_capacity_guard;
             let mut quota_reservation = quota_reservation;
             let complete_tail_stage_start = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
@@ -3622,15 +7251,22 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if crash_inject::should_crash_at(CrashPoint::MultipartBeforeCommitRename, &commit_object) {
                     return Err(StorageError::Unexpected);
                 }
+                #[cfg(feature = "dst")]
+                if should_dst_crash_multipart(
+                    &commit_disks,
+                    rustfs_dst_faults::crash::CrashPoint::MultipartBeforeCommitRename,
+                    &commit_bucket,
+                    &commit_object,
+                ) {
+                    return Err(StorageError::Unexpected);
+                }
                 quota_reservation.mark_commit_started().await?;
                 #[cfg(any(test, feature = "test-util"))]
                 pause_multipart_commit(&commit_bucket, &commit_object, MultipartCommitPause::BeforeQuotaRename).await;
                 if quota_reservation.is_lock_lost()
                     || write_context.is_lock_lost()
                     || _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-                    || _decommission_object_lock_guard
-                        .as_ref()
-                        .is_some_and(|guard| guard.is_lock_lost())
+                    || _store_object_guards.as_deref().is_some_and(has_lost_store_lock)
                     || _upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                     || commit_namespace_lock_fence
                         .as_ref()
@@ -3682,9 +7318,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if quota_reservation.is_lock_lost()
                     || write_context.is_lock_lost()
                     || _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-                    || _decommission_object_lock_guard
-                        .as_ref()
-                        .is_some_and(|guard| guard.is_lock_lost())
+                    || _store_object_guards.as_deref().is_some_and(has_lost_store_lock)
                     || _upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                     || commit_namespace_lock_fence
                         .as_ref()
@@ -3725,7 +7359,20 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // (rustfs/backlog#1009): CompleteMultipartUpload keeps its pre-commit
             // `get_object_info` lookup, so the backfill has no consumer here yet.
             Self::assign_rename_data_indexes(&mut parts_metadatas);
-            // Disk deadlines can expire before physical publication or failure undo drains.
+            // Per-disk deadlines can expire before publication or Undo drains.
+            // Share the real namespace leases with those physical owners, not
+            // only the pending-commit counter. The local copies retain the
+            // existing successful release points before/after source cleanup.
+            let multipart_commit_owner = crate::set_disk::core::io_primitives::MultipartLogicalGuards::new((
+                write_context.clone(),
+                _object_lock_guard.clone(),
+                _store_object_guards.clone(),
+                _upload_guard.clone(),
+                _decommission_capacity_guard.clone(),
+                commit_namespace_lock_fence.clone(),
+                commit_bucket_lifecycle_lock_fence.clone(),
+            ));
+            let commit_rename_started = Instant::now();
             let mut rename_result = SetDisks::rename_data_owned_with_fence(
                 &commit_disks,
                 (RUSTFS_META_MULTIPART_BUCKET, &commit_upload_id_path),
@@ -3733,14 +7380,26 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 (&commit_bucket, &commit_object),
                 commit_allows_early_ack,
                 crate::set_disk::core::io_primitives::RenameDataFenceOptions::new(write_quorum, None)
+                    .with_multipart_proof_authority(commit_set.multipart_proof_verification_context())
+                    .with_multipart_commit_owner(multipart_commit_owner)
                     .with_namespace_commit_guard(
                         (!crate::bucket::utils::is_meta_bucketname(&commit_bucket))
-                            .then(|| commit_set.ctx.begin_namespace_commit()),
+                            .then(|| commit_set.ctx.begin_namespace_commit_for_bucket(&commit_bucket)),
                     ),
             )
             .await;
+            let commit_rename_elapsed = commit_rename_started.elapsed();
             if let Ok(rename_commit) = rename_result.as_mut() {
-                commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, &rename_commit.capacity_disks);
+                if let Some(guard) = _object_lock_guard.as_deref() {
+                    let contended = guard.contended();
+                    rustfs_io_metrics::record_commit_lock_held_rename(contended, commit_rename_elapsed);
+                    rustfs_io_metrics::record_commit_vote_rpcs(
+                        "complete_multipart_upload_commit",
+                        contended,
+                        u64::from(guard.vote_rpcs_dispatched()),
+                    );
+                }
+                commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, rename_commit.capacity_disks());
                 debug_assert!(
                     rename_commit.tail_drain.is_none(),
                     "multipart completion disables early ACK and must not detach a rename tail"
@@ -3767,6 +7426,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             let needs_immediate_heal = rename_commit.needs_immediate_heal();
             let op_old_dir = rename_commit.data_dir;
             let cleanup_disks = rename_commit.cleanup_disks;
+            let old_current_size = rename_commit.old_current_size;
             let committed_file_info = rename_commit.committed_file_info;
 
             if needs_immediate_heal {
@@ -3809,6 +7469,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             if crash_inject::should_crash_at(CrashPoint::MultipartAfterCommitBeforePartsCleanup, &commit_object) {
                 return Err(StorageError::Unexpected);
             }
+            #[cfg(feature = "dst")]
+            if should_dst_crash_multipart(
+                &commit_disks,
+                rustfs_dst_faults::crash::CrashPoint::MultipartAfterCommitBeforeCleanup,
+                &commit_bucket,
+                &commit_object,
+            ) {
+                return Err(StorageError::Unexpected);
+            }
 
             fi = committed_file_info;
             let committed_dir = fi.data_dir.unwrap_or_default().to_string();
@@ -3823,8 +7492,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 .await;
 
             drop(_object_lock_guard.take()); // release the object lock before multipart cleanup IO.
+            if multipool_publication {
+                drop(_store_object_guards.take());
+            }
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             pause_multipart_commit(&commit_bucket, &commit_object, MultipartCommitPause::AfterObjectPublication).await;
 
             // backlog#946: reclaim the stale per-part metadata (and any superfluous
@@ -3835,7 +7507,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // parts; deleting them before the commit would strand the upload
             // permanently. This mirrors the "clean up only after commit" pattern
             // already used for the old data-dir GC and the upload-dir delete_all below.
-            commit_set.cleanup_multipart_path(&parts).await;
+            if !can_skip_part_cleanup {
+                commit_set.cleanup_multipart_path(&parts).await;
+            }
 
             if let Some(old_dir) = op_old_dir {
                 // backlog#898: best-effort reclaim of the dereferenced old data dir.
@@ -3851,9 +7525,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         write_quorum,
                     )
                     .await;
-                commit_set
-                    .report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup)
-                    .await;
+                commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
             }
 
             if let Some(stage_start) = complete_tail_stage_start {
@@ -3878,14 +7550,18 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     "completed multipart upload staging cleanup did not reach write quorum"
                 );
             }
+            release_multipart_staging_upload(&commit_set.ctx, &commit_bucket, &commit_upload_id_path);
 
             drop(_upload_guard.take());
 
-            Ok(ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned))
+            let mut obj_info = ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned);
+            obj_info.backfilled_old_current_size = old_current_size;
+            obj_info.put_usage = put_usage;
+            Ok(obj_info)
         };
 
         let result = if detach_commit_owner {
-            tokio::spawn(commit)
+            tokio::spawn(crate::disk::with_optional_resource_unit(crate::disk::current_resource_unit(), commit))
                 .await
                 .map_err(|err| Error::other(format!("complete_multipart_upload commit task failed: {err}")))?
         } else {
@@ -3896,6 +7572,53 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         }
         result
     }
+}
+
+/// All current initial heads precede native publication, which consumes a
+/// canonical head atomically. Restores persist status in the same head write;
+/// old or upgraded native-v1 heads deliberately remain ambiguous. Unknown or
+/// partial observations take the existing strict destination replay path.
+fn initial_multipart_source_observations(selected: &FileInfo, observations: &[FileInfo]) -> bool {
+    let geometry = &selected.erasure;
+    if observations.is_empty()
+        || observations.len() != geometry.distribution.len()
+        || geometry.data_blocks.checked_add(geometry.parity_blocks) != Some(observations.len())
+        || selected.size != 0
+        || !selected.parts.is_empty()
+        || selected.data_dir.is_none_or(|directory| directory.is_nil())
+        || !is_initial_native_source(selected).is_ok_and(|initial| initial)
+    {
+        return false;
+    }
+    observations.iter().enumerate().all(|(slot, source)| {
+        file_info_is_valid_for_metadata(source)
+            && is_initial_native_source(source).is_ok_and(|initial| initial)
+            && source.size == 0
+            && source.parts.is_empty()
+            && source.data_dir == selected.data_dir
+            && source.mod_time == selected.mod_time
+            && source.version_id.filter(|version| !version.is_nil()) == selected.version_id.filter(|version| !version.is_nil())
+            && source.metadata == selected.metadata
+            && source.checksum == selected.checksum
+            && source.mode == selected.mode
+            && source.written_by_version == selected.written_by_version
+            && source.mark_deleted == selected.mark_deleted
+            && source.replication_state_internal == selected.replication_state_internal
+            && source.transition_status == selected.transition_status
+            && source.transition_tier == selected.transition_tier
+            && source.transitioned_objname == selected.transitioned_objname
+            && source.transition_version_id == selected.transition_version_id
+            && source.transition_version == selected.transition_version
+            && source.transition_version_state == selected.transition_version_state
+            && source.expire_restored == selected.expire_restored
+            && source.erasure.algorithm == geometry.algorithm
+            && source.erasure.checksums == geometry.checksums
+            && source.erasure.data_blocks == geometry.data_blocks
+            && source.erasure.parity_blocks == geometry.parity_blocks
+            && source.erasure.block_size == geometry.block_size
+            && source.erasure.distribution == geometry.distribution
+            && geometry.distribution.get(slot) == Some(&source.erasure.index)
+    })
 }
 
 fn mark_multipart_completion_replayed(mut info: ObjectInfo) -> ObjectInfo {
@@ -3950,19 +7673,67 @@ fn completed_multipart_upload_matches(
     Ok(true)
 }
 
+// Capture only the original staged proof, before completion applies metadata
+// updates. Publication must also retain the source lineage's version.
+fn preserves_staged_encrypted_etag_proof(fi: &FileInfo, opts: &ObjectOptions, restore_operation_id: Option<Uuid>) -> bool {
+    if opts.replication_request {
+        return false;
+    }
+    let movement = opts.data_movement
+        && opts.version_id.is_some()
+        && get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD)
+            .is_some_and(|identity| !identity.is_empty());
+    // Commit rechecks this operation against the live object under its lock.
+    let restore = restore_operation_id
+        .is_some_and(|expected| restore_operation_id_from_metadata(&fi.metadata).is_ok_and(|id| id == Some(expected)));
+    if !movement && !restore {
+        return false;
+    }
+    let Ok(version) = opts.version_id.as_deref().map(Uuid::parse_str).transpose() else {
+        return false;
+    };
+    let Some(etag) = opts.preserve_etag.as_deref().filter(|etag| !etag.is_empty()) else {
+        return false;
+    };
+    version.filter(|version| !version.is_nil()) == fi.version_id.filter(|version| !version.is_nil())
+        && fi.metadata.get("etag").map(String::as_str) == Some(etag)
+        && get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG) == Some("v1")
+}
+
+// A missing ID on disk denotes the null version, but a missing request ID
+// means "latest" and cannot authorize publication to a particular version.
+fn require_multipart_restore_target(opts: &ObjectOptions, physical: Option<Uuid>) -> Result<()> {
+    let selected = opts.version_id.as_deref().ok_or(StorageError::PreconditionFailed)?;
+    if Uuid::parse_str(selected)? != physical.unwrap_or_default() {
+        return Err(StorageError::PreconditionFailed);
+    }
+    Ok(())
+}
+
 /// Final ETag for a completed multipart object. An authorized replication
 /// request preserves the source ETag so the replication HEAD comparison
 /// converges even when the source ETag is not derivable from the uploaded
 /// parts (foreign-origin objects, ciphertext-derived ETags); the internal
 /// metadata override comes next; otherwise the ETag is computed from parts.
-fn resolve_complete_etag(opts: &ObjectOptions, uploaded_parts: &[CompletePart]) -> String {
-    if let Some(etag) = opts.preserve_etag.as_ref().filter(|etag| !etag.is_empty()) {
-        return etag.clone();
+fn resolve_complete_etag(
+    opts: &ObjectOptions,
+    uploaded_parts: &[CompletePart],
+    stored_parts: &[ObjectPartInfo],
+) -> (String, bool) {
+    let preserved = opts
+        .preserve_etag
+        .as_ref()
+        .filter(|etag| !etag.is_empty())
+        .or_else(|| opts.user_defined.get("etag"));
+    let protected_parts = !stored_parts.is_empty() && stored_parts.iter().all(|part| part.encrypted_etag);
+    if let Some(etag) = preserved
+        && !protected_parts
+    {
+        return (etag.clone(), false);
     }
-    if let Some(etag) = opts.user_defined.get("etag") {
-        return etag.clone();
-    }
-    get_complete_multipart_md5(uploaded_parts)
+    let computed = get_complete_multipart_md5(uploaded_parts);
+    let encrypted_etag = protected_parts && preserved.is_none_or(|etag| etag == &computed);
+    (preserved.cloned().unwrap_or(computed), encrypted_etag)
 }
 
 /// Serialize the object-level checksum record that `complete_multipart_upload`
@@ -3982,7 +7753,11 @@ fn resolve_complete_etag(opts: &ObjectOptions, uploaded_parts: &[CompletePart]) 
 /// to be handed the merged type explicitly. It must *not* be rebuilt from
 /// `combined`: hashing the concatenated part digests yields the COMPOSITE value,
 /// a different number than the merged full-object one the client sent.
-fn multipart_object_checksum_record(
+///
+/// # Errors
+///
+/// Returns an error if the composite checksum cannot be computed for the supplied type.
+pub fn multipart_object_checksum_record(
     mut full_object: rustfs_rio::Checksum,
     mut checksum_type: rustfs_rio::ChecksumType,
     combined: &[u8],
@@ -4003,6699 +7778,13 @@ fn multipart_object_checksum_record(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::storageclass::lookup_config_for_pools_without_env;
-    use crate::disk::ReadOptions;
-    use crate::disk::{endpoint::Endpoint, format::FormatV3};
-    use crate::layout::endpoints::SetupType;
-    use crate::services::notification_sys::install_remote_version_state_fleet_proof_for_test;
-    use crate::set_disk::core::io_primitives::{ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, rename_fanout_barrier};
-    use crate::set_disk::get_lock_acquire_timeout;
-    // No-locker helpers resolve to the isolated-context variants (see
-    // `hermetic_set_disks_isolated`); the guard-based tests build through
-    // `hermetic_set_disks_with_lockers`, which stays on the bootstrap context
-    // so their own ambient SetupTypeGuard flip remains visible to them.
-    use crate::set_disk::ops::object::hermetic_set_disks_support::{
-        hermetic_set_disks_for_pool_with_default_parity_isolated as hermetic_set_disks_for_pool_with_default_parity,
-        hermetic_set_disks_isolated as hermetic_set_disks, hermetic_set_disks_with_lockers,
-        hermetic_set_disks_with_lockers_and_ctx,
-    };
-    use crate::set_disk::ops::object::{PutObjectCommitBarrier, PutObjectCommitPause};
-    use crate::storage_api_contracts::namespace::NamespaceLocking as _;
-    use crate::storage_api_contracts::object::ObjectIO as _;
-    use rustfs_config::server_config::KVS;
-    use rustfs_lock::{LockClient, client::local::LocalClient};
-    use serial_test::serial;
-    use std::{
-        collections::HashSet,
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
-    };
-    use tempfile::TempDir;
-    use tokio::sync::{Notify, RwLock};
-
-    #[tokio::test]
-    async fn multipart_writer_setup_opens_disks_concurrently_and_preserves_error_slots() {
-        use crate::cluster::rpc::internode_data_transport::{
-            InternodeDataTransport, InternodeDataTransportCapabilities, ReadStreamRequest, WalkDirStreamRequest,
-            WriteStreamRequest,
-        };
-        use crate::cluster::rpc::remote_disk::RemoteDisk;
-        use crate::disk::{Disk, FileReader, FileWriter};
-
-        #[derive(Debug)]
-        struct BarrierTransport {
-            barrier: Arc<tokio::sync::Barrier>,
-            fail: bool,
-        }
-        #[async_trait::async_trait]
-        impl InternodeDataTransport for BarrierTransport {
-            async fn open_read(&self, _: ReadStreamRequest) -> disk::error::Result<FileReader> {
-                unreachable!("writer setup must not read")
-            }
-            async fn open_walk_dir(&self, _: WalkDirStreamRequest) -> disk::error::Result<FileReader> {
-                unreachable!("writer setup must not list")
-            }
-            async fn open_write(&self, request: WriteStreamRequest) -> disk::error::Result<FileWriter> {
-                assert_eq!(request.volume, RUSTFS_META_TMP_BUCKET);
-                assert_eq!(request.path, "upload/part.1");
-                self.barrier.wait().await;
-                if self.fail {
-                    Err(DiskError::FileAccessDenied)
-                } else {
-                    Ok(Box::new(tokio::io::sink()))
-                }
-            }
-            fn name(&self) -> &'static str {
-                "multipart-writer-test"
-            }
-            fn capabilities(&self) -> InternodeDataTransportCapabilities {
-                InternodeDataTransportCapabilities::tcp_http()
-            }
-        }
-
-        let barrier = Arc::new(tokio::sync::Barrier::new(3));
-        let mut disks = Vec::new();
-        for i in 0..3 {
-            let endpoint = Endpoint {
-                url: url::Url::parse(&format!("http://multipart-test.invalid:9000/disk{i}")).expect("endpoint"),
-                is_local: false,
-                pool_idx: 0,
-                set_idx: 0,
-                disk_idx: i,
-            };
-            let disk = RemoteDisk::new(
-                &endpoint,
-                &DiskOption {
-                    cleanup: false,
-                    health_check: false,
-                },
-                Arc::new(BarrierTransport {
-                    barrier: Arc::clone(&barrier),
-                    fail: i == 1,
-                }),
-            )
-            .await
-            .expect("remote disk");
-            disks.push(Some(Arc::new(Disk::Remote(Box::new(disk)))));
-        }
-        disks.insert(1, None);
-        // A serial opener cannot cross the barrier. The timeout only bounds failures;
-        // the assertion depends on all three independent openers making progress.
-        let (writers, errors) =
-            tokio::time::timeout(Duration::from_secs(10), create_part_writers(&disks, "upload/part.1", 1024, 256))
-                .await
-                .expect("all disk openers must be polled concurrently");
-        assert_eq!(writers.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, false, true]);
-        assert_eq!(errors, [None, Some(DiskError::DiskNotFound), Some(DiskError::FileAccessDenied), None]);
-    }
-
-    #[test]
-    fn multipart_bucket_incarnation_metadata_is_consistent_and_non_nil() {
-        let incarnation = Uuid::new_v4();
-        let mut metadata = HashMap::new();
-        insert_str(&mut metadata, SUFFIX_BUCKET_INCARNATION_ID, incarnation.to_string());
-        assert_eq!(multipart_bucket_incarnation_id(&metadata).unwrap(), Some(incarnation));
-
-        metadata.insert("x-minio-internal-bucket-incarnation-id".to_string(), Uuid::new_v4().to_string());
-        assert!(multipart_bucket_incarnation_id(&metadata).is_err());
-
-        let mut nil_metadata = HashMap::new();
-        insert_str(&mut nil_metadata, SUFFIX_BUCKET_INCARNATION_ID, Uuid::nil().to_string());
-        assert!(multipart_bucket_incarnation_id(&nil_metadata).is_err());
-    }
-
-    #[test]
-    fn multipart_size_limit_metadata_is_dual_key_and_fail_closed() {
-        let mut metadata = HashMap::new();
-        insert_str(&mut metadata, SUFFIX_MAX_TOTAL_OBJECT_SIZE, "100".to_string());
-        assert_eq!(multipart_size_limit_from_metadata(&metadata).unwrap(), Some(100));
-
-        metadata.insert("x-minio-internal-max-total-object-size".to_string(), "101".to_string());
-        assert!(multipart_size_limit_from_metadata(&metadata).is_err());
-
-        let mut invalid = HashMap::new();
-        insert_str(&mut invalid, SUFFIX_MAX_TOTAL_OBJECT_SIZE, "-1".to_string());
-        assert!(multipart_size_limit_from_metadata(&invalid).is_err());
-    }
-
-    #[test]
-    fn multipart_size_admission_handles_boundaries_and_overflow() {
-        assert_eq!(admitted_multipart_size(90, 10, 100).unwrap(), 100);
-        assert!(matches!(
-            admitted_multipart_size(90, 11, 100),
-            Err(StorageError::EntityTooLarge(101, 100))
-        ));
-        assert!(admitted_multipart_size(u64::MAX - 1, 1, u64::MAX).is_ok());
-        assert!(matches!(
-            admitted_multipart_size(u64::MAX, 1, u64::MAX),
-            Err(StorageError::InvalidArgument(_, _, _))
-        ));
-    }
-
-    #[test]
-    fn multipart_bucket_incarnation_gate_accepts_only_current_or_same_lifetime_legacy_uploads() {
-        let expected = Uuid::new_v4();
-        let stale = Uuid::new_v4();
-        let bucket_created = OffsetDateTime::now_utc();
-        let upload_initiated = bucket_created + time::Duration::seconds(1);
-        let mut current_metadata = HashMap::new();
-        insert_str(&mut current_metadata, SUFFIX_BUCKET_INCARNATION_ID, expected.to_string());
-        assert!(multipart_bucket_incarnation_matches(&current_metadata, expected));
-        validate_multipart_bucket_incarnation(&current_metadata, "bucket", "object", "upload", Some(expected), None, None)
-            .expect("a matching stamped upload should pass");
-
-        let missing_metadata = HashMap::new();
-        assert!(!multipart_bucket_incarnation_matches(&missing_metadata, expected));
-        validate_multipart_bucket_incarnation(
-            &missing_metadata,
-            "bucket",
-            "object",
-            "upload",
-            Some(expected),
-            Some(upload_initiated),
-            Some(bucket_created),
-        )
-        .expect("a legacy upload initiated during the current bucket lifetime should pass");
-        assert!(matches!(
-            validate_multipart_bucket_incarnation(
-                &missing_metadata,
-                "bucket",
-                "object",
-                "upload",
-                Some(expected),
-                Some(bucket_created - time::Duration::seconds(1)),
-                Some(bucket_created),
-            ),
-            Err(StorageError::InvalidUploadID(..))
-        ));
-        assert!(matches!(
-            validate_multipart_bucket_incarnation(
-                &missing_metadata,
-                "bucket",
-                "object",
-                "upload",
-                Some(expected),
-                None,
-                Some(bucket_created),
-            ),
-            Err(StorageError::InvalidUploadID(..))
-        ));
-
-        let mut stale_metadata = HashMap::new();
-        insert_str(&mut stale_metadata, SUFFIX_BUCKET_INCARNATION_ID, stale.to_string());
-        assert!(!multipart_bucket_incarnation_matches(&stale_metadata, expected));
-        assert!(matches!(
-            validate_multipart_bucket_incarnation(
-                &stale_metadata,
-                "bucket",
-                "object",
-                "upload",
-                Some(expected),
-                Some(upload_initiated),
-                Some(bucket_created),
-            ),
-            Err(StorageError::InvalidUploadID(..))
-        ));
-    }
-
-    #[test]
-    fn multipart_commit_rejects_missing_or_lost_bucket_lifecycle_fence() {
-        let expected = Uuid::new_v4();
-        let missing = ObjectOptions {
-            expected_bucket_incarnation_id: Some(expected),
-            ..Default::default()
-        };
-        assert!(ensure_multipart_bucket_lifecycle_lock_held("bucket", "object", &missing).is_err());
-
-        let lost = ObjectOptions {
-            expected_bucket_incarnation_id: Some(expected),
-            bucket_lifecycle_lock_fence: Some(NamespaceLockFence::lost_for_test()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            ensure_multipart_bucket_lifecycle_lock_held("bucket", "object", &lost),
-            Err(StorageError::NamespaceLockQuorumUnavailable { .. })
-        ));
-    }
-
-    struct SetupTypeGuard {
-        previous: SetupType,
-    }
-
-    impl SetupTypeGuard {
-        async fn switch_to(next: SetupType) -> Self {
-            let previous = crate::runtime::sources::current_setup_type().await;
-            crate::runtime::sources::set_setup_type(next).await;
-            Self { previous }
-        }
-    }
-
-    impl Drop for SetupTypeGuard {
-        fn drop(&mut self) {
-            let previous = self.previous.clone();
-            let handle = tokio::runtime::Handle::current();
-            std::thread::spawn(move || {
-                handle.block_on(async {
-                    crate::runtime::sources::set_setup_type(previous).await;
-                });
-            })
-            .join()
-            .expect("setup type restore thread should not panic");
-        }
-    }
-
-    #[derive(Debug)]
-    struct SignalingLockClient {
-        inner: Arc<dyn LockClient>,
-        target: std::sync::RwLock<Option<rustfs_lock::ObjectKey>>,
-        observed: std::sync::Mutex<Vec<rustfs_lock::ObjectKey>>,
-        attempts: AtomicUsize,
-        changed: Notify,
-    }
-
-    impl SignalingLockClient {
-        fn new(inner: Arc<dyn LockClient>) -> Self {
-            Self {
-                inner,
-                target: std::sync::RwLock::new(None),
-                observed: std::sync::Mutex::new(Vec::new()),
-                attempts: AtomicUsize::new(0),
-                changed: Notify::new(),
-            }
-        }
-
-        fn set_target(&self, target: rustfs_lock::ObjectKey) {
-            *self.target.write().expect("signaling lock target should be writable") = Some(target);
-        }
-
-        fn clear_observed(&self) {
-            self.observed
-                .lock()
-                .expect("observed lock resources should be writable")
-                .clear();
-        }
-
-        fn observed(&self) -> Vec<rustfs_lock::ObjectKey> {
-            self.observed
-                .lock()
-                .expect("observed lock resources should be readable")
-                .clone()
-        }
-
-        async fn wait_for_attempts(&self, expected: usize) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let changed = self.changed.notified();
-                    if self.attempts.load(Ordering::Acquire) >= expected {
-                        return;
-                    }
-                    changed.await;
-                }
-            })
-            .await
-            .expect("target lock attempt should arrive");
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl LockClient for SignalingLockClient {
-        async fn acquire_lock(&self, request: &rustfs_lock::LockRequest) -> rustfs_lock::Result<rustfs_lock::LockResponse> {
-            self.observed
-                .lock()
-                .expect("observed lock resources should be writable")
-                .push(request.resource.clone());
-            if self.target.read().expect("signaling lock target should be readable").as_ref() == Some(&request.resource) {
-                self.attempts.fetch_add(1, Ordering::Release);
-                self.changed.notify_waiters();
-            }
-            self.inner.acquire_lock(request).await
-        }
-
-        async fn release(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
-            self.inner.release(lock_id).await
-        }
-
-        async fn refresh(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
-            self.inner.refresh(lock_id).await
-        }
-
-        async fn force_release(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
-            self.inner.force_release(lock_id).await
-        }
-
-        async fn check_status(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<Option<rustfs_lock::LockInfo>> {
-            self.inner.check_status(lock_id).await
-        }
-
-        async fn get_stats(&self) -> rustfs_lock::Result<rustfs_lock::LockStats> {
-            self.inner.get_stats().await
-        }
-
-        async fn close(&self) -> rustfs_lock::Result<()> {
-            self.inner.close().await
-        }
-
-        async fn is_online(&self) -> bool {
-            self.inner.is_online().await
-        }
-
-        async fn is_local(&self) -> bool {
-            self.inner.is_local().await
-        }
-    }
-
-    #[derive(Debug)]
-    struct SelectiveLockLossClient {
-        target: Arc<std::sync::RwLock<Option<rustfs_lock::ObjectKey>>>,
-        refresh_calls: Arc<AtomicUsize>,
-        active: tokio::sync::Mutex<HashMap<rustfs_lock::LockId, rustfs_lock::ObjectKey>>,
-    }
-
-    impl SelectiveLockLossClient {
-        fn new(target: Arc<std::sync::RwLock<Option<rustfs_lock::ObjectKey>>>, refresh_calls: Arc<AtomicUsize>) -> Self {
-            Self {
-                target,
-                refresh_calls,
-                active: tokio::sync::Mutex::new(HashMap::new()),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl LockClient for SelectiveLockLossClient {
-        async fn acquire_lock(&self, request: &rustfs_lock::LockRequest) -> rustfs_lock::Result<rustfs_lock::LockResponse> {
-            self.active
-                .lock()
-                .await
-                .insert(request.lock_id.clone(), request.resource.clone());
-            Ok(rustfs_lock::LockResponse::success(
-                rustfs_lock::LockInfo {
-                    id: request.lock_id.clone(),
-                    resource: request.resource.clone(),
-                    lock_type: request.lock_type,
-                    status: rustfs_lock::LockStatus::Acquired,
-                    owner: request.owner.clone(),
-                    acquired_at: std::time::SystemTime::now(),
-                    expires_at: std::time::SystemTime::now() + request.ttl,
-                    last_refreshed: std::time::SystemTime::now(),
-                    metadata: request.metadata.clone(),
-                    priority: request.priority,
-                    wait_start_time: None,
-                },
-                Duration::ZERO,
-            ))
-        }
-
-        async fn release(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
-            Ok(self.active.lock().await.remove(lock_id).is_some())
-        }
-
-        async fn refresh(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
-            let resource = self.active.lock().await.get(lock_id).cloned();
-            let target = self.target.read().expect("lock-loss target should be readable").clone();
-            if resource == target {
-                self.refresh_calls.fetch_add(1, Ordering::Release);
-                return Ok(false);
-            }
-            Ok(resource.is_some())
-        }
-
-        async fn force_release(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
-            self.release(lock_id).await
-        }
-
-        async fn check_status(&self, _lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<Option<rustfs_lock::LockInfo>> {
-            Ok(None)
-        }
-
-        async fn get_stats(&self) -> rustfs_lock::Result<rustfs_lock::LockStats> {
-            Ok(rustfs_lock::LockStats::default())
-        }
-
-        async fn close(&self) -> rustfs_lock::Result<()> {
-            Ok(())
-        }
-
-        async fn is_online(&self) -> bool {
-            true
-        }
-
-        async fn is_local(&self) -> bool {
-            false
-        }
-    }
-
-    async fn non_trash_tmp_entries(temp_dirs: &[TempDir]) -> Vec<String> {
-        let mut leftovers = Vec::new();
-        for temp_dir in temp_dirs {
-            let tmp_path = temp_dir.path().join(RUSTFS_META_TMP_BUCKET);
-            let mut read_dir = match tokio::fs::read_dir(&tmp_path).await {
-                Ok(read_dir) => read_dir,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => panic!("tmp dir {tmp_path:?} should be listable: {err}"),
-            };
-            while let Some(entry) = read_dir.next_entry().await.expect("tmp dir entry should be readable") {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name != ".trash" {
-                    leftovers.push(format!("{}/{name}", tmp_path.display()));
-                }
-            }
-        }
-        leftovers
-    }
-
-    async fn make_bucket_on_all(disks: &[DiskStore], bucket: &str) {
-        for disk in disks {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-    }
-
-    #[test]
-    fn orphan_multipart_identity_requires_canonical_upload_id() {
-        let created = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10);
-        let id = Uuid::new_v4();
-        let timestamp = (created + time::Duration::seconds(1)).unix_timestamp_nanos();
-        let encode = |raw: &str| runtime_sources::deployment_upload_id(raw);
-        let upload_id = encode(&format!("{id}x{timestamp}"));
-        assert!(orphan_multipart_upload_id_is_canonical(&upload_id));
-        for raw in [
-            format!("{}x{timestamp}", Uuid::nil()),
-            format!("{}x{timestamp}", id.simple()),
-            format!("{id}x0{timestamp}"),
-            format!("{id}x+{timestamp}"),
-            format!("{id}x{timestamp}/../another-upload"),
-            format!("../{id}x{timestamp}"),
-            format!("{id}x{}", i128::MAX),
-        ] {
-            assert!(
-                !orphan_multipart_upload_id_is_canonical(&encode(&raw)),
-                "noncanonical upload identity must be rejected: {raw}"
-            );
-        }
-        assert!(!orphan_multipart_upload_id_is_canonical("not-base64"));
-    }
-
-    #[tokio::test]
-    async fn orphan_multipart_cleanup_requires_every_disk_to_prove_metadata_absence() {
-        let (_temp_dirs, disks, set) = hermetic_set_disks(4).await;
-        let bucket = "orphan-multipart-proof";
-        let object = "object";
-        make_bucket_on_all(&disks, bucket).await;
-        let upload = set
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("create upload");
-        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
-        let metadata_path = format!("{upload_path}/{STORAGE_FORMAT_FILE}");
-        let leftover_path = format!("{upload_path}/part.late");
-        for disk in &disks {
-            disk.write_all(RUSTFS_META_MULTIPART_BUCKET, &leftover_path, Bytes::from_static(b"late part"))
-                .await
-                .expect("write late part fixture");
-        }
-        for disk in &disks[..3] {
-            disk.delete(RUSTFS_META_MULTIPART_BUCKET, &metadata_path, Default::default())
-                .await
-                .expect("remove majority metadata");
-        }
-        let opts = ObjectOptions::default();
-        assert!(
-            set.lock_orphan_multipart_cleanup(bucket, object, &upload.upload_id, &opts, &[])
-                .await
-                .is_err(),
-            "one surviving metadata copy must block orphan recovery"
-        );
-        disks[3]
-            .write_all(RUSTFS_META_MULTIPART_BUCKET, &metadata_path, Bytes::from_static(b"corrupt metadata"))
-            .await
-            .expect("corrupt final metadata copy");
-        assert!(
-            set.lock_orphan_multipart_cleanup(bucket, object, &upload.upload_id, &opts, &[])
-                .await
-                .is_err(),
-            "corrupt metadata must not be treated as absence"
-        );
-        disks[3]
-            .delete(RUSTFS_META_MULTIPART_BUCKET, &metadata_path, Default::default())
-            .await
-            .expect("remove final metadata copy");
-        set.disks.write().await[3] = None;
-        assert!(
-            set.lock_orphan_multipart_cleanup(bucket, object, &upload.upload_id, &opts, &[])
-                .await
-                .is_err(),
-            "an unreachable disk must not be hidden by absence quorum"
-        );
-        set.disks.write().await[3] = Some(disks[3].clone());
-        for disk in &disks {
-            assert_eq!(
-                disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &leftover_path)
-                    .await
-                    .expect("failed preflight must preserve every part"),
-                Bytes::from_static(b"late part")
-            );
-        }
-
-        let guard = set
-            .lock_orphan_multipart_cleanup(bucket, object, &upload.upload_id, &opts, &[])
-            .await
-            .expect("all disks now prove metadata absence");
-        assert!(guard.delete(bucket, object, &opts).await.expect("recover exact staging"));
-        drop(guard);
-        for disk in &disks {
-            assert!(matches!(
-                disk.list_dir(bucket, RUSTFS_META_MULTIPART_BUCKET, &upload_path, -1).await,
-                Err(DiskError::FileNotFound | DiskError::VolumeNotFound)
-            ));
-        }
-        let guard = set
-            .lock_orphan_multipart_cleanup(bucket, object, &upload.upload_id, &opts, &[])
-            .await
-            .expect("already absent staging remains provably absent");
-        assert!(
-            !guard
-                .delete(bucket, object, &opts)
-                .await
-                .expect("absence does not report recovery")
-        );
-    }
-
-    #[tokio::test]
-    async fn orphan_multipart_cleanup_rejects_metadata_directory_on_one_disk() {
-        let (temp_dirs, disks, set) = hermetic_set_disks(4).await;
-        let bucket = "orphan-multipart-directory";
-        let object = "object";
-        make_bucket_on_all(&disks, bucket).await;
-        let upload = set
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("create upload");
-        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
-        let metadata_path = format!("{upload_path}/{STORAGE_FORMAT_FILE}");
-        let leftover_path = format!("{upload_path}/part.late");
-        for disk in &disks {
-            disk.delete(RUSTFS_META_MULTIPART_BUCKET, &metadata_path, Default::default())
-                .await
-                .expect("remove upload metadata");
-            disk.write_all(RUSTFS_META_MULTIPART_BUCKET, &leftover_path, Bytes::from_static(b"late part"))
-                .await
-                .expect("write leftover part");
-        }
-        let metadata_directory = temp_dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&metadata_path);
-        tokio::fs::create_dir_all(&metadata_directory)
-            .await
-            .expect("replace one missing metadata file with a directory");
-        let (_, errors) =
-            SetDisks::read_all_raw_file_info(&set.disks.read().await, RUSTFS_META_MULTIPART_BUCKET, &upload_path, false).await;
-        assert!(
-            errors.iter().all(|error| matches!(error, Some(DiskError::FileNotFound))),
-            "raw metadata reads alone must reproduce the directory-as-absence case: {errors:?}"
-        );
-        assert!(
-            set.lock_orphan_multipart_cleanup(bucket, object, &upload.upload_id, &ObjectOptions::default(), &[])
-                .await
-                .is_err(),
-            "one physical metadata directory must block cleanup on every disk"
-        );
-        assert!(metadata_directory.is_dir(), "failed preflight must preserve the metadata directory");
-        for disk in &disks {
-            assert_eq!(
-                disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &leftover_path)
-                    .await
-                    .expect("failed preflight must preserve every leftover part"),
-                Bytes::from_static(b"late part")
-            );
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum OrphanMultipartLockDomainCase {
-        Shared,
-        Independent,
-        PartiallyOverlapping,
-    }
-
-    async fn check_orphan_multipart_distributed_lock_owners(case: OrphanMultipartLockDomainCase) {
-        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
-        ctx.update_erasure_type(SetupType::DistErasure).await;
-        let first_client: Arc<dyn LockClient> =
-            Arc::new(LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())));
-        let second_client: Arc<dyn LockClient> =
-            Arc::new(LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())));
-        let second_clients = match case {
-            OrphanMultipartLockDomainCase::Shared => vec![first_client.clone()],
-            OrphanMultipartLockDomainCase::Independent => vec![second_client],
-            OrphanMultipartLockDomainCase::PartiallyOverlapping => vec![first_client.clone(), second_client],
-        };
-        let (first_dirs, first_disks, first_set) =
-            hermetic_set_disks_with_lockers_and_ctx(4, 0, 2, vec![first_client], ctx.clone()).await;
-        let (second_dirs, second_disks, second_set) = hermetic_set_disks_with_lockers_and_ctx(4, 1, 2, second_clients, ctx).await;
-        let bucket = "orphan-multipart-dist-locks";
-        let object = "object";
-        make_bucket_on_all(&first_disks, bucket).await;
-        make_bucket_on_all(&second_disks, bucket).await;
-        let upload_id = runtime_sources::deployment_upload_id(&format!(
-            "{}x{}",
-            Uuid::new_v4(),
-            OffsetDateTime::now_utc().unix_timestamp_nanos()
-        ));
-        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        for directory in first_dirs.iter().chain(second_dirs.iter()) {
-            let staging = directory.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path);
-            tokio::fs::create_dir_all(&staging)
-                .await
-                .expect("create exact orphan staging");
-            tokio::fs::write(staging.join("part.late"), b"late part")
-                .await
-                .expect("write orphan part");
-        }
-        let opts = ObjectOptions::default();
-        let first_guard = first_set
-            .lock_orphan_multipart_cleanup(bucket, object, &upload_id, &opts, &[])
-            .await
-            .expect("first domain has an orphan");
-        let second_result = tokio::time::timeout(
-            Duration::from_secs(10),
-            second_set.lock_orphan_multipart_cleanup(bucket, object, &upload_id, &opts, std::slice::from_ref(&first_guard)),
-        )
-        .await
-        .expect("lock-domain admission must not wait on a guard it already owns");
-        if case == OrphanMultipartLockDomainCase::PartiallyOverlapping {
-            let error = match second_result {
-                Ok(_) => panic!("one existing quorum cannot authorize a partially overlapping domain"),
-                Err(error) => error,
-            };
-            assert!(error.to_string().contains("partially overlapping lock domains"));
-            for directory in first_dirs.iter().chain(second_dirs.iter()) {
-                assert!(
-                    directory
-                        .path()
-                        .join(RUSTFS_META_MULTIPART_BUCKET)
-                        .join(&upload_path)
-                        .join("part.late")
-                        .exists(),
-                    "uncertain lock coverage must preserve every physical part"
-                );
-            }
-            return;
-        }
-        let second_guard = second_result.expect("the second pool has a proven lock domain");
-        assert_eq!(
-            Arc::ptr_eq(&first_guard.lock_guard, &second_guard.lock_guard),
-            case == OrphanMultipartLockDomainCase::Shared,
-            "only the same exact backend may share a real upload guard across pool labels"
-        );
-        let second_namespace = second_set
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_path)
-            .await
-            .unwrap();
-        let mut second_writer = Box::pin(second_namespace.get_write_lock(Duration::from_secs(10)));
-        assert!(futures::poll!(&mut second_writer).is_pending());
-        if case == OrphanMultipartLockDomainCase::Shared {
-            drop(first_guard);
-            assert!(
-                futures::poll!(&mut second_writer).is_pending(),
-                "the second pool must retain the shared real owner after the first guard drops"
-            );
-            drop(second_guard);
-            drop(
-                tokio::time::timeout(Duration::from_secs(10), second_writer)
-                    .await
-                    .expect("the shared backend should release after the last owner")
-                    .expect("shared-domain writer resumes"),
-            );
-            return;
-        }
-        let first_namespace = first_set
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_path)
-            .await
-            .unwrap();
-        let mut first_writer = Box::pin(first_namespace.get_write_lock(Duration::from_secs(10)));
-        assert!(futures::poll!(&mut first_writer).is_pending());
-        drop(first_guard);
-        drop(
-            tokio::time::timeout(Duration::from_secs(10), first_writer)
-                .await
-                .expect("first domain should release independently")
-                .expect("first writer resumes"),
-        );
-        assert!(futures::poll!(&mut second_writer).is_pending(), "the second real owner must remain held");
-        drop(second_guard);
-        drop(
-            tokio::time::timeout(Duration::from_secs(10), second_writer)
-                .await
-                .expect("second domain should release with its owner")
-                .expect("second writer resumes"),
-        );
-    }
-
-    #[tokio::test]
-    async fn orphan_multipart_cleanup_keeps_separate_distributed_lock_owners() {
-        check_orphan_multipart_distributed_lock_owners(OrphanMultipartLockDomainCase::Independent).await;
-    }
-
-    #[tokio::test]
-    async fn orphan_multipart_cleanup_reuses_shared_distributed_owner_across_pools() {
-        check_orphan_multipart_distributed_lock_owners(OrphanMultipartLockDomainCase::Shared).await;
-    }
-
-    #[tokio::test]
-    async fn orphan_multipart_cleanup_rejects_partially_overlapping_distributed_domains() {
-        check_orphan_multipart_distributed_lock_owners(OrphanMultipartLockDomainCase::PartiallyOverlapping).await;
-    }
-
-    async fn stage_upload_with_create_opts(
-        set_disks: &Arc<SetDisks>,
-        bucket: &str,
-        object: &str,
-        content: &[u8],
-        create_opts: &ObjectOptions,
-    ) -> (String, Vec<CompletePart>) {
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, create_opts)
-            .await
-            .expect("multipart upload should be created");
-        let mut reader = PutObjReader::new(
-            HashReader::from_stream(
-                Cursor::new(content.to_vec()),
-                content.len() as i64,
-                content.len() as i64,
-                None,
-                None,
-                false,
-            )
-            .expect("hash reader should be constructed"),
-        );
-        let part = set_disks
-            .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, create_opts)
-            .await
-            .expect("uploading the part should succeed");
-        (
-            upload.upload_id,
-            vec![CompletePart {
-                part_num: part.part_num,
-                etag: part.etag,
-                ..Default::default()
-            }],
-        )
-    }
-
-    #[tokio::test]
-    #[serial(capacity_dirty_scope)]
-    async fn recovered_disk_multipart_cleanup_marks_each_snapshot_it_mutates() {
-        use rustfs_object_capacity::capacity_scope::drain_global_dirty_scopes;
-
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let recovered = disk_stores[0].clone();
-        let part_path = "recovered-multipart/part.1.meta";
-        recovered
-            .write_all(RUSTFS_META_MULTIPART_BUCKET, part_path, Bytes::from_static(b"stale part metadata"))
-            .await
-            .expect("recovered disk should contain staged part metadata");
-
-        set_disks.disks.write().await[0] = None;
-        let stale_snapshot = set_disks.get_disks_internal().await;
-        assert!(stale_snapshot[0].is_none(), "the pre-cleanup snapshot must exclude the disk");
-        set_disks.disks.write().await[0] = Some(recovered.clone());
-        let expected = capacity_scope_from_disks(&[Some(recovered.clone())])
-            .disks
-            .into_iter()
-            .collect::<HashSet<_>>();
-        let _ = drain_global_dirty_scopes();
-
-        set_disks.cleanup_multipart_path(&[part_path.to_string()]).await;
-        assert!(matches!(
-            recovered.read_all(RUSTFS_META_MULTIPART_BUCKET, part_path).await,
-            Err(DiskError::FileNotFound)
-        ));
-        let part_marked = drain_global_dirty_scopes().into_iter().collect::<HashSet<_>>();
-        assert!(expected.is_subset(&part_marked), "part cleanup must mark the recovered disk it mutated");
-
-        let upload_path = "recovered-multipart/upload/part.1";
-        recovered
-            .write_all(RUSTFS_META_MULTIPART_BUCKET, upload_path, Bytes::from_static(b"stale upload shard"))
-            .await
-            .expect("recovered disk should contain staged upload data");
-        set_disks
-            .delete_all_with_quorum(RUSTFS_META_MULTIPART_BUCKET, "recovered-multipart/upload", 3)
-            .await
-            .expect("upload cleanup should use the recovered disk");
-        assert!(matches!(
-            recovered.read_all(RUSTFS_META_MULTIPART_BUCKET, upload_path).await,
-            Err(DiskError::FileNotFound)
-        ));
-        let upload_marked = drain_global_dirty_scopes().into_iter().collect::<HashSet<_>>();
-        assert!(
-            expected.is_subset(&upload_marked),
-            "upload cleanup must mark the recovered disk it actually mutated"
-        );
-    }
-
-    #[tokio::test]
-    #[serial(capacity_dirty_scope)]
-    async fn complete_multipart_waits_for_tail_before_releasing_guards_and_marking_capacity() {
-        use rustfs_object_capacity::capacity_scope::drain_global_dirty_scopes;
-
-        temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("true"))], async {
-            let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-            let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-            let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-            let instance_ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
-            instance_ctx.update_erasure_type(SetupType::DistErasure).await;
-            let (_temp_dirs, disk_stores, set_disks) =
-                hermetic_set_disks_with_lockers_and_ctx(4, 0, 2, lockers, instance_ctx).await;
-            let bucket = "multipart-early-ack-capacity-scope";
-            let object = "multipart-early-ack-capacity-scope-object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-            let mut initial = PutObjReader::from_vec(vec![b'0'; 1 << 20]);
-            set_disks
-                .put_object(bucket, object, &mut initial, &ObjectOptions::default())
-                .await
-                .expect("initial object should commit before the multipart overwrite");
-            drop(
-                set_disks
-                    .acquire_write_lock_diag("multipart_capacity_fixture_ready", bucket, object)
-                    .await
-                    .expect("initial object tail should drain before the multipart overwrite"),
-            );
-            let multipart_body = vec![b'1'; 1 << 20];
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, object, &multipart_body, &ObjectOptions::default()).await;
-            let (staged, _) = set_disks
-                .check_upload_id_exists(bucket, object, &upload_id, true)
-                .await
-                .expect("staged upload metadata should be readable");
-            let competing_upload_id = upload_id.clone();
-            let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-            let staged_part = format!(
-                "{upload_id_path}/{}/part.1",
-                staged.data_dir.expect("staged multipart data dir should exist")
-            );
-            signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path.clone()));
-            let candidate_disks = disk_stores.iter().cloned().map(Some).collect::<Vec<_>>();
-            let expected = capacity_scope_from_disks(&candidate_disks)
-                .disks
-                .into_iter()
-                .collect::<HashSet<_>>();
-            let _ = drain_global_dirty_scopes();
-
-            let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
-            let rename_tasks = rename_fanout_barrier::observe_tasks(object);
-            let complete_store = Arc::clone(&set_disks);
-            let mut complete = tokio::spawn(async move {
-                let mut opts = ObjectOptions::default();
-                assert!(opts.set_quota_admission(0, u64::MAX));
-                complete_store
-                    .complete_multipart_upload(bucket, object, &upload_id, parts, &opts)
-                    .await
-            });
-            tokio::time::timeout(Duration::from_secs(30), rename_barrier.wait_until_paused())
-                .await
-                .expect("multipart completion should pause one tail disk during rename");
-
-            let abort_store = Arc::clone(&set_disks);
-            let abort = tokio::spawn(async move {
-                abort_store
-                    .abort_multipart_upload(bucket, object, &competing_upload_id, &ObjectOptions::default())
-                    .await
-            });
-            signaling.wait_for_attempts(2).await;
-
-            // A paused rename does not establish that the other disks reached quorum.
-            let retained_staging = tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    let mut retained = 0;
-                    for result in futures::future::join_all(
-                        disk_stores
-                            .iter()
-                            .map(|disk| disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &staged_part)),
-                    )
-                    .await
-                    {
-                        match result {
-                            Ok(_) => retained += 1,
-                            Err(DiskError::FileNotFound) => {}
-                            Err(error) => panic!("staged rename source lookup failed: {error}"),
-                        }
-                    }
-                    if retained <= 1 && rename_tasks.running() == 1 {
-                        break retained;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("unpaused multipart renames should finish before the tail is released");
-            assert_eq!(
-                retained_staging, 1,
-                "only the paused tail disk should still retain the multipart rename source"
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), &mut complete).await.is_err(),
-                "multipart completion must not publish success while a tail rename is still paused"
-            );
-            let initial = drain_global_dirty_scopes().into_iter().collect::<HashSet<_>>();
-            assert!(
-                initial.is_empty(),
-                "capacity must not be marked as committed before the full multipart rename finishes"
-            );
-            assert!(!abort.is_finished(), "the in-flight completion must retain the multipart upload guard");
-
-            signaling.set_target(rustfs_lock::ObjectKey::new(bucket, object));
-            let object_attempt = signaling.attempts.load(Ordering::Acquire) + 1;
-            let probe_store = Arc::clone(&set_disks);
-            let object_probe = tokio::spawn(async move {
-                probe_store
-                    .acquire_write_lock_diag("multipart_tail_object_guard_probe", bucket, object)
-                    .await
-            });
-            signaling.wait_for_attempts(object_attempt).await;
-            assert!(!object_probe.is_finished(), "the in-flight completion must retain the object guard");
-
-            rename_barrier.release();
-            complete
-                .await
-                .expect("multipart task should join after tail release")
-                .expect("multipart completion should return after every tail rename finishes");
-            object_probe
-                .await
-                .expect("object guard probe should join after completion releases")
-                .expect("object guard probe should acquire after completion releases");
-            let abort_err = abort
-                .await
-                .expect("abort task should join after completion releases")
-                .expect_err("the committed upload should no longer exist");
-            assert!(matches!(abort_err, StorageError::InvalidUploadID(..)));
-
-            for (disk_index, disk) in disk_stores.iter().enumerate() {
-                disk.read_version("", bucket, object, "", &ReadOptions::default())
-                    .await
-                    .unwrap_or_else(|err| panic!("disk {disk_index} must claim its quota fence and finish the rename: {err}"));
-            }
-
-            let after_cleanup = drain_global_dirty_scopes().into_iter().collect::<HashSet<_>>();
-            assert!(
-                expected.is_subset(&after_cleanup),
-                "the completed multipart commit must mark every candidate disk dirty"
-            );
-        })
-        .await;
-    }
-
-    async fn put_test_part(
-        set_disks: &Arc<SetDisks>,
-        bucket: &str,
-        object: &str,
-        upload_id: &str,
-        part_number: usize,
-        content: &[u8],
-        actual_size: i64,
-    ) -> CompletePart {
-        put_test_part_with_opts(
-            set_disks,
-            bucket,
-            object,
-            upload_id,
-            part_number,
-            (content, actual_size),
-            &ObjectOptions::default(),
-        )
-        .await
-    }
-
-    async fn put_test_part_with_opts(
-        set_disks: &Arc<SetDisks>,
-        bucket: &str,
-        object: &str,
-        upload_id: &str,
-        part_number: usize,
-        part: (&[u8], i64),
-        opts: &ObjectOptions,
-    ) -> CompletePart {
-        let (content, actual_size) = part;
-        let mut reader = PutObjReader::new(
-            HashReader::from_stream(Cursor::new(content.to_vec()), content.len() as i64, actual_size, None, None, false)
-                .expect("hash reader should be constructed"),
-        );
-        let part = set_disks
-            .put_object_part(bucket, object, upload_id, part_number, &mut reader, opts)
-            .await
-            .expect("uploading the part should succeed");
-        CompletePart {
-            part_num: part.part_num,
-            etag: part.etag,
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() {
-        let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-pagination";
-        let object = "object";
-        make_bucket_on_all(&disks, bucket).await;
-        let opts = ObjectOptions::default();
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &opts)
-            .await
-            .expect("multipart upload should be created");
-
-        let empty = set_disks
-            .list_object_parts(bucket, object, &upload.upload_id, None, 2, &opts)
-            .await
-            .expect("empty upload should be listable");
-        assert!(empty.parts.is_empty());
-        assert!(!empty.is_truncated);
-        assert_eq!(empty.next_part_number_marker, None);
-
-        for part_number in [10, 1, 3] {
-            put_test_part(&set_disks, bucket, object, &upload.upload_id, part_number, b"part", 4).await;
-        }
-
-        for (marker, max_parts, expected_parts, next_marker) in [
-            (None, 0, vec![], None),
-            (None, 1, vec![1], Some(1)),
-            (None, 2, vec![1, 3], Some(3)),
-            (None, 3, vec![1, 3, 10], None),
-            (None, MAX_PARTS_COUNT + 1, vec![1, 3, 10], None),
-            (Some(1), 2, vec![3, 10], None),
-            (Some(2), 1, vec![3], Some(3)),
-            (Some(3), 2, vec![10], None),
-            (Some(10), 2, vec![], None),
-            (Some(11), 2, vec![], None),
-        ] {
-            let page = set_disks
-                .list_object_parts(bucket, object, &upload.upload_id, marker, max_parts, &opts)
-                .await
-                .expect("uploaded parts should be listable");
-            assert_eq!(page.part_number_marker, marker.unwrap_or_default());
-            assert_eq!(page.max_parts, max_parts.min(MAX_PARTS_COUNT));
-            assert_eq!(page.parts.iter().map(|part| part.part_num).collect::<Vec<_>>(), expected_parts);
-            assert_eq!(page.is_truncated, next_marker.is_some());
-            assert_eq!(page.next_part_number_marker, next_marker);
-        }
-    }
-
-    async fn object_transaction_epochs(disks: &[DiskStore], bucket: &str, object: &str) -> Vec<Option<Uuid>> {
-        let mut epochs = Vec::with_capacity(disks.len());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        for (disk_index, disk) in disks.iter().enumerate() {
-            let file_info = loop {
-                match disk.read_version("", bucket, object, "", &ReadOptions::default()).await {
-                    Ok(file_info) => break file_info,
-                    Err(DiskError::FileNotFound) if tokio::time::Instant::now() < deadline => {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    Err(err) => panic!("disk {disk_index} should persist object metadata: {err}"),
-                }
-            };
-            epochs.push(
-                file_info
-                    .object_transaction_epoch()
-                    .unwrap_or_else(|err| panic!("disk {disk_index} transaction epoch should decode: {err}")),
-            );
-        }
-        epochs
-    }
-
-    #[tokio::test]
-    #[serial(storage_class_env)]
-    async fn object_transaction_fencing_requires_live_fleet_proof_before_multipart_commit() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-transaction-fencing-no-proof";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let (upload_id, parts) = stage_upload_with_create_opts(
-            &set_disks,
-            bucket,
-            object,
-            b"must-not-complete-without-proof",
-            &ObjectOptions::default(),
-        )
-        .await;
-
-        let err = temp_env::async_with_vars(
-            [
-                (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_WRITE, Some("true")),
-                (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_FLEET_CONFIRMED, Some("true")),
-            ],
-            async {
-                set_disks
-                    .clone()
-                    .complete_multipart_upload(bucket, object, &upload_id, parts.clone(), &ObjectOptions::default())
-                    .await
-            },
-        )
-        .await
-        .expect_err("multipart completion must fail closed without a live fleet proof");
-
-        assert!(
-            err.to_string()
-                .contains("object transaction fencing requires a live fleet capability proof"),
-            "unexpected error: {err:?}"
-        );
-        set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect_err("failed fenced completion must not publish object metadata");
-    }
-
-    #[tokio::test]
-    #[serial(storage_class_env)]
-    async fn object_transaction_fencing_persists_epoch_on_multipart_commit() {
-        let _proof = install_remote_version_state_fleet_proof_for_test("object-transaction-fencing-test");
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-object-transaction-epoch";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, b"multipart fenced epoch", &ObjectOptions::default()).await;
-
-        let epochs = temp_env::async_with_vars(
-            [
-                (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_WRITE, Some("true")),
-                (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_FLEET_CONFIRMED, Some("true")),
-                (ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("true")),
-            ],
-            async {
-                let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
-                let complete_store = Arc::clone(&set_disks);
-                let mut complete = tokio::spawn(async move {
-                    complete_store
-                        .complete_multipart_upload(bucket, object, &upload_id, parts.clone(), &ObjectOptions::default())
-                        .await
-                });
-
-                tokio::time::timeout(Duration::from_secs(30), rename_barrier.wait_until_paused())
-                    .await
-                    .expect("multipart completion should pause one tail disk during rename");
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), &mut complete).await.is_err(),
-                    "fenced multipart completion must wait for every rename tail before returning"
-                );
-                rename_barrier.release();
-                complete
-                    .await
-                    .expect("fenced multipart task should join after tail release")
-                    .expect("fenced multipart completion should commit with a live proof");
-                object_transaction_epochs(&disk_stores, bucket, object).await
-            },
-        )
-        .await;
-        let first = epochs[0].expect("fenced multipart completion should persist an epoch");
-        assert!(!first.is_nil());
-        assert!(epochs.into_iter().all(|epoch| epoch == Some(first)));
-    }
-
-    #[tokio::test]
-    #[serial(storage_class_env)]
-    async fn object_transaction_fencing_rejects_stale_multipart_epoch() {
-        let _proof = install_remote_version_state_fleet_proof_for_test("object-transaction-fencing-test");
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-object-transaction-stale-epoch";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        temp_env::async_with_vars(
-            [
-                (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_WRITE, Some("true")),
-                (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_FLEET_CONFIRMED, Some("true")),
-            ],
-            async {
-                let mut initial_reader = PutObjReader::from_vec(b"initial fenced object".to_vec());
-                set_disks
-                    .put_object(
-                        bucket,
-                        object,
-                        &mut initial_reader,
-                        &ObjectOptions {
-                            no_lock: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("initial fenced PUT should commit");
-                let initial_epoch = object_transaction_epochs(&disk_stores, bucket, object)
-                    .await
-                    .into_iter()
-                    .next()
-                    .flatten()
-                    .expect("initial fenced PUT should persist an epoch");
-
-                let (upload_id, parts) =
-                    stage_upload_with_create_opts(&set_disks, bucket, object, b"stale multipart body", &ObjectOptions::default())
-                        .await;
-                let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::BeforeTransactionEpochVerify);
-                let stale_set = Arc::clone(&set_disks);
-                let stale = tokio::spawn(async move {
-                    stale_set
-                        .clone()
-                        .complete_multipart_upload(
-                            bucket,
-                            object,
-                            &upload_id,
-                            parts,
-                            &ObjectOptions {
-                                no_lock: true,
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                });
-                barrier.wait_until_paused().await;
-
-                let mut winner_reader = PutObjReader::from_vec(b"winning put body".to_vec());
-                set_disks
-                    .put_object(
-                        bucket,
-                        object,
-                        &mut winner_reader,
-                        &ObjectOptions {
-                            no_lock: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("concurrent fenced PUT should advance the epoch");
-                let winning_epoch = object_transaction_epochs(&disk_stores, bucket, object)
-                    .await
-                    .into_iter()
-                    .next()
-                    .flatten()
-                    .expect("winning fenced PUT should persist an epoch");
-                assert_ne!(winning_epoch, initial_epoch);
-
-                barrier.release();
-                let err = stale
-                    .await
-                    .expect("stale multipart task should not panic")
-                    .expect_err("stale epoch multipart completion must be rejected");
-                assert_eq!(err, StorageError::PreconditionFailed);
-
-                let final_epochs = object_transaction_epochs(&disk_stores, bucket, object).await;
-                assert!(final_epochs.into_iter().all(|epoch| epoch == Some(winning_epoch)));
-                let mut reader = set_disks
-                    .get_object_reader(
-                        bucket,
-                        object,
-                        None,
-                        HeaderMap::new(),
-                        &ObjectOptions {
-                            no_lock: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("winning object should remain readable");
-                let mut restored = Vec::new();
-                reader
-                    .stream
-                    .read_to_end(&mut restored)
-                    .await
-                    .expect("winning body should stream");
-                assert_eq!(restored, b"winning put body");
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn complete_multipart_quota_rejection_preserves_destination_and_upload() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-quota-admission-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let existing_payload = b"existing object";
-        let mut existing_reader = PutObjReader::from_vec(existing_payload.to_vec());
-        let existing = set_disks
-            .put_object(bucket, object, &mut existing_reader, &ObjectOptions::default())
-            .await
-            .expect("existing object should be stored");
-
-        let payload = vec![0x51; 4096];
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &payload, &ObjectOptions::default()).await;
-        let mut denied_opts = ObjectOptions::default();
-        assert!(denied_opts.set_quota_admission(100, 4180));
-
-        let err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts.clone(), &denied_opts)
-            .await
-            .expect_err("completion larger than the remaining quota must be rejected");
-        assert!(matches!(
-            err,
-            StorageError::QuotaExceeded {
-                current: 100,
-                limit: 4180
-            }
-        ));
-
-        let current = set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("quota rejection must preserve the existing destination");
-        assert_eq!(current.etag, existing.etag);
-        assert!(
-            set_disks
-                .check_upload_id_exists(bucket, object, &upload_id, false)
-                .await
-                .is_ok(),
-            "quota rejection must leave the multipart upload retryable"
-        );
-
-        let mut allowed_opts = ObjectOptions::default();
-        assert!(allowed_opts.set_quota_admission(100, 4181));
-        let completed = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts, &allowed_opts)
-            .await
-            .expect("completion at the exact remaining-quota boundary should succeed");
-        assert_eq!(completed.get_actual_size().expect("completed logical size should resolve"), 4096);
-    }
-
-    #[tokio::test]
-    async fn complete_multipart_quota_uses_compressed_logical_size() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-compressed-quota-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let mut create_opts = ObjectOptions::default();
-        insert_str(&mut create_opts.user_defined, SUFFIX_COMPRESSION, "S2".to_string());
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("multipart upload should be created");
-        let part = put_test_part(&set_disks, bucket, object, &upload.upload_id, 1, &[0x52; 128], 8192).await;
-        let mut complete_opts = ObjectOptions::default();
-        assert!(complete_opts.set_quota_admission(0, 4096));
-
-        let err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect_err("logical size above the remaining quota must be rejected");
-        assert!(matches!(err, StorageError::QuotaExceeded { current: 0, limit: 4096 }));
-        assert!(
-            set_disks
-                .check_upload_id_exists(bucket, object, &upload.upload_id, false)
-                .await
-                .is_ok(),
-            "quota rejection must leave compressed parts retryable"
-        );
-    }
-
-    #[tokio::test]
-    async fn replication_quota_uses_server_observed_part_size_as_lower_bound() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-replication-quota-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let mut create_opts = ObjectOptions::default();
-        insert_str(&mut create_opts.user_defined, SUFFIX_COMPRESSION, "S2".to_string());
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("replication multipart upload should be created");
-        let part = put_test_part(&set_disks, bucket, object, &upload.upload_id, 1, &[0x72; 4096], 1).await;
-        let mut complete_opts = ObjectOptions {
-            replication_request: true,
-            ..Default::default()
-        };
-        assert!(complete_opts.set_quota_admission(0, 4095));
-
-        let err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part.clone()], &complete_opts)
-            .await
-            .expect_err("a forged tiny replication logical size must not reduce quota admission");
-        assert!(matches!(err, StorageError::QuotaExceeded { current: 0, limit: 4095 }));
-        assert!(
-            set_disks
-                .check_upload_id_exists(bucket, object, &upload.upload_id, false)
-                .await
-                .is_ok(),
-            "quota rejection must leave replicated multipart parts retryable"
-        );
-
-        assert!(complete_opts.set_quota_admission(0, 4096));
-        let completed = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect("the physical safety boundary should admit the transformed replica");
-        assert_eq!(completed.get_actual_size().expect("replica logical size should parse"), 1);
-    }
-
-    #[tokio::test]
-    async fn direct_multipart_quota_uses_server_observed_part_size_as_lower_bound() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-direct-quota-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let part = put_test_part(&set_disks, bucket, object, &upload.upload_id, 1, &[0x73; 4096], 1).await;
-        let mut complete_opts = ObjectOptions::default();
-        assert!(complete_opts.set_quota_admission(0, 4095));
-
-        let err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect_err("a forged tiny direct logical size must not reduce quota admission");
-        assert!(matches!(err, StorageError::QuotaExceeded { current: 0, limit: 4095 }));
-        assert!(
-            set_disks
-                .check_upload_id_exists(bucket, object, &upload.upload_id, false)
-                .await
-                .is_ok(),
-            "quota rejection must leave direct multipart parts retryable"
-        );
-    }
-
-    #[tokio::test]
-    async fn quota_rejects_ciphertext_replication_without_a_server_observed_logical_size() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-compressed-ciphertext-quota-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let mut create_opts = ObjectOptions::default();
-        insert_str(&mut create_opts.user_defined, SUFFIX_COMPRESSION, "S2".to_string());
-        insert_str(
-            &mut create_opts.user_defined,
-            rustfs_utils::http::SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT,
-            "true".to_string(),
-        );
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("ciphertext multipart upload should be created");
-        let payload = vec![0x74; 4096];
-        let part = put_test_part(&set_disks, bucket, object, &upload.upload_id, 1, &payload, 1).await;
-        let mut complete_opts = ObjectOptions {
-            replication_request: true,
-            ..Default::default()
-        };
-        assert!(complete_opts.set_quota_admission(0, u64::MAX));
-
-        let err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect_err("ciphertext replication has no server-observed logical quota size");
-        assert!(matches!(err, StorageError::PartMissingOrCorrupt));
-        assert!(
-            set_disks
-                .check_upload_id_exists(bucket, object, &upload.upload_id, false)
-                .await
-                .is_ok(),
-            "rejection must leave ciphertext multipart parts retryable"
-        );
-    }
-
-    #[tokio::test]
-    async fn complete_multipart_quota_rejects_invalid_logical_sizes() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-invalid-logical-size-bucket";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let mut create_opts = ObjectOptions::default();
-        insert_str(&mut create_opts.user_defined, SUFFIX_COMPRESSION, "S2".to_string());
-        let mut complete_opts = ObjectOptions::default();
-        assert!(complete_opts.set_quota_admission(0, u64::MAX));
-
-        let negative_upload = set_disks
-            .new_multipart_upload(bucket, "negative", &create_opts)
-            .await
-            .expect("negative-size upload should be created");
-        let negative_part = put_test_part(&set_disks, bucket, "negative", &negative_upload.upload_id, 1, &[0x53], -1).await;
-        let negative_err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, "negative", &negative_upload.upload_id, vec![negative_part], &complete_opts)
-            .await
-            .expect_err("negative logical size must fail closed");
-        assert!(matches!(negative_err, StorageError::PartMissingOrCorrupt));
-
-        let overflow_upload = set_disks
-            .new_multipart_upload(bucket, "overflow", &create_opts)
-            .await
-            .expect("overflow upload should be created");
-        let first = put_test_part(&set_disks, bucket, "overflow", &overflow_upload.upload_id, 1, &[0x54], i64::MAX).await;
-        let second = put_test_part(&set_disks, bucket, "overflow", &overflow_upload.upload_id, 2, &[0x55], 1).await;
-        let overflow_err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, "overflow", &overflow_upload.upload_id, vec![first, second], &complete_opts)
-            .await
-            .expect_err("overflowing logical size must fail closed");
-        assert!(matches!(overflow_err, StorageError::PartMissingOrCorrupt));
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn data_movement_upload_is_hidden_from_external_multipart_operations() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "data-movement-upload-complete-bucket";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let mut durable_metadata = HashMap::new();
-        rustfs_utils::http::insert_str(&mut durable_metadata, rustfs_utils::http::SUFFIX_DATA_MOVED, "true".to_string());
-        rustfs_utils::http::insert_str(
-            &mut durable_metadata,
-            rustfs_utils::http::SUFFIX_PART_CHECKSUMS,
-            r#"[[1,[["CRC32C","AAAAAA=="]]]]"#.to_string(),
-        );
-        rustfs_utils::http::insert_str(
-            &mut durable_metadata,
-            rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
-            "residual-final-marker".to_string(),
-        );
-        let ordinary_opts = ObjectOptions {
-            user_defined: durable_metadata,
-            ..Default::default()
-        };
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, "ordinary-object", b"ordinary multipart body", &ordinary_opts)
-                .await;
-        set_disks
-            .clone()
-            .complete_multipart_upload(bucket, "ordinary-object", &upload_id, parts, &ordinary_opts)
-            .await
-            .expect("durable object metadata must not claim upload ownership");
-        let completed = set_disks
-            .get_object_info(
-                bucket,
-                "ordinary-object",
-                &ObjectOptions {
-                    include_part_checksums: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("completed staging checksum metadata should remain readable");
-        assert_eq!(
-            completed.parts[0]
-                .checksums
-                .as_ref()
-                .and_then(|checksums| checksums.get("CRC32C"))
-                .map(String::as_str),
-            Some("AAAAAA==")
-        );
-
-        let object = "owned-object";
-        let mut metadata = HashMap::new();
-        rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD, "true".to_string());
-        rustfs_utils::http::insert_str(
-            &mut metadata,
-            rustfs_utils::http::SUFFIX_PART_CHECKSUMS,
-            r#"[[1,[["CRC32C","AAAAAA=="]]]]"#.to_string(),
-        );
-        let create_opts = ObjectOptions {
-            data_movement: true,
-            user_defined: metadata,
-            ..Default::default()
-        };
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("data movement upload should be created");
-        let upload_id = upload.upload_id;
-        let ordinary_upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        let data_movement_upload_path = SetDisks::get_multipart_upload_dir(bucket, object, &upload_id, true);
-        assert_eq!(data_movement_upload_path, format!("data-movement/{ordinary_upload_path}"));
-        assert!(matches!(
-            set_disks.check_upload_id_exists(bucket, object, &upload_id, false).await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-        set_disks
-            .check_upload_id_exists_with_opts(bucket, object, &upload_id, false, &create_opts)
-            .await
-            .expect("data movement lookup should find the isolated upload");
-        let mut part_reader = PutObjReader::from_vec(b"data movement multipart body".to_vec());
-        let uploaded_part = set_disks
-            .put_object_part(bucket, object, &upload_id, 1, &mut part_reader, &create_opts)
-            .await
-            .expect("data movement part upload should retain ownership of its upload");
-        let parts = vec![CompletePart {
-            part_num: uploaded_part.part_num,
-            etag: uploaded_part.etag,
-            ..Default::default()
-        }];
-
-        let listed = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 1000, None)
-            .await
-            .expect("external multipart listing should succeed");
-        assert!(!listed.uploads.iter().any(|upload| upload.upload_id == upload_id));
-
-        let get_err = set_disks
-            .get_multipart_info(bucket, object, &upload_id, &ObjectOptions::default())
-            .await
-            .expect_err("external multipart metadata reads must not expose a data movement upload");
-        assert!(matches!(get_err, StorageError::InvalidUploadID(..)));
-
-        let list_parts_err = set_disks
-            .list_object_parts(bucket, object, &upload_id, None, MAX_PARTS_COUNT, &ObjectOptions::default())
-            .await
-            .expect_err("external part listings must not expose a data movement upload");
-        assert!(matches!(list_parts_err, StorageError::InvalidUploadID(..)));
-
-        let mut external_part = PutObjReader::from_vec(b"external overwrite".to_vec());
-        let put_err = set_disks
-            .put_object_part(bucket, object, &upload_id, 1, &mut external_part, &ObjectOptions::default())
-            .await
-            .expect_err("external part uploads must not modify a data movement upload");
-        assert!(matches!(put_err, StorageError::InvalidUploadID(..)));
-
-        let abort_err = set_disks
-            .abort_multipart_upload(bucket, object, &upload_id, &ObjectOptions::default())
-            .await
-            .expect_err("external aborts must not remove a data movement upload");
-        assert!(matches!(abort_err, StorageError::InvalidUploadID(..)));
-
-        let external_err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts.clone(), &ObjectOptions::default())
-            .await
-            .expect_err("external completion must not finalize a data movement upload");
-        assert!(matches!(external_err, StorageError::InvalidUploadID(..)));
-
-        let internal_parts = set_disks
-            .list_object_parts(bucket, object, &upload_id, None, MAX_PARTS_COUNT, &create_opts)
-            .await
-            .expect("data movement part listing should retain ownership of its upload");
-        assert_eq!(internal_parts.parts.len(), 1);
-
-        set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts, &create_opts)
-            .await
-            .expect("data movement completion should retain ownership of its upload");
-        let completed = set_disks
-            .get_object_info(
-                bucket,
-                object,
-                &ObjectOptions {
-                    include_part_checksums: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("completed data movement object should be readable");
-        assert!(
-            !rustfs_utils::http::contains_key_str(&completed.user_defined, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID),
-            "migration of a source without a completion identity must not invent one"
-        );
-        assert!(!rustfs_utils::http::contains_key_str(
-            &completed.user_defined,
-            rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD
-        ));
-        for suffix in [
-            rustfs_utils::http::SUFFIX_DATA_MOVED,
-            rustfs_utils::http::SUFFIX_PART_CHECKSUMS,
-        ] {
-            assert!(
-                completed
-                    .user_defined
-                    .contains_key(&rustfs_utils::http::internal_key_rustfs(suffix))
-            );
-            assert!(
-                completed
-                    .user_defined
-                    .contains_key(&format!("{}{suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX))
-            );
-        }
-        assert_eq!(
-            completed.parts[0]
-                .checksums
-                .as_ref()
-                .and_then(|checksums| checksums.get("CRC32C"))
-                .map(String::as_str),
-            Some("AAAAAA==")
-        );
-
-        let abort_object = "owned-abort-object";
-        let abort_upload = set_disks
-            .new_multipart_upload(bucket, abort_object, &create_opts)
-            .await
-            .expect("data movement abort upload should be created");
-        let abort_err = set_disks
-            .abort_multipart_upload(bucket, abort_object, &abort_upload.upload_id, &ObjectOptions::default())
-            .await
-            .expect_err("external abort must not remove the second data movement upload");
-        assert!(matches!(abort_err, StorageError::InvalidUploadID(..)));
-        set_disks
-            .abort_multipart_upload(bucket, abort_object, &abort_upload.upload_id, &create_opts)
-            .await
-            .expect("data movement abort should retain ownership of its upload");
-    }
-
-    #[tokio::test]
-    async fn stale_data_movement_replacement_fails_before_commit_on_outer_fence_loss() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "data-movement-stale-fence-bucket";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let old_time = OffsetDateTime::UNIX_EPOCH + time::Duration::SECOND;
-        let new_time = old_time + time::Duration::SECOND;
-
-        for (object, namespace_lock_fence, bucket_lifecycle_lock_fence) in [
-            ("metadata-fence", Some(NamespaceLockFence::lost_for_test()), None),
-            ("bucket-fence", None, Some(NamespaceLockFence::lost_for_test())),
-        ] {
-            let version_id = Uuid::new_v4();
-            let old_body = format!("old-{object}").into_bytes();
-            let mut old_reader = PutObjReader::from_vec(old_body.clone());
-            set_disks
-                .put_object(
-                    bucket,
-                    object,
-                    &mut old_reader,
-                    &ObjectOptions {
-                        data_movement: true,
-                        versioned: true,
-                        version_id: Some(version_id.to_string()),
-                        mod_time: Some(old_time),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("seed old data movement target");
-
-            let replacement_body = format!("new-{object}").into_bytes();
-            let create_opts = ObjectOptions {
-                data_movement: true,
-                ..Default::default()
-            };
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, object, &replacement_body, &create_opts).await;
-            let complete_opts = ObjectOptions {
-                data_movement: true,
-                versioned: true,
-                version_id: Some(version_id.to_string()),
-                mod_time: Some(new_time),
-                http_preconditions: Some(crate::data_movement::data_movement_target_precondition()),
-                namespace_lock_fence,
-                bucket_lifecycle_lock_fence,
-                object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(
-                    ObjectLockConfigState::ConfirmedAbsent,
-                ))),
-                ..Default::default()
-            };
-            let err = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &complete_opts)
-                .await
-                .expect_err("a lost outer fence must abort stale target replacement");
-            assert!(matches!(err, StorageError::NamespaceLockQuorumUnavailable { .. }));
-
-            let mut preserved = set_disks
-                .get_object_reader(
-                    bucket,
-                    object,
-                    None,
-                    HeaderMap::new(),
-                    &ObjectOptions {
-                        versioned: true,
-                        version_id: Some(version_id.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("read target after rejected replacement");
-            let mut preserved_body = Vec::new();
-            preserved
-                .stream
-                .read_to_end(&mut preserved_body)
-                .await
-                .expect("drain target after rejected replacement");
-            assert_eq!(preserved_body, old_body);
-            set_disks
-                .check_upload_id_exists_with_opts(bucket, object, &upload_id, true, &complete_opts)
-                .await
-                .expect("fence loss must leave replacement staging retryable");
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn data_movement_complete_accepts_unknown_compressed_part_actual_size() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "data-movement-unknown-actual-size-bucket";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let mut metadata = HashMap::new();
-        rustfs_utils::http::insert_str(
-            &mut metadata,
-            rustfs_utils::http::SUFFIX_COMPRESSION,
-            crate::io_support::rio::compression_metadata_value(rustfs_utils::CompressionAlgorithm::default()),
-        );
-        rustfs_utils::http::insert_str(
-            &mut metadata,
-            rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
-            "source-generation".to_string(),
-        );
-
-        for (object, quota_limit) in [("without-quota", None), ("with-quota", Some(u64::MAX))] {
-            let create_opts = ObjectOptions {
-                data_movement: true,
-                user_defined: metadata.clone(),
-                ..Default::default()
-            };
-            let upload = set_disks
-                .new_multipart_upload(bucket, object, &create_opts)
-                .await
-                .expect("data movement upload should be created");
-
-            let mut completed_parts = Vec::new();
-            for (number, actual_size) in [(1, -1), (2, 1)] {
-                let mut reader = PutObjReader::new(
-                    HashReader::from_stream(Cursor::new(vec![number as u8]), 1, actual_size, None, None, false)
-                        .expect("part reader should be constructed"),
-                );
-                let part = set_disks
-                    .put_object_part(bucket, object, &upload.upload_id, number, &mut reader, &create_opts)
-                    .await
-                    .expect("data movement part should be written");
-                completed_parts.push(CompletePart {
-                    part_num: number,
-                    etag: part.etag,
-                    ..Default::default()
-                });
-            }
-
-            let missing_size_err = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload.upload_id, completed_parts.clone(), &create_opts)
-                .await
-                .expect_err("data movement completion must require an authoritative total size");
-            assert!(matches!(missing_size_err, StorageError::PartMissingOrCorrupt));
-
-            let mut complete_opts = create_opts.clone();
-            rustfs_utils::http::insert_str(
-                &mut complete_opts.user_defined,
-                rustfs_utils::http::SUFFIX_ACTUAL_SIZE,
-                "2".to_string(),
-            );
-            if let Some(quota_limit) = quota_limit {
-                assert!(complete_opts.set_quota_admission(0, quota_limit));
-            }
-            let completion = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload.upload_id, completed_parts, &complete_opts)
-                .await;
-
-            let completed = completion.expect("data movement completion should accept the persisted unknown-size sentinel");
-
-            assert_eq!(completed.parts[0].actual_size, -1);
-            assert_eq!(completed.get_actual_size().expect("completed object actual size"), 2);
-        }
-
-        let object = "all-unknown-with-quota";
-        let create_opts = ObjectOptions {
-            data_movement: true,
-            user_defined: metadata.clone(),
-            ..Default::default()
-        };
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("data movement upload should be created");
-        let part = put_test_part_with_opts(&set_disks, bucket, object, &upload.upload_id, 1, (&[0x40], -1), &create_opts).await;
-        let mut complete_opts = create_opts;
-        rustfs_utils::http::insert_str(&mut complete_opts.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE, "2".to_string());
-        assert!(complete_opts.set_quota_admission(0, u64::MAX));
-        let completed = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect("quota must accept an all-unknown data movement upload with an authoritative total");
-        assert_eq!(completed.parts[0].actual_size, -1);
-        assert_eq!(completed.get_actual_size().expect("completed object actual size"), 2);
-
-        let object = "legacy-zero-fallback";
-        let create_opts = ObjectOptions {
-            data_movement: true,
-            user_defined: metadata.clone(),
-            ..Default::default()
-        };
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("data movement upload should be created");
-        let part =
-            put_test_part_with_opts(&set_disks, bucket, object, &upload.upload_id, 1, (&[0x41; 128], 128), &create_opts).await;
-        let mut complete_opts = create_opts;
-        rustfs_utils::http::insert_str(
-            &mut complete_opts.user_defined,
-            rustfs_utils::http::SUFFIX_ACTUAL_SIZE,
-            "100".to_string(),
-        );
-        assert!(complete_opts.set_quota_admission(0, u64::MAX));
-        let completed = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect("legacy zero-to-physical part fallback must remain migratable");
-        assert_eq!(completed.parts[0].actual_size, 128);
-        assert_eq!(completed.get_actual_size().expect("completed object actual size"), 100);
-
-        let object = "inconsistent-untransformed-total";
-        let mut untransformed_metadata = metadata.clone();
-        rustfs_utils::http::remove_str(&mut untransformed_metadata, rustfs_utils::http::SUFFIX_COMPRESSION);
-        let create_opts = ObjectOptions {
-            data_movement: true,
-            user_defined: untransformed_metadata,
-            ..Default::default()
-        };
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &create_opts)
-            .await
-            .expect("data movement upload should be created");
-        let part = put_test_part_with_opts(&set_disks, bucket, object, &upload.upload_id, 1, (&[0x42; 2], 2), &create_opts).await;
-        let mut complete_opts = create_opts;
-        rustfs_utils::http::insert_str(&mut complete_opts.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE, "1".to_string());
-        let err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-            .await
-            .expect_err("authoritative total below known logical part sizes must fail closed");
-        assert!(matches!(err, StorageError::PartMissingOrCorrupt));
-
-        for (object, declared_size) in [("invalid-total", "invalid"), ("negative-total", "-1")] {
-            let create_opts = ObjectOptions {
-                data_movement: true,
-                user_defined: metadata.clone(),
-                ..Default::default()
-            };
-            let upload = set_disks
-                .new_multipart_upload(bucket, object, &create_opts)
-                .await
-                .expect("data movement upload should be created");
-            let part =
-                put_test_part_with_opts(&set_disks, bucket, object, &upload.upload_id, 1, (&[0x41], 1), &create_opts).await;
-            let mut complete_opts = create_opts.clone();
-            rustfs_utils::http::insert_str(
-                &mut complete_opts.user_defined,
-                rustfs_utils::http::SUFFIX_ACTUAL_SIZE,
-                declared_size.to_string(),
-            );
-
-            let err = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &complete_opts)
-                .await
-                .expect_err("invalid authoritative total size must fail closed");
-            assert!(matches!(err, StorageError::PartMissingOrCorrupt));
-        }
-    }
-
-    async fn assert_complete_first_linearizes(bucket: &'static str, object: &'static str, create_opts: ObjectOptions) {
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-        let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let (upload_id, parts) = stage_upload_with_create_opts(&set_disks, bucket, object, &[0x47; 4096], &create_opts).await;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::AfterRename);
-
-        let complete_store = set_disks.clone();
-        let complete_upload_id = upload_id.clone();
-        let complete = tokio::spawn(async move {
-            complete_store
-                .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-
-        let abort_store = set_disks.clone();
-        let abort_upload_id = upload_id.clone();
-        let abort = tokio::spawn(async move {
-            abort_store
-                .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                .await
-        });
-        signaling.wait_for_attempts(2).await;
-        assert!(!abort.is_finished(), "abort must wait for the completion upload lock");
-
-        barrier.release();
-        complete
-            .await
-            .expect("completion task should not panic")
-            .expect("completion should win the upload finalization");
-        let abort_err = abort
-            .await
-            .expect("abort task should not panic")
-            .expect_err("abort must observe the upload as finalized");
-        assert!(matches!(abort_err, StorageError::InvalidUploadID(..)));
-        set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("complete-first must leave the committed object readable");
-        assert!(matches!(
-            set_disks.check_upload_id_exists(bucket, object, &upload_id, false).await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-    }
-
-    async fn assert_abort_first_linearizes(bucket: &'static str, object: &'static str, create_opts: ObjectOptions) {
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-        let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let (upload_id, parts) = stage_upload_with_create_opts(&set_disks, bucket, object, &[0x48; 4096], &create_opts).await;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path.clone()));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let object_holder = set_disks
-            .new_ns_lock(bucket, object)
-            .await
-            .expect("object namespace lock should be created")
-            .get_write_lock(Duration::from_secs(5))
-            .await
-            .expect("test should hold the object lock");
-        let holder = set_disks
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
-            .await
-            .expect("upload namespace lock should be created")
-            .get_write_lock(Duration::from_secs(5))
-            .await
-            .expect("test should hold the upload lock");
-        signaling.wait_for_attempts(1).await;
-
-        let abort_store = set_disks.clone();
-        let abort_upload_id = upload_id.clone();
-        let abort = tokio::spawn(async move {
-            abort_store
-                .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                .await
-        });
-        signaling.wait_for_attempts(2).await;
-
-        let complete_store = set_disks.clone();
-        let complete_upload_id = upload_id.clone();
-        let complete = tokio::spawn(async move {
-            complete_store
-                .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                .await
-        });
-        drop(holder);
-
-        abort
-            .await
-            .expect("abort task should not panic")
-            .expect("abort should win the upload finalization");
-        drop(object_holder);
-        let complete_err = complete
-            .await
-            .expect("completion task should not panic")
-            .expect_err("completion must observe the aborted upload");
-        assert!(matches!(complete_err, StorageError::InvalidUploadID(..)));
-        let object_err = set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect_err("abort-first must not publish an object");
-        assert!(matches!(object_err, StorageError::ObjectNotFound(..)));
-        assert!(matches!(
-            set_disks.check_upload_id_exists(bucket, object, &upload_id, false).await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-    }
-
-    async fn assert_quorum_minus_one_retry_preserves_completable_part(
-        disk_count: usize,
-        parity: usize,
-        success_indices: &[usize],
-    ) {
-        use tokio::io::AsyncReadExt as _;
-
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_for_pool_with_default_parity(disk_count, 0, parity).await;
-        let bucket = format!("multipart-retry-{disk_count}-{}", success_indices[0]);
-        let object = "object";
-        make_bucket_on_all(&disk_stores, &bucket).await;
-
-        let payload = vec![0x41; 1 << 20];
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, &bucket, object, &payload, &ObjectOptions::default()).await;
-        let (upload_meta, _) = set_disks
-            .check_upload_id_exists(&bucket, object, &upload_id, false)
-            .await
-            .expect("staged upload metadata should be readable");
-        let upload_path = SetDisks::get_upload_id_dir(&bucket, object, &upload_id);
-        let write_quorum = upload_meta.write_quorum(set_disks.default_write_quorum());
-        assert_eq!(success_indices.len() + 1, write_quorum);
-        let part_path = format!(
-            "{}/{}/part.1",
-            upload_path,
-            upload_meta.data_dir.expect("multipart upload should have a data directory")
-        );
-        let acknowledged_meta = disk_stores[0]
-            .read_all(RUSTFS_META_MULTIPART_BUCKET, &format!("{part_path}.meta"))
-            .await
-            .expect("acknowledged part metadata should be readable");
-        let retry_path = format!("{}/part.1", Uuid::new_v4());
-
-        let mut retry_disks = vec![None; disk_stores.len()];
-        for &index in success_indices {
-            disk_stores[index]
-                .write_all(RUSTFS_META_TMP_BUCKET, &retry_path, Bytes::from_static(b"retry shard"))
-                .await
-                .expect("retry shard should be staged");
-            retry_disks[index] = Some(disk_stores[index].clone());
-        }
-
-        let err = set_disks
-            .rename_part(
-                &retry_disks,
-                RUSTFS_META_TMP_BUCKET,
-                &retry_path,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &part_path,
-                acknowledged_meta,
-                write_quorum,
-                None,
-            )
-            .await
-            .expect_err("quorum-minus-one renamed shards must remain below write quorum");
-        assert_eq!(err, DiskError::ErasureWriteQuorum);
-
-        for (index, disk) in disk_stores.iter().enumerate() {
-            assert!(
-                disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &part_path).await.is_ok(),
-                "old acknowledged shard on disk {index} must survive"
-            );
-        }
-
-        set_disks
-            .clone()
-            .complete_multipart_upload(&bucket, object, &upload_id, parts, &ObjectOptions::default())
-            .await
-            .expect("the old acknowledged part should remain completable");
-        let mut reader = set_disks
-            .get_object_reader(&bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-            .await
-            .expect("completed object should be readable");
-        let mut restored = Vec::new();
-        reader
-            .stream
-            .read_to_end(&mut restored)
-            .await
-            .expect("completed object should stream fully");
-        assert_eq!(restored, payload);
-    }
-
-    #[tokio::test]
-    async fn upload_part_retry_quorum_failure_preserves_old_part_across_ec_geometries() {
-        assert_quorum_minus_one_retry_preserves_completable_part(4, 2, &[0, 1]).await;
-        assert_quorum_minus_one_retry_preserves_completable_part(4, 2, &[2, 3]).await;
-        assert_quorum_minus_one_retry_preserves_completable_part(6, 2, &[0, 1, 2]).await;
-        assert_quorum_minus_one_retry_preserves_completable_part(6, 2, &[3, 4, 5]).await;
-    }
-
-    #[tokio::test]
-    async fn complete_multipart_upload_recovers_interrupted_part_retry() {
-        use tokio::io::AsyncReadExt as _;
-
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_for_pool_with_default_parity(6, 0, 2).await;
-        let bucket = "multipart-retry-recovery";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let payload = vec![0x42; 1 << 20];
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &payload, &ObjectOptions::default()).await;
-        let (upload_meta, _) = set_disks
-            .check_upload_id_exists(bucket, object, &upload_id, false)
-            .await
-            .expect("staged upload metadata should be readable");
-        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        let part_path = format!(
-            "{}/{}/part.1",
-            upload_path,
-            upload_meta.data_dir.expect("multipart upload should have a data directory")
-        );
-        let retry_meta = Bytes::from(
-            ObjectPartInfo {
-                number: 1,
-                size: 23,
-                etag: "interrupted-retry".to_owned(),
-                ..Default::default()
-            }
-            .marshal_msg()
-            .expect("valid legacy retry metadata"),
-        );
-
-        for (index, disk) in disk_stores.iter().enumerate().take(3) {
-            let retry_path = format!("{}/part.1", Uuid::new_v4());
-            disk.write_all(RUSTFS_META_TMP_BUCKET, &retry_path, Bytes::from_static(b"interrupted retry shard"))
-                .await
-                .expect("retry shard should be staged");
-            disk.prepare_part_transaction(
-                RUSTFS_META_TMP_BUCKET,
-                &retry_path,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &part_path,
-                retry_meta.clone(),
-            )
-            .await
-            .expect("part transaction should be prepared");
-            disk.rename_part(
-                RUSTFS_META_TMP_BUCKET,
-                &retry_path,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &part_path,
-                retry_meta.clone(),
-            )
-            .await
-            .unwrap_or_else(|err| panic!("retry shard {index} should be published: {err}"));
-        }
-
-        set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts, &ObjectOptions::default())
-            .await
-            .expect("completion should roll back the interrupted quorum-minus-one retry");
-
-        let mut reader = set_disks
-            .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-            .await
-            .expect("completed object should be readable");
-        let mut restored = Vec::new();
-        reader
-            .stream
-            .read_to_end(&mut restored)
-            .await
-            .expect("completed object should stream fully");
-        assert_eq!(restored, payload);
-    }
-
-    #[tokio::test]
-    async fn rename_part_quorum_failure_without_old_part_removes_new_shards() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_for_pool_with_default_parity(4, 0, 2).await;
-        let src_path = format!("{}/part.1", Uuid::new_v4());
-        let dst_path = format!("{}/part.1", Uuid::new_v4());
-
-        let mut retry_disks = vec![None; disk_stores.len()];
-        for index in [0, 1] {
-            disk_stores[index]
-                .write_all(RUSTFS_META_TMP_BUCKET, &src_path, Bytes::from_static(b"new shard"))
-                .await
-                .expect("new shard should be staged");
-            retry_disks[index] = Some(disk_stores[index].clone());
-        }
-
-        let err = set_disks
-            .rename_part(
-                &retry_disks,
-                RUSTFS_META_TMP_BUCKET,
-                &src_path,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &dst_path,
-                Bytes::from(
-                    ObjectPartInfo {
-                        number: 1,
-                        size: 9,
-                        etag: "retry".to_owned(),
-                        ..Default::default()
-                    }
-                    .marshal_msg()
-                    .expect("valid legacy part metadata"),
-                ),
-                3,
-                None,
-            )
-            .await
-            .expect_err("two renamed shards must remain below write quorum");
-        assert_eq!(err, DiskError::ErasureWriteQuorum);
-        for (index, disk) in disk_stores.iter().enumerate() {
-            assert!(
-                matches!(disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &dst_path).await, Err(DiskError::FileNotFound)),
-                "failed first upload must not leave a destination on disk {index}"
-            );
-        }
-    }
-
-    async fn make_multipart_lock_test_set_disks() -> Arc<SetDisks> {
-        let endpoints = vec![
-            Endpoint::try_from("http://127.0.0.1:9000/data").expect("first endpoint should parse"),
-            Endpoint::try_from("http://127.0.0.1:9001/data").expect("second endpoint should parse"),
-        ];
-        let lockers: Vec<Arc<dyn LockClient>> = vec![Arc::new(LocalClient::with_manager(Arc::new(
-            rustfs_lock::GlobalLockManager::new(),
-        )))];
-
-        SetDisks::new(
-            "test-owner".to_string(),
-            Arc::new(RwLock::new(vec![None, None])),
-            2,
-            1,
-            0,
-            0,
-            endpoints,
-            FormatV3::new(1, 2),
-            lockers,
-        )
-        .await
-    }
-
-    #[tokio::test]
-    #[serial(metadata_cache_invalidation_probe)]
-    async fn complete_multipart_generation_retires_cached_snapshot() {
-        use crate::storage_api_contracts::multipart::MultipartOperations as _;
-        use crate::storage_api_contracts::object::ObjectIO as _;
-
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-metadata-generation-bucket";
-        let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-        let mut initial_reader = PutObjReader::from_vec(b"old multipart body".to_vec());
-        // A lock-owning PUT may quorum-ack before its rename tail drains, and
-        // cache priming refuses to publish while a straggler disk still reads
-        // as an error; keep the setup on the full-fanout commit path.
-        set_disks
-            .put_object(
-                bucket,
-                object,
-                &mut initial_reader,
-                &ObjectOptions {
-                    no_lock: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("initial object should be written");
-        // The publish is also bounded by the cache TTL, so re-prime until the
-        // current generation is observably cached instead of asserting on a
-        // single read that a loaded host can stall past expiry.
-        let retired_key = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                set_disks
-                    .get_object_fileinfo(bucket, object, &ObjectOptions::default(), true, false)
-                    .await
-                    .expect("initial metadata should resolve");
-                let generation = set_disks
-                    .get_object_metadata_cache_generation(bucket, object)
-                    .expect("metadata cache generation should be active");
-                let key = GetObjectMetadataCacheKey::new(bucket, object, generation);
-                if set_disks.get_object_metadata_cache.get(&key).await.is_some() {
-                    return key;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("metadata priming should publish the current generation");
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let payload = vec![9u8; 4096];
-        let payload_len = i64::try_from(payload.len()).expect("test payload length should fit i64");
-        let mut part_reader = PutObjReader::new(
-            HashReader::from_stream(Cursor::new(payload), payload_len, payload_len, None, None, false)
-                .expect("part hash reader should be created"),
-        );
-        let part = set_disks
-            .put_object_part(bucket, object, &upload.upload_id, 1, &mut part_reader, &ObjectOptions::default())
-            .await
-            .expect("multipart part should be written");
-
-        let invalidations = MetadataCacheInvalidationProbe::install(bucket, object);
-        set_disks
-            .clone()
-            .complete_multipart_upload(
-                bucket,
-                object,
-                &upload.upload_id,
-                vec![CompletePart {
-                    part_num: part.part_num,
-                    etag: part.etag,
-                    ..Default::default()
-                }],
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("multipart completion should succeed");
-
-        assert_eq!(
-            invalidations.count(),
-            2,
-            "multipart completion must invalidate before mutation and after commit"
-        );
-        set_disks.get_object_metadata_cache.run_pending_tasks().await;
-        assert!(set_disks.get_object_metadata_cache.get(&retired_key).await.is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn multipart_upload_read_lock_waits_for_upload_writer() {
-        let set_disks = make_multipart_lock_test_set_disks().await;
-        let upload_id_path = SetDisks::get_upload_id_dir("bucket", "object", "upload-id");
-        let _writer = set_disks
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
-            .await
-            .expect("namespace lock should be created")
-            .get_write_lock(Duration::from_secs(1))
-            .await
-            .expect("outer upload write lock should be acquired");
-
-        let result = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], async {
-            set_disks
-                .acquire_multipart_upload_read_lock(
-                    "test_multipart_upload_read_lock",
-                    "bucket",
-                    "object",
-                    "upload-id",
-                    &ObjectOptions::default(),
-                )
-                .await
-        })
-        .await;
-        let err = match result {
-            Ok(_) => panic!("read lock must wait behind an upload write lock"),
-            Err(err) => err,
-        };
-
-        assert!(matches!(err, StorageError::Lock(rustfs_lock::LockError::Timeout { .. })));
-
-        let no_lock_guard = set_disks
-            .acquire_multipart_upload_read_lock(
-                "test_multipart_upload_read_lock_no_lock",
-                "bucket",
-                "object",
-                "upload-id",
-                &ObjectOptions {
-                    no_lock: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("no_lock read path should not acquire an upload lock");
-        assert!(no_lock_guard.is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn multipart_upload_write_lock_waits_for_upload_reader() {
-        let set_disks = make_multipart_lock_test_set_disks().await;
-        let upload_id_path = SetDisks::get_upload_id_dir("bucket", "object", "upload-id");
-        let _reader = set_disks
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
-            .await
-            .expect("namespace lock should be created")
-            .get_read_lock(Duration::from_secs(1))
-            .await
-            .expect("outer upload read lock should be acquired");
-
-        let result = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], async {
-            set_disks
-                .acquire_multipart_upload_write_lock(
-                    "test_multipart_upload_write_lock",
-                    "bucket",
-                    "object",
-                    "upload-id",
-                    &ObjectOptions::default(),
-                )
-                .await
-        })
-        .await;
-        let err = match result {
-            Ok(_) => panic!("write lock must wait behind an upload read lock"),
-            Err(err) => err,
-        };
-
-        assert!(matches!(err, StorageError::Lock(rustfs_lock::LockError::Timeout { .. })));
-
-        let no_lock_guard = set_disks
-            .acquire_multipart_upload_write_lock(
-                "test_multipart_upload_write_lock_no_lock",
-                "bucket",
-                "object",
-                "upload-id",
-                &ObjectOptions {
-                    no_lock: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("no_lock write path should not acquire an upload lock");
-        assert!(no_lock_guard.is_none());
-    }
-
-    #[tokio::test]
-    async fn collect_list_parts_results_fails_early_when_quorum_is_impossible() {
-        let started = Instant::now();
-        let tasks: Vec<_> = vec![
-            (10_u64, Err(DiskError::DiskNotFound)),
-            (15, Err(DiskError::DiskNotFound)),
-            (250, Ok::<Vec<String>, DiskError>(vec!["part.1".to_string(), "part.1.meta".to_string()])),
-        ]
-        .into_iter()
-        .map(|(delay_ms, outcome)| async move {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            outcome
-        })
-        .collect();
-
-        let err = collect_list_parts_results(tasks, 2)
-            .await
-            .expect_err("quorum should become impossible before slow tail completes");
-
-        assert_eq!(err, DiskError::ErasureReadQuorum);
-        assert!(started.elapsed() < Duration::from_millis(120));
-    }
-
-    #[tokio::test]
-    async fn collect_list_parts_results_tolerates_single_panicked_task_when_quorum_is_met() {
-        let tasks: Vec<_> = vec![(5_u64, true), (10, false), (12, false)]
-            .into_iter()
-            .map(|(delay_ms, should_panic)| async move {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                if should_panic {
-                    panic!("simulated task panic");
-                }
-                Ok::<Vec<String>, DiskError>(vec!["part.1".to_string(), "part.1.meta".to_string()])
-            })
-            .collect();
-
-        let (errs, object_parts) = collect_list_parts_results(tasks, 2)
-            .await
-            .expect("quorum should still succeed");
-        assert_eq!(errs.iter().filter(|err| err.is_none()).count(), 2);
-        assert_eq!(object_parts.iter().filter(|parts| !parts.is_empty()).count(), 2);
-    }
-
-    #[tokio::test]
-    async fn collect_list_parts_results_returns_file_not_found_for_empty_upload_dirs() {
-        let tasks: Vec<_> = vec![
-            (5_u64, Err(DiskError::FileNotFound)),
-            (10, Err(DiskError::DiskNotFound)),
-            (12, Err(DiskError::DiskNotFound)),
-        ]
-        .into_iter()
-        .map(|(delay_ms, outcome)| async move {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            outcome
-        })
-        .collect();
-
-        let err = collect_list_parts_results(tasks, 2)
-            .await
-            .expect_err("missing multipart directories should be treated as empty uploads");
-
-        assert_eq!(err, DiskError::FileNotFound);
-    }
-
-    #[tokio::test]
-    async fn collect_list_parts_results_fails_early_when_file_not_found_fallback_is_impossible() {
-        let started = Instant::now();
-        let tasks: Vec<_> = vec![
-            (5_u64, Err(DiskError::FileNotFound)),
-            (10, Err(DiskError::FileCorrupt)),
-            (250, Err(DiskError::DiskNotFound)),
-        ]
-        .into_iter()
-        .map(|(delay_ms, outcome)| async move {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            outcome
-        })
-        .collect();
-
-        let err = collect_list_parts_results(tasks, 2)
-            .await
-            .expect_err("non-ignored errors should preserve early quorum failure");
-
-        assert_eq!(err, DiskError::ErasureReadQuorum);
-        assert!(started.elapsed() < Duration::from_millis(120));
-    }
-
-    #[tokio::test]
-    async fn put_object_part_failure_cleans_tmp_workspace_inline() {
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-tmp-clean-bucket";
-        let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let declared_size = 1024 * 1024;
-        let short_stream = Cursor::new(vec![7u8; 512]);
-        let mut reader = PutObjReader::new(
-            HashReader::from_stream(short_stream, declared_size, declared_size, None, None, false)
-                .expect("hash reader should be constructed"),
-        );
-
-        let err = set_disks
-            .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
-            .await
-            .expect_err("short multipart stream should fail");
-
-        let leftovers = non_trash_tmp_entries(&temp_dirs).await;
-        assert!(
-            leftovers.is_empty(),
-            "failed multipart upload part must not leave tmp shards behind, leftovers: {leftovers:?}, err: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn capped_staging_queue_does_not_poll_the_part_reader() {
-        use futures::StreamExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-staging-body-demand";
-        let object = "object";
-        make_bucket_on_all(&disks, bucket).await;
-        let mut options = ObjectOptions::default();
-        insert_str(&mut options.user_defined, "max-total-object-size", "1024".to_owned());
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &options)
-            .await
-            .expect("capped upload");
-        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
-        let semaphore = capped_multipart_staging_semaphore(&upload_path);
-        let held = Arc::clone(&semaphore).acquire_owned().await.expect("hold staging permit");
-        let owners = Arc::strong_count(&semaphore);
-        let polls = Arc::new(AtomicUsize::new(0));
-        let body_polls = Arc::clone(&polls);
-        let stream = futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(vec![7; 512]))]).inspect(move |_| {
-            body_polls.fetch_add(1, Ordering::Relaxed);
-        });
-        let input = tokio_util::io::StreamReader::new(stream);
-        let mut reader = PutObjReader::new(HashReader::from_stream(input, 512, 512, None, None, false).expect("part reader"));
-        let task = tokio::spawn(async move {
-            set_disks
-                .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while Arc::strong_count(&semaphore) == owners {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("part must reach the actual staging semaphore");
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(600)).await;
-        tokio::time::resume();
-        assert_eq!(polls.load(Ordering::Relaxed), 0, "staging admission must not create read demand");
-        assert!(!task.is_finished());
-        drop(held);
-        let part = tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("staging permit released")
-            .expect("part task")
-            .expect("queued part");
-        assert_eq!(part.size, 512);
-        assert_eq!(polls.load(Ordering::Relaxed), 1);
-        drop(semaphore);
-        remove_capped_multipart_staging_semaphore(&upload_path);
-    }
-
-    #[tokio::test]
-    async fn put_object_part_recovers_transaction_with_one_faulty_disk_at_write_quorum() {
-        use tokio::io::AsyncReadExt as _;
-
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_for_pool_with_default_parity(4, 0, 2).await;
-        assert_eq!(set_disks.default_read_quorum(), 2);
-        assert_eq!(set_disks.default_write_quorum(), 3);
-
-        let bucket = "multipart-degraded-upload-part-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created before the disk fault");
-        disk_stores[0]
-            .set_disk_id_state(Some(Uuid::new_v4()))
-            .await
-            .expect("test should mark one disk stale");
-
-        let payload = vec![0x5b; 4096];
-        let mut reader = PutObjReader::from_vec(payload.clone());
-        let part = set_disks
-            .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("upload part should commit with exactly write quorum healthy disks");
-
-        set_disks
-            .clone()
-            .complete_multipart_upload(
-                bucket,
-                object,
-                &upload.upload_id,
-                vec![CompletePart {
-                    part_num: part.part_num,
-                    etag: part.etag,
-                    ..Default::default()
-                }],
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("completion should settle the write-quorum part");
-
-        let mut object_reader = set_disks
-            .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-            .await
-            .expect("completed object should be readable through read quorum");
-        let mut restored = Vec::new();
-        object_reader
-            .stream
-            .read_to_end(&mut restored)
-            .await
-            .expect("completed object should stream fully");
-        assert_eq!(restored, payload);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn put_object_part_rechecks_upload_after_commit_lock() {
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-        let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        let bucket = "multipart-post-lock-recheck-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let upload_id = upload.upload_id;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path.clone()));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let holder = set_disks
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
-            .await
-            .expect("upload namespace lock should be created")
-            .get_write_lock(Duration::from_secs(5))
-            .await
-            .expect("test should hold the upload commit lock");
-        signaling.wait_for_attempts(1).await;
-
-        let mut reader = PutObjReader::from_vec(vec![0x5a; 4096]);
-        let put_store = set_disks.clone();
-        let put_upload_id = upload_id.clone();
-        let put = tokio::spawn(async move {
-            put_store
-                .put_object_part(bucket, object, &put_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-
-        signaling.wait_for_attempts(2).await;
-        set_disks
-            .delete_all(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
-            .await
-            .expect("test should remove the upload after the part waits on its commit lock");
-        drop(holder);
-
-        let err = tokio::time::timeout(Duration::from_secs(10), put)
-            .await
-            .expect("part upload should finish")
-            .expect("part task should not panic")
-            .expect_err("part upload must recheck the upload after acquiring its commit lock");
-        assert!(matches!(err, StorageError::InvalidUploadID(..)));
-        assert!(matches!(
-            set_disks.check_upload_id_exists(bucket, object, &upload_id, false).await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-        for temp_dir in temp_dirs {
-            assert!(
-                !temp_dir
-                    .path()
-                    .join(RUSTFS_META_MULTIPART_BUCKET)
-                    .join(&upload_id_path)
-                    .exists(),
-                "late UploadPart must not recreate multipart staging"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn put_object_part_holds_upload_lock_through_rename() {
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-        let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        let bucket = "multipart-put-part-lock-lifetime-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let upload_id = upload.upload_id;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::PutPartAfterRename);
-
-        let put_store = set_disks.clone();
-        let put_upload_id = upload_id.clone();
-        let put = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x45; 4096]);
-            put_store
-                .put_object_part(bucket, object, &put_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-
-        let abort_store = set_disks.clone();
-        let abort_upload_id = upload_id.clone();
-        let abort = tokio::spawn(async move {
-            abort_store
-                .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                .await
-        });
-        signaling.wait_for_attempts(2).await;
-        tokio::task::yield_now().await;
-        assert!(!abort.is_finished(), "abort must wait until UploadPart releases the upload lock");
-
-        barrier.release();
-        put.await
-            .expect("UploadPart task should not panic")
-            .expect("UploadPart should return after releasing the barrier");
-        abort
-            .await
-            .expect("abort task should not panic")
-            .expect("abort should delete the upload after UploadPart releases the lock");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn cancelled_put_object_part_keeps_upload_lock_through_commit() {
-        for pause in [
-            MultipartCommitPause::PutPartAfterCapacityAdmission,
-            MultipartCommitPause::PutPartAfterRename,
-        ] {
-            let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-            let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-            let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-            let bucket = "multipart-cancelled-part-commit-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-            let upload = set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-                .expect("multipart upload should be created");
-            let upload_id = upload.upload_id;
-            let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-            signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_path.clone()));
-            let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-            let barrier = MultipartCommitBarrier::install(bucket, object, pause);
-
-            let put_store = set_disks.clone();
-            let put_upload_id = upload_id.clone();
-            let put = tokio::spawn(async move {
-                let mut reader = PutObjReader::from_vec(vec![0x45; 4096]);
-                put_store
-                    .put_object_part(bucket, object, &put_upload_id, 1, &mut reader, &ObjectOptions::default())
-                    .await
-            });
-            barrier.wait_until_paused().await;
-            put.abort();
-            assert!(
-                put.await
-                    .expect_err("the request waiter should remain cancellable")
-                    .is_cancelled()
-            );
-
-            let abort_store = set_disks.clone();
-            let abort_upload_id = upload_id.clone();
-            let mut abort = tokio::spawn(async move {
-                abort_store
-                    .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                    .await
-            });
-            signaling.wait_for_attempts(2).await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), &mut abort).await.is_err(),
-                "Abort must not acquire the upload lock while a cancelled request's commit is paused at {pause:?}"
-            );
-            barrier.release();
-            tokio::time::timeout(Duration::from_secs(10), abort)
-                .await
-                .expect("Abort should finish after the commit drains")
-                .expect("Abort task should not panic")
-                .expect("Abort should delete the committed part staging");
-            for disk in &disk_stores {
-                assert!(
-                    matches!(
-                        disk.list_dir(bucket, RUSTFS_META_MULTIPART_BUCKET, &upload_path, -1).await,
-                        Err(DiskError::FileNotFound)
-                    ),
-                    "the upload directory must be absent after the commit and Abort finish"
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn put_object_part_different_part_numbers_commit_concurrently() {
-        use tokio::io::AsyncReadExt as _;
-
-        const PART1_SIZE: usize = 5 * 1024 * 1024; // non-final parts must be >= 5MiB to complete
-        const PART2_SIZE: usize = 4096;
-
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let locker: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, vec![locker]).await;
-        let bucket = "multipart-concurrent-part-numbers-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let upload_id = upload.upload_id;
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        // issue#5961: the barrier releases only once BOTH commits are paused
-        // inside their commit sections, so reaching wait_until_paused proves the
-        // two part numbers held their commit locks concurrently. Under an
-        // uploadId-wide exclusive commit lock the second put errors at the 5s
-        // lock-acquire timeout instead of arriving, and wait_until_paused fails
-        // deterministically. No wall-clock bound on the success path.
-        let barrier = MultipartCommitBarrier::install_for_arrivals(bucket, object, MultipartCommitPause::PutPartAfterRename, 2);
-
-        let put1_store = set_disks.clone();
-        let put1_upload_id = upload_id.clone();
-        let put1 = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x51; PART1_SIZE]);
-            put1_store
-                .put_object_part(bucket, object, &put1_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        let put2_store = set_disks.clone();
-        let put2_upload_id = upload_id.clone();
-        let put2 = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x52; PART2_SIZE]);
-            put2_store
-                .put_object_part(bucket, object, &put2_upload_id, 2, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-
-        barrier.release();
-        let part1 = put1
-            .await
-            .expect("part 1 task should not panic")
-            .expect("part 1 should commit after the barrier is released");
-        let part2 = put2
-            .await
-            .expect("part 2 task should not panic")
-            .expect("part 2 should commit after the barrier is released");
-        assert_eq!(part1.part_num, 1);
-        assert_eq!(part2.part_num, 2);
-
-        set_disks
-            .clone()
-            .complete_multipart_upload(
-                bucket,
-                object,
-                &upload_id,
-                vec![
-                    CompletePart {
-                        part_num: part1.part_num,
-                        etag: part1.etag.clone(),
-                        ..Default::default()
-                    },
-                    CompletePart {
-                        part_num: part2.part_num,
-                        etag: part2.etag.clone(),
-                        ..Default::default()
-                    },
-                ],
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("completion should succeed with both concurrently committed parts");
-
-        let mut reader = set_disks
-            .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-            .await
-            .expect("completed object should open");
-        let mut body = Vec::new();
-        reader
-            .stream
-            .read_to_end(&mut body)
-            .await
-            .expect("completed object should stream fully");
-        assert_eq!(body.len(), PART1_SIZE + PART2_SIZE);
-        assert!(body[..PART1_SIZE].iter().all(|b| *b == 0x51), "part 1 bytes must round-trip");
-        assert!(body[PART1_SIZE..].iter().all(|b| *b == 0x52), "part 2 bytes must round-trip");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn put_object_part_same_part_retries_serialize_on_part_lock() {
-        use tokio::io::AsyncReadExt as _;
-
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-        let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        let bucket = "multipart-same-part-retry-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        let upload_id = upload.upload_id;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        let part_lock_path = format!("{upload_id_path}/part.1");
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::PutPartAfterRename);
-
-        let first_store = set_disks.clone();
-        let first_upload_id = upload_id.clone();
-        let first = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x53; 4096]);
-            first_store
-                .put_object_part(bucket, object, &first_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-
-        // The paused commit must hold its part lock EXCLUSIVELY: even a shared
-        // probe on the part key has to time out. This pins the write-ness of the
-        // part lock — a shared part lock would let two same-part rename_part
-        // calls interleave into mixed-generation shards (backlog#853).
-        let probe = set_disks
-            .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &part_lock_path)
-            .await
-            .expect("part namespace lock should be created")
-            .get_read_lock(Duration::from_secs(1))
-            .await;
-        assert!(
-            probe.is_err(),
-            "the in-flight part commit must hold an exclusive write lock on its part key"
-        );
-
-        signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, part_lock_path));
-        let retry_store = set_disks.clone();
-        let retry_upload_id = upload_id.clone();
-        let retry = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x54; 4096]);
-            retry_store
-                .put_object_part(bucket, object, &retry_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        signaling.wait_for_attempts(1).await;
-        tokio::task::yield_now().await;
-        assert!(
-            !retry.is_finished(),
-            "a retry of the same part number must wait for the in-flight commit (backlog#853)"
-        );
-
-        barrier.release();
-        first
-            .await
-            .expect("first attempt task should not panic")
-            .expect("first attempt should commit after the barrier is released");
-        let retry_part = retry
-            .await
-            .expect("retry task should not panic")
-            .expect("the retry should commit after the first attempt releases the part lock");
-
-        set_disks
-            .clone()
-            .complete_multipart_upload(
-                bucket,
-                object,
-                &upload_id,
-                vec![CompletePart {
-                    part_num: retry_part.part_num,
-                    etag: retry_part.etag.clone(),
-                    ..Default::default()
-                }],
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("the last committed retry must win the final part generation");
-        let mut reader = set_disks
-            .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-            .await
-            .expect("completed object should open");
-        let mut body = Vec::new();
-        reader
-            .stream
-            .read_to_end(&mut body)
-            .await
-            .expect("completed object should stream fully");
-        assert_eq!(body, vec![0x54; 4096], "the retry's generation must be the one served");
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn put_object_part_fences_part_lock_loss_before_rename() {
-        let target = Arc::new(std::sync::RwLock::new(None));
-        let refresh_calls = Arc::new(AtomicUsize::new(0));
-        let lockers: Vec<Arc<dyn LockClient>> = (0..4)
-            .map(|_| {
-                Arc::new(SelectiveLockLossClient::new(Arc::clone(&target), Arc::clone(&refresh_calls))) as Arc<dyn LockClient>
-            })
-            .collect();
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        let bucket = "multipart-put-part-part-lock-loss-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let upload = temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("false"))], async {
-            set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-        })
-        .await
-        .expect("multipart upload should be created");
-        tokio::time::pause();
-        let upload_id = upload.upload_id;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        let part_lock_path = format!("{upload_id_path}/part.1");
-        *target.write().expect("lock-loss target should be writable") =
-            Some(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, part_lock_path.clone()));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::PutPartBeforeLockLost);
-
-        let put_store = set_disks.clone();
-        let put_upload_id = upload_id.clone();
-        let put = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x47; 4096]);
-            put_store
-                .put_object_part(bucket, object, &put_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            refresh_calls.load(Ordering::Acquire) > 0,
-            "part lock heartbeat should reach the test client"
-        );
-        barrier.release();
-
-        let err = put
-            .await
-            .expect("UploadPart task should not panic")
-            .expect_err("UploadPart must fail after losing the part lock");
-        match err {
-            StorageError::NamespaceLockQuorumUnavailable {
-                bucket: lock_bucket,
-                object: lock_object,
-                ..
-            } => {
-                assert_eq!(lock_bucket, RUSTFS_META_MULTIPART_BUCKET);
-                assert_eq!(lock_object, part_lock_path);
-            }
-            other => panic!("unexpected lock-loss error: {other:?}"),
-        }
-        let listed = set_disks
-            .list_object_parts(bucket, object, &upload_id, None, MAX_PARTS_COUNT, &ObjectOptions::default())
-            .await
-            .expect("part lock loss before rename must leave the upload readable");
-        assert!(listed.parts.is_empty(), "part lock loss before rename must not publish the part");
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn put_object_part_fences_upload_lock_loss_before_rename() {
-        let target = Arc::new(std::sync::RwLock::new(None));
-        let refresh_calls = Arc::new(AtomicUsize::new(0));
-        let lockers: Vec<Arc<dyn LockClient>> = (0..4)
-            .map(|_| {
-                Arc::new(SelectiveLockLossClient::new(Arc::clone(&target), Arc::clone(&refresh_calls))) as Arc<dyn LockClient>
-            })
-            .collect();
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        let bucket = "multipart-put-part-lock-loss-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let upload = temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("false"))], async {
-            set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-        })
-        .await
-        .expect("multipart upload should be created");
-        tokio::time::pause();
-        let upload_id = upload.upload_id;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        *target.write().expect("lock-loss target should be writable") =
-            Some(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path.clone()));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::PutPartBeforeLockLost);
-
-        let put_store = set_disks.clone();
-        let put_upload_id = upload_id.clone();
-        let put = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x46; 4096]);
-            put_store
-                .put_object_part(bucket, object, &put_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            refresh_calls.load(Ordering::Acquire) > 0,
-            "upload lock heartbeat should reach the test client"
-        );
-        barrier.release();
-
-        let err = put
-            .await
-            .expect("UploadPart task should not panic")
-            .expect_err("UploadPart must fail after losing the upload lock");
-        match err {
-            StorageError::NamespaceLockQuorumUnavailable {
-                bucket: lock_bucket,
-                object: lock_object,
-                ..
-            } => {
-                assert_eq!(lock_bucket, RUSTFS_META_MULTIPART_BUCKET);
-                assert_eq!(lock_object, upload_id_path);
-            }
-            other => panic!("unexpected lock-loss error: {other:?}"),
-        }
-        let listed = set_disks
-            .list_object_parts(bucket, object, &upload_id, None, MAX_PARTS_COUNT, &ObjectOptions::default())
-            .await
-            .expect("lock loss before rename must leave the upload readable");
-        assert!(listed.parts.is_empty(), "lock loss before rename must not publish the part");
-    }
-
-    #[tokio::test]
-    async fn complete_encrypted_multipart_marks_quorum_validated_layout() {
-        temp_env::async_with_vars([(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true"))], async {
-            assert_eq!(
-                crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX,
-                "encrypted-part-layout-quorum-candidate-v1"
-            );
-            assert_eq!(crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX, "encrypted-part-layout-quorum-v1");
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-layout-quorum-marker-bucket";
-            make_bucket_on_all(&disk_stores, bucket).await;
-            let encrypted_opts = ObjectOptions {
-                user_defined: HashMap::from([(SSEC_ALGORITHM_HEADER.to_string(), "AES256".to_string())]),
-                ..Default::default()
-            };
-
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, "encrypted", &[0x31; 4096], &encrypted_opts).await;
-            let (staged, _) = set_disks
-                .check_upload_id_exists(bucket, "encrypted", &upload_id, false)
-                .await
-                .expect("encrypted multipart staging metadata should be readable");
-            let staged_layout_token = staged.data_dir.expect("staging data dir should exist").to_string();
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    &staged.metadata,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX
-                ),
-                Some(staged_layout_token.as_str())
-            );
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(&staged.metadata, crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX),
-                None
-            );
-            let completed = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, "encrypted", &upload_id, parts, &ObjectOptions::default())
-                .await
-                .expect("encrypted multipart upload should complete");
-            let reread = set_disks
-                .get_object_info(bucket, "encrypted", &ObjectOptions::default())
-                .await
-                .expect("completed object metadata should be readable");
-            let completed_layout_token = completed.data_dir.expect("completed data dir should exist").to_string();
-            assert_eq!(reread.data_dir, completed.data_dir);
-            for metadata in [&completed.user_defined, &reread.user_defined] {
-                for prefix in [
-                    rustfs_utils::http::RUSTFS_INTERNAL_PREFIX,
-                    rustfs_utils::http::MINIO_INTERNAL_PREFIX,
-                ] {
-                    let key = format!("{prefix}{}", crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX);
-                    assert_eq!(metadata.get(&key).map(String::as_str), Some(completed_layout_token.as_str()));
-                }
-                assert_eq!(
-                    rustfs_utils::http::get_consistent_str(metadata, crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX),
-                    None
-                );
-            }
-
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, "unencrypted", &[0x32; 4096], &ObjectOptions::default()).await;
-            let unencrypted = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, "unencrypted", &upload_id, parts, &ObjectOptions::default())
-                .await
-                .expect("unencrypted multipart upload should complete");
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    &unencrypted.user_defined,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX
-                ),
-                None
-            );
-
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, "unlocked", &[0x33; 4096], &encrypted_opts).await;
-            let unlocked = set_disks
-                .clone()
-                .complete_multipart_upload(
-                    bucket,
-                    "unlocked",
-                    &upload_id,
-                    parts,
-                    &ObjectOptions {
-                        no_lock: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("unlocked encrypted multipart upload should complete");
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    &unlocked.user_defined,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX
-                ),
-                None
-            );
-
-            let unlocked_create_opts = ObjectOptions {
-                no_lock: true,
-                user_defined: encrypted_opts.user_defined.clone(),
-                ..Default::default()
-            };
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, "unlocked-create", &[0x34; 4096], &unlocked_create_opts).await;
-            let unlocked_create = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, "unlocked-create", &upload_id, parts, &ObjectOptions::default())
-                .await
-                .expect("multipart upload created without locking should complete");
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    &unlocked_create.user_defined,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX
-                ),
-                None
-            );
-
-            let mut pre_upgrade_opts = encrypted_opts.clone();
-            insert_str(
-                &mut pre_upgrade_opts.user_defined,
-                crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX,
-                "forged".to_string(),
-            );
-            insert_str(
-                &mut pre_upgrade_opts.user_defined,
-                crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
-                "forged-final".to_string(),
-            );
-            let (upload_id, parts) = temp_env::async_with_vars(
-                [(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("false"))],
-                stage_upload_with_create_opts(&set_disks, bucket, "pre-upgrade", &[0x35; 4096], &pre_upgrade_opts),
-            )
-            .await;
-            let (staged, _) = set_disks
-                .check_upload_id_exists(bucket, "pre-upgrade", &upload_id, false)
-                .await
-                .expect("pre-upgrade multipart staging metadata should be readable");
-            for suffix in [
-                crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX,
-                crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
-            ] {
-                assert_eq!(rustfs_utils::http::get_consistent_str(&staged.metadata, suffix), None);
-            }
-            let pre_upgrade = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, "pre-upgrade", &upload_id, parts, &ObjectOptions::default())
-                .await
-                .expect("pre-upgrade multipart upload should complete");
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    &pre_upgrade.user_defined,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX
-                ),
-                None
-            );
-
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, "disabled-complete", &[0x36; 4096], &encrypted_opts).await;
-            let disabled_complete = temp_env::async_with_vars(
-                [(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("false"))],
-                set_disks.clone().complete_multipart_upload(
-                    bucket,
-                    "disabled-complete",
-                    &upload_id,
-                    parts,
-                    &ObjectOptions::default(),
-                ),
-            )
-            .await
-            .expect("multipart completion with rollout disabled should succeed");
-            for suffix in [
-                crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX,
-                crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
-            ] {
-                assert_eq!(rustfs_utils::http::get_consistent_str(&disabled_complete.user_defined, suffix), None);
-            }
-        })
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn abort_and_complete_linearize_for_plain_sse_and_legacy_layouts() {
-        assert_complete_first_linearizes("multipart-complete-first-plain", "object", ObjectOptions::default()).await;
-        assert_abort_first_linearizes("multipart-abort-first-plain", "object", ObjectOptions::default()).await;
-
-        let encrypted_opts = ObjectOptions {
-            user_defined: HashMap::from([(SSEC_ALGORITHM_HEADER.to_string(), "AES256".to_string())]),
-            ..Default::default()
-        };
-        temp_env::async_with_vars([(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true"))], async {
-            assert_complete_first_linearizes("multipart-complete-first-sse", "object", encrypted_opts.clone()).await;
-            assert_abort_first_linearizes("multipart-abort-first-sse", "object", encrypted_opts.clone()).await;
-        })
-        .await;
-        temp_env::async_with_vars([(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("false"))], async {
-            assert_complete_first_linearizes("multipart-complete-first-legacy", "object", encrypted_opts.clone()).await;
-            assert_abort_first_linearizes("multipart-abort-first-legacy", "object", encrypted_opts).await;
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn abort_enforces_delete_write_quorum_boundary() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-abort-delete-quorum";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let quorum_upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-
-        let saved_disks = {
-            let mut disks = set_disks.disks.write().await;
-            let saved = disks.clone();
-            disks[3] = None;
-            saved
-        };
-        set_disks
-            .abort_multipart_upload(bucket, object, &quorum_upload.upload_id, &ObjectOptions::default())
-            .await
-            .expect("abort should succeed at the exact delete write quorum");
-        *set_disks.disks.write().await = saved_disks;
-        assert!(matches!(
-            set_disks
-                .check_upload_id_exists(bucket, object, &quorum_upload.upload_id, false)
-                .await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-
-        let below_quorum_upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("second multipart upload should be created");
-        let saved_disks = {
-            let mut disks = set_disks.disks.write().await;
-            let saved = disks.clone();
-            disks[2] = None;
-            disks[3] = None;
-            saved
-        };
-        let err = set_disks
-            .abort_multipart_upload(bucket, object, &below_quorum_upload.upload_id, &ObjectOptions::default())
-            .await
-            .expect_err("abort must report a delete below write quorum");
-        assert!(matches!(err, StorageError::ErasureWriteQuorum));
-
-        *set_disks.disks.write().await = saved_disks;
-        set_disks
-            .check_upload_id_exists(bucket, object, &below_quorum_upload.upload_id, false)
-            .await
-            .expect("failed abort must leave quorum-visible staging on the restored disks");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn complete_revalidates_layout_candidate_after_upload_lock() {
-        temp_env::async_with_vars([(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true"))], async {
-            let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-            let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-            let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-            let bucket = "multipart-layout-recheck-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-            let create_opts = ObjectOptions {
-                user_defined: HashMap::from([(SSEC_ALGORITHM_HEADER.to_string(), "AES256".to_string())]),
-                ..Default::default()
-            };
-            let (upload_id, parts) = stage_upload_with_create_opts(&set_disks, bucket, object, &[0x42; 4096], &create_opts).await;
-            let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-            signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path.clone()));
-            let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-            let holder = set_disks
-                .new_ns_lock(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path)
-                .await
-                .expect("upload namespace lock should be created")
-                .get_write_lock(Duration::from_secs(5))
-                .await
-                .expect("test should hold the upload commit lock");
-            signaling.wait_for_attempts(1).await;
-
-            let complete_store = set_disks.clone();
-            let complete_upload_id = upload_id.clone();
-            let complete = tokio::spawn(async move {
-                complete_store
-                    .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                    .await
-            });
-            signaling.wait_for_attempts(2).await;
-
-            let disks = set_disks.disks.read().await.clone();
-            let (fi, mut files_metas) = set_disks
-                .check_upload_id_exists(bucket, object, &upload_id, true)
-                .await
-                .expect("staged upload metadata should be readable");
-            for meta in &mut files_metas {
-                rustfs_utils::http::metadata_compat::remove_str(
-                    &mut meta.metadata,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_CANDIDATE_SUFFIX,
-                );
-            }
-            SetDisks::write_unique_file_info(
-                &disks,
-                bucket,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &upload_id_path,
-                &files_metas,
-                fi.write_quorum(set_disks.default_write_quorum()),
-            )
-            .await
-            .expect("staged candidate should be removed while completion waits");
-            drop(holder);
-
-            let completed = tokio::time::timeout(Duration::from_secs(10), complete)
-                .await
-                .expect("completion should finish")
-                .expect("completion task should not panic")
-                .expect("completion should safely fall back without a candidate");
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    &completed.user_defined,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX
-                ),
-                None
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn complete_holds_object_then_upload_lock_through_commit() {
-        temp_env::async_with_vars(
-            [
-                (crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true")),
-                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("60")),
-            ],
-            async {
-                let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-                let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-                let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-                let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-                let bucket = "multipart-layout-lock-order-bucket";
-                let object = "object";
-                make_bucket_on_all(&disk_stores, bucket).await;
-                let create_opts = ObjectOptions {
-                    user_defined: HashMap::from([(SSEC_ALGORITHM_HEADER.to_string(), "AES256".to_string())]),
-                    ..Default::default()
-                };
-                let (upload_id, parts) =
-                    stage_upload_with_create_opts(&set_disks, bucket, object, &[0x43; 4096], &create_opts).await;
-                let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-                let upload_resource = rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path);
-                let object_resource = rustfs_lock::ObjectKey::new(bucket, object);
-                signaling.set_target(upload_resource.clone());
-                signaling.clear_observed();
-                let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-                let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::AfterRename);
-
-                let complete_store = set_disks.clone();
-                let complete_upload_id = upload_id.clone();
-                let complete = tokio::spawn(async move {
-                    complete_store
-                        .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                        .await
-                });
-                barrier.wait_until_paused().await;
-
-                let observed = signaling.observed();
-                let object_position = observed
-                    .iter()
-                    .position(|resource| resource == &object_resource)
-                    .expect("completion should acquire the object lock");
-                let upload_position = observed
-                    .iter()
-                    .position(|resource| resource == &upload_resource)
-                    .expect("completion should acquire the upload lock");
-                assert!(object_position < upload_position, "completion must acquire object before upload");
-
-                let abort_store = set_disks.clone();
-                let abort_upload_id = upload_id.clone();
-                let abort = tokio::spawn(async move {
-                    abort_store
-                        .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                        .await
-                });
-                signaling.wait_for_attempts(2).await;
-                tokio::task::yield_now().await;
-                assert!(!abort.is_finished(), "abort must wait until completion releases the upload lock");
-
-                let list_store = set_disks.clone();
-                let list_upload_id = upload_id.clone();
-                let list = tokio::spawn(async move {
-                    list_store
-                        .list_object_parts(bucket, object, &list_upload_id, None, MAX_PARTS_COUNT, &ObjectOptions::default())
-                        .await
-                });
-                signaling.wait_for_attempts(3).await;
-                tokio::task::yield_now().await;
-                assert!(!list.is_finished(), "ListParts must wait until completion releases the upload lock");
-
-                barrier.release();
-                complete
-                    .await
-                    .expect("completion task should not panic")
-                    .expect("completion should commit after the barrier is released");
-                let abort_err = abort
-                    .await
-                    .expect("abort task should not panic")
-                    .expect_err("the committed upload should no longer exist when abort acquires the lock");
-                assert!(
-                    matches!(abort_err, StorageError::InvalidUploadID(..)),
-                    "abort should return InvalidUploadID after completion, got {abort_err:?}"
-                );
-                let list_err = list
-                    .await
-                    .expect("ListParts task should not panic")
-                    .expect_err("the committed upload should no longer exist when ListParts acquires the lock");
-                assert!(
-                    matches!(list_err, StorageError::InvalidUploadID(..)),
-                    "ListParts should return InvalidUploadID after completion, got {list_err:?}"
-                );
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn borrowed_complete_keeps_namespace_owner_after_caller_cancel() {
-        let (_dirs, disks, set) = hermetic_set_disks(4).await;
-        let bucket = "multipart-borrowed-cancel";
-        let object = "object";
-        make_bucket_on_all(&disks, bucket).await;
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set, bucket, object, &[0x53; 4096], &ObjectOptions::default()).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::AfterRename);
-        let writer = Arc::clone(&set);
-        let complete = tokio::spawn(async move {
-            let outer_guard = crate::object_api::WriteCommitGuard::acquire(
-                &writer.new_ns_lock(bucket, object).await.expect("namespace wrapper"),
-                get_lock_acquire_timeout(),
-            )
-            .await
-            .expect("outer MPU namespace guard");
-            let mut opts = ObjectOptions::default();
-            opts.add_write_commit_guard(&outer_guard);
-            writer
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &opts)
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(30), barrier.wait_until_paused())
-            .await
-            .expect("borrowed completion reaches committed cleanup");
-        complete.abort();
-        assert!(complete.await.expect_err("completion caller canceled").is_cancelled());
-        let mut probe = Box::pin(set.acquire_write_lock_diag("borrowed_complete_probe", bucket, object));
-        assert!(
-            futures::poll!(probe.as_mut()).is_pending(),
-            "borrowed completion retains the real outer namespace owner"
-        );
-        barrier.release();
-        drop(
-            tokio::time::timeout(Duration::from_secs(30), probe)
-                .await
-                .expect("completion owner finishes cleanup")
-                .expect("next writer obtains namespace"),
-        );
-        let info = set
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("borrowed MPU result remains readable");
-        assert_eq!(info.size, 4096);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn cancelled_complete_keeps_upload_lock_through_tail_cleanup() {
-        temp_env::async_with_vars(
-            [
-                (crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true")),
-                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("60")),
-            ],
-            async {
-                let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-                let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-                let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-                let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-                let bucket = "multipart-cancelled-tail-lock-bucket";
-                let object = "object";
-                make_bucket_on_all(&disk_stores, bucket).await;
-                let (upload_id, parts) =
-                    stage_upload_with_create_opts(&set_disks, bucket, object, &[0x53; 4096], &ObjectOptions::default()).await;
-                let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-                signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path));
-                signaling.clear_observed();
-                let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-                let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::AfterRename);
-
-                let complete_store = set_disks.clone();
-                let complete_upload_id = upload_id.clone();
-                let complete = tokio::spawn(async move {
-                    complete_store
-                        .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                        .await
-                });
-                barrier.wait_until_paused().await;
-
-                let abort_store = set_disks.clone();
-                let abort_upload_id = upload_id.clone();
-                let abort = tokio::spawn(async move {
-                    abort_store
-                        .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                        .await
-                });
-                signaling.wait_for_attempts(2).await;
-                tokio::task::yield_now().await;
-                assert!(!abort.is_finished(), "abort must wait while completion tail owns the upload lock");
-
-                complete.abort();
-                assert!(
-                    complete
-                        .await
-                        .expect_err("the completion request should be cancellable while the tail is paused")
-                        .is_cancelled()
-                );
-                tokio::task::yield_now().await;
-                assert!(!abort.is_finished(), "cancelling the completion waiter must not release the upload lock");
-
-                barrier.release();
-                let abort_err = abort
-                    .await
-                    .expect("abort task should not panic")
-                    .expect_err("the committed upload should no longer exist when abort acquires the lock");
-                assert!(
-                    matches!(abort_err, StorageError::InvalidUploadID(..)),
-                    "abort should return InvalidUploadID after the detached completion tail, got {abort_err:?}"
-                );
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial(capacity_dirty_scope)]
-    async fn complete_multipart_advances_namespace_generation_after_commit() {
-        let (dirs, disks, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-namespace-commit";
-        let object = "completed-object";
-        let body = vec![0x65; 4096];
-        make_bucket_on_all(&disks, bucket).await;
-        let before = set_disks.ctx.namespace_commit_generation();
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &body, &ObjectOptions::default()).await;
-        assert_eq!(set_disks.ctx.namespace_commit_generation(), before, "staging is not publication");
-        assert!(!set_disks.ctx.namespace_commits_pending());
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &ObjectOptions::default()),
-        )
-        .await
-        .expect("completion must finish")
-        .expect("the four real shards must commit");
-        let mut reader = tokio::time::timeout(
-            Duration::from_secs(5),
-            set_disks.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()),
-        )
-        .await
-        .expect("GET after completion must finish")
-        .expect("a successful completion must be immediately readable");
-        let mut actual = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), reader.stream.read_to_end(&mut actual))
-            .await
-            .expect("the completed body stream must finish")
-            .expect("read completed body");
-        assert_eq!(actual, body);
-        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        for dir in &dirs {
-            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path).exists());
-        }
-        assert!(matches!(
-            set_disks.check_upload_id_exists(bucket, object, &upload_id, false).await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-        assert!(!set_disks.ctx.namespace_commits_pending());
-        assert_eq!(
-            set_disks.ctx.namespace_commit_generation(),
-            before + 2,
-            "one completed MPU must invalidate snapshots at namespace admission and physical retirement"
-        );
-    }
-
-    #[cfg(not(windows))]
-    async fn assert_complete_multipart_physical_namespace_owner(undo: bool) {
-        use crate::disk::os::{self, prepared_publication_test_hooks as hooks};
-        use crate::set_disk::core::io_primitives::rename_fault_injection;
-        use futures::FutureExt;
-
-        temp_env::async_with_vars([(rustfs_config::ENV_DRIVE_MAX_TIMEOUT_DURATION, Some("60"))], async {
-            let (dirs, disks, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-physical-namespace";
-            let object = if undo { "undo-tail" } else { "publication-tail" };
-            let old_body = vec![0x41; 1024];
-            let new_body = vec![0x62; 4096];
-            make_bucket_on_all(&disks, bucket).await;
-            let old = set_disks
-                .put_object(
-                    bucket,
-                    object,
-                    &mut PutObjReader::from_vec(old_body.clone()),
-                    &ObjectOptions {
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("seed a real readable old version");
-            let old_etag = old.etag.expect("the committed old object must have an ETag");
-            let before = set_disks.ctx.namespace_commit_generation();
-            assert!(!set_disks.ctx.namespace_commits_pending());
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, object, &new_body, &ObjectOptions::default()).await;
-            let new_etag = get_complete_multipart_md5(&parts);
-            let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-            for dir in &dirs {
-                assert!(dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path).exists());
-            }
-            assert_eq!(set_disks.ctx.namespace_commit_generation(), before);
-            let _fault = undo.then(|| rename_fault_injection::fail_rename_on(object, &[2, 3]));
-            let stage = if undo {
-                hooks::Stage::Rename
-            } else {
-                hooks::Stage::PreparedRename
-            };
-            let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut hooks = Vec::new();
-            let mut releases = Vec::new();
-            let mut mutation_paths = Vec::new();
-            for (index, disk) in disks.iter().enumerate() {
-                let disk::Disk::Local(local) = disk.as_ref() else {
-                    panic!("physical MPU fixture requires local disks");
-                };
-                let destination = local
-                    .get_disk()
-                    .get_object_path_for_io(bucket, object)
-                    .expect("leased IO path");
-                let entered_tx = entered_tx.clone();
-                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-                hooks.push(hooks::install_at(stage, &destination.join(STORAGE_FORMAT_FILE), move || {
-                    let _ = entered_tx.send(index);
-                    // Dropping senders releases every syscall on assertion failure, too.
-                    let _ = release_rx.recv();
-                }));
-                releases.push(release_tx);
-                // Canonical rename serializes the object directory; backup restore
-                // serializes its xl.meta destination. Drain the actual executor key.
-                mutation_paths.push(if undo {
-                    destination.join(STORAGE_FORMAT_FILE)
-                } else {
-                    destination
-                });
-            }
-            drop(entered_tx);
-            let complete_set = set_disks.clone();
-            let complete_upload = upload_id.clone();
-            let mut complete = tokio::spawn(async move {
-                complete_set
-                    .complete_multipart_upload(bucket, object, &complete_upload, parts, &ObjectOptions::default())
-                    .await
-            });
-            let mut complete_joined = false;
-            let mut observed_counts = None;
-            let observations = std::panic::AssertUnwindSafe(async {
-                let expected_publishers = if undo { 2 } else { 4 };
-                let entered = tokio::time::timeout(Duration::from_secs(10), async {
-                    let mut entered = HashSet::new();
-                    while entered.len() < expected_publishers {
-                        tokio::select! {
-                            index = entered_rx.recv() => {
-                                assert!(entered.insert(index.expect("physical publisher must signal entry")));
-                            }
-                            result = &mut complete => {
-                                complete_joined = true;
-                                panic!("completion returned before physical entry: {result:?}");
-                            }
-                        }
-                    }
-                    entered
-                })
-                .await
-                .expect("all expected physical metadata operations must enter");
-                let pending_at_entry = set_disks.ctx.namespace_commits_pending();
-                let generation_at_entry = set_disks.ctx.namespace_commit_generation();
-                for &index in &entered {
-                    let metadata = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        disks[index].read_version("", bucket, object, "", &ReadOptions::default()),
-                    )
-                    .await
-                    .expect("metadata observation must finish while publication is paused")
-                    .expect("metadata before the paused physical action must be readable");
-                    assert_eq!(
-                        metadata.metadata.get("etag"),
-                        Some(if undo { &new_etag } else { &old_etag }),
-                        "undo must follow actual publication; prepared rename must precede publication"
-                    );
-                }
-
-                // The entry signals run inside the real blocking closures, after each
-                // wrapper installed its normal deadline. No quota/external guard disables it.
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(61)).await;
-                tokio::time::resume();
-                let joined = tokio::time::timeout(Duration::from_secs(5), &mut complete).await;
-                complete_joined = joined.is_ok();
-                let result = joined
-                    .expect("ordinary MPU disk/undo deadlines must still return before physical drain")
-                    .expect("completion task must not panic");
-                assert!(result.is_err(), "a timed-out or two-shard commit cannot acknowledge success");
-                let pending_after_timeout = set_disks.ctx.namespace_commits_pending();
-                let generation_after_timeout = set_disks.ctx.namespace_commit_generation();
-                observed_counts = Some((pending_at_entry, generation_at_entry, pending_after_timeout, generation_after_timeout));
-                for &index in &entered {
-                    assert!(
-                        os::acquire_rename_data_mutation_lease(&disks[index].path(), bucket, &mutation_paths[index])
-                            .now_or_never()
-                            .is_none(),
-                        "timed-out physical work must still own its object serialization"
-                    );
-                }
-                for dir in &dirs {
-                    assert!(
-                        dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path).exists(),
-                        "failed completion must not clean the upload staging"
-                    );
-                }
-            })
-            .catch_unwind()
-            .await;
-
-            // Release even after a failed observation, then finish dispatch before
-            // draining every physical key. No per-disk assertion may skip a later drain.
-            drop(releases);
-            drop(hooks);
-            let coordinator_drained = complete_joined
-                || tokio::time::timeout(Duration::from_secs(10), &mut complete).await.is_ok();
-            if !coordinator_drained {
-                complete.abort();
-                let _ = tokio::time::timeout(Duration::from_secs(5), &mut complete).await;
-            }
-            let drains = futures::future::join_all(disks.iter().zip(&mutation_paths).map(|(disk, destination)| async move {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    os::acquire_rename_data_mutation_lease(&disk.path(), bucket, destination),
-                )
-                .await
-                .map(drop)
-            }))
-            .await;
-            let owner_drained = tokio::time::timeout(Duration::from_secs(5), async {
-                while set_disks.ctx.namespace_commits_pending() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
-            let physical_drained = drains.iter().all(|drain| drain.is_ok());
-            if !coordinator_drained || !physical_drained || owner_drained.is_err() {
-                // A bounded cleanup failure cannot justify deleting roots that a
-                // detached executor might still use. Keep them for diagnosis.
-                let retained = dirs.into_iter().map(TempDir::keep).collect::<Vec<_>>();
-                eprintln!("MPU cleanup incomplete: coordinator={coordinator_drained}, physical={physical_drained}, retained={retained:?}");
-                if let Err(panic) = observations {
-                    std::panic::resume_unwind(panic);
-                }
-                panic!("MPU cleanup did not drain: coordinator={coordinator_drained}, physical={physical_drained}, retained={retained:?}");
-            }
-            if let Err(panic) = observations {
-                std::panic::resume_unwind(panic);
-            }
-            // Preserve the original drain checks after collecting every result.
-            for drained in drains {
-                drained.expect("released physical MPU work must drain");
-            }
-            owner_drained.expect("physical retirement must finish its namespace counter decrement");
-            for disk in &disks {
-                let metadata = disk
-                    .read_version("", bucket, object, "", &ReadOptions::default())
-                    .await
-                    .expect("all disks must expose the expected final metadata");
-                assert_eq!(metadata.metadata.get("etag"), Some(if undo { &old_etag } else { &new_etag }));
-            }
-            let (pending_at_entry, generation_at_entry, pending_after_timeout, generation_after_timeout) =
-                observed_counts.expect("successful observations must record namespace counters");
-            let mut reader = tokio::time::timeout(
-                Duration::from_secs(5),
-                set_disks.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()),
-            )
-            .await
-            .expect("GET after physical drain must finish")
-            .expect("the real final object must be readable");
-            let mut actual = Vec::new();
-            tokio::time::timeout(Duration::from_secs(5), reader.stream.read_to_end(&mut actual))
-                .await
-                .expect("the final object stream must finish")
-                .expect("read final object bytes");
-            assert_eq!(actual, if undo { old_body } else { new_body });
-            assert!(
-                pending_at_entry && pending_after_timeout,
-                "physical MPU work outlived namespace accounting: undo={undo}"
-            );
-            assert_eq!(generation_at_entry, before + 1);
-            assert_eq!(
-                generation_after_timeout, generation_at_entry,
-                "the blocked physical owner cannot retire early"
-            );
-            assert_eq!(set_disks.ctx.namespace_commit_generation(), before + 2);
-            assert!(!set_disks.ctx.namespace_commits_pending());
-
-        })
-        .await;
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    #[serial(capacity_dirty_scope)]
-    async fn complete_multipart_timeout_keeps_namespace_owner_until_physical_publication() {
-        assert_complete_multipart_physical_namespace_owner(false).await;
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    #[serial(capacity_dirty_scope)]
-    async fn complete_multipart_failed_quorum_keeps_namespace_owner_until_physical_undo() {
-        assert_complete_multipart_physical_namespace_owner(true).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn complete_multipart_releases_disk_snapshot_before_cleanup() {
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-topology-lock-bucket";
-        let object = "object";
-        let body = vec![0x65; 4096];
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &body, &ObjectOptions::default()).await;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        for dir in &temp_dirs {
-            assert!(
-                dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_id_path).exists(),
-                "the test must create real upload staging on every disk"
-            );
-        }
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::AfterObjectPublication);
-        let complete_store = set_disks.clone();
-        let complete_upload_id = upload_id.clone();
-        let complete = tokio::spawn(async move {
-            complete_store
-                .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-
-        // Hold a separate read gate so the real writer queues even when completion
-        // correctly releases its snapshot guard. Polling Pending proves admission
-        // to Tokio's write-preferring queue before the cleanup attempts another read.
-        let read_gate = set_disks.disks.read().await;
-        let writer = set_disks.disks.write();
-        tokio::pin!(writer);
-        assert!(matches!(
-            futures::poll!(tokio::task::unconstrained(writer.as_mut())),
-            std::task::Poll::Pending
-        ));
-        assert!(
-            set_disks.disks.try_read().is_err(),
-            "the pending writer must already block new readers before the cleanup resumes"
-        );
-        drop(read_gate);
-        barrier.release();
-
-        let writer_guard = tokio::time::timeout(Duration::from_secs(5), writer)
-            .await
-            .expect("a queued topology writer must not deadlock with multipart cleanup's disk snapshot");
-        // A reconnect can publish the same handles; this test isolates admission
-        // order without changing the disks that contain the committed object.
-        drop(writer_guard);
-        tokio::time::timeout(Duration::from_secs(10), complete)
-            .await
-            .expect("multipart cleanup must finish after the topology writer releases")
-            .expect("completion task should not panic")
-            .expect("completion should preserve the successful object commit");
-
-        let mut reader = tokio::time::timeout(
-            Duration::from_secs(10),
-            set_disks.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()),
-        )
-        .await
-        .expect("GET should finish after completion")
-        .expect("the completed object should remain readable");
-        let mut observed_body = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.stream.read_to_end(&mut observed_body))
-            .await
-            .expect("the completed object body should finish streaming")
-            .expect("the completed object body should be readable");
-        assert_eq!(observed_body, body);
-        assert!(matches!(
-            set_disks.check_upload_id_exists(bucket, object, &upload_id, false).await,
-            Err(StorageError::InvalidUploadID(..))
-        ));
-        for dir in &temp_dirs {
-            assert!(
-                !dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_id_path).exists(),
-                "successful completion must remove its upload staging from every disk"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn complete_releases_object_lock_before_cleanup_and_keeps_upload_lock() {
-        temp_env::async_with_vars(
-            [
-                (crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true")),
-                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("60")),
-            ],
-            async {
-                let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-                let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-                let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-                let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-                let bucket = "multipart-object-lock-short-tail-bucket";
-                let object = "object";
-                make_bucket_on_all(&disk_stores, bucket).await;
-                let completed_body = vec![0x63; 4096];
-                let replacement_body = vec![0x64; 4096];
-                let (upload_id, parts) =
-                    stage_upload_with_create_opts(&set_disks, bucket, object, &completed_body, &ObjectOptions::default()).await;
-                let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-                signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path));
-                signaling.clear_observed();
-                let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-                let completion_barrier =
-                    MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::AfterObjectPublication);
-
-                let complete_store = set_disks.clone();
-                let complete_upload_id = upload_id.clone();
-                let complete = tokio::spawn(async move {
-                    complete_store
-                        .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                        .await
-                });
-                completion_barrier.wait_until_paused().await;
-
-                let mut reader = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    set_disks.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()),
-                )
-                .await
-                .expect("GET should not wait for multipart cleanup after object publication")
-                .expect("completed object should be readable while the upload tail is paused");
-                let mut observed_body = Vec::new();
-                tokio::time::timeout(Duration::from_secs(10), reader.stream.read_to_end(&mut observed_body))
-                    .await
-                    .expect("completed object body should stream while the upload tail is paused")
-                    .expect("completed object body should read successfully");
-                assert_eq!(observed_body, completed_body);
-
-                let put_barrier = PutObjectCommitBarrier::install(bucket, object, PutObjectCommitPause::AfterNamespace);
-                let put_store = set_disks.clone();
-                let put_payload = replacement_body.clone();
-                let put = tokio::spawn(async move {
-                    let mut reader = PutObjReader::from_vec(put_payload);
-                    put_store
-                        .put_object(bucket, object, &mut reader, &ObjectOptions::default())
-                        .await
-                });
-                put_barrier.wait_until_paused().await;
-
-                let abort_store = set_disks.clone();
-                let abort_upload_id = upload_id.clone();
-                let abort = tokio::spawn(async move {
-                    abort_store
-                        .abort_multipart_upload(bucket, object, &abort_upload_id, &ObjectOptions::default())
-                        .await
-                });
-                signaling.wait_for_attempts(2).await;
-                tokio::task::yield_now().await;
-                assert!(
-                    !abort.is_finished(),
-                    "abort must still wait while the completion tail owns the upload lock"
-                );
-
-                complete.abort();
-                assert!(
-                    complete
-                        .await
-                        .expect_err("the completion waiter should remain cancellable after object publication")
-                        .is_cancelled()
-                );
-                tokio::task::yield_now().await;
-                assert!(!abort.is_finished(), "cancelling the waiter must not release the upload lock");
-
-                completion_barrier.release();
-                let abort_err = abort
-                    .await
-                    .expect("abort task should not panic")
-                    .expect_err("the committed upload should no longer exist after the detached tail drains");
-                assert!(
-                    matches!(abort_err, StorageError::InvalidUploadID(..)),
-                    "abort should return InvalidUploadID after the completion tail, got {abort_err:?}"
-                );
-
-                put_barrier.release();
-                put.await
-                    .expect("same-key PUT task should not panic")
-                    .expect("same-key PUT should commit after the object lock is released early");
-
-                let mut reader = set_disks
-                    .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-                    .await
-                    .expect("final object should be readable");
-                let mut final_body = Vec::new();
-                reader
-                    .stream
-                    .read_to_end(&mut final_body)
-                    .await
-                    .expect("final object should stream fully");
-                assert_eq!(final_body, replacement_body);
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn complete_keeps_object_lock_until_publication_fence() {
-        temp_env::async_with_vars(
-            [
-                (crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true")),
-                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("60")),
-            ],
-            async {
-                let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-                let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-                let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-                let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-                let bucket = "multipart-publication-fence-lock-bucket";
-                let object = "object";
-                make_bucket_on_all(&disk_stores, bucket).await;
-                let (upload_id, parts) =
-                    stage_upload_with_create_opts(&set_disks, bucket, object, &[0x65; 4096], &ObjectOptions::default()).await;
-                let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-                let completion_barrier =
-                    MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::BeforeObjectPublication);
-
-                let complete_store = set_disks.clone();
-                let complete_upload_id = upload_id.clone();
-                let complete = tokio::spawn(async move {
-                    complete_store
-                        .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                        .await
-                });
-                completion_barrier.wait_until_paused().await;
-
-                let before_namespace_barrier =
-                    PutObjectCommitBarrier::install(bucket, object, PutObjectCommitPause::BeforeNamespace);
-                let after_namespace_barrier =
-                    PutObjectCommitBarrier::install(bucket, object, PutObjectCommitPause::AfterNamespace);
-                let put_store = set_disks.clone();
-                let put = tokio::spawn(async move {
-                    let mut reader = PutObjReader::from_vec(vec![0x66; 4096]);
-                    put_store
-                        .put_object(bucket, object, &mut reader, &ObjectOptions::default())
-                        .await
-                });
-                before_namespace_barrier.wait_until_paused().await;
-                before_namespace_barrier.release_and_wait_until_namespace_pending().await;
-
-                completion_barrier.release();
-                after_namespace_barrier.wait_until_paused().await;
-                after_namespace_barrier.release();
-                complete
-                    .await
-                    .expect("completion task should not panic")
-                    .expect("completion should commit after publication fence");
-                put.await
-                    .expect("same-key PUT task should not panic")
-                    .expect("same-key PUT should commit after completion publishes and releases the object lock");
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn complete_validates_parts_after_an_inflight_upload_part_commit() {
-        let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
-        let signaling = Arc::new(SignalingLockClient::new(Arc::new(LocalClient::with_manager(manager))));
-        let lockers: Vec<Arc<dyn LockClient>> = vec![signaling.clone()];
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-        let bucket = "multipart-complete-put-part-race-bucket";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let (upload_id, original_parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &[0x49; 4096], &ObjectOptions::default()).await;
-        let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-        signaling.set_target(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path));
-        let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::PutPartBeforeLockLost);
-
-        let put_store = set_disks.clone();
-        let put_upload_id = upload_id.clone();
-        let put = tokio::spawn(async move {
-            let mut reader = PutObjReader::from_vec(vec![0x4a; 4096]);
-            put_store
-                .put_object_part(bucket, object, &put_upload_id, 1, &mut reader, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-
-        let complete_store = set_disks.clone();
-        let complete_upload_id = upload_id.clone();
-        let complete = tokio::spawn(async move {
-            complete_store
-                .complete_multipart_upload(bucket, object, &complete_upload_id, original_parts, &ObjectOptions::default())
-                .await
-        });
-        signaling.wait_for_attempts(2).await;
-        tokio::task::yield_now().await;
-        assert!(!complete.is_finished(), "completion must wait for the UploadPart commit lock");
-
-        barrier.release();
-        put.await
-            .expect("UploadPart task should not panic")
-            .expect("UploadPart replacement should commit");
-        let err = complete
-            .await
-            .expect("completion task should not panic")
-            .expect_err("completion must reject the stale ETag after UploadPart wins");
-        assert!(matches!(err, StorageError::InvalidPart(..)));
-        set_disks
-            .list_object_parts(bucket, object, &upload_id, None, MAX_PARTS_COUNT, &ObjectOptions::default())
-            .await
-            .expect("failed completion must leave the upload retryable");
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn complete_fences_upload_lock_loss_before_commit() {
-        temp_env::async_with_vars([(crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true"))], async {
-            let target = Arc::new(std::sync::RwLock::new(None));
-            let refresh_calls = Arc::new(AtomicUsize::new(0));
-            let lockers: Vec<Arc<dyn LockClient>> = (0..4)
-                .map(|_| {
-                    Arc::new(SelectiveLockLossClient::new(Arc::clone(&target), Arc::clone(&refresh_calls))) as Arc<dyn LockClient>
-                })
-                .collect();
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_with_lockers(4, 0, 2, lockers).await;
-            let bucket = "multipart-layout-lock-loss-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-            let create_opts = ObjectOptions {
-                user_defined: HashMap::from([(SSEC_ALGORITHM_HEADER.to_string(), "AES256".to_string())]),
-                ..Default::default()
-            };
-            let (upload_id, parts) =
-                temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("false"))], async {
-                    stage_upload_with_create_opts(&set_disks, bucket, object, &[0x44; 4096], &create_opts).await
-                })
-                .await;
-            tokio::time::pause();
-            let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
-            *target.write().expect("lock-loss target should be writable") =
-                Some(rustfs_lock::ObjectKey::new(RUSTFS_META_MULTIPART_BUCKET, upload_id_path.clone()));
-            let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
-            let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::BeforeLockLost);
-
-            let complete_store = set_disks.clone();
-            let complete_upload_id = upload_id.clone();
-            let complete = tokio::spawn(async move {
-                complete_store
-                    .complete_multipart_upload(bucket, object, &complete_upload_id, parts, &ObjectOptions::default())
-                    .await
-            });
-            barrier.wait_until_paused().await;
-            tokio::time::advance(Duration::from_secs(11)).await;
-            tokio::task::yield_now().await;
-            assert!(
-                refresh_calls.load(Ordering::Acquire) > 0,
-                "upload lock heartbeat should reach the test client"
-            );
-            barrier.release();
-
-            let err = complete
-                .await
-                .expect("completion task should not panic")
-                .expect_err("completion must fail after losing the upload lock");
-            match err {
-                StorageError::NamespaceLockQuorumUnavailable {
-                    bucket: lock_bucket,
-                    object: lock_object,
-                    ..
-                } => {
-                    assert_eq!(lock_bucket, RUSTFS_META_MULTIPART_BUCKET);
-                    assert_eq!(lock_object, upload_id_path);
-                }
-                other => panic!("unexpected lock-loss error: {other:?}"),
-            }
-            set_disks
-                .check_upload_id_exists(bucket, object, &upload_id, true)
-                .await
-                .expect("lock loss before commit must leave the staged upload retryable");
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn complete_encrypted_multipart_reuses_precondition_object_lock() {
-        temp_env::async_with_vars(
-            [
-                (crate::object_api::ENV_RUSTFS_ENCRYPTED_RANGE_SEEK, Some("true")),
-                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1")),
-            ],
-            async {
-                let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-                let bucket = "multipart-layout-precondition-bucket";
-                let object = "object";
-                make_bucket_on_all(&disk_stores, bucket).await;
-                let create_opts = ObjectOptions {
-                    user_defined: HashMap::from([(SSEC_ALGORITHM_HEADER.to_string(), "AES256".to_string())]),
-                    ..Default::default()
-                };
-                let (upload_id, parts) =
-                    stage_upload_with_create_opts(&set_disks, bucket, object, &[0x41; 4096], &create_opts).await;
-
-                let completed = set_disks
-                    .clone()
-                    .complete_multipart_upload(
-                        bucket,
-                        object,
-                        &upload_id,
-                        parts,
-                        &ObjectOptions {
-                            http_preconditions: Some(HTTPPreconditions {
-                                if_none_match: Some("*".to_string()),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("successful precondition should reuse the held object lock");
-                let layout_token = completed.data_dir.expect("completed data dir should exist").to_string();
-                assert!(crate::object_api::has_encrypted_part_layout_marker(
-                    &completed.user_defined,
-                    crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
-                    &layout_token,
-                ));
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn second_pool_multipart_uses_its_own_layout_and_round_trips() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_for_pool_with_default_parity(2, 1, 2).await;
-        set_disks.set_test_storage_class_config(
-            lookup_config_for_pools_without_env(&KVS::new(), &[4, 2]).expect("heterogeneous pool storage class should resolve"),
-        );
-
-        let bucket = "multipart-second-pool-bucket";
-        let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("second-pool multipart upload should be created");
-        let (upload_info, _) = set_disks
-            .check_upload_id_exists(bucket, object, &upload.upload_id, false)
-            .await
-            .expect("stored multipart layout should be readable");
-        assert_eq!(upload_info.erasure.data_blocks, 1);
-        assert_eq!(upload_info.erasure.parity_blocks, 1);
-
-        let payload = vec![0x5a; 4096];
-        let mut reader = PutObjReader::from_vec(payload.clone());
-        let part = set_disks
-            .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("second-pool part should encode without zero data shards");
-        set_disks
-            .clone()
-            .complete_multipart_upload(
-                bucket,
-                object,
-                &upload.upload_id,
-                vec![CompletePart {
-                    part_num: part.part_num,
-                    etag: part.etag,
-                    ..Default::default()
-                }],
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("second-pool multipart upload should complete");
-
-        let mut object_reader = set_disks
-            .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-            .await
-            .expect("completed second-pool object should be readable");
-        let mut restored = Vec::new();
-        object_reader
-            .stream
-            .read_to_end(&mut restored)
-            .await
-            .expect("completed second-pool object should stream");
-        assert_eq!(restored, payload);
-    }
-
-    #[tokio::test]
-    async fn list_multipart_uploads_caps_each_page_at_max_uploads_and_paginates_cleanly() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-list-cap-bucket";
-        let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        // Start more in-progress uploads on the same object than a single page holds.
-        // Track only the decoded `<uuid>x<timestamp>` suffixes: the full upload id
-        // embeds the process-global deployment id, which a concurrently running
-        // test can swap between create and list time.
-        let total = 5usize;
-        let mut created = HashSet::new();
-        for _ in 0..total {
-            let res = set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-                .expect("multipart upload should be created");
-            assert!(
-                created.insert(runtime_sources::upload_uuid_suffix(&res.upload_id)),
-                "each upload id must be unique"
-            );
-        }
-
-        // A single page must never return more than max_uploads entries.
-        let max_uploads = 2usize;
-        let page = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, max_uploads, None)
-            .await
-            .expect("list should succeed");
-        assert_eq!(
-            page.uploads.len(),
-            max_uploads,
-            "page must return exactly max_uploads uploads, not max_uploads + 1"
-        );
-        assert!(page.is_truncated, "uploads remain, so the page must be truncated");
-        assert_eq!(
-            page.next_upload_id_marker.as_ref(),
-            page.uploads.last().map(|u| &u.upload_id),
-            "next marker must point at the last returned upload, not one past it"
-        );
-
-        // Exact boundary: max_uploads == total must not falsely report truncation.
-        let exact = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, total, None)
-            .await
-            .expect("list should succeed");
-        assert_eq!(exact.uploads.len(), total, "exact boundary must return every upload");
-        assert!(!exact.is_truncated, "exact boundary must not be marked truncated");
-        assert!(
-            exact.next_upload_id_marker.is_none(),
-            "a non-truncated listing must not carry a next marker"
-        );
-
-        // Paginating one upload at a time must enumerate every upload exactly once,
-        // with no gaps and no duplicates, and terminate.
-        let mut seen = HashSet::new();
-        let mut key_marker: Option<String> = None;
-        let mut upload_id_marker: Option<String> = None;
-        let mut pages = 0usize;
-        loop {
-            let page = set_disks
-                .list_multipart_uploads_for_incarnation(
-                    bucket,
-                    object,
-                    key_marker.clone(),
-                    upload_id_marker.clone(),
-                    None,
-                    1,
-                    None,
-                )
-                .await
-                .expect("list should succeed");
-            assert!(page.uploads.len() <= 1, "max_uploads=1 must never return more than one upload");
-            for upload in &page.uploads {
-                assert!(
-                    seen.insert(runtime_sources::upload_uuid_suffix(&upload.upload_id)),
-                    "upload {} was returned more than once across pages",
-                    upload.upload_id
-                );
-            }
-            pages += 1;
-            assert!(pages <= total + 1, "pagination failed to terminate");
-            if !page.is_truncated {
-                break;
-            }
-            key_marker = page.next_key_marker.clone();
-            upload_id_marker = page.next_upload_id_marker.clone();
-            assert!(key_marker.is_some(), "a truncated page must carry a next key marker");
-            assert!(upload_id_marker.is_some(), "a truncated upload page must carry a next upload marker");
-        }
-        assert_eq!(
-            seen, created,
-            "single-upload pagination must enumerate every upload with no loss or duplication"
-        );
-    }
-
-    #[tokio::test]
-    async fn list_multipart_uploads_enumerates_bucket_and_prefix() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-prefix-list-bucket";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        // Compare only the decoded `<uuid>x<timestamp>` suffixes: the full
-        // upload id embeds the process-global deployment id, which a
-        // concurrently running test can swap between create and list time.
-        let mut expected = Vec::new();
-        for object in ["logs/a.bin", "logs/a.bin", "logs/b.bin", "other/c.bin"] {
-            let upload = set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-                .expect("multipart upload should be created");
-            expected.push((object.to_string(), runtime_sources::upload_uuid_suffix(&upload.upload_id)));
-        }
-        expected.sort();
-
-        let all = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 1000, None)
-            .await
-            .expect("bucket-wide multipart listing should succeed");
-        let mut listed = all
-            .uploads
-            .iter()
-            .map(|upload| (upload.object.clone(), runtime_sources::upload_uuid_suffix(&upload.upload_id)))
-            .collect::<Vec<_>>();
-        listed.sort();
-        assert_eq!(listed, expected);
-        assert!(!all.is_truncated);
-
-        let logs = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "logs/", None, None, None, 1000, None)
-            .await
-            .expect("prefix multipart listing should succeed");
-        assert_eq!(logs.uploads.len(), 3);
-        assert!(logs.uploads.iter().all(|upload| upload.object.starts_with("logs/")));
-
-        let exact = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "logs/a.bin", None, None, None, 1000, None)
-            .await
-            .expect("exact-key multipart listing should remain supported");
-        assert_eq!(exact.uploads.len(), 2);
-        assert!(exact.uploads.iter().all(|upload| upload.object == "logs/a.bin"));
-    }
-
-    #[tokio::test]
-    async fn list_multipart_uploads_paginates_across_same_key_boundary() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-prefix-page-bucket";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let mut expected = Vec::new();
-        for object in ["logs/a.bin", "logs/a.bin", "logs/b.bin"] {
-            let upload = set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-                .expect("multipart upload should be created");
-            expected.push((object.to_string(), upload.upload_id));
-        }
-        expected.sort();
-
-        let mut key_marker = None;
-        let mut upload_id_marker = None;
-        let mut listed = Vec::new();
-        for _ in 0..expected.len() {
-            let page = set_disks
-                .list_multipart_uploads_for_incarnation(
-                    bucket,
-                    "logs/",
-                    key_marker.clone(),
-                    upload_id_marker.clone(),
-                    None,
-                    1,
-                    None,
-                )
-                .await
-                .expect("multipart page should succeed");
-            assert_eq!(page.uploads.len(), 1);
-            listed.push((page.uploads[0].object.clone(), page.uploads[0].upload_id.clone()));
-            if !page.is_truncated {
-                break;
-            }
-            key_marker = page.next_key_marker;
-            upload_id_marker = page.next_upload_id_marker;
-            assert!(key_marker.is_some());
-            assert!(upload_id_marker.is_some());
-        }
-
-        // Compare only the decoded `<uuid>x<timestamp>` suffixes: the full
-        // upload id embeds the process-global deployment id, which a
-        // concurrently running test can swap between create and list time.
-        let normalize = |uploads: &[(String, String)]| {
-            let mut normalized = uploads
-                .iter()
-                .map(|(object, upload_id)| (object.clone(), runtime_sources::upload_uuid_suffix(upload_id)))
-                .collect::<Vec<_>>();
-            normalized.sort();
-            normalized
-        };
-        assert_eq!(normalize(&listed), normalize(&expected));
-
-        let key_only = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "logs/", Some("logs/a.bin".to_string()), None, None, 1000, None)
-            .await
-            .expect("key-only marker should succeed");
-        assert_eq!(
-            key_only
-                .uploads
-                .iter()
-                .map(|upload| upload.object.as_str())
-                .collect::<Vec<_>>(),
-            vec!["logs/b.bin"]
-        );
-
-        let upload_only = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "logs/", None, Some(expected[0].1.clone()), None, 1000, None)
-            .await
-            .expect("an upload marker without a key marker should be ignored");
-        assert_eq!(upload_only.uploads.len(), expected.len());
-    }
-
-    #[tokio::test]
-    async fn list_multipart_uploads_folds_delimiter_and_paginates_prefixes() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-delimiter-list-bucket";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        for object in [
-            "logs/2025",
-            "logs/2025/a.bin",
-            "logs/2026/b.bin",
-            "logs/root.bin",
-            "other/c.bin",
-        ] {
-            set_disks
-                .new_multipart_upload(bucket, object, &ObjectOptions::default())
-                .await
-                .expect("multipart upload should be created");
-        }
-
-        let first = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "logs/", None, None, Some("/".to_string()), 2, None)
-            .await
-            .expect("delimiter multipart listing should succeed");
-        assert_eq!(first.uploads.len(), 1);
-        assert_eq!(first.uploads[0].object, "logs/2025");
-        assert_eq!(first.common_prefixes, vec!["logs/2025/".to_string()]);
-        assert!(first.is_truncated);
-        assert_eq!(first.next_key_marker.as_deref(), Some("logs/2025/"));
-        assert!(first.next_upload_id_marker.is_none());
-
-        let second = set_disks
-            .list_multipart_uploads_for_incarnation(
-                bucket,
-                "logs/",
-                first.next_key_marker,
-                first.next_upload_id_marker,
-                Some("/".to_string()),
-                2,
-                None,
-            )
-            .await
-            .expect("delimiter continuation should succeed");
-        assert_eq!(second.uploads.len(), 1);
-        assert_eq!(second.uploads[0].object, "logs/root.bin");
-        assert_eq!(second.common_prefixes, vec!["logs/2026/".to_string()]);
-        assert!(!second.is_truncated);
-
-        let exact_boundary = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "logs/", None, None, Some("/".to_string()), 4, None)
-            .await
-            .expect("delimiter exact boundary should succeed");
-        assert_eq!(exact_boundary.uploads.len(), 2);
-        assert_eq!(exact_boundary.common_prefixes.len(), 2);
-        assert!(!exact_boundary.is_truncated);
-    }
-
-    #[tokio::test]
-    async fn list_multipart_uploads_hides_uploads_from_another_incarnation() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-incarnation-list-bucket";
-        let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let incarnation = Uuid::new_v4();
-        let (fence, _loss_handle) = NamespaceLockFence::loss_handle_for_test();
-        let current = set_disks
-            .new_multipart_upload(
-                bucket,
-                object,
-                &ObjectOptions {
-                    expected_bucket_incarnation_id: Some(incarnation),
-                    bucket_lifecycle_lock_fence: Some(fence),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("current multipart upload should be created");
-        set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("legacy multipart upload should be created");
-
-        let unscoped = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 1000, None)
-            .await
-            .expect("unscoped multipart listing should succeed");
-        assert_eq!(unscoped.uploads.len(), 2);
-
-        let scoped = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 1000, Some(incarnation))
-            .await
-            .expect("incarnation-scoped multipart listing should succeed");
-        assert_eq!(scoped.uploads.len(), 1);
-        // Compare only the decoded `<uuid>x<timestamp>` suffixes: the full
-        // upload id embeds the process-global deployment id, which a
-        // concurrently running test can swap between create and list time.
-        assert_eq!(
-            runtime_sources::upload_uuid_suffix(&scoped.uploads[0].upload_id),
-            runtime_sources::upload_uuid_suffix(&current.upload_id)
-        );
-    }
-
-    /// The `<deployment-id>.` prefix inside an upload id is read from a
-    /// process-global that concurrently-running tests reinitialize, so id
-    /// assertions compare only the stable `<uuid>x<timestamp>` suffix.
-    fn upload_uuid_suffix(upload_id: &str) -> String {
-        let decoded = base64_simd::URL_SAFE_NO_PAD
-            .decode_to_vec(upload_id.as_bytes())
-            .expect("upload id should be url-safe base64");
-        let decoded = String::from_utf8(decoded).expect("upload id should decode to utf8");
-        decoded
-            .split_once('.')
-            .map(|(_, suffix)| suffix.to_owned())
-            .unwrap_or(decoded)
-    }
-
-    /// Regression (issue #5716): the multipart staging namespace is flat —
-    /// `sha256(bucket/object)` directories from every bucket share one volume —
-    /// so a bucket-scoped listing reads metadata belonging to other buckets'
-    /// in-flight uploads. Those entries must be filtered out, not treated as
-    /// corruption: with the `_ => CorruptedFormat` arm, any concurrent upload
-    /// in another bucket turned every ListMultipartUploads for this bucket
-    /// into an InternalError.
-    #[tokio::test]
-    async fn list_multipart_uploads_ignores_other_buckets_uploads() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-cross-bucket-a";
-        let other_bucket = "multipart-cross-bucket-b";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-            disk.make_volume(other_bucket)
-                .await
-                .expect("other bucket volume should be created");
-        }
-
-        let mine = set_disks
-            .new_multipart_upload(bucket, "blobs/data/layer.bin", &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-        set_disks
-            .new_multipart_upload(other_bucket, "cache/other-layer.bin", &ObjectOptions::default())
-            .await
-            .expect("other bucket multipart upload should be created");
-
-        let listed = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "blobs/", None, None, None, 1000, None)
-            .await
-            .expect("a concurrent upload in another bucket must not poison this bucket's listing");
-        assert_eq!(listed.uploads.len(), 1);
-        assert_eq!(upload_uuid_suffix(&listed.uploads[0].upload_id), upload_uuid_suffix(&mine.upload_id));
-
-        let bucket_wide = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 1000, None)
-            .await
-            .expect("bucket-wide listing must also skip other buckets' uploads");
-        assert_eq!(bucket_wide.uploads.len(), 1);
-        assert_eq!(bucket_wide.uploads[0].object, "blobs/data/layer.bin");
-    }
-
-    #[tokio::test]
-    async fn data_movement_cleanup_discovery_rejects_quorum_visible_upload_without_metadata() {
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "data-movement-unverifiable-upload";
-        let object = "staged/object.bin";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let upload_identity = format!("v1:{}:{}", Uuid::new_v4(), OffsetDateTime::now_utc().unix_timestamp_nanos());
-        let mut metadata = HashMap::new();
-        rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD, upload_identity.clone());
-        let opts = ObjectOptions {
-            data_movement: true,
-            user_defined: metadata,
-            ..Default::default()
-        };
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &opts)
-            .await
-            .expect("data movement upload should be created");
-        let upload_path = SetDisks::get_multipart_upload_dir(bucket, object, &upload.upload_id, true);
-        for temp_dir in &temp_dirs {
-            tokio::fs::remove_file(
-                temp_dir
-                    .path()
-                    .join(RUSTFS_META_MULTIPART_BUCKET)
-                    .join(&upload_path)
-                    .join("xl.meta"),
-            )
-            .await
-            .expect("upload metadata should be removable while preserving its quorum-visible directory");
-        }
-
-        let err = set_disks
-            .data_movement_multipart_upload_ids(bucket, object, None, &upload_identity)
-            .await
-            .expect_err("cleanup discovery must fail closed on an unverifiable upload path");
-        assert!(matches!(err, Error::DecommissionCapacityBlocked { .. }));
-    }
-
-    #[tokio::test]
-    async fn data_movement_cleanup_discovery_rejects_minority_upload_until_disks_recover() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "data-movement-minority-upload";
-        let object = "staged/object.bin";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        {
-            let mut disks = set_disks.disks.write().await;
-            disks[3] = None;
-        }
-        let upload_identity = format!("v1:{}:{}", Uuid::new_v4(), OffsetDateTime::now_utc().unix_timestamp_nanos());
-        let mut metadata = HashMap::new();
-        rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD, upload_identity.clone());
-        let upload = set_disks
-            .new_multipart_upload(
-                bucket,
-                object,
-                &ObjectOptions {
-                    data_movement: true,
-                    user_defined: metadata,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("write quorum should create the upload while one disk is offline");
-
-        {
-            let mut disks = set_disks.disks.write().await;
-            disks[1] = None;
-            disks[2] = None;
-            disks[3] = Some(disk_stores[3].clone());
-        }
-        let err = set_disks
-            .data_movement_multipart_upload_ids(bucket, object, None, &upload_identity)
-            .await
-            .expect_err("a minority-observed upload must block a destructive absence proof");
-        assert!(matches!(err, Error::DecommissionCapacityBlocked { .. }));
-
-        {
-            let mut disks = set_disks.disks.write().await;
-            disks[1] = Some(disk_stores[1].clone());
-            disks[2] = Some(disk_stores[2].clone());
-        }
-        let recovered = set_disks
-            .data_movement_multipart_upload_ids(bucket, object, None, &upload_identity)
-            .await
-            .expect("recovered quorum should make the staged upload verifiable");
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(upload_uuid_suffix(&recovered[0]), upload_uuid_suffix(&upload.upload_id));
-    }
-
-    /// Regression (issue #5716): a single upload directory whose `xl.meta` was
-    /// destroyed (crash mid-write, torn disk state) must degrade to that upload
-    /// alone. Failing the whole ListMultipartUploads turns one piece of stale
-    /// debris into a permanent outage for every multipart client of the bucket.
-    #[tokio::test]
-    async fn list_multipart_uploads_skips_undecodable_upload_dirs() {
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-corrupt-dir-bucket";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let healthy = set_disks
-            .new_multipart_upload(bucket, "healthy/object.bin", &ObjectOptions::default())
-            .await
-            .expect("healthy multipart upload should be created");
-        set_disks
-            .new_multipart_upload(bucket, "debris/object.bin", &ObjectOptions::default())
-            .await
-            .expect("debris multipart upload should be created");
-
-        // Destroy the debris upload's metadata on every disk, as an unclean
-        // shutdown mid-create can. The directory stays listable while its
-        // xl.meta no longer decodes.
-        let debris_sha = SetDisks::get_multipart_sha_dir(bucket, "debris/object.bin");
-        let mut corrupted = 0usize;
-        for temp_dir in &temp_dirs {
-            let sha_dir = temp_dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&debris_sha);
-            for meta in multipart_meta_files_on_disk(temp_dir, "xl.meta").await {
-                if meta.starts_with(sha_dir.to_string_lossy().as_ref()) {
-                    tokio::fs::write(&meta, b"not an xl.meta")
-                        .await
-                        .expect("corrupting xl.meta should succeed");
-                    corrupted += 1;
-                }
-            }
-        }
-        assert!(corrupted > 0, "the debris upload must exist on disk before corruption");
-
-        let listed = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "healthy/", None, None, None, 1000, None)
-            .await
-            .expect("one undecodable upload dir must not fail the whole listing");
-        assert_eq!(listed.uploads.len(), 1);
-        assert_eq!(upload_uuid_suffix(&listed.uploads[0].upload_id), upload_uuid_suffix(&healthy.upload_id));
-
-        let bucket_wide = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 1000, None)
-            .await
-            .expect("bucket-wide listing must skip the undecodable upload dir");
-        assert_eq!(bucket_wide.uploads.len(), 1);
-        assert_eq!(
-            upload_uuid_suffix(&bucket_wide.uploads[0].upload_id),
-            upload_uuid_suffix(&healthy.upload_id)
-        );
-    }
-
-    /// Companion boundary to `list_multipart_uploads_skips_undecodable_upload_dirs`:
-    /// corruption BELOW the discovery quorum must not hide the upload — the
-    /// surviving disks still identify it, so it stays listed.
-    #[tokio::test]
-    async fn list_multipart_uploads_survives_sub_quorum_corruption() {
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-partial-corrupt-bucket";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, "partial/object.bin", &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-
-        // Corrupt the upload's metadata on exactly one disk (discovery quorum
-        // on this 4-disk set is 2): the other replicas keep it identifiable.
-        let sha = SetDisks::get_multipart_sha_dir(bucket, "partial/object.bin");
-        let mut corrupted = 0usize;
-        for temp_dir in &temp_dirs {
-            let sha_dir = temp_dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&sha);
-            for meta in multipart_meta_files_on_disk(temp_dir, "xl.meta").await {
-                if meta.starts_with(sha_dir.to_string_lossy().as_ref()) {
-                    tokio::fs::write(&meta, b"not an xl.meta")
-                        .await
-                        .expect("corrupting xl.meta should succeed");
-                    corrupted += 1;
-                }
-            }
-            if corrupted > 0 {
-                break;
-            }
-        }
-        assert_eq!(corrupted, 1, "exactly one disk's metadata should be corrupted");
-
-        let listed = set_disks
-            .list_multipart_uploads_for_incarnation(bucket, "partial/", None, None, None, 1000, None)
-            .await
-            .expect("sub-quorum corruption must not fail the listing");
-        assert_eq!(listed.uploads.len(), 1);
-        assert_eq!(upload_uuid_suffix(&listed.uploads[0].upload_id), upload_uuid_suffix(&upload.upload_id));
-    }
-
-    /// Pins the degrade-vs-propagate classification (issue #5716 review): only
-    /// affirmative corruption may skip an upload during listing; every
-    /// transient fault shape must keep failing the listing so clients retry
-    /// instead of silently losing entries.
-    #[test]
-    fn corrupt_upload_metadata_classification_excludes_transient_faults() {
-        for corrupt in [
-            DiskError::FileCorrupt,
-            DiskError::CorruptedFormat,
-            DiskError::CorruptedBackend,
-            DiskError::OutdatedXLMeta,
-        ] {
-            assert!(is_corrupt_upload_metadata_error(&corrupt), "{corrupt:?} is deterministic damage");
-        }
-        for transient in [
-            DiskError::DiskNotFound,
-            DiskError::Timeout,
-            DiskError::FaultyDisk,
-            DiskError::FaultyRemoteDisk,
-            DiskError::DiskAccessDenied,
-            DiskError::VolumeAccessDenied,
-            DiskError::ErasureReadQuorum,
-            DiskError::FileNotFound,
-            DiskError::Io(std::io::Error::other("connection refused")),
-        ] {
-            assert!(
-                !is_corrupt_upload_metadata_error(&transient),
-                "{transient:?} must keep failing the listing"
-            );
-        }
-    }
-
-    /// Recursively collect every file named `file_name` under the multipart
-    /// staging bucket on a single disk. Used to observe whether a failed commit
-    /// left the per-part metadata intact for a retry.
-    async fn multipart_meta_files_on_disk(temp_dir: &TempDir, file_name: &str) -> Vec<String> {
-        let mut found = Vec::new();
-        let mut stack = vec![temp_dir.path().join(RUSTFS_META_MULTIPART_BUCKET)];
-        while let Some(dir) = stack.pop() {
-            let mut read_dir = match tokio::fs::read_dir(&dir).await {
-                Ok(read_dir) => read_dir,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => panic!("multipart dir {dir:?} should be listable: {err}"),
-            };
-            while let Some(entry) = read_dir.next_entry().await.expect("multipart dir entry should be readable") {
-                let file_type = entry.file_type().await.expect("dir entry file type should be readable");
-                if file_type.is_dir() {
-                    stack.push(entry.path());
-                } else if entry.file_name().to_string_lossy() == file_name {
-                    found.push(entry.path().display().to_string());
-                }
-            }
-        }
-        found
-    }
-
-    /// Total number of `part.1.meta` files across every disk's multipart staging area.
-    async fn total_part1_meta(temp_dirs: &[TempDir]) -> usize {
-        let mut n = 0;
-        for dir in temp_dirs {
-            n += multipart_meta_files_on_disk(dir, "part.1.meta").await.len();
-        }
-        n
-    }
-
-    /// backlog#946: `complete_multipart_upload` must clean up the stale
-    /// `part.N.meta` files only *after* the authoritative `rename_data` commit
-    /// succeeds. If the commit fails write quorum, the upload directory has to
-    /// keep its `part.N.meta` so a retried CompleteMultipartUpload can still read
-    /// the parts; deleting them beforehand permanently strands the upload.
-    ///
-    /// The commit is forced to fail *at rename_data* (not earlier): the multipart
-    /// staging dir stays readable on every disk so `check_upload_id_exists` and
-    /// `read_parts` pass write/read quorum, while the destination bucket
-    /// directory is made unwritable on *every* disk so `rename_data` fails the
-    /// commit on all disks (never moving the staging data) and returns below
-    /// write quorum. That reproduces the issue's real failure mode, where the
-    /// staging `part.N.meta` would still be present if not deleted prematurely.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn complete_multipart_keeps_part_meta_when_commit_fails_for_retry() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-commit-retry-bucket";
-        let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
-
-        let upload = set_disks
-            .new_multipart_upload(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("multipart upload should be created");
-
-        // Upload one full, valid part while every disk is online. A single part
-        // is the last part, so the minimum-part-size gate does not apply and a
-        // small payload keeps the test fast.
-        let part_size = 4096usize;
-        let mut reader = PutObjReader::new(
-            HashReader::from_stream(Cursor::new(vec![9u8; part_size]), part_size as i64, part_size as i64, None, None, false)
-                .expect("hash reader should be constructed"),
-        );
-        let part_info = set_disks
-            .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("uploading the part should succeed");
-
-        // Every disk must hold part.1.meta in the staging area now.
-        let before = total_part1_meta(&temp_dirs).await;
-        assert_eq!(before, temp_dirs.len(), "the uploaded part must write part.1.meta to every disk");
-
-        // Lock the destination bucket directory on *all* disks so the commit's
-        // rename into `bucket/object` fails everywhere: rename_data cannot reach
-        // write quorum and no disk moves the readable staging metadata.
-        let locked_buckets: Vec<std::path::PathBuf> = temp_dirs.iter().map(|d| d.path().join(bucket)).collect();
-        for path in &locked_buckets {
-            let mut perms = std::fs::metadata(path).expect("bucket dir metadata").permissions();
-            perms.set_mode(0o555);
-            std::fs::set_permissions(path, perms).expect("bucket dir should be made read-only");
-        }
-
-        let completed = set_disks
-            .clone()
-            .complete_multipart_upload(
-                bucket,
-                object,
-                &upload.upload_id,
-                vec![CompletePart {
-                    part_num: part_info.part_num,
-                    etag: part_info.etag.clone(),
-                    ..Default::default()
-                }],
-                &ObjectOptions::default(),
-            )
-            .await;
-
-        // Restore write permission so the temp dirs can be cleaned up and the
-        // staging metadata re-read below.
-        for path in &locked_buckets {
-            let mut perms = std::fs::metadata(path).expect("bucket dir metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).expect("bucket dir should be made writable again");
-        }
-
-        assert!(
-            completed.is_err(),
-            "commit must fail once the destination is unwritable on every disk, got {completed:?}"
-        );
-
-        // Regression assertion: the failed commit must NOT have deleted the
-        // staging part.1.meta. Old code cleaned up before rename_data and would
-        // leave zero here, permanently breaking a retried CompleteMultipartUpload.
-        let after = total_part1_meta(&temp_dirs).await;
-        assert_eq!(
-            after,
-            temp_dirs.len(),
-            "part.1.meta must survive a failed commit so CompleteMultipartUpload stays retryable"
-        );
-    }
-
-    #[test]
-    fn reduce_quorum_part_numbers_only_keeps_parts_present_on_quorum_of_drives() {
-        let object_parts = vec![
-            vec![
-                "part.1".to_string(),
-                "part.1.meta".to_string(),
-                "part.2".to_string(),
-                "part.2.meta".to_string(),
-            ],
-            vec![
-                "part.1".to_string(),
-                "part.1.meta".to_string(),
-                "part.3".to_string(),
-                "part.3.meta".to_string(),
-            ],
-            vec![
-                "part.1".to_string(),
-                "part.1.meta".to_string(),
-                "part.2".to_string(),
-                "part.2.meta".to_string(),
-            ],
-        ];
-
-        let parts = reduce_quorum_part_numbers(object_parts, 2);
-        assert_eq!(parts, vec![1, 2]);
-    }
-
-    fn test_multipart_fileinfo(object: &str, data_blocks: usize, parity_blocks: usize, index: usize) -> FileInfo {
-        let mut file_info = FileInfo::new(object, data_blocks, parity_blocks);
-        file_info.erasure.index = index;
-        file_info.data_dir = Some(Uuid::new_v4());
-        file_info
-    }
-
-    #[test]
-    fn upload_id_write_quorum_fails_when_only_read_quorum_metadata_is_visible() {
-        let parts_metadata = vec![
-            test_multipart_fileinfo("bucket/object", 2, 2, 1),
-            test_multipart_fileinfo("bucket/object", 2, 2, 2),
-            FileInfo::default(),
-            FileInfo::default(),
-        ];
-        let errs = vec![None, None, Some(DiskError::DiskNotFound), Some(DiskError::DiskNotFound)];
-
-        let (read_quorum, write_quorum) =
-            SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 2).expect("read quorum should resolve metadata geometry");
-
-        assert_eq!(read_quorum, 2);
-        assert_eq!(write_quorum, 3);
-        assert!(reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum as usize).is_none());
-
-        let err = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum as usize)
-            .expect("write quorum should fail with only two writable metadata copies");
-
-        assert_eq!(err, DiskError::ErasureWriteQuorum);
-    }
-
-    #[test]
-    fn upload_id_all_not_found_maps_to_invalid_upload_id() {
-        let parts_metadata = vec![
-            FileInfo::default(),
-            FileInfo::default(),
-            FileInfo::default(),
-            FileInfo::default(),
-        ];
-        let errs = vec![
-            Some(DiskError::FileNotFound),
-            Some(DiskError::FileNotFound),
-            Some(DiskError::FileNotFound),
-            Some(DiskError::FileNotFound),
-        ];
-
-        let err = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 2)
-            .map(|_| ())
-            .map_err(|err| map_upload_id_metadata_error("bucket", "object", "upload-id", err))
-            .expect_err("all missing upload metadata should remain an invalid upload id");
-
-        assert!(matches!(err, StorageError::InvalidUploadID(bucket, object, upload_id)
-            if bucket == "bucket" && object == "object" && upload_id == "upload-id"));
-    }
-
-    fn test_multipart_upload(object: &str, upload_id: &str) -> MultipartInfo {
-        MultipartInfo {
-            bucket: "bucket".to_string(),
-            object: object.to_string(),
-            upload_id: upload_id.to_string(),
-            initiated: None,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn paginate_upload_page_caps_at_max_uploads_and_probes_truncation() {
-        // max_uploads = N (3) with N + 1 (4) uploads must return exactly N,
-        // report truncation, and expose the last returned id as the next marker.
-        let uploads: Vec<MultipartInfo> = (0..4).map(|i| test_multipart_upload("obj", &format!("u{i}"))).collect();
-
-        let (page, is_truncated, next_upload_id_marker) = paginate_upload_page(&uploads, 3);
-
-        assert_eq!(page.len(), 3);
-        assert!(is_truncated);
-        assert_eq!(next_upload_id_marker.as_deref(), Some("u2"));
-        // The overflow element `u3` is only a truncation probe and must not leak
-        // into the returned page.
-        assert!(page.iter().all(|upload| upload.upload_id != "u3"));
-    }
-
-    #[test]
-    fn paginate_upload_page_reports_complete_when_within_cap() {
-        let uploads: Vec<MultipartInfo> = (0..3).map(|i| test_multipart_upload("obj", &format!("u{i}"))).collect();
-
-        let (page, is_truncated, next_upload_id_marker) = paginate_upload_page(&uploads, 3);
-
-        assert_eq!(page.len(), 3);
-        assert!(!is_truncated);
-        assert!(next_upload_id_marker.is_none());
-    }
-
-    #[test]
-    fn paginate_upload_page_marker_resumes_without_loss() {
-        let uploads: Vec<MultipartInfo> = (0..4).map(|i| test_multipart_upload("obj", &format!("u{i}"))).collect();
-
-        // First page stops at the cap and hands back `u2` as the resume marker.
-        let (first, first_truncated, first_marker) = paginate_upload_page(&uploads, 3);
-        assert!(first_truncated);
-        assert_eq!(first_marker.as_deref(), Some("u2"));
-
-        // The caller applies the marker offset (drops through `u2`) and pages the
-        // remainder; the final upload must appear exactly once.
-        let resume_offset = uploads
-            .iter()
-            .position(|u| u.upload_id == "u2")
-            .expect("marker must be present")
-            + 1;
-        let (second, second_truncated, _) = paginate_upload_page(&uploads[resume_offset..], 3);
-        assert!(!second_truncated);
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].upload_id, "u3");
-
-        let paged: Vec<&str> = first.iter().chain(second.iter()).map(|u| u.upload_id.as_str()).collect();
-        assert_eq!(paged, vec!["u0", "u1", "u2", "u3"]);
-    }
-
-    #[test]
-    fn completed_multipart_upload_match_requires_same_upload_and_parts() {
-        let upload_id = "upload-1";
-        let mut metadata = HashMap::new();
-        insert_str(&mut metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID, upload_id.to_string());
-        let parts = vec![ObjectPartInfo {
-            number: 1,
-            etag: "abc".to_string(),
-            ..Default::default()
-        }];
-        let requested = vec![CompletePart {
-            part_num: 1,
-            etag: Some("\"abc\"".to_string()),
-            ..Default::default()
-        }];
-
-        assert!(
-            completed_multipart_upload_matches(&metadata, &parts, false, upload_id, &requested, "bucket", "object")
-                .expect("quoted ETag must match the stored part")
-        );
-        let wrong_etag = vec![CompletePart {
-            part_num: 1,
-            etag: Some("def".to_string()),
-            ..Default::default()
-        }];
-        assert!(matches!(
-            completed_multipart_upload_matches(&metadata, &parts, false, upload_id, &wrong_etag, "bucket", "object"),
-            Err(StorageError::InvalidPart(1, _, _))
-        ));
-        assert!(
-            !completed_multipart_upload_matches(&metadata, &parts, false, "other-upload", &requested, "bucket", "object")
-                .expect("a different upload id is not this completion")
-        );
-        assert!(
-            !completed_multipart_upload_matches(&metadata, &parts, true, upload_id, &requested, "bucket", "object")
-                .expect("a delete marker is not the completed object")
-        );
-
-        metadata.insert(
-            format!(
-                "{}{}",
-                rustfs_utils::http::MINIO_INTERNAL_PREFIX,
-                rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID
-            ),
-            "disagrees".to_string(),
-        );
-        assert!(
-            matches!(
-                completed_multipart_upload_matches(&metadata, &parts, false, upload_id, &requested, "bucket", "object"),
-                Err(StorageError::FileCorrupt)
-            ),
-            "conflicting internal upload ids must fail closed"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn retried_complete_multipart_upload_returns_the_committed_object() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-complete-retry";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let payload = vec![0x11; 4096];
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &payload, &ObjectOptions::default()).await;
-        let first = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts.clone(), &ObjectOptions::default())
-            .await
-            .expect("the first completion should publish the object");
-        assert!(!first.multipart_completion_replayed, "the first completion publishes a new object");
-        assert_eq!(
-            rustfs_utils::http::get_consistent_str(&first.user_defined, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID),
-            Some(upload_id.as_str()),
-            "the completed object must record the upload id"
-        );
-
-        let mut quoted_parts = parts.clone();
-        quoted_parts[0].etag = quoted_parts[0].etag.as_ref().map(|etag| format!("\"{etag}\""));
-        let retried = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, quoted_parts, &ObjectOptions::default())
-            .await
-            .expect("a retry with the same upload id and parts must succeed");
-        assert!(retried.multipart_completion_replayed);
-        assert_eq!(retried.etag, first.etag);
-        assert_eq!(retried.size, first.size);
-        assert_eq!(retried.version_id, first.version_id);
-
-        let mismatched = parts.clone();
-        let mut mismatched = mismatched;
-        mismatched[0].etag = Some("not-the-part".to_string());
-        let mismatch_err = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, mismatched, &ObjectOptions::default())
-            .await
-            .expect_err("a retry with a different part ETag must not pretend the upload is missing");
-        assert!(matches!(mismatch_err, StorageError::InvalidPart(..)));
-
-        let unknown = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, "not-a-real-upload", parts.clone(), &ObjectOptions::default())
-            .await
-            .expect_err("an unknown upload id must stay InvalidUploadID");
-        assert!(matches!(unknown, StorageError::InvalidUploadID(..)));
-
-        let mut reader = PutObjReader::from_vec(b"replaced".to_vec());
-        set_disks
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("an overwrite should replace the completed object");
-        let overwritten = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts, &ObjectOptions::default())
-            .await
-            .expect_err("a retry after the object is no longer that upload must stay InvalidUploadID");
-        assert!(matches!(overwritten, StorageError::InvalidUploadID(..)));
-        let current = set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("the overwrite must remain readable");
-        assert_eq!(current.size, b"replaced".len() as i64);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_complete_multipart_upload_returns_one_object() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-complete-concurrent";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-
-        let (upload_id, parts) =
-            stage_upload_with_create_opts(&set_disks, bucket, object, &[0x22; 4096], &ObjectOptions::default()).await;
-        let first_set = set_disks.clone();
-        let second_set = set_disks.clone();
-        let first_parts = parts.clone();
-        let second_parts = parts.clone();
-        let first_upload = upload_id.clone();
-        let second_upload = upload_id.clone();
-        let (first, second) = tokio::join!(
-            async move {
-                first_set
-                    .complete_multipart_upload(bucket, object, &first_upload, first_parts, &ObjectOptions::default())
-                    .await
-            },
-            async move {
-                second_set
-                    .complete_multipart_upload(bucket, object, &second_upload, second_parts, &ObjectOptions::default())
-                    .await
-            },
-        );
-        let first = first.expect("one completion must succeed");
-        let second = second.expect("the duplicate completion must succeed");
-        assert_eq!(first.etag, second.etag, "both completions must report the same ETag");
-        assert_eq!(first.version_id, second.version_id);
-        assert_eq!(
-            usize::from(first.multipart_completion_replayed) + usize::from(second.multipart_completion_replayed),
-            1
-        );
-        let info = set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("the object must be readable after duplicate completion");
-        assert_eq!(info.etag, first.etag);
-        assert_eq!(info.size, 4096);
-    }
-
-    #[tokio::test]
-    async fn versioned_complete_retry_returns_the_completed_version() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let bucket = "multipart-complete-versioned";
-        let object = "object";
-        make_bucket_on_all(&disk_stores, bucket).await;
-        let versioned = ObjectOptions {
-            versioned: true,
-            ..Default::default()
-        };
-
-        let (upload_id, parts) = stage_upload_with_create_opts(&set_disks, bucket, object, &[0x33; 4096], &versioned).await;
-        let completed = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts.clone(), &versioned)
-            .await
-            .expect("versioned completion should publish a version");
-        let completed_version = completed.version_id.expect("versioned completion assigns a version id");
-
-        let mut reader = PutObjReader::from_vec(b"newer-version".to_vec());
-        let successor = set_disks
-            .put_object(bucket, object, &mut reader, &versioned)
-            .await
-            .expect("a later versioned put should add a version");
-        assert_ne!(successor.version_id, Some(completed_version));
-
-        let retried = set_disks
-            .clone()
-            .complete_multipart_upload(bucket, object, &upload_id, parts, &versioned)
-            .await
-            .expect("the retry must still find the version this upload published");
-        assert!(retried.multipart_completion_replayed);
-        assert_eq!(retried.etag, completed.etag);
-        assert_eq!(retried.version_id, Some(completed_version));
-
-        let latest = set_disks
-            .get_object_info(bucket, object, &versioned)
-            .await
-            .expect("the latest version must stay the successor put");
-        assert_eq!(latest.version_id, successor.version_id);
-        assert_ne!(latest.etag, completed.etag);
-    }
-
-    /// Crash-consistency for the two `complete_multipart_upload` commit windows.
-    ///
-    /// rustfs/backlog#864: a fault that interrupts a completion must never mutate
-    /// an already-committed object; the object must read back as the whole old
-    /// version or the whole new version, never a torn mix, and the upload must
-    /// stay recoverable.
-    ///
-    /// [`CrashPoint::MultipartBeforeCommitRename`] fires after the upload is fully
-    /// staged and locked but before the authoritative `rename_data` commit: a
-    /// prior committed version survives byte-for-byte and the upload is retryable.
-    /// [`CrashPoint::MultipartAfterCommitBeforePartsCleanup`] fires after the
-    /// commit lands but before the stale `part.N.meta` cleanup: the new version is
-    /// readable and the un-reclaimed staging is harmless and reclaimable.
-    mod crash_consistency {
-        use super::*;
-        use crate::crash_inject::{self, CrashPoint};
-        use http::HeaderMap;
-
-        /// 1 MiB keeps every object off the 128 KiB inline fast path, so the
-        /// commit moves real erasure shards through `rename_data`.
-        const PART_SIZE: usize = 1 << 20;
-
-        fn payload(fill: u8) -> Vec<u8> {
-            vec![fill; PART_SIZE]
-        }
-
-        async fn stage_upload(
-            set_disks: &Arc<SetDisks>,
-            bucket: &str,
-            object: &str,
-            content: &[u8],
-        ) -> (String, Vec<CompletePart>) {
-            stage_upload_with_create_opts(set_disks, bucket, object, content, &ObjectOptions::default()).await
-        }
-
-        async fn rewrite_staged_upload_version_id(
-            set_disks: &Arc<SetDisks>,
-            bucket: &str,
-            object: &str,
-            upload_id: &str,
-            version_id: Option<Uuid>,
-        ) {
-            let upload_id_path = SetDisks::get_upload_id_dir(bucket, object, upload_id);
-            let disks = set_disks.disks.read().await.clone();
-            let (fi, mut files_metas) = set_disks
-                .check_upload_id_exists(bucket, object, upload_id, true)
-                .await
-                .expect("staged upload metadata should be readable");
-            for meta in files_metas.iter_mut() {
-                meta.version_id = version_id;
-            }
-            SetDisks::write_unique_file_info(
-                &disks,
-                bucket,
-                RUSTFS_META_MULTIPART_BUCKET,
-                &upload_id_path,
-                &files_metas,
-                fi.write_quorum(set_disks.default_write_quorum()),
-            )
-            .await
-            .expect("staged upload metadata should be rewritten");
-        }
-
-        async fn complete(
-            set_disks: &Arc<SetDisks>,
-            bucket: &str,
-            object: &str,
-            upload_id: &str,
-            parts: Vec<CompletePart>,
-        ) -> Result<ObjectInfo> {
-            set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, upload_id, parts, &ObjectOptions::default())
-                .await
-        }
-
-        /// Receiver-side LWW on the multipart replication transport
-        /// (rustfs/backlog#1953): a metadata-only replication of a multipart
-        /// source object rides CreateMultipartUpload (category values in the
-        /// upload metadata) + CompleteMultipartUpload (category timestamps in
-        /// the complete options). A stale inbound tagging timestamp must not
-        /// overwrite a newer locally-tagged destination version.
-        #[tokio::test]
-        #[serial]
-        async fn complete_multipart_upload_stale_replication_tags_keep_local() {
-            use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
-            use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, get_str};
-            use time::format_description::well_known::Rfc3339;
-
-            const T_OLD: &str = "2026-01-01T00:00:00Z";
-            const T_LOCAL: &str = "2026-02-01T00:00:00Z";
-
-            let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-replication-lww-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            // Local destination version with newer tags.
-            let version_id = Uuid::new_v4();
-            let mut local_metadata = HashMap::new();
-            local_metadata.insert(AMZ_OBJECT_TAGGING.to_string(), "site=local".to_string());
-            rustfs_utils::http::insert_str(&mut local_metadata, SUFFIX_TAGGING_TIMESTAMP, T_LOCAL.to_string());
-            let mut local_reader = PutObjReader::from_vec(b"local body".to_vec());
-            set_disks
-                .put_object(
-                    bucket,
-                    object,
-                    &mut local_reader,
-                    &ObjectOptions {
-                        versioned: true,
-                        version_id: Some(version_id.to_string()),
-                        user_defined: local_metadata,
-                        // Explicit-version PUTs require the bucket Object Lock snapshot.
-                        object_lock_config_snapshot: Some(Arc::new(crate::set_disk::ObjectLockConfigSnapshot::new(
-                            crate::bucket::metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-                        ))),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("local versioned put should commit");
-
-            // Inbound replication upload carrying older tags for the same version.
-            let mut inbound_metadata = HashMap::new();
-            inbound_metadata.insert(AMZ_OBJECT_TAGGING.to_string(), "site=remote".to_string());
-            rustfs_utils::http::insert_str(&mut inbound_metadata, SUFFIX_TAGGING_TIMESTAMP, T_OLD.to_string());
-            let create_opts = ObjectOptions {
-                versioned: true,
-                user_defined: inbound_metadata,
-                ..Default::default()
-            };
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, object, &payload(0x5a), &create_opts).await;
-            rewrite_staged_upload_version_id(&set_disks, bucket, object, &upload_id, Some(version_id)).await;
-
-            let complete_opts = ObjectOptions {
-                versioned: true,
-                replication_request: true,
-                replication_tagging_timestamp: Some(OffsetDateTime::parse(T_OLD, &Rfc3339).expect("test timestamp should parse")),
-                ..Default::default()
-            };
-
-            // Make the destination version unreadable on quorum while the
-            // staged upload remains intact. The commit barrier lets the old
-            // fail-open path move past the LWW read; restoring the metadata
-            // there proves it would otherwise commit the stale tags.
-            let mut damaged_metadata = Vec::new();
-            for temp_dir in temp_dirs.iter().take(3) {
-                let path = temp_dir.path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
-                let original = tokio::fs::read(&path).await.expect("destination xl.meta should be readable");
-                tokio::fs::write(&path, b"not an xl.meta")
-                    .await
-                    .expect("destination xl.meta should be corruptible");
-                damaged_metadata.push((path, original));
-            }
-
-            let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::BeforeLockLost);
-            let first_set = set_disks.clone();
-            let first_upload_id = upload_id.clone();
-            let first_parts = parts.clone();
-            let first_opts = complete_opts.clone();
-            let mut first_completion = tokio::spawn(async move {
-                first_set
-                    .complete_multipart_upload(bucket, object, &first_upload_id, first_parts, &first_opts)
-                    .await
-            });
-
-            let first_result = tokio::select! {
-                result = &mut first_completion => result.expect("first completion task should finish"),
-                () = barrier.wait_until_paused() => {
-                    for (path, original) in &damaged_metadata {
-                        tokio::fs::write(path, original).await.expect("destination xl.meta should be restorable");
-                    }
-                    barrier.release();
-                    first_completion.await.expect("released completion task should finish")
-                }
-            };
-            for (path, original) in &damaged_metadata {
-                tokio::fs::write(path, original)
-                    .await
-                    .expect("destination xl.meta should be restored");
-            }
-            drop(barrier);
-
-            let first_error = first_result.expect_err("unreadable destination metadata must fail before multipart commit");
-            assert!(
-                !(is_err_object_not_found(&first_error) || is_err_version_not_found(&first_error)),
-                "corrupt destination metadata must not be treated as an absent version: {first_error}"
-            );
-
-            set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &complete_opts)
-                .await
-                .expect("replication multipart completion should succeed even when a category keeps local values");
-
-            let info = set_disks
-                .get_object_info(
-                    bucket,
-                    object,
-                    &ObjectOptions {
-                        versioned: true,
-                        version_id: Some(version_id.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("completed version should be readable");
-            assert_eq!(
-                info.user_tags.as_str(),
-                "site=local",
-                "older inbound multipart tags must not overwrite newer local tags"
-            );
-            assert_eq!(get_str(&info.user_defined, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_LOCAL));
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn complete_multipart_upload_assigns_completion_version_id() {
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-versioned-complete-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            let (upload_id, parts) = stage_upload(&set_disks, bucket, object, b"versioned multipart body").await;
-            let complete_opts = ObjectOptions {
-                versioned: true,
-                ..Default::default()
-            };
-
-            let completed = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &complete_opts)
-                .await
-                .expect("versioned multipart completion should succeed");
-            let version_id = completed.version_id.expect("versioned completion must return a version id");
-
-            assert!(!version_id.is_nil(), "versioned completion must not use a null version id");
-
-            let lookup_opts = ObjectOptions {
-                versioned: true,
-                version_id: Some(version_id.to_string()),
-                ..Default::default()
-            };
-            let current = set_disks
-                .get_object_info(bucket, object, &lookup_opts)
-                .await
-                .expect("completed version should be addressable by exact version id");
-
-            assert_eq!(current.version_id, Some(version_id));
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn complete_multipart_upload_commits_replication_admission_metadata_atomically() {
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-replication-admission-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            let mut create_replication_metadata = HashMap::new();
-            rustfs_utils::http::insert_str(
-                &mut create_replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
-                Uuid::from_u128(1).to_string(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut create_replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP,
-                "create-time".to_string(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut create_replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
-                "arn:create-target=PENDING;".to_string(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut create_replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICA_STATUS,
-                "REPLICA".to_string(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut create_replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICA_TIMESTAMP,
-                "foreign-replica-time".to_string(),
-            );
-            create_replication_metadata.insert(metadata_keys::REPLICATION_STATUS.to_string(), "REPLICA".to_string());
-            let (upload_id, parts) = stage_upload_with_create_opts(
-                &set_disks,
-                bucket,
-                object,
-                b"multipart replication body",
-                &ObjectOptions {
-                    user_defined: create_replication_metadata.clone(),
-                    ..Default::default()
-                },
-            )
-            .await;
-            let generation = Uuid::from_u128(42).to_string();
-            let timestamp = "opaque-completion-time";
-            let status = "arn:complete-target=PENDING;";
-            let mut replication_metadata = HashMap::new();
-            rustfs_utils::http::insert_str(
-                &mut replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
-                generation.clone(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP,
-                timestamp.to_string(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut replication_metadata,
-                rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
-                status.to_string(),
-            );
-
-            let completed = set_disks
-                .clone()
-                .complete_multipart_upload(
-                    bucket,
-                    object,
-                    &upload_id,
-                    parts,
-                    &ObjectOptions {
-                        eval_metadata: Some(replication_metadata),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("multipart completion with replication admission should succeed");
-
-            assert_eq!(
-                rustfs_utils::http::get_str(completed.user_defined.as_ref(), rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,)
-                    .as_deref(),
-                Some(generation.as_str())
-            );
-            assert_eq!(
-                rustfs_utils::http::get_str(completed.user_defined.as_ref(), rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP,)
-                    .as_deref(),
-                Some(timestamp)
-            );
-            assert_eq!(completed.replication_status_internal.as_deref(), Some(status));
-            for suffix in [
-                rustfs_utils::http::SUFFIX_REPLICA_STATUS,
-                rustfs_utils::http::SUFFIX_REPLICA_TIMESTAMP,
-            ] {
-                assert!(
-                    !rustfs_utils::http::contains_key_str(completed.user_defined.as_ref(), suffix),
-                    "source completion must clear staged foreign {suffix}"
-                );
-            }
-            assert!(
-                completed
-                    .user_defined
-                    .iter()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case(metadata_keys::REPLICATION_STATUS))
-                    .all(|(_, value)| value != "REPLICA")
-            );
-
-            let disabled_object = "disabled";
-            let (upload_id, parts) = stage_upload_with_create_opts(
-                &set_disks,
-                bucket,
-                disabled_object,
-                b"multipart replication disabled body",
-                &ObjectOptions {
-                    user_defined: create_replication_metadata,
-                    ..Default::default()
-                },
-            )
-            .await;
-            let completed = set_disks
-                .clone()
-                .complete_multipart_upload(
-                    bucket,
-                    disabled_object,
-                    &upload_id,
-                    parts,
-                    &ObjectOptions {
-                        eval_metadata: Some(HashMap::new()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("completion should clear stale create-time replication admission");
-            assert!(completed.replication_status_internal.is_none());
-            for suffix in [
-                rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
-                rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP,
-                rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
-                rustfs_utils::http::SUFFIX_REPLICA_STATUS,
-                rustfs_utils::http::SUFFIX_REPLICA_TIMESTAMP,
-            ] {
-                assert!(
-                    !rustfs_utils::http::contains_key_str(completed.user_defined.as_ref(), suffix),
-                    "disabled completion must clear stale {suffix}"
-                );
-            }
-
-            let inbound_object = "inbound";
-            let mut inbound_replica_metadata = HashMap::new();
-            rustfs_utils::http::insert_str(
-                &mut inbound_replica_metadata,
-                rustfs_utils::http::SUFFIX_REPLICA_STATUS,
-                "REPLICA".to_string(),
-            );
-            rustfs_utils::http::insert_str(
-                &mut inbound_replica_metadata,
-                rustfs_utils::http::SUFFIX_REPLICA_TIMESTAMP,
-                "authorized-inbound-time".to_string(),
-            );
-            inbound_replica_metadata.insert(metadata_keys::REPLICATION_STATUS.to_string(), "REPLICA".to_string());
-            let (upload_id, parts) = stage_upload_with_create_opts(
-                &set_disks,
-                bucket,
-                inbound_object,
-                b"authorized inbound multipart body",
-                &ObjectOptions {
-                    user_defined: inbound_replica_metadata,
-                    ..Default::default()
-                },
-            )
-            .await;
-            let mut inbound_complete_opts = ObjectOptions {
-                eval_metadata: Some(HashMap::new()),
-                ..Default::default()
-            };
-            inbound_complete_opts.set_replica_status(ReplicationStatusType::Replica);
-            assert!(
-                !inbound_complete_opts.replication_request,
-                "the compatibility path must not depend on a source-request marker"
-            );
-            let inbound = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, inbound_object, &upload_id, parts, &inbound_complete_opts)
-                .await
-                .expect("authorized REPLICA-only completion must preserve replica bookkeeping");
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(inbound.user_defined.as_ref(), rustfs_utils::http::SUFFIX_REPLICA_STATUS),
-                Some("REPLICA")
-            );
-            assert_eq!(
-                rustfs_utils::http::get_consistent_str(
-                    inbound.user_defined.as_ref(),
-                    rustfs_utils::http::SUFFIX_REPLICA_TIMESTAMP
-                ),
-                Some("authorized-inbound-time")
-            );
-            assert_eq!(
-                inbound
-                    .user_defined
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(metadata_keys::REPLICATION_STATUS))
-                    .map(|(_, value)| value.as_str()),
-                Some("REPLICA")
-            );
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn complete_multipart_upload_replaces_staged_nil_version_id() {
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-nil-versioned-complete-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            let (upload_id, parts) = stage_upload(&set_disks, bucket, object, b"versioned multipart body").await;
-            rewrite_staged_upload_version_id(&set_disks, bucket, object, &upload_id, Some(Uuid::nil())).await;
-            let complete_opts = ObjectOptions {
-                versioned: true,
-                ..Default::default()
-            };
-
-            let completed = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &complete_opts)
-                .await
-                .expect("versioned multipart completion should succeed");
-            let version_id = completed.version_id.expect("versioned completion must return a version id");
-
-            assert!(!version_id.is_nil(), "versioned completion must replace a staged null version id");
-
-            let lookup_opts = ObjectOptions {
-                versioned: true,
-                version_id: Some(version_id.to_string()),
-                ..Default::default()
-            };
-            let current = set_disks
-                .get_object_info(bucket, object, &lookup_opts)
-                .await
-                .expect("completed version should be addressable by exact version id");
-
-            assert_eq!(current.version_id, Some(version_id));
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn complete_multipart_upload_suspended_clears_staged_version_id() {
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-suspended-complete-bucket";
-            let object = "object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-            let create_opts = ObjectOptions {
-                versioned: true,
-                ..Default::default()
-            };
-
-            let (upload_id, parts) =
-                stage_upload_with_create_opts(&set_disks, bucket, object, b"suspended multipart body", &create_opts).await;
-            let (staged_fi, _) = set_disks
-                .check_upload_id_exists(bucket, object, &upload_id, true)
-                .await
-                .expect("staged upload metadata should be readable");
-            assert!(
-                staged_fi.version_id.is_some_and(|version_id| !version_id.is_nil()),
-                "enabled multipart create should stage a concrete version id"
-            );
-            let complete_opts = ObjectOptions {
-                version_suspended: true,
-                ..Default::default()
-            };
-
-            let completed = set_disks
-                .clone()
-                .complete_multipart_upload(bucket, object, &upload_id, parts, &complete_opts)
-                .await
-                .expect("suspended multipart completion should succeed");
-
-            assert!(
-                completed.version_id.is_some_and(|version_id| version_id.is_nil()),
-                "suspended completion must publish a null-version object internally"
-            );
-        }
-
-        /// Read the whole committed object back; returns `(body, etag)`. The full
-        /// body read also proves the served length matches (never a torn/short body).
-        async fn read_object(set_disks: &Arc<SetDisks>, bucket: &str, object: &str) -> (Vec<u8>, Option<String>) {
-            let mut reader = set_disks
-                .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-                .await
-                .expect("object reader should open");
-            let etag = reader.object_info.etag.clone();
-            let mut body = Vec::new();
-            reader
-                .stream
-                .read_to_end(&mut body)
-                .await
-                .expect("object should stream fully");
-            (body, etag)
-        }
-
-        async fn current_data_dir(disk: &DiskStore, bucket: &str, object: &str) -> Uuid {
-            disk.read_version("", bucket, object, "", &ReadOptions::default())
-                .await
-                .expect("current object metadata should read")
-                .data_dir
-                .expect("test object should be stored out-of-line")
-        }
-
-        async fn data_dir_exists(disk: &DiskStore, bucket: &str, object: &str, data_dir: Uuid) -> bool {
-            disk.read_all(bucket, &format!("{object}/{data_dir}/part.1")).await.is_ok()
-        }
-
-        async fn cleanup_receipt_exists(disk: &DiskStore, bucket: &str, object: &str, data_dir: Uuid) -> bool {
-            disk.read_all(bucket, &old_data_cleanup_receipt_path(object, data_dir))
-                .await
-                .is_ok()
-        }
-
-        async fn upload_is_listed(set_disks: &Arc<SetDisks>, bucket: &str, object: &str, upload_id: &str) -> bool {
-            let page = set_disks
-                .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 1000, None)
-                .await
-                .expect("listing multipart uploads should succeed");
-            // Compare only the decoded `<uuid>x<timestamp>` suffixes: the full
-            // upload id embeds the process-global deployment id, which a
-            // concurrently running test can swap between create and list time.
-            let expected_suffix = runtime_sources::upload_uuid_suffix(upload_id);
-            page.uploads
-                .iter()
-                .any(|u| runtime_sources::upload_uuid_suffix(&u.upload_id) == expected_suffix)
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn pre_commit_crash_keeps_committed_old_version() {
-            let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-crash-pre";
-            let object = "crash-pre-object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            // Commit an OLD version through the multipart path.
-            let old = payload(0xA1);
-            let (u_old, parts_old) = stage_upload(&set_disks, bucket, object, &old).await;
-            complete(&set_disks, bucket, object, &u_old, parts_old)
-                .await
-                .expect("the old version should commit");
-            let (old_body, old_etag) = read_object(&set_disks, bucket, object).await;
-            assert_eq!(old_body, old, "the old version must round-trip before the crash");
-
-            // Stage a replacement upload with NEW content, then crash before commit.
-            let new = payload(0xB2);
-            let (u_new, parts_new) = stage_upload(&set_disks, bucket, object, &new).await;
-            crash_inject::arm(CrashPoint::MultipartBeforeCommitRename, object);
-            let crashed = complete(&set_disks, bucket, object, &u_new, parts_new.clone()).await;
-            assert!(
-                matches!(crashed, Err(StorageError::Unexpected)),
-                "the armed pre-commit crash point must be the failure that surfaced, got {crashed:?}"
-            );
-
-            // rustfs/backlog#864: the committed old version is untouched, byte-for-byte.
-            let (after_body, after_etag) = read_object(&set_disks, bucket, object).await;
-            assert_eq!(after_body, old, "the interrupted completion must not mutate the committed old version");
-            assert_eq!(after_etag, old_etag, "the old version's ETag must be unchanged");
-
-            // The staged upload survived intact (part.N.meta present on quorum), so
-            // a retried completion commits the new version cleanly (retryable).
-            assert!(
-                total_part1_meta(&temp_dirs).await > 0,
-                "the un-committed upload must keep its staging parts for retry"
-            );
-            crash_inject::disarm(CrashPoint::MultipartBeforeCommitRename, object);
-            complete(&set_disks, bucket, object, &u_new, parts_new)
-                .await
-                .expect("a retried completion must succeed");
-            let (retry_body, retry_etag) = read_object(&set_disks, bucket, object).await;
-            assert_eq!(retry_body, new, "the retried completion must publish the whole new version");
-            assert_ne!(retry_etag, old_etag, "the new version must carry a distinct ETag");
-        }
-
-        #[tokio::test]
-        #[serial]
-        async fn post_commit_crash_publishes_new_version_and_leaves_reclaimable_upload() {
-            let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-crash-post";
-            let object = "crash-post-object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            // Stage an upload and crash AFTER the commit rename but BEFORE cleanup.
-            let new = payload(0xC3);
-            let (u_new, parts_new) = stage_upload(&set_disks, bucket, object, &new).await;
-            let parts_retry = parts_new.clone();
-            crash_inject::arm(CrashPoint::MultipartAfterCommitBeforePartsCleanup, object);
-            let crashed = complete(&set_disks, bucket, object, &u_new, parts_new).await;
-            assert!(
-                matches!(crashed, Err(StorageError::Unexpected)),
-                "the armed post-commit crash point must be the failure that surfaced, got {crashed:?}"
-            );
-            crash_inject::disarm(CrashPoint::MultipartAfterCommitBeforePartsCleanup, object);
-            drop(
-                set_disks
-                    .acquire_write_lock_diag("post_commit_crash_tail_probe", bucket, object)
-                    .await
-                    .expect("the failed post-commit completion should release its object guard"),
-            );
-
-            // The commit landed: the new version reads back whole and correct.
-            let (body, _etag) = read_object(&set_disks, bucket, object).await;
-            assert_eq!(body, new, "a post-commit crash must leave the whole new version readable");
-
-            // The completion never reached its cleanup, so the upload's staging
-            // directory is still listable — leftover that must be reclaimable.
-            assert!(
-                upload_is_listed(&set_disks, bucket, object, &u_new).await,
-                "the post-commit crash must leave the upload listable for reclamation"
-            );
-
-            let cleanup = set_disks
-                .lock_orphan_multipart_cleanup(bucket, object, &u_new, &ObjectOptions::default(), &[])
-                .await
-                .expect("the committed upload has no staging metadata on any disk");
-            assert!(
-                cleanup
-                    .delete(bucket, object, &ObjectOptions::default())
-                    .await
-                    .expect("recover completed upload staging")
-            );
-            drop(cleanup);
-
-            // The commit rename already consumed the upload's xl.meta, so the
-            // retry cannot read staging. It must still return the committed
-            // object: AWS CompleteMultipartUpload is idempotent for the same
-            // upload id and part list, and the retry must not tear that object.
-            let (body_before_retry, etag_before_retry) = read_object(&set_disks, bucket, object).await;
-            assert_eq!(body_before_retry, new, "a post-commit crash must leave the whole new version readable");
-            let retried = complete(&set_disks, bucket, object, &u_new, parts_retry)
-                .await
-                .expect("a retried complete after the commit landed must return the committed object");
-            assert!(retried.multipart_completion_replayed, "the retry must not publish a second object");
-            assert_eq!(retried.etag, etag_before_retry, "the retry must return the committed ETag");
-            let (body_after_retry, etag_after_retry) = read_object(&set_disks, bucket, object).await;
-            assert_eq!(body_after_retry, new, "the retry must not disturb the committed object");
-            assert_eq!(etag_after_retry, etag_before_retry, "the retry must not rewrite the committed ETag");
-            assert!(
-                !upload_is_listed(&set_disks, bucket, object, &u_new).await,
-                "the idempotent retry must reclaim staging left behind by the crash"
-            );
-        }
-
-        #[tokio::test]
-        #[serial(storage_class_env)]
-        async fn post_commit_crash_reclaims_old_data_after_restart() {
-            let _proof = install_remote_version_state_fleet_proof_for_test("object-transaction-fencing-test");
-            let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-            let bucket = "multipart-crash-old-data-receipt";
-            let object = "crash-old-data-object";
-            make_bucket_on_all(&disk_stores, bucket).await;
-
-            temp_env::async_with_vars(
-                [
-                    (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_WRITE, Some("true")),
-                    (rustfs_config::ENV_OBJECT_TRANSACTION_FENCING_FLEET_CONFIRMED, Some("true")),
-                ],
-                async {
-                    let old = payload(0x51);
-                    let (u_old, parts_old) = stage_upload(&set_disks, bucket, object, &old).await;
-                    complete(&set_disks, bucket, object, &u_old, parts_old)
-                        .await
-                        .expect("the old version should commit");
-                    drop(
-                        set_disks
-                            .acquire_write_lock_diag("post_commit_receipt_fixture_ready", bucket, object)
-                            .await
-                            .expect("the initial multipart tail should drain before inspecting one disk"),
-                    );
-                    let old_dir = current_data_dir(&disk_stores[0], bucket, object).await;
-
-                    let new = payload(0x52);
-                    let (u_new, parts_new) = stage_upload(&set_disks, bucket, object, &new).await;
-                    crash_inject::arm(CrashPoint::MultipartAfterCommitBeforePartsCleanup, object);
-                    let crashed = complete(&set_disks, bucket, object, &u_new, parts_new).await;
-                    assert!(
-                        matches!(crashed, Err(StorageError::Unexpected)),
-                        "the post-commit crash point must surface as unexpected, got {crashed:?}"
-                    );
-                    crash_inject::disarm(CrashPoint::MultipartAfterCommitBeforePartsCleanup, object);
-                    drop(
-                        set_disks
-                            .acquire_write_lock_diag("post_commit_receipt_tail_probe", bucket, object)
-                            .await
-                            .expect("the failed post-commit completion should release its object guard"),
-                    );
-
-                    let cleanup = set_disks
-                        .lock_orphan_multipart_cleanup(bucket, object, &u_new, &ObjectOptions::default(), &[])
-                        .await
-                        .expect("committed staging has no upload metadata");
-                    assert!(
-                        cleanup
-                            .delete(bucket, object, &ObjectOptions::default())
-                            .await
-                            .expect("orphan recovery must only remove upload staging")
-                    );
-                    drop(cleanup);
-
-                    let (body, _) = read_object(&set_disks, bucket, object).await;
-                    assert_eq!(body, new, "the committed replacement must remain readable after the crash");
-                    let mut receipts = 0;
-                    for disk in &disk_stores {
-                        receipts += usize::from(cleanup_receipt_exists(disk, bucket, object, old_dir).await);
-                        assert!(
-                            data_dir_exists(disk, bucket, object, old_dir).await,
-                            "post-commit crash must leave old data for restart reconciliation"
-                        );
-                    }
-                    assert_eq!(
-                        receipts, 4,
-                        "the completed rename must persist old-data cleanup receipts on every disk before surfacing the post-commit crash"
-                    );
-
-                    let restarted_endpoints = temp_dirs
-                        .iter()
-                        .enumerate()
-                        .map(|(disk_idx, dir)| {
-                            let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("tempdir path should be utf8"))
-                                .expect("endpoint should parse");
-                            endpoint.set_pool_index(0);
-                            endpoint.set_set_index(0);
-                            endpoint.set_disk_index(disk_idx);
-                            endpoint
-                        })
-                        .collect::<Vec<_>>();
-                    let mut reloaded = Vec::with_capacity(restarted_endpoints.len());
-                    for endpoint in &restarted_endpoints {
-                        reloaded.push(
-                            new_disk(
-                                endpoint,
-                                &DiskOption {
-                                    cleanup: false,
-                                    health_check: false,
-                                },
-                            )
-                            .await
-                            .expect("disk should restart"),
-                        );
-                    }
-                    let restarted_set = SetDisks::new_with_instance_ctx(
-                        "restart-cleanup-receipt-test-owner".to_string(),
-                        Arc::new(RwLock::new(reloaded.iter().cloned().map(Some).collect())),
-                        4,
-                        2,
-                        0,
-                        0,
-                        restarted_endpoints,
-                        set_disks.format.clone(),
-                        Vec::new(),
-                        Arc::new(crate::runtime::instance::InstanceContext::new()),
-                    )
-                    .await;
-                    let removed = restarted_set
-                        .reconcile_old_data_cleanup_receipts(bucket, object)
-                        .await
-                        .expect("restart receipt reconciliation should succeed");
-                    assert_eq!(removed, 4, "restart receipt reconciliation should delete every committed target");
-                    let reclaimed = restarted_set
-                        .reclaim_orphan_data_dirs(bucket, object)
-                        .await
-                        .expect("restart orphan reconciliation should succeed");
-                    assert_eq!(reclaimed, 0, "the post-commit crash should leave no receipt-less late commit orphan");
-                    for disk in &reloaded {
-                        assert!(
-                            !data_dir_exists(disk, bucket, object, old_dir).await,
-                            "restart reconciler must reclaim the old data dir"
-                        );
-                    }
-                },
-            )
-            .await;
-        }
-    }
-
-    #[test]
-    fn resolve_complete_etag_prefers_preserved_source_etag() {
-        // A replication-preserved ETag that no part combination can derive
-        // (foreign-origin object) must win over the computed md5-of-parts.
-        let foreign_etag = "11111111111111111111111111111111-7".to_string();
-        let opts = ObjectOptions {
-            preserve_etag: Some(foreign_etag.clone()),
-            ..Default::default()
-        };
-        assert_eq!(resolve_complete_etag(&opts, &[]), foreign_etag);
-
-        // Empty preserve value degrades to the next source.
-        let opts_empty = ObjectOptions {
-            preserve_etag: Some(String::new()),
-            user_defined: std::collections::HashMap::from([("etag".to_string(), "override-etag".to_string())]),
-            ..Default::default()
-        };
-        assert_eq!(resolve_complete_etag(&opts_empty, &[]), "override-etag");
-
-        // Without either source the ETag is computed from the parts.
-        let computed = resolve_complete_etag(&ObjectOptions::default(), &[]);
-        assert_eq!(computed, get_complete_multipart_md5(&[]));
-    }
-
-    /// Accumulate the per-part digests and the running full-object checksum the
-    /// way the `complete_multipart_upload` part loop does, so the record tests
-    /// below exercise the same inputs `multipart_object_checksum_record` gets in
-    /// production.
-    fn accumulate_parts(
-        checksum_type: rustfs_rio::ChecksumType,
-        parts: &[&[u8]],
-        merge_full_object: bool,
-    ) -> (rustfs_rio::Checksum, Vec<u8>) {
-        let mut running = rustfs_rio::Checksum {
-            checksum_type,
-            ..Default::default()
-        };
-        let mut combined = Vec::new();
-        for part in parts {
-            let part_checksum = rustfs_rio::Checksum::new_from_data(checksum_type, part).expect("part checksum");
-            if merge_full_object {
-                running.add_part(&part_checksum, part.len() as i64).expect("add_part");
-            }
-            combined.extend_from_slice(part_checksum.raw.as_slice());
-        }
-        (running, combined)
-    }
-
-    /// A full-object multipart checksum must be persisted with the MULTIPART /
-    /// INCLUDES_MULTIPART flags, so the reader reports the object as multipart
-    /// and emits `x-amz-checksum-type: FULL_OBJECT`. Before the fix the record
-    /// carried the pre-merge type (the copy `Checksum` took at construction),
-    /// the reader never entered its MULTIPART branch, and GET/HEAD answered with
-    /// no checksum-type header at all.
-    #[test]
-    fn full_object_multipart_record_persists_merged_type_and_full_object_value() {
-        let part1 = b"full-object multipart part one payload".as_slice();
-        let part2 = b"full-object multipart part two payload".as_slice();
-        let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type("crc32", "FULL_OBJECT");
-        assert!(checksum_type.full_object_requested());
-
-        let (running, combined) = accumulate_parts(checksum_type, &[part1, part2], true);
-        let record = multipart_object_checksum_record(running, checksum_type, &combined).expect("record");
-
-        let (map, is_multipart) = rustfs_rio::read_checksums(record.as_ref(), 0);
-        assert!(is_multipart, "full-object multipart record must read back as multipart");
-        assert_eq!(
-            map.get("x-amz-checksum-type").map(String::as_str),
-            Some("FULL_OBJECT"),
-            "full-object record must drive the FULL_OBJECT response header, got {map:?}"
-        );
-
-        // The persisted value stays the full-object checksum (CRC32 of the whole
-        // object), never the COMPOSITE hash of the concatenated part digests, and
-        // it carries no `-<parts>` suffix.
-        let whole: Vec<u8> = part1.iter().chain(part2.iter()).copied().collect();
-        let full_object = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, &whole).expect("full object");
-        let composite = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, &combined).expect("composite");
-        assert_ne!(full_object.encoded, composite.encoded, "test would not discriminate the two shapes");
-        assert_eq!(map.get("CRC32").map(String::as_str), Some(full_object.encoded.as_str()));
-
-        // Per-part digests are still recoverable from the record (INCLUDES_MULTIPART).
-        let (part_map, _) = rustfs_rio::read_checksums(record.as_ref(), 2);
-        let part2_checksum = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, part2).expect("part 2");
-        assert_eq!(part_map.get("CRC32").map(String::as_str), Some(part2_checksum.encoded.as_str()));
-    }
-
-    /// The composite shape is unchanged by the fix: value hashed from the
-    /// concatenated part digests, `-<parts>` suffix, no FULL_OBJECT entry.
-    #[test]
-    fn composite_multipart_record_keeps_part_count_suffix() {
-        let part1 = b"composite multipart part one payload".as_slice();
-        let part2 = b"composite multipart part two payload".as_slice();
-        let checksum_type = rustfs_rio::ChecksumType::from_string("sha256");
-        assert!(!checksum_type.full_object_requested());
-
-        let (running, combined) = accumulate_parts(checksum_type, &[part1, part2], false);
-        let record = multipart_object_checksum_record(running, checksum_type, &combined).expect("record");
-
-        let (map, is_multipart) = rustfs_rio::read_checksums(record.as_ref(), 0);
-        assert!(is_multipart);
-        assert_eq!(map.get("x-amz-checksum-type"), None, "composite must not claim FULL_OBJECT");
-        let composite = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::SHA256, &combined).expect("composite");
-        assert_eq!(map.get("SHA256").map(String::as_str), Some(format!("{}-2", composite.encoded).as_str()));
-    }
-
-    /// Records written by builds from before the fix carry the bare algorithm
-    /// type with no MULTIPART flags and no trailing part block. Those bytes must
-    /// keep reading back to the same checksum value they always did — the fix
-    /// only changes what newly completed uploads write.
-    #[test]
-    fn legacy_full_object_record_without_flags_still_reads_back() {
-        let part1 = b"full-object multipart part one payload".as_slice();
-        let part2 = b"full-object multipart part two payload".as_slice();
-        let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type("crc32", "FULL_OBJECT");
-        let (running, combined) = accumulate_parts(checksum_type, &[part1, part2], true);
-
-        // Exactly what the pre-fix code emitted: the unmerged type, serialized
-        // with the part digests offered but never appended.
-        let legacy = running.to_bytes(&combined);
-
-        let (map, is_multipart) = rustfs_rio::read_checksums(legacy.as_ref(), 0);
-        assert!(!is_multipart, "legacy record has no MULTIPART flag");
-        assert_eq!(map.get("x-amz-checksum-type"), None, "legacy record carries no type entry");
-        let whole: Vec<u8> = part1.iter().chain(part2.iter()).copied().collect();
-        let full_object = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, &whole).expect("full object");
-        assert_eq!(
-            map.get("CRC32").map(String::as_str),
-            Some(full_object.encoded.as_str()),
-            "legacy records must keep returning their stored checksum value"
-        );
-    }
-}
+#[path = "multipart_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "multipart_staging_quota_tests.rs"]
+mod multipart_staging_quota_tests;
+
+#[cfg(test)]
+#[path = "same_name_object_namespace_lock_tests.rs"]
+mod same_name_object_namespace_lock_tests;

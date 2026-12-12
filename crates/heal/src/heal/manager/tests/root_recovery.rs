@@ -17,6 +17,8 @@ use super::*;
 use crate::heal::RUSTFS_META_BUCKET;
 use std::collections::HashSet;
 
+mod blocked_diagnostics;
+
 fn bucket_incarnations() -> &'static std::sync::Mutex<HashMap<String, Option<Uuid>>> {
     static IDS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<Uuid>>>> = std::sync::OnceLock::new();
     IDS.get_or_init(Default::default)
@@ -115,6 +117,8 @@ fn admin_request(heal_type: HealType) -> HealRequest {
 
 fn completed_admin_status(heal_type: &HealType, completed_at: SystemTime) -> CompletedHealStatus {
     CompletedHealStatus {
+        task_id: "admin-fixture".to_string(),
+        source: HealRequestSource::Admin,
         outcome: None,
         heal_type: heal_type.clone(),
         options: HealOptions::default(),
@@ -188,6 +192,8 @@ fn terminal_with_outcome(heal_type: &HealType, status: HealTaskStatus) -> Comple
             HealObjectDisposition::VerifiedHealthy
         };
         outcome.record(HealObjectOutcome {
+            deep_check_observed: false,
+            quorum_selected_data_dir: None,
             identity: HealObjectIdentity {
                 kind: HealObjectKind::Object,
                 bucket: "bucket".to_string(),
@@ -937,19 +943,30 @@ async fn root_recovery_shutdown_restart_replays_same_id_and_success_retires_inte
     assert_eq!(restored.retry_attempts, request.retry_attempts);
     assert_eq!(restored.created_at, request.created_at);
 
+    let hook = Arc::new(CompletedRetentionHook::default());
+    COMPLETED_RETENTION_HOOKS
+        .lock()
+        .await
+        .insert(request.id.clone(), hook.clone());
     process_manager_queue_once(&restarted).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(restarted.get_task_status(&request.id).await, Ok(HealTaskStatus::Completed))
-                && !restarted.active_heals.lock().await.contains_key(&request.id)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("restored root executes successfully");
+    // The handoff follows the terminal persistence attempt and active-task removal.
+    let handoff = tokio::time::timeout(Duration::from_secs(30), hook.handoff.notified()).await;
+    COMPLETED_RETENTION_HOOKS.lock().await.remove(&request.id);
+    hook.finish.notify_one();
+    handoff.expect("restored root reaches completion handoff");
+
+    assert_eq!(
+        restarted.get_task_status(&request.id).await.expect("restored root status"),
+        HealTaskStatus::Completed
+    );
+    assert!(!restarted.active_heals.lock().await.contains_key(&request.id));
+    let receipt = restarted
+        .root_recovery
+        .completed(&request.id)
+        .await
+        .expect("read durable terminal receipt")
+        .expect("durable terminal receipt exists");
+    assert_eq!(receipt.status, HealTaskStatus::Completed);
     assert!(restarted.root_recovery.pending().await.expect("read completion").is_empty());
 }
 
@@ -1237,6 +1254,8 @@ async fn root_recovery_completed_non_root_admin_is_queryable_after_restart() {
         .expect("durable bucket responsibility");
     let completed = CompletedHealStatus {
         outcome: None,
+        source: request.source,
+        task_id: request.id.clone(),
         heal_type: request.heal_type.clone(),
         options: request.options.clone(),
         status: HealTaskStatus::Completed,
@@ -2043,6 +2062,8 @@ async fn root_recovery_cluster_replay_rejects_successor_and_preserves_completed_
         .insert(bucket.clone(), Some(expected));
     scope.next_bucket_index = 1;
     scope.outcome.record(HealObjectOutcome {
+        deep_check_observed: false,
+        quorum_selected_data_dir: None,
         identity: HealObjectIdentity {
             kind: HealObjectKind::Object,
             bucket: bucket.clone(),
@@ -2504,14 +2525,25 @@ async fn root_recovery_legacy_oversized_quarantine_survives_larger_intent_limit(
     disk.write_all(RUSTFS_META_BUCKET, &path, bytes.into())
         .await
         .expect("alter retained prefix");
+    let inventory = manager
+        .root_recovery
+        .inventory()
+        .await
+        .expect("a changed legacy source is reported per record");
+    assert!(inventory.requests.is_empty(), "the changed source is never replayed");
+    assert!(!inventory.quarantined_task_ids.contains(&request.id));
     assert!(
-        manager.root_recovery.inventory().await.is_err(),
-        "a changed legacy source still fails closed"
+        inventory
+            .conflicted
+            .get(&request.id)
+            .is_some_and(|reason| reason.contains("quarantine source changed")),
+        "{:?}",
+        inventory.conflicted
     );
 }
 
 #[tokio::test]
-async fn root_recovery_quarantine_source_change_fails_closed() {
+async fn root_recovery_quarantine_source_change_is_fenced_per_record() {
     let (_temp, disk) = recovery_disk().await;
     let manager = recovery_manager(vec![disk.clone()]);
     let request = root_request();
@@ -2523,7 +2555,29 @@ async fn root_recovery_quarantine_source_change_fails_closed() {
     disk.write_all(RUSTFS_META_BUCKET, &path, b"changed".to_vec().into())
         .await
         .expect("change retained source");
-    assert!(manager.root_recovery.pending().await.is_err(), "marker must fence a changed source");
+    assert!(
+        manager
+            .root_recovery
+            .pending()
+            .await
+            .expect("a changed source is reported, not a failed inventory")
+            .is_empty(),
+        "marker must fence a changed source"
+    );
+    let inventory = manager.root_recovery.inventory().await.expect("per-record inventory");
+    assert!(
+        inventory
+            .conflicted
+            .get(&request.id)
+            .is_some_and(|reason| reason.contains("quarantine source changed"))
+    );
+    let mut reused = request.clone();
+    reused.force_start = true;
+    let refused = manager
+        .submit_heal_request(reused)
+        .await
+        .expect_err("a changed source keeps the task id reserved");
+    assert!(refused.to_string().contains("quarantine source changed"), "{refused}");
 }
 
 #[tokio::test]
@@ -2617,7 +2671,9 @@ async fn root_recovery_exhausted_timeout_is_not_reset_by_restart() {
     process_manager_queue_once(&restarted).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if matches!(restarted.get_task_status(&request.id).await, Ok(HealTaskStatus::Timeout)) {
+            if matches!(restarted.get_task_status(&request.id).await, Ok(HealTaskStatus::Timeout))
+                && !restarted.active_heals.lock().await.contains_key(&request.id)
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -2625,11 +2681,20 @@ async fn root_recovery_exhausted_timeout_is_not_reset_by_restart() {
     })
     .await
     .expect("exhausted request stays timed out");
-    restarted
-        .cancel_task(&request.id)
-        .await
-        .expect("timeout responsibility remains cancellable");
-    assert!(restarted.root_recovery.pending().await.expect("retired timeout").is_empty());
+    assert!(
+        restarted.root_recovery.pending().await.expect("retired timeout").is_empty(),
+        "terminal timeout must retire durable pending intent"
+    );
+    assert_eq!(
+        restarted
+            .root_recovery
+            .completed(&request.id)
+            .await
+            .expect("read terminal timeout receipt")
+            .expect("terminal timeout receipt retained")
+            .status,
+        HealTaskStatus::Timeout
+    );
 }
 
 #[tokio::test]
@@ -2681,7 +2746,7 @@ async fn root_recovery_force_start_after_shutdown_does_not_retire_original_owner
 }
 
 #[tokio::test]
-async fn root_recovery_terminal_timeout_updates_only_existing_journal_before_second_restart() {
+async fn root_recovery_terminal_timeout_retires_pending_and_admits_followup_admin_heal() {
     for durable in [false, true] {
         let (_temp, disk) = recovery_disk().await;
         let manager = recovery_manager(vec![disk.clone()]);
@@ -2714,20 +2779,41 @@ async fn root_recovery_terminal_timeout_updates_only_existing_journal_before_sec
         .await
         .expect("real execution exhausts a nonzero budget");
         assert!(!manager.active_heals.lock().await.contains_key(&request.id));
+        assert!(
+            manager
+                .root_recovery
+                .pending()
+                .await
+                .expect("pending retired after timeout")
+                .is_empty(),
+            "durable={durable}"
+        );
+
+        // A subsequent non-forceStart admin heal must not be rejected with AlreadyRunning (409).
+        let followup = root_request();
+        let admission = manager
+            .submit_heal_request_with_receipt(followup.clone())
+            .await
+            .expect("follow-up admin heal after timeout");
+        assert_eq!(admission.result, HealAdmissionResult::Accepted, "durable={durable}");
+        manager
+            .cancel_task(&followup.id)
+            .await
+            .expect("cancel follow-up before restart");
+
+        // Restart preserves the timed-out terminal receipt without re-queuing a zero-budget zombie.
         let restarted = recovery_manager(vec![disk]);
         restarted
             .replay_root_heals()
             .await
             .expect("second restart after terminal timeout");
-        let queue = restarted.heal_queue.lock().await;
+        assert_eq!(restarted.get_queue_length().await, 0, "durable={durable}");
         assert_eq!(
-            queue
-                .requests()
-                .next()
-                .expect("remaining timeout responsibility")
-                .options
-                .timeout,
-            Some(Duration::ZERO),
+            restarted
+                .get_task_status(&request.id)
+                .await
+                .expect("terminal timeout survives restart"),
+            HealTaskStatus::Timeout,
             "durable={durable}"
         );
     }
@@ -3021,4 +3107,137 @@ async fn root_recovery_erasure_bucket_scope_marker_quarantines_conflicts() {
             bytes.as_slice()
         );
     }
+}
+
+#[tokio::test]
+async fn root_recovery_conflicting_record_does_not_block_other_replays() {
+    // A record with two durable owners cannot be admitted or quarantined, but
+    // it must not postpone every other accepted responsibility.
+    let (_temp_a, disk_a) = recovery_disk().await;
+    let (_temp_b, disk_b) = recovery_disk().await;
+    let manager = recovery_manager(vec![disk_a.clone(), disk_b.clone()]);
+    let valid = root_request();
+    manager.root_recovery.persist(&valid).await.expect("valid root record");
+    let conflicting = root_request();
+    let bytes = disk_a
+        .read_all(RUSTFS_META_BUCKET, &format!("root-heal-{}.json", valid.id))
+        .await
+        .expect("read valid record bytes")
+        .to_vec();
+    let duplicated = String::from_utf8(bytes)
+        .expect("record JSON")
+        .replace(&valid.id, &conflicting.id);
+    for disk in [&disk_a, &disk_b] {
+        disk.write_all(
+            RUSTFS_META_BUCKET,
+            &format!("root-heal-{}.json", conflicting.id),
+            duplicated.clone().into_bytes().into(),
+        )
+        .await
+        .expect("write duplicated owner");
+    }
+
+    manager
+        .replay_root_heals()
+        .await
+        .expect("one conflicting record must not fail the whole replay");
+    assert_eq!(manager.get_queue_length().await, 1, "the valid record replays");
+    assert!(
+        manager
+            .heal_queue
+            .lock()
+            .await
+            .requests()
+            .any(|request| request.id == valid.id)
+    );
+    let inventory = manager.root_recovery.inventory().await.expect("per-record inventory");
+    assert!(
+        inventory.requests.iter().all(|request| request.id != conflicting.id),
+        "a conflicting record is never replayed"
+    );
+    let mut reused = conflicting.clone();
+    reused.force_start = true;
+    let refused = manager
+        .submit_heal_request(reused)
+        .await
+        .expect_err("a conflicting task id stays reserved");
+    assert!(refused.to_string().contains("Multiple root heal recovery owners"), "{refused}");
+    assert!(
+        matches!(
+            manager.get_task_status(&conflicting.id).await,
+            Ok(HealTaskStatus::Failed { error }) if error.contains("Multiple root heal recovery owners")
+        ),
+        "the admin status interface reports why the record cannot run"
+    );
+    for disk in [&disk_a, &disk_b] {
+        assert_eq!(
+            disk.read_all(RUSTFS_META_BUCKET, &format!("root-heal-{}.json", conflicting.id))
+                .await
+                .expect("conflicting record retained")
+                .as_ref(),
+            duplicated.as_bytes()
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn owned_terminal_gc_waits_for_actual_native_receipt_read() {
+    use crate::heal::storage_api::{
+        EcstoreLocalPublicationPause as LocalPublicationPause, EcstoreLocalPublicationStage as LocalPublicationStage,
+    };
+
+    let (_temp, disk) = recovery_disk().await;
+    let manager = recovery_manager(vec![disk.clone()]);
+    let request = root_request();
+    let completed_at = SystemTime::now()
+        .checked_sub(KEEP_HEAL_TASK_STATUS_DURATION + Duration::from_secs(1))
+        .expect("expired fixture time");
+    let completed = completed_admin_status(&request.heal_type, completed_at);
+    manager
+        .publish_admin_terminal(&request.id, &request.heal_type, request.source, &completed)
+        .await
+        .expect("persist real expired terminal");
+    let path = format!("terminal-root-heal-{}.json", request.id);
+    assert!(
+        !disk
+            .read_all(RUSTFS_META_BUCKET, &path)
+            .await
+            .expect("nonempty real terminal")
+            .is_empty()
+    );
+    let mut pause =
+        LocalPublicationPause::install(disk.as_ref(), RUSTFS_META_BUCKET, &path, LocalPublicationStage::NativeReadOpen)
+            .expect("native bounded terminal-read pause");
+    manager
+        .start_root_recovery_terminal_gc()
+        .await
+        .expect("actual slot-3 producer");
+    tokio::time::timeout(Duration::from_secs(5), pause.entered())
+        .await
+        .expect("terminal GC native read entry deadline")
+        .expect("real bounded terminal read entered");
+    let mut stop = Box::pin(manager.stop());
+    let first = tokio::time::timeout(Duration::from_millis(30), stop.as_mut()).await;
+    let held = first.is_err();
+    let unlocked = manager.admin_start_shutdown.try_lock().is_ok()
+        && manager.active_heals.try_lock().is_ok()
+        && manager.completed_heals.try_lock().is_ok();
+    drop(pause);
+    let result = match first {
+        Ok(result) => Ok(result),
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), stop).await,
+    };
+    assert!(held, "terminal mutation branch must finish before its receipt");
+    assert!(unlocked, "join may not hold manager locks");
+    result.expect("released terminal GC joins").expect("terminal GC stop");
+    assert!(matches!(disk.read_all(RUSTFS_META_BUCKET, &path).await, Err(DiskError::FileNotFound)));
+    let registration = manager.workers.registration.lock().unwrap();
+    assert!(
+        registration.fixed[3]
+            .as_ref()
+            .expect("actual terminal GC receipt")
+            .peek()
+            .is_some()
+    );
 }

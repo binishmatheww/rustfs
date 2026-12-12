@@ -32,6 +32,9 @@ workspace = true
 [features]
 default = []
 test-util = []
+# Deterministic Simulation Testing runtime (SimClock + SimRng).
+# Disabled by default so production builds carry zero extra dependencies or overhead.
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",
@@ -73,7 +76,6 @@ hotpath-cpu = [
 [dependencies]
 hotpath.workspace = true
 rustfs-config = { workspace = true }
-rustfs-data-usage = { workspace = true }
 rustfs-concurrency = { workspace = true }
 rustfs-ecstore = { workspace = true }
 rustfs-lock = { workspace = true }
@@ -84,9 +86,10 @@ rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
 rustfs-madmin = { workspace = true }
 rustfs-utils = { workspace = true }
+jiff = { workspace = true }
 tokio = { workspace = true, features = ["sync", "io-util", "time", "macros", "fs", "rt-multi-thread"] }
-tokio-util = { workspace = true, features = ["io", "compat"] }
-tonic = { workspace = true }
+tokio-util = { workspace = true, features = ["io", "compat", "rt"] }
+tonic = { workspace = true, features = ["channel"] }
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -99,8 +102,12 @@ base64-simd = { workspace = true }
 bytes = { workspace = true }
 crc-fast = { workspace = true }
 sha2 = { workspace = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 
 [dev-dependencies]
+tonic = { workspace = true, features = ["codegen"] }
+rustfs-ecstore = { workspace = true, features = ["test-util"] }
 rustfs-filemeta = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 rustfs-test-utils = { workspace = true }
@@ -110,7 +117,7 @@ walkdir = { workspace = true }
 http = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
 tokio = { workspace = true, features = ["test-util", "fs", "rt-multi-thread"] }
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 [lib]
 doctest = false

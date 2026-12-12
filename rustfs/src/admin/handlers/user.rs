@@ -14,24 +14,25 @@
 
 use super::iam_error::iam_error_to_s3_error;
 use super::{account_info, group, service_account, user_iam, user_lifecycle, user_policy_binding};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::{
     admin::runtime_sources::current_action_credentials,
     admin::{
-        auth::{authorize_admin_request, validate_admin_request},
+        auth::{SelfServiceMutation, authorize_admin_envelope, validate_admin_request},
         handlers::site_replication::site_replication_iam_change_hook,
-        router::{AdminOperation, Operation, S3Router},
+        router::{AdminOperation, S3Router},
         utils::{encode_compatible_admin_payload, has_space_be, read_compatible_admin_body},
     },
     auth::{check_key_valid, constant_time_eq, get_session_token},
-    server::RemoteAddr,
 };
+use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, StatusCode};
 use matchit::Params;
 use rustfs_config::{MAX_ADMIN_REQUEST_BODY_SIZE, MAX_IAM_IMPORT_EXPANDED_SIZE, MAX_IAM_IMPORT_SIZE};
 use rustfs_credentials::Credentials;
 use rustfs_iam::{
     store::{GroupInfo, MappedPolicy, UserType},
-    sys::{NewServiceAccountOpts, UpdateServiceAccountOpts},
+    sys::{NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts},
 };
 use rustfs_madmin::{
     AccountStatus, AddOrUpdateUserReq, IAMEntities, IAMErrEntities, IAMErrEntity, IAMErrPolicyEntity, SITE_REPL_API_VERSION,
@@ -39,12 +40,8 @@ use rustfs_madmin::{
     user::{ImportIAMResult, SRSessionPolicy, SRSvcAccCreate},
 };
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::path::path_join_buf;
-use s3s::{
-    Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
-    header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
-    s3_error,
-};
 use serde::Deserialize;
 use serde_urlencoded::from_bytes;
 use std::io::{Read as _, Write};
@@ -163,13 +160,17 @@ fn imported_service_account_status(status: &str) -> Option<String> {
 const SERVICE_ACCOUNT_PARENT_SCOPE_ERROR: &str = "service account parent is outside requester scope";
 const SERVICE_ACCOUNT_ACCESS_KEY_MISMATCH_ERROR: &str = "service account access key does not match import entry";
 
-fn imported_service_account_parent_allowed(parent: &str, requester: &Credentials, owner: bool) -> bool {
+fn imported_service_account_parent_allowed(root_access_key: &str, parent: &str, requester: &Credentials, owner: bool) -> bool {
     if parent.is_empty() {
         return false;
     }
 
     if owner {
         return true;
+    }
+
+    if parent == root_access_key {
+        return false;
     }
 
     if requester.is_temp() || requester.is_service_account() {
@@ -180,14 +181,28 @@ fn imported_service_account_parent_allowed(parent: &str, requester: &Credentials
 }
 
 fn imported_service_account_parent_scope_failure(
+    root_access_key: &str,
     access_key: &str,
     parent: &str,
     requester: &Credentials,
     owner: bool,
 ) -> Option<IAMErrEntity> {
-    (!imported_service_account_parent_allowed(parent, requester, owner)).then(|| IAMErrEntity {
+    (!imported_service_account_parent_allowed(root_access_key, parent, requester, owner)).then(|| IAMErrEntity {
         name: access_key.to_string(),
         error: SERVICE_ACCOUNT_PARENT_SCOPE_ERROR.to_string(),
+    })
+}
+
+fn retain_exportable_service_accounts(accounts: &mut HashMap<String, rustfs_policy::auth::UserIdentity>) {
+    accounts.retain(|key, account| {
+        key != SITE_REPLICATOR_SERVICE_ACCOUNT && account.credentials.access_key != SITE_REPLICATOR_SERVICE_ACCOUNT
+    });
+}
+
+fn imported_service_account_reserved_failure(access_key: &str) -> Option<IAMErrEntity> {
+    (access_key == SITE_REPLICATOR_SERVICE_ACCOUNT).then(|| IAMErrEntity {
+        name: access_key.to_owned(),
+        error: "service account name is reserved for site replication".to_owned(),
     })
 }
 
@@ -203,15 +218,32 @@ pub struct AddUser {}
 fn map_add_user_create_error(err: rustfs_iam::error::Error) -> S3Error {
     match err {
         rustfs_iam::error::Error::AccessKeyAlreadyExists => iam_error_to_s3_error(err),
+        rustfs_iam::error::Error::IAMActionNotAllowed => S3Error::new(S3ErrorCode::AccessDenied),
         err => S3Error::with_message(S3ErrorCode::InternalError, format!("failed to create user: {err}")),
     }
 }
 
+/// The caller's current secret when the request rotates the caller's own key,
+/// `None` when it creates or updates another user (which does not read it).
+///
+/// # Errors
+///
+/// `AccessDenied` for a self-rotation whose verified credential carries no
+/// secret key.
+fn self_rotation_secret(check_deny_only: bool, secret: Option<&str>) -> S3Result<Option<&str>> {
+    if !check_deny_only {
+        return Ok(None);
+    }
+    secret
+        .map(Some)
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::AccessDenied, "the request credential carries no secret key"))
+}
+
 #[async_trait::async_trait]
 impl Operation for AddUser {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddUserQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -220,12 +252,15 @@ impl Operation for AddUser {
             }
         };
 
-        let Some(input_cred) = req.credentials else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &input_cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
+        // The caller's current secret outlives the body read below. Only a
+        // self-rotation reads it; creating another user does not.
+        let input_secret = input_cred.secret_key().map(str::to_owned);
 
         let ak = query.access_key.as_deref().unwrap_or_default();
 
@@ -233,12 +268,13 @@ impl Operation for AddUser {
             return Err(s3_error!(InvalidArgument, "access key is empty"));
         }
 
-        let body = read_compatible_admin_body(req.input, MAX_ADMIN_REQUEST_BODY_SIZE, req.uri.path(), &cred.secret_key).await?;
+        let body =
+            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key).await?;
 
-        // let body_bytes = decrypt_data(input_cred.secret_key.expose().as_bytes(), &body)
+        // let body_bytes = decrypt_data(input_cred.secret_key().as_bytes(), &body)
         //     .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidArgument, format!("decrypt_data err {}", e)))?;
 
-        let args: AddOrUpdateUserReq = serde_json::from_slice(&body)
+        let mut args: AddOrUpdateUserReq = serde_json::from_slice(&body)
             .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid JSON: {e}")))?;
 
         if args.secret_key.is_empty() {
@@ -256,7 +292,7 @@ impl Operation for AddUser {
         };
 
         if let Some(user) = iam_store.get_user(ak).await {
-            if (user.credentials.is_temp() || user.credentials.is_service_account()) && cred.parent_user == ak {
+            if user.credentials.is_temp() || user.credentials.is_service_account() {
                 return Err(s3_error!(InvalidArgument, "cannot create a user with a service account access key"));
             }
         } else if has_space_be(ak) {
@@ -294,18 +330,58 @@ impl Operation for AddUser {
             "admin user state"
         );
 
-        // For eligible self operations, only explicit Deny should block the request.
-        validate_admin_request(
-            &req.headers,
-            &cred,
-            owner,
-            check_deny_only,
-            vec![Action::AdminAction(AdminAction::CreateUserAdminAction)],
-            req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
-        )
-        .await?;
+        if check_deny_only {
+            SelfServiceMutation::Password.check(&req, &cred, owner).await?;
+        } else {
+            validate_admin_request(
+                req.headers(),
+                &cred,
+                owner,
+                false,
+                vec![Action::AdminAction(AdminAction::CreateUserAdminAction)],
+                req.envelope(),
+            )
+            .await?;
+        }
 
-        let updated_at = iam_store.create_user(ak, &args).await.map_err(map_add_user_create_error)?;
+        // `/admin/v3/add-user` manages user credentials and status only (matching
+        // MinIO semantics); policy attachment requires `admin:AttachUserOrGroupPolicy`
+        // via the dedicated policy-attachment endpoints. Fail closed rather than
+        // silently ignoring a caller-supplied policy (rustfs/backlog#1246).
+        if args.policy.as_deref().is_some_and(|policy| !policy.is_empty()) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "policy attachment is not supported by add-user; use policy attachment endpoints"
+            ));
+        }
+        args.policy = None;
+
+        let rotation_secret = self_rotation_secret(check_deny_only, input_secret.as_deref())?;
+        let updated_at = if let Some(current_secret) = rotation_secret {
+            let (updated_at, status, _) = iam_store
+                .change_own_secret_key(ak, current_secret, &args.secret_key)
+                .await
+                .map_err(map_add_user_create_error)?;
+            args.status = status;
+            updated_at
+        } else {
+            if validate_admin_request(
+                req.headers(),
+                &cred,
+                owner,
+                false,
+                vec![Action::AdminAction(AdminAction::EnableUserAdminAction)],
+                req.envelope(),
+            )
+            .await
+            .is_ok()
+            {
+                iam_store.create_user(ak, &args).await
+            } else {
+                iam_store.create_user_preserving_status(ak, &args).await
+            }
+            .map_err(map_add_user_create_error)?
+        };
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "iam-user".to_string(),
@@ -336,16 +412,16 @@ impl Operation for AddUser {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
 pub struct SetUserStatus {}
 #[async_trait::async_trait]
 impl Operation for SetUserStatus {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddUserQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -360,15 +436,15 @@ impl Operation for SetUserStatus {
             return Err(s3_error!(InvalidArgument, "access key is empty"));
         }
 
-        let Some(input_cred) = req.credentials.as_ref() else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
-        if constant_time_eq(&input_cred.access_key, ak) {
+        if constant_time_eq(input_cred.access_key(), ak) {
             return Err(s3_error!(InvalidArgument, "cannot change the status of the current user"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::EnableUserAdminAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::EnableUserAdminAction)]).await?;
 
         let status = AccountStatus::try_from(query.status.as_deref().unwrap_or_default())
             .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidArgument, e))?;
@@ -415,7 +491,7 @@ impl Operation for SetUserStatus {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
@@ -427,15 +503,15 @@ pub struct BucketQuery {
 pub struct ListUsers {}
 #[async_trait::async_trait]
 impl Operation for ListUsers {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        let cred = authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ListUsersAdminAction)]).await?;
+        let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListUsersAdminAction)]).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: BucketQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -464,27 +540,28 @@ impl Operation for ListUsers {
 
         let data = serde_json::to_vec(&users)
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to serialize response: {e}")))?;
-        let (data, content_type) = encode_compatible_admin_payload(req.uri.path(), &cred.secret_key, data)?;
+        let (data, content_type) = encode_compatible_admin_payload(req.uri().path(), &cred.secret_key, data)?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, content_type.parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
 pub struct RemoveUser {}
 #[async_trait::async_trait]
 impl Operation for RemoveUser {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        let cred = authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::DeleteUserAdminAction)]).await?;
+        let actions = vec![Action::AdminAction(AdminAction::DeleteUserAdminAction)];
+        let cred = authorize_admin_envelope(req.envelope(), actions).await?;
 
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddUserQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -552,16 +629,16 @@ impl Operation for RemoveUser {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::empty()), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
 }
 
 pub struct GetUserInfo {}
 #[async_trait::async_trait]
 impl Operation for GetUserInfo {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = {
-            if let Some(query) = req.uri.query() {
+            if let Some(query) = req.uri().query() {
                 let input: AddUserQuery =
                     from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
                 input
@@ -580,12 +657,12 @@ impl Operation for GetUserInfo {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
-        let Some(input_cred) = req.credentials else {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &input_cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
 
         let check_deny_only = should_check_deny_only(ak, &cred);
 
@@ -609,12 +686,12 @@ impl Operation for GetUserInfo {
 
         // For eligible self operations, only explicit Deny should block the request.
         validate_admin_request(
-            &req.headers,
+            req.headers(),
             &cred,
             owner,
             check_deny_only,
             vec![Action::AdminAction(AdminAction::GetUserAdminAction)],
-            req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
+            req.envelope(),
         )
         .await?;
 
@@ -626,7 +703,7 @@ impl Operation for GetUserInfo {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(data)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -654,12 +731,12 @@ const IAM_EXPORT_FILES: &[&str] = &[
 pub struct ExportIam {}
 #[async_trait::async_trait]
 impl Operation for ExportIam {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        if req.credentials.is_none() {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::ExportIAMAction)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ExportIAMAction)]).await?;
 
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InvalidRequest, "iam not init"));
@@ -675,6 +752,11 @@ impl Operation for ExportIam {
                     let policies: HashMap<String, rustfs_policy::policy::Policy> = iam_store
                         .list_policies("")
                         .await
+                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                    let policies = policies
+                        .into_iter()
+                        .map(|(name, policy)| policy.to_export_value().map(|document| (name, document)))
+                        .collect::<Result<HashMap<_, _>, _>>()
                         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
                     let json_str = serde_json::to_vec(&policies)
                         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
@@ -744,12 +826,9 @@ impl Operation for ExportIam {
                         .await
                         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
+                    retain_exportable_service_accounts(&mut service_accounts);
                     let mut svc_accts: HashMap<String, SRSvcAccCreate> = HashMap::new();
                     for (k, acc) in service_accounts {
-                        if k == "siteReplicatorSvcAcc" {
-                            continue;
-                        }
-
                         let claims = iam_store
                             .get_claims_for_svc_acc(&acc.credentials.access_key)
                             .await
@@ -761,7 +840,9 @@ impl Operation for ExportIam {
                             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
                         let police_json = if let Some(police) = police {
-                            serde_json::to_string(&police)
+                            police
+                                .to_export_value()
+                                .and_then(|document| serde_json::to_string(&document))
                                 .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?
                         } else {
                             "null".to_string()
@@ -853,7 +934,7 @@ impl Operation for ExportIam {
             "attachment; filename=iam-assets.zip".parse().expect("valid header value"),
         );
         header.insert(CONTENT_LENGTH, zip_bytes.get_ref().len().to_string().parse().expect("valid header value"));
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(zip_bytes.into_inner())), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(zip_bytes.into_inner()), header))
     }
 }
 
@@ -885,25 +966,25 @@ fn read_import_member(file: &mut impl std::io::Read, budget: &mut u64) -> S3Resu
 pub struct ImportIam {}
 #[async_trait::async_trait]
 impl Operation for ImportIam {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let Some(input_cred) = req.credentials else {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         };
 
         let (cred, owner) =
-            check_key_valid(get_session_token(&req.uri, &req.headers).unwrap_or_default(), &input_cred.access_key).await?;
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
 
         validate_admin_request(
-            &req.headers,
+            req.headers(),
             &cred,
             owner,
             false,
             vec![Action::AdminAction(AdminAction::ImportIAMAction)],
-            req.extensions.get::<Option<RemoteAddr>>().and_then(|opt| opt.map(|a| a.0)),
+            req.envelope(),
         )
         .await?;
 
-        let mut input = req.input;
+        let mut input = req.take_body();
         let body = match input.store_all_limited(MAX_IAM_IMPORT_SIZE).await {
             Ok(b) => b,
             Err(e) => {
@@ -1084,12 +1165,19 @@ impl Operation for ImportIam {
                         return Err(s3_error!(InvalidArgument, "has space be {ak}"));
                     }
 
+                    if let Some(err) = imported_service_account_reserved_failure(&ak) {
+                        failed.service_accounts.push(err);
+                        continue;
+                    }
+
                     if let Some(err) = imported_service_account_access_key_failure(&ak, &req.access_key) {
                         failed.service_accounts.push(err);
                         continue;
                     }
 
-                    if let Some(err) = imported_service_account_parent_scope_failure(&ak, &req.parent, &cred, owner) {
+                    if let Some(err) =
+                        imported_service_account_parent_scope_failure(&sys_cred.access_key, &ak, &req.parent, &cred, owner)
+                    {
                         failed.service_accounts.push(err);
                         continue;
                     }
@@ -1334,7 +1422,7 @@ impl Operation for ImportIam {
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
 
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(body)), header))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), header))
     }
 }
 
@@ -1348,26 +1436,39 @@ mod tests {
         map_add_user_create_error, read_import_member, should_check_deny_only, should_reject_group_import_name,
         should_restore_group_as_disabled,
     };
+    use crate::admin::operation::AdminRequest;
     use http::{Extensions, Method, Uri};
     use rustfs_credentials::{Credentials, IAM_POLICY_CLAIM_NAME_SA};
     use rustfs_iam::error::Error as IamError;
     use rustfs_madmin::user::SRSvcAccCreate;
-    use s3s::{Body, S3ErrorCode, S3Request};
+    use rustfs_s3_types::Body;
+    use rustfs_s3_types::S3ErrorCode;
     use serde_json::Value;
     use std::collections::HashMap;
 
-    fn credential_less_request(method: Method, uri: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: Uri::from_static(uri),
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    #[test]
+    fn self_rotation_without_a_secret_key_is_refused() {
+        let err = super::self_rotation_secret(true, None).expect_err("self-rotation needs the current secret");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn creating_another_user_does_not_read_the_secret_key() {
+        assert_eq!(super::self_rotation_secret(false, None).expect("create path proceeds"), None);
+        assert_eq!(super::self_rotation_secret(false, Some("current")).expect("create path"), None);
+    }
+
+    #[test]
+    fn self_rotation_uses_the_presented_secret_key() {
+        assert_eq!(super::self_rotation_secret(true, Some("current")).expect("rotation"), Some("current"));
+    }
+
+    fn credential_less_request(method: Method, uri: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
+            .headers(HeaderMap::new())
+            .extensions(Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     async fn assert_missing_credentials(operation: &dyn Operation, method: Method, uri: &'static str, message: &str) {
@@ -1394,7 +1495,7 @@ mod tests {
 
     fn assert_shared_gate_wiring(block: &str, item: &str, actions: &[&str], binds_credentials: bool) {
         assert_eq!(
-            block.matches("authorize_admin_request(").count(),
+            block.matches("authorize_admin_envelope(").count(),
             1,
             "{item} must use exactly one shared gate"
         );
@@ -1407,7 +1508,7 @@ mod tests {
             assert!(block.contains(&format!("AdminAction::{action}")), "{item} must authorize with {action}");
         }
         assert_eq!(
-            block.contains("let cred = authorize_admin_request("),
+            block.contains("let cred = authorize_admin_envelope("),
             binds_credentials,
             "{item} credential binding must match its payload-processing contract"
         );
@@ -1454,6 +1555,74 @@ mod tests {
                 "{call} must map through iam_error_to_s3_error so a missing user is 404 NoSuchResource, not 500 InternalError"
             );
         }
+    }
+
+    #[test]
+    fn iam_export_excludes_site_replicator_credentials() {
+        let mut accounts = HashMap::from([
+            (
+                "site-replicator-0".to_owned(),
+                rustfs_policy::auth::UserIdentity::new(Credentials {
+                    access_key: "site-replicator-0".to_owned(),
+                    secret_key: "replicator-secret".to_owned(),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "ordinary-service".to_owned(),
+                rustfs_policy::auth::UserIdentity::new(Credentials {
+                    access_key: "ordinary-service".to_owned(),
+                    secret_key: "ordinary-secret".to_owned(),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "mismatched-entry".to_owned(),
+                rustfs_policy::auth::UserIdentity::new(Credentials {
+                    access_key: "site-replicator-0".to_owned(),
+                    secret_key: "aliased-replicator-secret".to_owned(),
+                    ..Default::default()
+                }),
+            ),
+        ]);
+        super::retain_exportable_service_accounts(&mut accounts);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts["ordinary-service"].credentials.secret_key, "ordinary-secret");
+        let exported = serde_json::to_string(&accounts).expect("serialize selected export records");
+        assert!(!exported.contains("replicator"));
+    }
+
+    #[test]
+    fn iam_archives_preserve_the_reserved_site_replicator_identity() {
+        let failure = super::imported_service_account_reserved_failure(rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT)
+            .expect("the site replicator must never be replaced by an IAM import");
+        assert_eq!(failure.name, "site-replicator-0");
+        assert_eq!(failure.error, "service account name is reserved for site replication");
+        assert!(super::imported_service_account_reserved_failure("ordinary-service-account").is_none());
+        let source = include_str!("user.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source");
+        let export = source_block(source, "impl Operation for ExportIam");
+        let guard = export
+            .find("retain_exportable_service_accounts(&mut service_accounts)")
+            .expect("export uses the canonical reserved identity");
+        assert!(
+            guard
+                < export
+                    .find("let svc_acc_create_req = SRSvcAccCreate")
+                    .expect("exported credentials")
+        );
+        let import = source_block(source, "impl Operation for ImportIam");
+        let guard = import
+            .find("imported_service_account_reserved_failure(&ak)")
+            .expect("import rejects the reserved identity");
+        assert!(
+            guard
+                < import
+                    .find(".delete_service_account(&ak")
+                    .expect("replacement deletes the original account")
+        );
     }
 
     #[test]
@@ -1657,7 +1826,12 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(!imported_service_account_parent_allowed("root-access-key", &requester, false));
+        assert!(!imported_service_account_parent_allowed(
+            "root-access-key",
+            "root-access-key",
+            &requester,
+            false
+        ));
     }
 
     #[test]
@@ -1666,13 +1840,26 @@ mod tests {
             access_key: "delegated-importer".to_string(),
             ..Default::default()
         };
-        let err = imported_service_account_parent_scope_failure("svc-access-key", "root-access-key", &requester, false)
-            .expect("non-owner must not import a service account for another parent");
+        let err = imported_service_account_parent_scope_failure(
+            "root-access-key",
+            "svc-access-key",
+            "root-access-key",
+            &requester,
+            false,
+        )
+        .expect("non-owner must not import a service account for another parent");
 
         assert_eq!(err.name, "svc-access-key");
         assert_eq!(err.error, SERVICE_ACCOUNT_PARENT_SCOPE_ERROR);
         assert!(
-            imported_service_account_parent_scope_failure("svc-access-key", "delegated-importer", &requester, false).is_none()
+            imported_service_account_parent_scope_failure(
+                "root-access-key",
+                "svc-access-key",
+                "delegated-importer",
+                &requester,
+                false
+            )
+            .is_none()
         );
     }
 
@@ -1704,13 +1891,45 @@ mod tests {
     }
 
     #[test]
+    fn credential_boundary_root_derived_non_owner_import_rejects_owner_service_account() {
+        let root = "deployment-root";
+        for temporary in [false, true] {
+            let requester = Credentials {
+                access_key: "restricted-account".to_string(),
+                parent_user: root.to_string(),
+                session_token: "session-token".to_string(),
+                expiration: temporary.then(|| time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+                claims: (!temporary).then(|| {
+                    HashMap::from([(
+                        rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA.to_string(),
+                        serde_json::json!("inherited-policy"),
+                    )])
+                }),
+                ..Default::default()
+            };
+            assert_eq!(requester.is_service_account(), !temporary);
+            assert!(requester.is_temp());
+            let error = imported_service_account_parent_scope_failure(root, "backdoor", root, &requester, false)
+                .expect("a restricted root-derived caller must not import an owner account");
+            assert_eq!(error.name, "backdoor");
+            assert_eq!(error.error, SERVICE_ACCOUNT_PARENT_SCOPE_ERROR);
+            assert!(imported_service_account_parent_allowed(root, root, &requester, true));
+        }
+    }
+
+    #[test]
     fn test_import_service_account_parent_allows_owner_restore() {
         let requester = Credentials {
             access_key: "root-access-key".to_string(),
             ..Default::default()
         };
 
-        assert!(imported_service_account_parent_allowed("any-imported-parent", &requester, true));
+        assert!(imported_service_account_parent_allowed(
+            "root-access-key",
+            "any-imported-parent",
+            &requester,
+            true
+        ));
     }
 
     #[test]
@@ -1720,7 +1939,12 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(imported_service_account_parent_allowed("delegated-importer", &requester, false));
+        assert!(imported_service_account_parent_allowed(
+            "root-access-key",
+            "delegated-importer",
+            &requester,
+            false
+        ));
     }
 
     #[test]
@@ -1732,8 +1956,18 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(imported_service_account_parent_allowed("parent-user", &requester, false));
-        assert!(!imported_service_account_parent_allowed("other-parent", &requester, false));
+        assert!(imported_service_account_parent_allowed(
+            "root-access-key",
+            "parent-user",
+            &requester,
+            false
+        ));
+        assert!(!imported_service_account_parent_allowed(
+            "root-access-key",
+            "other-parent",
+            &requester,
+            false
+        ));
     }
 
     #[test]
@@ -1871,28 +2105,222 @@ mod tests {
             assert_shared_gate_wiring(block, handler, &[action], binds_credentials);
         }
 
-        // AddUser and GetUserInfo derive a per-request `deny_only` from `should_check_deny_only`, and
-        // ImportIam consumes the `owner` flag while restoring service accounts. The shared gate pins
-        // `deny_only = false` and hands back only the credentials, so these three keep the explicit
-        // `check_key_valid` + `validate_admin_request` preamble.
-        for (handler, marker) in [
-            ("AddUser", "should_check_deny_only(ak, &cred)"),
-            ("GetUserInfo", "should_check_deny_only(ak, &cred)"),
-            ("ImportIam", "if !owner {"),
+        // These handlers need context the shared primary gate does not return, so they retain the
+        // explicit `check_key_valid` + `validate_admin_request` preamble. AddUser separately probes
+        // EnableUser after CreateUser authorization to decide whether a requested status may apply.
+        for (handler, marker, secondary_action) in [
+            ("AddUser", "should_check_deny_only(ak, &cred)", Some("EnableUserAdminAction")),
+            ("GetUserInfo", "should_check_deny_only(ak, &cred)", None),
+            ("ImportIam", "if !owner {", None),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert!(
                 block.contains(marker),
-                "{handler} must keep the context that rules out the shared gate ({marker})"
+                "{handler} must keep the context that rules out the shared primary gate ({marker})"
             );
             assert!(
                 !block.contains("authorize_admin_request("),
-                "{handler} must not be routed through the shared gate"
+                "{handler} must not be routed through the shared primary gate"
             );
             assert!(
                 block.contains("validate_admin_request("),
                 "{handler} must keep its explicit validate_admin_request call"
             );
+            if let Some(action) = secondary_action {
+                assert_eq!(
+                    block.matches("validate_admin_request(").count(),
+                    2,
+                    "{handler} must perform primary and secondary capability checks"
+                );
+                assert!(block.contains(&format!("AdminAction::{action}")), "{handler} must probe {action}");
+                let primary = block
+                    .find("AdminAction::CreateUserAdminAction")
+                    .expect("explicit primary gate");
+                let secondary = block
+                    .find(&format!("AdminAction::{action}"))
+                    .expect("secondary capability gate");
+                assert!(
+                    primary < secondary,
+                    "{handler} must complete primary authorization before the secondary capability check"
+                );
+            }
+            assert!(
+                !block.contains("authorize_admin_envelope("),
+                "{handler} must not use a secondary shared gate"
+            );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn add_user_fails_closed_on_non_empty_policy_and_allows_empty_or_omitted() {
+        crate::app::gating_test_env::run_large_stack_test("add-user-policy-fail-closed", || async {
+            use super::AddUser;
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use http::StatusCode;
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            for (user, secret, policy_doc) in [
+                (
+                    "creator-only",
+                    "creator-secret-1234",
+                    Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:CreateUser"]}]}"#),
+                ),
+                ("unprivileged", "unpriv-secret-1234", None),
+            ] {
+                iam.create_user(
+                    user,
+                    &AddOrUpdateUserReq {
+                        secret_key: secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("seed user");
+                if let Some(doc) = policy_doc {
+                    iam.set_policy(user, Policy::parse_config(doc.as_bytes()).expect("parse policy"))
+                        .await
+                        .expect("save policy");
+                    iam.policy_db_set(user, UserType::Reg, false, user)
+                        .await
+                        .expect("attach policy");
+                }
+            }
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(Arc::clone(&iam))), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(Credentials {
+                access_key: "add-user-test-root".to_owned(),
+                secret_key: "add-user-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            // 1. Unauthorized caller sending policy still gets AccessDenied.
+            let unauth_req = TestRequest::new(Method::PUT, "/rustfs/admin/v3/add-user?accessKey=victim-unauth")
+                .credentials("unprivileged", "unpriv-secret-1234", None)
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "secretKey": "new-secret-123456",
+                        "policy": "consoleAdmin",
+                        "status": "enabled"
+                    }))
+                    .expect("serialize payload"),
+                )
+                .build();
+            let err = AddUser {}
+                .call(unauth_req, Params::new())
+                .await
+                .expect_err("unprivileged caller must be denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            assert!(iam.get_user("victim-unauth").await.is_none());
+
+            // 2. Authorized creator (and root) sending non-empty policy must fail closed with InvalidArgument.
+            for (caller, secret, target) in [
+                ("creator-only", "creator-secret-1234", "victim-creator"),
+                ("add-user-test-root", "add-user-root-secret", "victim-root"),
+            ] {
+                let req = TestRequest::new(Method::PUT, format!("/rustfs/admin/v3/add-user?accessKey={target}").as_str())
+                    .credentials(caller, secret, None)
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "secretKey": "new-secret-123456",
+                            "policy": "readwrite",
+                            "status": "enabled"
+                        }))
+                        .expect("serialize payload"),
+                    )
+                    .build();
+                let err = AddUser {}
+                    .call(req, Params::new())
+                    .await
+                    .expect_err("non-empty policy in add-user must fail closed");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "caller={caller}");
+                assert!(iam.get_user(target).await.is_none(), "rejected add-user must not create `{target}`");
+            }
+
+            // 3. Self-rotation with a non-empty policy must also fail closed without changing secret.
+            let self_req = TestRequest::new(Method::PUT, "/rustfs/admin/v3/add-user?accessKey=unprivileged")
+                .credentials("unprivileged", "unpriv-secret-1234", None)
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "secretKey": "rotated-secret-123456",
+                        "policy": "consoleAdmin",
+                        "status": "enabled"
+                    }))
+                    .expect("serialize payload"),
+                )
+                .build();
+            let err = AddUser {}
+                .call(self_req, Params::new())
+                .await
+                .expect_err("self-rotation with policy must fail closed");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+            assert_eq!(
+                iam.get_user("unprivileged")
+                    .await
+                    .expect("user still exists")
+                    .credentials
+                    .secret_key,
+                "unpriv-secret-1234"
+            );
+
+            // 4. Omitted or empty policy continues creating and updating users normally.
+            for (target, body) in [
+                (
+                    "valid-omitted",
+                    serde_json::json!({"secretKey": "valid-secret-123456", "status": "enabled"}),
+                ),
+                (
+                    "valid-empty",
+                    serde_json::json!({"secretKey": "valid-secret-123456", "policy": "", "status": "enabled"}),
+                ),
+            ] {
+                let req = TestRequest::new(Method::PUT, format!("/rustfs/admin/v3/add-user?accessKey={target}").as_str())
+                    .credentials("creator-only", "creator-secret-1234", None)
+                    .body(serde_json::to_vec(&body).expect("serialize payload"))
+                    .build();
+                let resp = AddUser {}
+                    .call(req, Params::new())
+                    .await
+                    .expect("add-user without policy should succeed");
+                assert_eq!(resp.into_parts().0, StatusCode::OK);
+                assert!(iam.get_user(target).await.is_some(), "`{target}` must be created");
+            }
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 }

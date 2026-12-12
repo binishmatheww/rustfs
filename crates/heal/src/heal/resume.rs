@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -27,6 +28,7 @@ use super::{
     BUCKET_META_PREFIX, DiskError, DiskStore, HealDiskExt as _, RUSTFS_META_BUCKET, storage_api::owner::EcstoreDiskBytes,
 };
 
+mod bucket_pass;
 mod checkpoint;
 mod gc;
 mod handoff;
@@ -35,17 +37,21 @@ mod replacement;
 mod utils;
 
 pub(crate) use checkpoint::AdminErasureCheckpoint;
-pub use checkpoint::{CheckpointManager, CheckpointObjectOutcome, CheckpointObjectOutcomeRecord, ResumeCheckpoint};
+pub use checkpoint::{
+    CheckpointManager, CheckpointObjectOutcome, CheckpointObjectOutcomeRecord, CheckpointProgressSnapshot, ResumeCheckpoint,
+};
 pub(crate) use gc::ResumeGc;
 pub use handoff::{ReplacementHandoff, ReplacementHandoffLink, ReplacementHandoffPhase};
 pub use legacy_handoff::{LegacyReplacementApproval, LegacyReplacementSource};
 pub(crate) use replacement::replacement_target_identities_match;
 use replacement::replacement_targets_match_identities;
 pub use replacement::{
-    ReplacementPhase, ReplacementRecoveryRecord, ReplacementRecoveryState, ReplacementTargetIdentity, compose_key,
+    ReplacementPhase, ReplacementRecoveryBlock, ReplacementRecoveryRecord, ReplacementRecoveryState, ReplacementTargetIdentity,
+    compose_key,
 };
 pub(crate) use replacement::{
-    ReplacementRecoveryCandidate, merge_replacement_recovery_candidate, replacement_retry_is_exhausted_active,
+    ReplacementRecoveryCandidate, abandoned_targets_are_owned_by_another_generation, merge_replacement_recovery_candidate,
+    replacement_generation_is_retired, replacement_generation_reserves_targets, replacement_retry_is_exhausted_active,
     replacement_retry_is_legacy_transient_skip,
 };
 pub use utils::ResumeUtils;
@@ -65,7 +71,9 @@ const RESUME_PROGRESS_FILE: &str = "ahm_progress.json";
 pub(super) const RESUME_CHECKPOINT_FILE: &str = "ahm_checkpoint.json";
 pub(super) const RESUME_CHECKPOINT_BLOCKED_FILE: &str = "ahm_checkpoint.blocked";
 const REPLACEMENT_COMPLETION_PROOF_FILE: &str = "ahm_replacement_completion_proof.json";
-const REPLACEMENT_RECOVERY_DIR: &str = "ahm-replacement";
+// Owned by ecstore: bucket deletion must keep this directory when a user
+// bucket carries the same name, so both sides read one definition.
+const REPLACEMENT_RECOVERY_DIR: &str = super::storage_api::owner::ECSTORE_HEAL_REPLACEMENT_RECOVERY_DIR;
 const REPLACEMENT_INTENT_SEAL_FILE: &str = "ahm_replacement_intent_seal";
 const LEGACY_REPLACEMENT_RECOVERY_MARKER_FILE: &str = "ahm_replacement_recovery.json";
 const REPLACEMENT_RECOVERY_CONFLICT_PREFIX: &str = "replacement recovery conflict:";
@@ -77,11 +85,15 @@ const REPLACEMENT_RECOVERY_CORRUPTION_PREFIX: &str = "replacement recovery corru
 const CURRENT_RESUME_SCHEMA: u32 = 7;
 
 fn dangling_delete_deadline_is_representable(deadline: u64) -> bool {
+    dangling_delete_deadline_is_representable_with_runtime(&HealRuntime::prod(), deadline)
+}
+
+pub(super) fn dangling_delete_deadline_is_representable_with_runtime(runtime: &HealRuntime, deadline: u64) -> bool {
     let Some(not_before) = UNIX_EPOCH.checked_add(Duration::from_secs(deadline)) else {
         return false;
     };
-    let remaining = not_before.duration_since(SystemTime::now()).unwrap_or_default();
-    Instant::now().checked_add(remaining).is_some()
+    let remaining = not_before.duration_since(runtime.now_system()).unwrap_or_default();
+    runtime.now_instant().checked_add(remaining).is_some()
 }
 
 /// Persistence throttle for per-object bookkeeping: flush after this many
@@ -94,26 +106,33 @@ const PERSIST_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 struct PersistThrottle {
     pending: usize,
-    last_save: Instant,
+    last_save: HealInstant,
+    runtime: HealRuntime,
 }
 
 impl PersistThrottle {
     fn new() -> Self {
+        Self::with_runtime(HealRuntime::prod())
+    }
+
+    fn with_runtime(runtime: HealRuntime) -> Self {
+        let last_save = runtime.now_instant();
         Self {
             pending: 0,
-            last_save: Instant::now(),
+            last_save,
+            runtime,
         }
     }
 
     /// Record one mutation; returns true when the batch should be flushed.
     fn record(&mut self) -> bool {
         self.pending += 1;
-        self.pending >= PERSIST_EVERY_MUTATIONS || self.last_save.elapsed() >= PERSIST_INTERVAL
+        self.pending >= PERSIST_EVERY_MUTATIONS || self.runtime.elapsed(self.last_save) >= PERSIST_INTERVAL
     }
 
     fn mark_saved(&mut self) {
         self.pending = 0;
-        self.last_save = Instant::now();
+        self.last_save = self.runtime.now_instant();
     }
 }
 
@@ -341,6 +360,22 @@ pub struct ResumeState {
     /// input after restart.
     #[serde(default)]
     pub replacement_buckets: Vec<String>,
+    /// Current namespace pass, separate from the immutable generation plan.
+    /// Legacy snapshots have no binding and must discard every old cursor.
+    #[serde(default)]
+    pub replacement_bucket_incarnations: Option<std::collections::BTreeMap<String, Uuid>>,
+    /// Last proven retired identity per name, retained for returning stale volumes.
+    #[serde(default)]
+    pub replacement_retired_bucket_incarnations: std::collections::BTreeMap<String, Uuid>,
+    /// Positional bucket list of the current pass; the companion checkpoint's
+    /// bucket index refers to it. Buckets created mid-pass are appended so the
+    /// index keeps its meaning. Empty in snapshots written before additions
+    /// were admitted, where the order is the sorted identity map.
+    #[serde(default)]
+    pub replacement_bucket_pass_order: Vec<String>,
+    /// Reapply the checkpoint rewind after any interruption between the two writes.
+    #[serde(default)]
+    pub replacement_bucket_pass_reset_pending: bool,
     /// A task-scoped generation assigned before formatting an automatic
     /// replacement. A new unformatted replacement receives a new generation
     /// and therefore cannot reuse an older disk's cursor or checkpoint.
@@ -439,6 +474,29 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
+    // RUSTFS_COMPAT_TODO(rustfs-10282-replacement-timeout): re-arm a legacy generic-deadline failure. Remove after the minimum supported direct upgrade bypasses the generic deadline and retained timeout intents are resolved.
+    fn legacy_replacement_timeout_can_rearm(&self) -> bool {
+        self.error_message.as_deref() == Some("Heal task timeout")
+            && self.schema_version == CURRENT_RESUME_SCHEMA
+            && self.task_type == "erasure_set"
+            && self.replacement_phase == ReplacementPhase::Rebuilding
+            && !self.completed
+            && self.max_retries > 0
+            && self.retry_count >= self.max_retries
+            && matches!(self.replacement_execution_protocol, 1 | 2)
+            && self.replacement_handoff.is_none()
+            && self.replacement_legacy_successor.is_none()
+            && is_replacement_intent(self)
+            && validate_resume_task_id(&self.task_id).is_ok()
+            && super::utils::parse_set_disk_id(&self.set_disk_id).is_ok()
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn legacy_replacement_timeout_can_rearm_for_test(&self) -> bool {
+        self.legacy_replacement_timeout_can_rearm()
+    }
+
     pub fn new(task_id: String, task_type: String, set_disk_id: String, buckets: Vec<String>) -> Self {
         Self {
             schema_version: CURRENT_RESUME_SCHEMA,
@@ -450,6 +508,10 @@ impl ResumeState {
             replacement_targets: Vec::new(),
             replacement_target_identities: Vec::new(),
             replacement_buckets: Vec::new(),
+            replacement_bucket_incarnations: None,
+            replacement_retired_bucket_incarnations: std::collections::BTreeMap::new(),
+            replacement_bucket_pass_order: Vec::new(),
+            replacement_bucket_pass_reset_pending: false,
             replacement_generation: None,
             replacement_phase: ReplacementPhase::None,
             replacement_execution_protocol: 0,
@@ -569,6 +631,18 @@ impl ResumeState {
         self.last_update = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     }
 
+    /// Buckets of the current replacement pass in checkpoint order.
+    pub fn replacement_bucket_pass_buckets(&self) -> Vec<String> {
+        if self.replacement_bucket_pass_order.is_empty() {
+            self.replacement_bucket_incarnations
+                .as_ref()
+                .map(|identities| identities.keys().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            self.replacement_bucket_pass_order.clone()
+        }
+    }
+
     pub fn complete_bucket(&mut self, bucket: &str) {
         if !self.completed_buckets.contains(&bucket.to_string()) {
             self.completed_buckets.push(bucket.to_string());
@@ -657,6 +731,7 @@ pub struct ResumeManager {
     throttle: Mutex<PersistThrottle>,
     persistence_lock: tokio::sync::Mutex<()>,
     state_file: ResumeStateFile,
+    runtime: HealRuntime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -709,11 +784,19 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::Ordinary,
+            runtime: HealRuntime::prod(),
         };
 
         // save initial state
         manager.save_state().await?;
         Ok(manager)
+    }
+
+    /// Bind an explicit runtime facade for virtual-clock throttling and deadline checks.
+    pub fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.throttle = Mutex::new(PersistThrottle::with_runtime(runtime.clone()));
+        self.runtime = runtime;
+        self
     }
 
     /// Persist the automatic replacement intent before the target is formatted.
@@ -805,6 +888,7 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::ReplacementIntent,
+            runtime: HealRuntime::prod(),
         };
         manager.publish_new_replacement_intent(recovery_expected).await?;
         manager.ensure_replacement_intent_seal().await?;
@@ -874,6 +958,7 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::ReplacementIntent,
+            runtime: legacy.runtime.clone(),
         };
         migrated.publish_new_replacement_intent(None).await?;
         migrated.ensure_replacement_intent_seal().await?;
@@ -981,7 +1066,29 @@ impl ResumeManager {
                     return Err(replacement_recovery_conflict("invalid retired legacy generation"));
                 }
             }
-            if state.replacement_execution_protocol != 1
+            let valid_execution_protocol = match state.replacement_execution_protocol {
+                1 => state.replacement_bucket_incarnations.is_none(),
+                2 => state
+                    .replacement_bucket_incarnations
+                    .as_ref()
+                    .is_some_and(|identities| identities.values().all(|incarnation| !incarnation.is_nil())),
+                _ => false,
+            };
+            // A persisted pass order must name exactly the recorded identities;
+            // otherwise the checkpoint's bucket index would address the wrong bucket.
+            let valid_pass_order = state.replacement_bucket_pass_order.is_empty()
+                || state.replacement_bucket_incarnations.as_ref().is_some_and(|identities| {
+                    let ordered = state
+                        .replacement_bucket_pass_order
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    ordered.len() == state.replacement_bucket_pass_order.len()
+                        && ordered.len() == identities.len()
+                        && ordered.iter().all(|bucket| identities.contains_key(*bucket))
+                });
+            if !valid_execution_protocol
+                || !valid_pass_order
+                || state.replacement_retired_bucket_incarnations.values().any(Uuid::is_nil)
                 || state.replacement_predecessor.as_deref()
                     != state.replacement_lineage.last().map(|link| link.predecessor.as_str())
             {
@@ -994,6 +1101,7 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file,
+            runtime: HealRuntime::prod(),
         })
     }
 
@@ -1219,7 +1327,7 @@ impl ResumeManager {
     /// Rewind a pure grace-wait pass without spending a failure retry. The
     /// durable deadline also fences checkpoint reset recovery after a crash.
     pub(crate) async fn defer_retry_until_dangling_delete_ready(&self, retry_not_before: u64) -> Result<()> {
-        if !dangling_delete_deadline_is_representable(retry_not_before) {
+        if !dangling_delete_deadline_is_representable_with_runtime(&self.runtime, retry_not_before) {
             return Err(Error::TaskExecutionFailed {
                 message: "Cannot defer to an unrepresentable dangling-delete grace deadline".to_string(),
             });
@@ -1264,15 +1372,81 @@ impl ResumeManager {
         self.save_state_strict().await
     }
 
-    /// Re-arm an exhausted generation when its target is unavailable, or when
-    /// a pre-readiness-aware release left the durable transient-skip marker at
-    /// the retry ceiling.  The compatibility path is one-shot; an exhausted
-    /// ready generation with no such marker remains terminal.
+    async fn rearm_legacy_replacement_timeout(
+        &self,
+        storage: &dyn crate::heal::storage::HealStorageAPI,
+        state: &ResumeState,
+    ) -> Result<bool> {
+        let execution = storage.replacement_execution(&state.replacement_targets).await?;
+        let current = Self::load_from_disk_at(self.disk.clone(), &state.task_id, ResumeStateFile::ReplacementIntent).await?;
+        if current.get_state().await != *state {
+            return Err(replacement_recovery_conflict("timed-out replacement changed before retry admission"));
+        }
+        if execution.identities() != state.replacement_target_identities
+            || !storage
+                .replacement_targets_ready_for_retry(
+                    &state.set_disk_id,
+                    &state.replacement_targets,
+                    &state.replacement_target_identities,
+                )
+                .await?
+        {
+            return Err(Error::ReplacementTargetNotReady(
+                "timed-out replacement no longer has the same ready targets".to_string(),
+            ));
+        }
+        let owner = format!("{}:{}", state.set_disk_id, state.task_id);
+        if execution
+            .markers()
+            .await?
+            .iter()
+            .any(|marker| marker.as_deref() != Some(owner.as_str()))
+        {
+            return Err(Error::ReplacementOwnershipConflict(
+                "timed-out replacement no longer owns every target marker".to_string(),
+            ));
+        }
+        if Self::replacement_completion_proof_if_present(self.disk.clone(), &state.task_id)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        // The generation stays exhausted until the CAS below. Rewind first so
+        // even a protocol-1 executor cannot consume an old cursor after admission.
+        if let Some(checkpoint) = CheckpointManager::load_resumable(&self.disk, &state.task_id).await? {
+            checkpoint.reset_for_full_rescan().await?;
+        }
+        {
+            let mut next = current.state.write().await;
+            next.retry_count = next.max_retries - 1;
+            next.replacement_retry_waiting_for_target = false;
+            next.dangling_delete_retry_not_before = None;
+            next.set_current_item(None, None);
+            next.pending_buckets = if next.replacement_bucket_incarnations.is_none() {
+                next.replacement_buckets.clone()
+            } else {
+                next.replacement_bucket_pass_buckets()
+            };
+            next.reset_for_retry();
+            // Admit one pass and consume the old reason in the same revision.
+            next.error_message = Some("Replacement heal interrupted by a legacy task deadline; retry pending".to_string());
+        }
+        current.save_state_strict().await?;
+        *self.state.write().await = current.get_state().await;
+        Ok(true)
+    }
+
+    /// Re-arm an exhausted generation after a readiness deferral or one
+    /// bounded compatibility recovery of a legacy failure.
     pub(crate) async fn rearm_replacement_recovery_if_needed(
         &self,
         storage: &dyn crate::heal::storage::HealStorageAPI,
     ) -> Result<bool> {
         let state = self.get_state().await;
+        if state.legacy_replacement_timeout_can_rearm() {
+            return self.rearm_legacy_replacement_timeout(storage, &state).await;
+        }
         if !replacement_retry_is_exhausted_active(&state) {
             return Ok(false);
         }

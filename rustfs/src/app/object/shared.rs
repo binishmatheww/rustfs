@@ -15,12 +15,106 @@
 //! Cross-cutting helpers shared by the object use-case modules.
 
 use super::*;
+use crate::app::RequestEnvelope;
+use crate::app::storage_api::object_usecase::access::authorize_missing_object_disclosure;
+use crate::app::storage_api::object_usecase::bucket::replication::{ProxyTargetClient, get_read_proxy_targets};
 use crate::on_demand_migration::{OdmStateError, PolicyConfig, SourceErrorPolicy, SourceHead};
-use s3s::header::{X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
+use rustfs_gateway_types::ChecksumAlgorithm;
+use rustfs_s3_client::constants::{X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, StdError, s3_error};
+use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
 
 pub(super) const RUSTFS_EXPECTED_CURRENT_VERSION_ID: &str = "x-rustfs-expected-current-version-id";
 
 pub(super) type S3StdError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+pub(super) async fn object_metadata_action_allowed(req: &RequestEnvelope, action: S3Action) -> S3Result<bool> {
+    // Metadata permissions still bind the owner when a policy explicitly denies them.
+    let mut probe = req.fork_for_authorization();
+    let Some(info) = probe.req_info_mut() else {
+        return Ok(false);
+    };
+    info.suppress_denial_log = true;
+    info.suppress_denial_audit = true;
+    match authorize_request(&mut probe, Action::S3Action(action)).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn readable_object_tag_count(
+    req: &RequestEnvelope,
+    user_tags: &str,
+    version_requested: bool,
+    replication_check: bool,
+) -> S3Result<Option<i32>> {
+    if user_tags.is_empty() {
+        return Ok(None);
+    }
+    let count = decode_tags(user_tags).len();
+    let action = if version_requested {
+        S3Action::GetObjectVersionTaggingAction
+    } else {
+        S3Action::GetObjectTaggingAction
+    };
+    if count == 0 || !(replication_check || object_metadata_action_allowed(req, action).await?) {
+        return Ok(None);
+    }
+    i32::try_from(count)
+        .map(Some)
+        .map_err(|_| s3_error!(InternalError, "Stored object tag count exceeds the response limit"))
+}
+
+pub(super) async fn read_answer<T>(
+    bucket: &str,
+    method: &http::Method,
+    headers: &HeaderMap,
+    output: T,
+) -> crate::app::Answered<T> {
+    let mut answer = crate::app::Answered::new(output);
+    if headers.contains_key(http::header::ORIGIN)
+        && let Some(cors) = crate::app::storage_api::object_usecase::head_cors_headers(bucket, method, headers).await
+    {
+        answer.headers = cors;
+    }
+    answer
+}
+
+/// Complete the read with the status the caller may see, including in its audit record.
+pub(super) async fn finish_object_read_error<T>(
+    req: &mut RequestEnvelope,
+    helper: OperationHelper,
+    error: rustfs_s3_types::S3Error,
+) -> rustfs_s3_types::S3Result<crate::app::Answered<T>> {
+    // A current delete marker carries its own documented 404 and version headers.
+    let error = if req.check_list_bucket_on_missing_key
+        && error.code() == &rustfs_s3_types::S3ErrorCode::NoSuchKey
+        && error.status_code() == Some(StatusCode::NOT_FOUND)
+        && !error
+            .headers()
+            .is_some_and(|headers| headers.contains_key(X_AMZ_DELETE_MARKER))
+    {
+        match authorize_missing_object_disclosure(req).await {
+            Ok(()) => error,
+            Err(denial) => denial,
+        }
+    } else {
+        error
+    };
+    let result = Err(error);
+    complete_read(helper, &result);
+    result
+}
+
+pub(super) fn complete_read<T>(helper: OperationHelper, result: &rustfs_s3_types::S3Result<crate::app::Answered<T>>) {
+    let headers = HeaderMap::new();
+    let (status, headers) = match result {
+        Ok(answer) => (answer.status.unwrap_or(StatusCode::OK), &answer.headers),
+        Err(_) => (StatusCode::OK, &headers),
+    };
+    let _ = helper.complete_owned(result, status, headers);
+}
 
 pub(crate) fn s3s_body_error_to_io(err: StdError) -> io::Error {
     io::Error::other(err)
@@ -58,7 +152,7 @@ fn is_delete_marker_read_error(err: &S3Error, version_id: Option<&str>) -> bool 
 /// S3 read contract. Never attach the identity of a different explicit version
 /// or turn an unrelated failure into a marker response.
 pub(super) fn with_delete_marker_read_headers(mut err: S3Error, info: &ObjectInfo, version_id: Option<&str>) -> S3Error {
-    if !info.delete_marker || !is_delete_marker_read_error(&err, version_id) {
+    if !info.delete_marker || !info.version_purge_status.is_empty() || !is_delete_marker_read_error(&err, version_id) {
         return err;
     }
     let marker_version = info.version_id.unwrap_or_else(Uuid::nil);
@@ -99,6 +193,85 @@ pub(super) fn with_delete_marker_read_headers(mut err: S3Error, info: &ObjectInf
     err
 }
 
+/// A replicated version purge is represented as deleted in the metadata
+/// projection, but the requested data version is gone, not a delete marker.
+pub(crate) fn local_replication_delete_code(info: &ObjectInfo, version_requested: bool) -> Option<S3ErrorCode> {
+    if !info.version_purge_status.is_empty() {
+        return Some(if version_requested {
+            S3ErrorCode::NoSuchVersion
+        } else {
+            S3ErrorCode::NoSuchKey
+        });
+    }
+    info.delete_marker.then_some(if version_requested {
+        S3ErrorCode::MethodNotAllowed
+    } else {
+        S3ErrorCode::NoSuchKey
+    })
+}
+
+pub(super) fn local_replication_delete_error(info: &ObjectInfo, version_id: Option<&str>) -> Option<S3Error> {
+    if let Some(error) = info.replication_purge_read_error(version_id.is_some()) {
+        return Some(ApiError::from(error).into());
+    }
+    let error = S3Error::with_default_message(local_replication_delete_code(info, version_id.is_some())?);
+    Some(with_delete_marker_read_headers(error, info, version_id))
+}
+
+pub(super) fn is_local_purge_read_error(error: &S3Error) -> bool {
+    matches!(
+        error.source().and_then(|source| source.downcast_ref::<StorageError>()),
+        Some(StorageError::ObjectVersionPurged { .. })
+    )
+}
+
+pub(crate) enum ReplicationProxyBlocked {
+    LocalDeletion(S3Error),
+    LocalError(S3Error),
+    ObjectAppeared,
+}
+
+impl ReplicationProxyBlocked {
+    pub(crate) fn into_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
+        match self {
+            Self::LocalDeletion(error) | Self::LocalError(error) => error,
+            Self::ObjectAppeared => original(),
+        }
+    }
+
+    pub(crate) fn into_tagging_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
+        match self {
+            Self::LocalDeletion(error) => S3Error::with_default_message(error.code().clone()),
+            blocked => blocked.into_error(original),
+        }
+    }
+}
+
+/// Select a remote only after confirming local absence. Version/deletion
+/// authority comes from the source store, even while target replication lags.
+pub(crate) async fn replication_proxy_targets_for_miss(
+    store: &ECStore,
+    bucket: &str,
+    key: &str,
+    opts: &ObjectOptions,
+) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
+    let targets = get_read_proxy_targets(bucket, key, opts).await;
+    if targets.is_empty() {
+        return Ok(targets);
+    }
+    match store.get_object_info_for_replication_proxy(bucket, key, opts).await {
+        Ok(info) => match local_replication_delete_error(&info, opts.version_id.as_deref()) {
+            Some(error) => Err(ReplicationProxyBlocked::LocalDeletion(error)),
+            None => Err(ReplicationProxyBlocked::ObjectAppeared),
+        },
+        Err(error @ StorageError::ObjectVersionPurged { .. }) => {
+            Err(ReplicationProxyBlocked::LocalDeletion(ApiError::from(error).into()))
+        }
+        Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => Ok(targets),
+        Err(error) => Err(ReplicationProxyBlocked::LocalError(ApiError::from(error).into())),
+    }
+}
+
 /// Recover marker metadata only after a local read and its existing fallbacks
 /// have failed. Successful reads, unversioned misses and other error classes
 /// do not pay for another lookup. A racing PUT/purge or failed metadata lookup
@@ -112,6 +285,8 @@ pub(super) async fn enrich_delete_marker_read_error(
 ) -> S3Error {
     if !(opts.versioned || opts.version_suspended || opts.version_id.is_some())
         || !is_delete_marker_read_error(&err, opts.version_id.as_deref())
+        || is_local_purge_read_error(&err)
+        || err.headers().is_some_and(|headers| headers.contains_key(X_AMZ_DELETE_MARKER))
     {
         return err;
     }
@@ -133,56 +308,28 @@ pub(super) fn decoded_content_length_from_headers(headers: &HeaderMap) -> S3Resu
 
     match atoi::atoi::<i64>(val.as_bytes()) {
         Some(x) => Ok(Some(x)),
-        None => Err(s3_error!(UnexpectedContent)),
+        None => Err(S3Error::with_default_message(S3ErrorCode::UnexpectedContent)),
     }
 }
 
-/// Losslessly convert an s3s [`Range`] into the internal [`HTTPRangeSpec`].
-///
-/// Shared by GET and HEAD so both apply identical range semantics. s3s parses
-/// `first`/`last` as `u64`, but its own parser already rejects any value greater
-/// than `i64::MAX`, so the int branch is a checked cast that never truncates.
-///
-/// The suffix length, however, is an unchecked `u64`. A naive `length as i64`
-/// truncates deterministically: `bytes=-18446744073709551615` wraps to `-1` and
-/// is then read as "last 1 byte", and `bytes=-0` yields a 0-length 206 instead
-/// of a 416. This function instead mirrors s3s [`Range::check`] semantics:
-///   * a zero-length suffix is rejected with `InvalidRange` (416), matching AWS
-///     S3 and MinIO;
-///   * a suffix larger than `i64::MAX` is clamped to `i64::MAX`. Object sizes in
-///     this system are bounded by `i64::MAX`, so such a suffix always covers the
-///     whole object, and [`HTTPRangeSpec::get_length`] clamps it to the real
-///     size once the object is known.
-pub(super) fn range_to_http_range_spec(range: Range) -> S3Result<HTTPRangeSpec> {
-    match range {
-        Range::Int { first, last } => {
-            let start = i64::try_from(first).map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?;
-            let end = match last {
-                Some(last) => {
-                    i64::try_from(last).map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?
-                }
-                None => -1,
-            };
-            Ok(HTTPRangeSpec {
-                is_suffix_length: false,
-                start,
-                end,
-            })
+/// Converts a native range to storage's signed range representation.
+/// Zero suffixes are unsatisfiable; suffixes larger than `i64::MAX` cover the whole object.
+pub(super) fn byte_range_to_http_range_spec(range: rustfs_gateway_types::ByteRange) -> rustfs_s3_types::S3Result<HTTPRangeSpec> {
+    use rustfs_gateway_types::ByteRange;
+    let (start, end, suffix) = match range {
+        ByteRange::FromTo { first, last } => (first, Some(last), false),
+        ByteRange::From { first } => (first, None, false),
+        ByteRange::Suffix { length: 0 } => {
+            return Err(rustfs_s3_types::s3_error!(InvalidRange, "The requested range is not satisfiable"));
         }
-        Range::Suffix { length } => {
-            if length == 0 {
-                return Err(s3_error!(InvalidRange, "The requested range is not satisfiable"));
-            }
-            // Clamp to i64::MAX: any suffix >= object size returns the whole
-            // object, and object sizes never exceed i64::MAX.
-            let start = i64::try_from(length).unwrap_or(i64::MAX);
-            Ok(HTTPRangeSpec {
-                is_suffix_length: true,
-                start,
-                end: -1,
-            })
-        }
-    }
+        ByteRange::Suffix { length } => (length.min(i64::MAX as u64), None, true),
+    };
+    let invalid = || rustfs_s3_types::s3_error!(InvalidRange, "The requested range is not satisfiable");
+    Ok(HTTPRangeSpec {
+        is_suffix_length: suffix,
+        start: i64::try_from(start).map_err(|_| invalid())?,
+        end: end.map(i64::try_from).transpose().map_err(|_| invalid())?.unwrap_or(-1),
+    })
 }
 
 /// True when the request body actually arrived chunk-framed on the wire, i.e. the payload was
@@ -198,17 +345,22 @@ pub(super) fn request_body_is_aws_chunked_framed(headers: &HeaderMap) -> bool {
 
 /// Map a bucket-quota checker outcome onto the S3 admission result.
 ///
-/// Hard is the only supported quota type, so a checker fault (bucket-config read, config parse, or usage lookup) must fail closed rather than admit the write: allowing it would silently bypass a configured hard quota. The no-quota happy path never reaches the error arm — `QuotaChecker::check_quota` returns `Ok(allowed)` via the zero-extra-I/O fast path when no quota is configured, so failing closed here cannot penalise buckets without a quota. A fault surfaces as a retryable `ServiceUnavailable` and is counted; the client-facing message stays generic so internal config/usage details are not leaked.
-pub(crate) fn map_quota_check_outcome(bucket: &str, outcome: Result<QuotaCheckResult, QuotaError>) -> S3Result<QuotaCheckResult> {
+/// Hard is the only supported quota type, so a checker fault (bucket-config read, config parse, or usage lookup) must fail closed rather than admit the write: allowing it would silently bypass a configured hard quota. The no-quota happy path never reaches the error arm — `QuotaChecker::check_quota` returns `Ok(allowed)` via the zero-extra-I/O fast path when no quota is configured, so failing closed here cannot penalise buckets without a quota. A bucket admitted by the durable reservation ledger never reaches it for an unavailable usage lookup either: the checker reports that usage as absent (`current_usage = None`) and the ledger settles admission at commit (rustfs/backlog#2904); only the snapshot protocol still fails closed on it. A fault surfaces as a retryable `ServiceUnavailable` and is counted; the client-facing message stays generic so internal config/usage details are not leaked.
+pub(crate) fn map_quota_check_outcome(
+    bucket: &str,
+    outcome: Result<QuotaCheckResult, QuotaError>,
+) -> rustfs_s3_types::S3Result<QuotaCheckResult> {
     match outcome {
-        Ok(result) if !result.allowed => Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!(
-                "Bucket quota exceeded. Current usage: {} bytes, limit: {} bytes",
-                result.current_usage.unwrap_or(0),
-                result.quota_limit.unwrap_or(0)
-            ),
-        )),
+        Ok(result) if !result.allowed => {
+            let current = result.current_usage.unwrap_or(0);
+            let limit = result.quota_limit.unwrap_or(0);
+            let mut error = S3Error::with_message(
+                S3ErrorCode::InvalidRequest,
+                format!("Bucket quota exceeded. Current usage: {current} bytes, limit: {limit} bytes"),
+            );
+            error.set_source(Box::new(StorageError::QuotaExceeded { current, limit }));
+            Err(error)
+        }
         Err(e) => {
             counter!("rustfs_bucket_quota_check_failed_total").increment(1);
             if matches!(&e, QuotaError::UsageUnavailable { .. }) {
@@ -233,16 +385,18 @@ pub(crate) fn apply_quota_admission(opts: &mut ObjectOptions, result: &QuotaChec
         return Ok(());
     };
     let Some(current_usage) = result.current_usage else {
-        return Err(S3Error::with_message(
-            S3ErrorCode::ServiceUnavailable,
-            "Bucket quota check temporarily unavailable, please retry".to_string(),
-        ));
+        return Err(s3_error!(ServiceUnavailable, "Bucket quota check temporarily unavailable, please retry"));
     };
     if current_usage > quota_limit {
-        return Err(S3Error::with_message(
+        let mut error = S3Error::with_message(
             S3ErrorCode::InvalidRequest,
             format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
-        ));
+        );
+        error.set_source(Box::new(StorageError::QuotaExceeded {
+            current: current_usage,
+            limit: quota_limit,
+        }));
+        return Err(error);
     }
     let _ = opts.set_quota_admission(current_usage, quota_limit);
     Ok(())
@@ -253,15 +407,20 @@ pub(super) fn ensure_object_size_within_quota(result: &QuotaCheckResult, new_siz
         return Ok(());
     };
     if new_size > quota_limit {
-        return Err(S3Error::with_message(
+        let mut error = S3Error::with_message(
             S3ErrorCode::InvalidRequest,
             format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
-        ));
+        );
+        error.set_source(Box::new(StorageError::QuotaExceeded {
+            current: current_usage,
+            limit: quota_limit,
+        }));
+        return Err(error);
     }
     Ok(())
 }
 
-pub(super) fn quota_accounting_object_size(info: &ObjectInfo, fail_closed: bool) -> S3Result<u64> {
+pub(crate) fn quota_accounting_object_size(info: &ObjectInfo, fail_closed: bool) -> S3Result<u64> {
     match quota_object_size(info) {
         Ok(size) => Ok(size),
         Err(err) if fail_closed => Err(ApiError::from(err).into()),
@@ -280,7 +439,7 @@ pub(super) fn request_uses_aws_chunked(headers: &HeaderMap) -> bool {
     has_aws_chunked("content-encoding") || has_aws_chunked("transfer-encoding")
 }
 
-pub(super) async fn validate_table_catalog_object_mutation(bucket: &str, key: &str) -> S3Result<()> {
+pub(crate) async fn validate_table_catalog_object_mutation(bucket: &str, key: &str) -> S3Result<()> {
     table_catalog::validate_bucket_object_mutation(bucket, key)
         .await
         .map_err(|_| s3_error!(InvalidRequest, "{}", table_catalog::RESERVED_CATALOG_OBJECT_MESSAGE))
@@ -340,12 +499,20 @@ pub(super) fn has_put_sse_request_headers(headers: &HeaderMap) -> bool {
 ///
 /// Callers layering further overrides (PUT's `ciphertext_passthrough`) apply
 /// them to the returned pair.
+///
+/// A requested key id is returned as the key it names: `arn:aws:kms:<name>` comes
+/// back as `<name>` (see [`requested_sse_kms_key_id`] for the rule and its limits).
+/// This is the one place PutObject, CopyObject and archive extraction still hold the
+/// request's value apart from the bucket default, and it runs before the KMS
+/// authorization check, so the write is authorized, sealed and recorded under one key
+/// id. The bucket default's key id is returned as configured, never reduced.
 pub(super) fn resolve_bucket_default_sse(
     bucket_sse_config: Option<&ServerSideEncryptionConfiguration>,
-    requested_sse: Option<ServerSideEncryption>,
-    requested_kms_key_id: Option<SSEKMSKeyId>,
+    requested_sse: Option<String>,
+    requested_kms_key_id: Option<String>,
     has_explicit_ssec: bool,
-) -> (Option<ServerSideEncryption>, Option<SSEKMSKeyId>) {
+) -> (Option<String>, Option<String>) {
+    let requested_kms_key_id = requested_kms_key_id.map(requested_sse_kms_key_id);
     let bucket_default = || {
         if has_explicit_ssec {
             return None;
@@ -356,10 +523,7 @@ pub(super) fn resolve_bucket_default_sse(
     };
 
     let effective_sse = requested_sse.or_else(|| bucket_default().map(bucket_default_write_sse));
-    let effective_kms_key_id = if effective_sse
-        .as_ref()
-        .is_some_and(|sse| sse.as_str() == ServerSideEncryption::AWS_KMS)
-    {
+    let effective_kms_key_id = if effective_sse.as_deref() == Some(AMZ_ENCRYPTION_KMS) {
         requested_kms_key_id.or_else(|| bucket_default().and_then(|sse| sse.kms_master_key_id.clone()))
     } else {
         requested_kms_key_id
@@ -429,14 +593,16 @@ fn classify_bucket_default_sse_lookup(
 #[cfg(test)]
 mod bucket_default_sse_lookup_tests {
     use super::*;
-    use s3s::dto::{ServerSideEncryptionByDefault, ServerSideEncryptionRule};
+    use rustfs_gateway_types::persistence::{
+        PersistedBucketEncryptionRule as ServerSideEncryptionRule, PersistedEncryptionByDefault as ServerSideEncryptionByDefault,
+    };
     use time::OffsetDateTime;
 
     fn sse_config() -> ServerSideEncryptionConfiguration {
         ServerSideEncryptionConfiguration {
             rules: vec![ServerSideEncryptionRule {
                 apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                    sse_algorithm: ServerSideEncryption::from_static(ServerSideEncryption::AES256),
+                    sse_algorithm: "AES256".to_owned(),
                     kms_master_key_id: None,
                 }),
                 blocked_encryption_types: None,
@@ -479,7 +645,8 @@ mod bucket_default_sse_lookup_tests {
         let err = classify_bucket_default_sse_lookup("bucket", Err(StorageError::ErasureReadQuorum))
             .expect_err("an unreadable metadata subsystem must never degrade to plaintext");
 
-        assert_eq!(err.code(), &S3ErrorCode::Custom("SlowDownRead".into()));
+        // Write path: retryable ServiceUnavailable, not the GET-only SlowDownRead.
+        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
     }
 
     #[test]
@@ -537,8 +704,8 @@ mod deadlock_request_guard_tests {
     }
 }
 
-pub(super) async fn maybe_enqueue_transition_immediate(obj_info: &ObjectInfo, src: LcEventSrc) {
-    enqueue_transition_immediate(obj_info, src).await;
+pub(super) async fn maybe_enqueue_transition_immediate(obj_info: &ObjectInfo, src: LcEventSrc, incarnation: Option<uuid::Uuid>) {
+    enqueue_transition_immediate(obj_info, src, incarnation).await;
 }
 
 /// Inject additional-checksum response headers (XXHash3/64/128, SHA-512) that s3s
@@ -562,6 +729,29 @@ pub(super) fn inject_accept_ranges_header(headers: &mut HeaderMap) {
     headers.insert(http::header::ACCEPT_RANGES, HeaderValue::from_static(ACCEPT_RANGES_BYTES));
 }
 
+/// Reject a mutation of a Veeam SOSAPI key while the feature is enabled.
+///
+/// The store closure runs only after the key matches, so ordinary object
+/// writes pay two string compares. Bucket existence is checked first so a
+/// missing bucket stays `NoSuchBucket`.
+pub(crate) async fn reject_veeam_sosapi_mutation(
+    store: impl FnOnce() -> Option<Arc<ECStore>>,
+    bucket: &str,
+    key: &str,
+) -> S3Result<()> {
+    if !super::veeam_sosapi::mutation_blocked(key) {
+        return Ok(());
+    }
+    let Some(store) = store() else {
+        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+    };
+    validate_bucket_exists(&store, bucket).await?;
+    Err(S3Error::with_message(
+        S3ErrorCode::MethodNotAllowed,
+        "Veeam SOSAPI system objects are read-only",
+    ))
+}
+
 /// Derive the response-header echo pairs for an additional-checksum algorithm
 /// (XXHash3/64/128, SHA-512) from the server-computed content checksum, for
 /// PutObject to echo back (#1256). Returns empty for the five s3s-typed algorithms
@@ -580,37 +770,29 @@ pub(crate) fn additional_checksum_echo_pairs(want: &Option<rustfs_rio::Checksum>
 }
 
 /// Extract trailing-header checksum values, overriding the corresponding input fields.
-pub(super) fn apply_trailing_checksums(
+pub(super) fn apply_trailing_checksums_native(
     algorithm: Option<&str>,
-    trailing_headers: &Option<s3s::TrailingHeaders>,
+    trailing_headers: &Option<rustfs_rio::SharedTrailerSource>,
     checksums: &mut PutObjectChecksums,
 ) {
-    let Some(alg) = algorithm else { return };
-    let Some(checksum_str) = trailing_headers.as_ref().and_then(|trailer| {
-        let key = match alg {
-            ChecksumAlgorithm::CRC32 => rustfs_rio::ChecksumType::CRC32.key(),
-            ChecksumAlgorithm::CRC32C => rustfs_rio::ChecksumType::CRC32C.key(),
-            ChecksumAlgorithm::SHA1 => rustfs_rio::ChecksumType::SHA1.key(),
-            ChecksumAlgorithm::SHA256 => rustfs_rio::ChecksumType::SHA256.key(),
-            ChecksumAlgorithm::CRC64NVME => rustfs_rio::ChecksumType::CRC64_NVME.key(),
-            _ => return None,
-        };
-        trailer.read(|headers| {
-            headers
-                .get(key.unwrap_or_default())
-                .and_then(|value| value.to_str().ok().map(|s| s.to_string()))
-        })
-    }) else {
+    let (Some(name), Some(trailer)) = (algorithm, trailing_headers.as_ref()) else {
         return;
     };
-
-    match alg {
-        ChecksumAlgorithm::CRC32 => checksums.crc32 = checksum_str,
-        ChecksumAlgorithm::CRC32C => checksums.crc32c = checksum_str,
-        ChecksumAlgorithm::SHA1 => checksums.sha1 = checksum_str,
-        ChecksumAlgorithm::SHA256 => checksums.sha256 = checksum_str,
-        ChecksumAlgorithm::CRC64NVME => checksums.crc64nvme = checksum_str,
-        _ => (),
+    let Some(algorithm) = ChecksumAlgorithm::ALL.iter().find(|algorithm| algorithm.wire_name() == name) else {
+        return;
+    };
+    let slot = match algorithm {
+        ChecksumAlgorithm::Crc32 => &mut checksums.crc32,
+        ChecksumAlgorithm::Crc32c => &mut checksums.crc32c,
+        ChecksumAlgorithm::Sha1 => &mut checksums.sha1,
+        ChecksumAlgorithm::Sha256 => &mut checksums.sha256,
+        ChecksumAlgorithm::Crc64Nvme => &mut checksums.crc64nvme,
+        _ => return,
+    };
+    match trailer.lookup(algorithm.header_name()) {
+        rustfs_rio::TrailerValue::Pending => {}
+        rustfs_rio::TrailerValue::Missing => *slot = None,
+        rustfs_rio::TrailerValue::Present(value) => *slot = Some(value),
     }
 }
 
@@ -624,7 +806,7 @@ pub(crate) struct ResponseChecksums {
     pub(crate) sha1: Option<String>,
     pub(crate) sha256: Option<String>,
     pub(crate) crc64nvme: Option<String>,
-    pub(crate) checksum_type: Option<ChecksumType>,
+    pub(crate) checksum_type: Option<String>,
     pub(crate) extra: Vec<(&'static str, String)>,
 }
 
@@ -639,7 +821,7 @@ where
     let mut c = ResponseChecksums::default();
     for (key, checksum) in pairs {
         if key == AMZ_CHECKSUM_TYPE {
-            c.checksum_type = Some(ChecksumType::from(checksum));
+            c.checksum_type = Some(checksum);
             continue;
         }
         let ct = rustfs_rio::ChecksumType::from_string(key.as_str());
@@ -657,7 +839,7 @@ where
         }
     }
     if is_multipart && c.checksum_type.is_none() {
-        c.checksum_type = Some(ChecksumType::from("COMPOSITE".to_string()));
+        c.checksum_type = Some("COMPOSITE".to_string());
     }
     c
 }
@@ -676,8 +858,9 @@ fn build_put_object_expiration_header(event: &lifecycle::Event) -> Option<String
     // `x-amz-expiration` is a date-valued S3 response header and therefore uses
     // HTTP-date, not ISO-8601: the AWS SDKs hand this value to an RFC 822
     // parser, which rejects `2026-10-02T00:00:00Z` and drops the metadata.
-    let expiry_date = format_http_date(&Timestamp::from(expire_time)).ok()?;
-    Some(format!("expiry-date=\"{}\", rule-id=\"{}\"", expiry_date, event.rule_id))
+    let expiry_date = format_http_date(&expire_time).ok()?;
+    let value = format!("expiry-date=\"{}\", rule-id=\"{}\"", expiry_date, event.rule_id);
+    http::HeaderValue::from_bytes(value.as_bytes()).is_ok().then_some(value)
 }
 
 pub(super) fn internal_object_info_lookup_opts(mut opts: ObjectOptions) -> ObjectOptions {
@@ -703,16 +886,14 @@ pub(super) fn expected_current_version_id(headers: &HeaderMap) -> S3Result<Optio
         .transpose()
 }
 
-pub(super) fn parse_expires_header(expires: Option<&str>) -> S3Result<Option<Timestamp>> {
+pub(super) fn parse_expires_header(expires: Option<&str>) -> S3Result<Option<OffsetDateTime>> {
     expires
         .map(|expires| {
-            Timestamp::parse(TimestampFormat::HttpDate, expires).map_err(|_| s3_error!(InvalidArgument, "Invalid Expires header"))
+            time::PrimitiveDateTime::parse(expires, RFC1123)
+                .map(time::PrimitiveDateTime::assume_utc)
+                .map_err(|_| s3_error!(InvalidArgument, "Invalid Expires header"))
         })
         .transpose()
-}
-
-pub(super) fn format_expires_header(expires: &Timestamp) -> S3Result<String> {
-    format_http_date(expires)
 }
 
 /// Render a date-valued S3 response header (`Expires`, `x-amz-expiration`) as
@@ -722,17 +903,19 @@ pub(super) fn format_expires_header(expires: &Timestamp) -> S3Result<String> {
 /// Interoperability depends on this shape. `x-amz-expiration` in particular is
 /// parsed with an RFC 822 parser by the AWS SDKs, which rejects an RFC 3339
 /// value such as `2026-10-02T00:00:00Z` and then discards the whole header.
-pub(super) fn format_http_date(timestamp: &Timestamp) -> S3Result<String> {
-    let mut formatted = Vec::new();
-    timestamp
-        .format(TimestampFormat::HttpDate, &mut formatted)
-        .map_err(|e| ApiError::from(StorageError::other(format!("Invalid HTTP-date timestamp: {e}"))))?;
-    Ok(String::from_utf8_lossy(&formatted).into_owned())
+/// Stored dates retain their local clock fields even when they carry an offset.
+fn format_http_date(timestamp: &OffsetDateTime) -> S3Result<String> {
+    let formatted = if (0..=9999).contains(&timestamp.year()) {
+        timestamp.format(RFC1123)
+    } else {
+        Err(time::error::Format::InvalidComponent("year"))
+    };
+    formatted.map_err(|error| ApiError::from(StorageError::other(format!("Invalid HTTP-date timestamp: time: {error}"))).into())
 }
 
-pub(super) fn insert_expires_metadata(metadata: &mut HashMap<String, String>, expires: Option<&Timestamp>) -> S3Result<()> {
+pub(super) fn insert_expires_metadata(metadata: &mut HashMap<String, String>, expires: Option<&OffsetDateTime>) -> S3Result<()> {
     if let Some(expires) = expires {
-        metadata.insert("expires".to_string(), format_expires_header(expires)?);
+        metadata.insert("expires".to_string(), format_http_date(expires)?);
     }
     Ok(())
 }
@@ -745,7 +928,7 @@ pub(super) fn apply_standard_object_metadata(
     content_encoding: Option<&str>,
     content_language: Option<&str>,
     content_type: Option<&str>,
-    expires: Option<&Timestamp>,
+    expires: Option<&OffsetDateTime>,
     website_redirect_location: Option<&str>,
 ) -> S3Result<()> {
     if let Some(cache_control) = cache_control {
@@ -772,7 +955,7 @@ pub(super) fn apply_standard_object_metadata(
     Ok(())
 }
 
-pub(super) fn response_storage_class(info: &ObjectInfo, metadata: &HashMap<String, String>) -> Option<StorageClass> {
+pub(super) fn response_storage_class_name(info: &ObjectInfo, metadata: &HashMap<String, String>) -> Option<String> {
     let stored_class = info
         .storage_class
         .as_deref()
@@ -782,14 +965,14 @@ pub(super) fn response_storage_class(info: &ObjectInfo, metadata: &HashMap<Strin
     .then_some(info.transitioned_object.tier.as_str());
     let effective_class = storageclass::effective_class(stored_class, transitioned_tier);
 
-    (effective_class != storageclass::STANDARD).then(|| StorageClass::from(effective_class.to_string()))
+    (effective_class != storageclass::STANDARD).then(|| effective_class.to_string())
 }
 
 pub(super) fn response_storage_class_for_object_attributes(
     info: &ObjectInfo,
     metadata: &HashMap<String, String>,
     requested: bool,
-) -> Option<StorageClass> {
+) -> Option<String> {
     if !requested {
         return None;
     }
@@ -802,9 +985,7 @@ pub(super) fn response_storage_class_for_object_attributes(
         && !info.transitioned_object.tier.is_empty())
     .then_some(info.transitioned_object.tier.as_str());
 
-    Some(StorageClass::from(
-        storageclass::effective_class(stored_class, transitioned_tier).to_string(),
-    ))
+    Some(storageclass::effective_class(stored_class, transitioned_tier).to_string())
 }
 
 // Shared across Object Lock validation paths to keep the client-facing
@@ -812,22 +993,50 @@ pub(super) fn response_storage_class_for_object_attributes(
 pub(crate) const ERR_OBJECT_LOCK_RETENTION_HEADERS_MUST_BE_PAIRED: &str =
     "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied";
 
-pub(crate) fn build_put_like_object_lock_metadata(
+/// Returns a request header as UTF-8 text when present, rejecting non-UTF-8
+/// values with `InvalidArgument` so hoisted SigV4 query properties match wire
+/// header validation (rustfs/backlog#3143).
+pub(crate) fn optional_header_string(headers: &HeaderMap, name: &str) -> S3Result<Option<String>> {
+    headers
+        .get(name)
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Invalid header value for {name}")))
+        })
+        .transpose()
+}
+
+/// Parses `x-amz-object-lock-retain-until-date` from `headers` as RFC3339 when
+/// present and not already decoded from the DTO.
+pub(crate) fn optional_object_lock_retain_until_from_headers(headers: &HeaderMap) -> S3Result<Option<time::OffsetDateTime>> {
+    let Some(raw) = optional_header_string(headers, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)? else {
+        return Ok(None);
+    };
+    time::OffsetDateTime::parse(raw.trim(), &time::format_description::well_known::Rfc3339)
+        .map(Some)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid retain-until date"))
+}
+
+pub(crate) fn build_put_like_object_lock_metadata_native(
     bucket: &str,
     object_lock_config_state: &metadata_sys::ObjectLockConfigState,
-    object_lock_legal_hold_status: Option<ObjectLockLegalHoldStatus>,
-    object_lock_mode: Option<ObjectLockMode>,
-    object_lock_retain_until_date: Option<Timestamp>,
+    object_lock_legal_hold_status: Option<String>,
+    object_lock_mode: Option<String>,
+    object_lock_retain_until_date: Option<time::OffsetDateTime>,
 ) -> S3Result<Option<HashMap<String, String>>> {
     if object_lock_legal_hold_status.is_none() && object_lock_mode.is_none() && object_lock_retain_until_date.is_none() {
         return Ok(None);
     }
 
     let retention = match (object_lock_mode, object_lock_retain_until_date) {
-        (Some(mode), Some(retain_until_date)) => Some(ObjectLockRetention {
-            mode: Some(ObjectLockRetentionMode::from(mode.as_str().to_string())),
-            retain_until_date: Some(retain_until_date),
-        }),
+        (Some(mode), Some(retain_until_date)) => {
+            Some(crate::app::storage_api::object_usecase::access::RequestedObjectLockRetention {
+                mode: Some(mode),
+                retain_until: Some(retain_until_date),
+            })
+        }
         (Some(_), None) | (None, Some(_)) => {
             return Err(S3Error::with_message(
                 S3ErrorCode::InvalidRequest,
@@ -839,10 +1048,11 @@ pub(crate) fn build_put_like_object_lock_metadata(
 
     validate_bucket_object_lock_enabled_state(bucket, object_lock_config_state)?;
 
-    let mut eval_metadata = parse_object_lock_retention(retention)?;
-    eval_metadata.extend(parse_object_lock_legal_hold(
-        object_lock_legal_hold_status.map(|status| ObjectLockLegalHold { status: Some(status) }),
-    )?);
+    let mut eval_metadata = parse_object_lock_retention_native(retention)?;
+    eval_metadata
+        .extend(parse_object_lock_legal_hold_native(object_lock_legal_hold_status.map(|status| {
+            crate::app::storage_api::object_usecase::access::RequestedObjectLegalHold(Some(status))
+        }))?);
 
     if eval_metadata.is_empty() {
         return Ok(None);
@@ -851,7 +1061,7 @@ pub(crate) fn build_put_like_object_lock_metadata(
     Ok(Some(eval_metadata))
 }
 
-fn put_like_write_creates_new_version(opts: &ObjectOptions) -> bool {
+pub(in crate::app) fn put_like_write_creates_new_version(opts: &ObjectOptions) -> bool {
     opts.version_id.is_none() && opts.versioned && !opts.version_suspended
 }
 
@@ -860,15 +1070,21 @@ pub(crate) fn validate_existing_object_lock_for_write(
     existing_obj_info: &ObjectInfo,
     opts: &ObjectOptions,
 ) -> S3Result<()> {
-    if put_like_write_creates_new_version(opts) {
+    // A suspended PUT replaces only the null version. The locked commit checks
+    // that slot when the visible head is a named version.
+    let preserves_named_version =
+        opts.version_suspended && opts.version_id.is_none() && existing_obj_info.version_id.is_some_and(|id| !id.is_nil());
+    if put_like_write_creates_new_version(opts) || preserves_named_version || existing_obj_info.delete_marker {
         return Ok(());
     }
-    // An authorized replication write may replace the locked version only
-    // when the set layer's commit-lock LWW will judge every locking category,
-    // judged against the bucket's authoritative lock state (default retention
-    // included) exactly like the set-layer gate, which re-checks the same
-    // rule under the lock. A non-authoritative state or malformed lock
-    // metadata fails closed here.
+    // An authorized replication write may update metadata on a locked version
+    // only when every locking category has a valid LWW decision judged against
+    // the bucket's authoritative lock state (default retention included)
+    // without weakening active COMPLIANCE retention, stripping active legal
+    // hold without an explicit ON|OFF status, or weakening active GOVERNANCE
+    // retention without authorized bypass. The set layer re-checks the same
+    // rule under the object write lock and commits metadata-only so payload
+    // bytes, ETag, and `mod_time` stay immutable.
     if opts.replication_request {
         let may_pass = replication_write_may_pass_worm_gate(object_lock_config_state, existing_obj_info, opts).map_err(|_| {
             S3Error::with_message(S3ErrorCode::AccessDenied, "Object Lock state could not be verified.".to_string())
@@ -878,7 +1094,7 @@ pub(crate) fn validate_existing_object_lock_for_write(
         } else {
             Err(S3Error::with_message(
                 S3ErrorCode::AccessDenied,
-                "Object is locked and the replication write carries no source lock decision for it.".to_string(),
+                "Object is locked and the replication write carries no valid source lock decision for it.".to_string(),
             ))
         };
     }
@@ -902,17 +1118,38 @@ pub(crate) fn validate_existing_object_lock_for_write(
         ));
     }
 
+    if let Some(block_reason) = crate::app::storage_api::object_meta_usecase::check_retention_for_modification(
+        object_lock_config_state,
+        existing_obj_info,
+        None,
+        None,
+        false,
+    )
+    .map_err(|_| S3Error::with_message(S3ErrorCode::AccessDenied, "Object Lock state could not be verified.".to_string()))?
+    {
+        return Err(S3Error::with_message(S3ErrorCode::AccessDenied, block_reason.error_message()));
+    }
+
     Ok(())
 }
 
 pub(super) async fn resolve_put_object_expiration(bucket: &str, obj_info: &ObjectInfo) -> Option<String> {
-    let Ok((lifecycle_config, _)) = metadata_sys::get_lifecycle_config(bucket).await else {
-        debug!(bucket, state = "config_missing", "PUT object expiration config missing");
+    let (standard, hourly) = metadata_sys::get_expiration_lifecycle_configs(bucket).await.ok()?;
+    if standard.is_none() && hourly.is_none() {
         return None;
+    }
+    let mut obj_opts = lifecycle::object_opts_from_object_info(obj_info);
+    if hourly.as_ref().is_some_and(|config| !config.rules.is_empty()) {
+        obj_opts.hourly_logical_size = obj_info.get_actual_size().ok();
+    }
+    let event = match standard {
+        Some(config) => predict_lifecycle_expiration(&config, &obj_opts).await,
+        None => lifecycle::Event::default(),
     };
-
-    let obj_opts = lifecycle::object_opts_from_object_info(obj_info);
-    let event = predict_lifecycle_expiration(&lifecycle_config, &obj_opts).await;
+    let event = match hourly {
+        Some(config) => config.predict_expiration(&obj_opts, event),
+        None => event,
+    };
     debug!(
         bucket,
         action = ?event.action,
@@ -974,7 +1211,7 @@ pub(crate) async fn object_lock_checks_required(bucket: &str) -> bool {
         .map_or(true, |metadata| metadata.object_lock_checks_required())
 }
 
-pub(super) fn object_lock_checks_required_for_state(state: &metadata_sys::ObjectLockConfigState) -> bool {
+pub(in crate::app) fn object_lock_checks_required_for_state(state: &metadata_sys::ObjectLockConfigState) -> bool {
     match state {
         metadata_sys::ObjectLockConfigState::Configured { .. } | metadata_sys::ObjectLockConfigState::Fabricated => true,
         metadata_sys::ObjectLockConfigState::ConfirmedAbsent => false,
@@ -985,12 +1222,6 @@ pub(super) fn object_lock_checks_required_for_state(state: &metadata_sys::Object
 /// source instead of local storage (rustfs/backlog#2155).
 pub(crate) const ON_DEMAND_MIGRATION_HEADER: http::HeaderName = http::HeaderName::from_static("x-rustfs-on-demand-migration");
 pub(crate) const ON_DEMAND_MIGRATION_SOURCE: HeaderValue = HeaderValue::from_static("source");
-
-/// Response header marking a `ListObjectsV2` that could not consult the source
-/// and was answered from local state alone (rustfs/backlog#2164).
-pub(crate) const ON_DEMAND_MIGRATION_LIST_HEADER: http::HeaderName =
-    http::HeaderName::from_static("x-rustfs-on-demand-migration-list");
-pub(crate) const ON_DEMAND_MIGRATION_LIST_LOCAL_ONLY: HeaderValue = HeaderValue::from_static("local_only");
 
 /// Custom S3 error code for a source failure surfaced under
 /// `policy.source_error = propagate`; carried on HTTP 424.
@@ -1049,7 +1280,7 @@ pub(crate) fn odm_source_unavailable_error(class: &'static str) -> S3Error {
 pub(crate) fn odm_source_error_response(policy: &PolicyConfig, class: &'static str) -> S3Error {
     match policy.source_error {
         SourceErrorPolicy::Propagate => odm_source_unavailable_error(class),
-        SourceErrorPolicy::NotFound => S3Error::new(S3ErrorCode::NoSuchKey),
+        SourceErrorPolicy::NotFound => S3Error::with_default_message(S3ErrorCode::NoSuchKey),
     }
 }
 
@@ -1063,12 +1294,6 @@ pub(crate) fn odm_state_error_class(error: &OdmStateError) -> &'static str {
 
 pub(crate) fn mark_on_demand_migration_response(headers: &mut HeaderMap) {
     headers.insert(ON_DEMAND_MIGRATION_HEADER, ON_DEMAND_MIGRATION_SOURCE);
-}
-
-/// Marks a merged listing that fell back to local state because the source
-/// could not be consulted (rustfs/backlog#2164).
-pub(crate) fn mark_on_demand_migration_list_local_only(headers: &mut HeaderMap) {
-    headers.insert(ON_DEMAND_MIGRATION_LIST_HEADER, ON_DEMAND_MIGRATION_LIST_LOCAL_ONLY);
 }
 
 /// Evaluates the request's conditional headers (`If-Match`, `If-None-Match`,
@@ -1104,18 +1329,103 @@ pub(crate) fn odm_check_source_preconditions(headers: &HeaderMap, head: &SourceH
         user_defined: metadata.into(),
         ..Default::default()
     };
-    check_preconditions(headers, &info)
+    check_preconditions(headers, &info).map_err(|mut error| {
+        // The source-read response exposed the code's S3 message when the evaluator supplied none.
+        if error.message().is_none()
+            && let Some(message) = error.code().default_message()
+        {
+            error.set_message(message);
+        }
+        error
+    })
+}
+
+/// S3 documents write-side `If-None-Match` only as `*` (create-only).
+/// Reject unsupported ETag comparisons with 501 NotImplemented.
+/// Treating it as an ETag comparison would let a write overwrite an existing key
+/// while still satisfying a policy that requires `s3:if-none-match`.
+pub(crate) fn reject_non_wildcard_write_if_none_match(specific_if_none_match: bool, headers: &HeaderMap) -> S3Result<()> {
+    // POST parses conditional DTO fields from the form, so HTTP headers also need validation.
+    if specific_if_none_match
+        || headers.get_all(http::header::IF_NONE_MATCH).iter().any(|value| {
+            value.to_str().map_or(true, |value| {
+                let value = value.trim();
+                !value.is_empty() && value != "*"
+            })
+        })
+    {
+        return Err(S3Error::with_default_message(S3ErrorCode::NotImplemented));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::{HeaderMap, HeaderValue};
-    use s3s::dto::{
-        ObjectLockConfiguration, ObjectLockEnabled, ServerSideEncryptionByDefault, ServerSideEncryptionConfiguration,
-        ServerSideEncryptionRule,
+    use rustfs_gateway_types::persistence::{
+        PersistedBucketEncryptionRule as ServerSideEncryptionRule, PersistedEncryptionByDefault as ServerSideEncryptionByDefault,
     };
+    use rustfs_utils::http::headers::AMZ_ENCRYPTION_AES;
     use std::sync::Arc;
+
+    #[test]
+    fn decoded_content_length_has_the_original_error_message() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-decoded-content-length", HeaderValue::from_static("invalid"));
+        let error = decoded_content_length_from_headers(&headers).unwrap_err();
+        assert_eq!(error.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(error.message(), Some("This request does not support content."));
+    }
+
+    #[test]
+    fn reject_non_wildcard_write_if_none_match_allows_only_wildcard() {
+        let headers = HeaderMap::new();
+        assert!(reject_non_wildcard_write_if_none_match(false, &headers).is_ok());
+        let err = reject_non_wildcard_write_if_none_match(true, &headers).expect_err("an ETag If-None-Match must be rejected");
+        assert_eq!(*err.code(), S3ErrorCode::NotImplemented);
+        assert_eq!(
+            err.message(),
+            Some("A header you provided implies functionality that is not implemented.")
+        );
+        assert_eq!(err.status_code(), Some(http::StatusCode::NOT_IMPLEMENTED));
+        assert_eq!(
+            err.message(),
+            Some("A header you provided implies functionality that is not implemented.")
+        );
+    }
+
+    #[test]
+    fn reject_non_wildcard_write_if_none_match_checks_header_without_dto() {
+        for value in ["*", " * ", "", " "] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::IF_NONE_MATCH, http::HeaderValue::from_str(value).expect("valid header"));
+            assert!(reject_non_wildcard_write_if_none_match(false, &headers).is_ok(), "{value:?}");
+        }
+        for value in ["\"different-etag\"", "W/\"weak-etag\"", "unquoted-etag"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::IF_NONE_MATCH, http::HeaderValue::from_str(value).expect("valid header"));
+            let err = reject_non_wildcard_write_if_none_match(false, &headers)
+                .expect_err("header-only ETag precondition must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        }
+    }
+
+    #[test]
+    fn reject_non_wildcard_write_if_none_match_rejects_conflicting_sources() {
+        for value in [
+            http::HeaderValue::from_static("\"different-etag\""),
+            http::HeaderValue::from_bytes(b"\xff").expect("obs-text is a valid HTTP header"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(http::header::IF_NONE_MATCH, http::HeaderValue::from_static("*"));
+            headers.append(http::header::IF_NONE_MATCH, value);
+            let err = reject_non_wildcard_write_if_none_match(false, &headers)
+                .expect_err("a form wildcard must not hide an unsupported raw HTTP precondition");
+            assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        }
+    }
 
     #[test]
     fn s3_response_version_id_distinguishes_absent_null_and_uuid_versions() {
@@ -1171,6 +1481,13 @@ mod tests {
             version_id: Some(Uuid::new_v4()),
             ..Default::default()
         };
+        let mut bare = S3Error::new(S3ErrorCode::NoSuchKey);
+        bare.set_source(Box::new(io::Error::other("bare storage failure")));
+        let bare = with_delete_marker_read_headers(bare, &info, None);
+        assert_eq!(bare.message(), None);
+        assert!(bare.source().unwrap().is::<io::Error>());
+        assert_eq!(bare.headers().unwrap()[X_AMZ_DELETE_MARKER], "true");
+
         let mut original = S3Error::with_message(S3ErrorCode::NoSuchKey, "original local read failure");
         original.set_source(Box::new(io::Error::other("original storage cause")));
         original.set_request_id("request-id");
@@ -1243,7 +1560,9 @@ mod tests {
             .expect("valid Expires header should parse")
             .expect("header should be present");
 
-        assert_eq!(format_expires_header(&expires).unwrap(), "Wed, 21 Oct 2015 07:28:00 GMT");
+        assert_eq!(format_http_date(&expires).unwrap(), "Wed, 21 Oct 2015 07:28:00 GMT");
+        assert_eq!(expires.offset(), time::UtcOffset::UTC);
+        assert!(parse_expires_header(None).expect("absent Expires is valid").is_none());
     }
 
     #[test]
@@ -1251,10 +1570,36 @@ mod tests {
         let err = parse_expires_header(Some("not-a-date")).expect_err("invalid Expires header should fail");
 
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(err.message(), Some("Invalid Expires header"));
+        assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn http_date_keeps_stored_wall_time_and_four_digit_years() {
+        for (timestamp, expected) in [
+            (time::macros::datetime!(0000-01-01 00:00 UTC), "Sat, 01 Jan 0000 00:00:00 GMT"),
+            (time::macros::datetime!(9999-12-31 23:59:59 UTC), "Fri, 31 Dec 9999 23:59:59 GMT"),
+            (time::macros::datetime!(2015-10-21 00:30:45.123 +05:30), "Wed, 21 Oct 2015 00:30:45 GMT"),
+        ] {
+            assert_eq!(format_http_date(&timestamp).expect("valid HTTP date"), expected);
+        }
+
+        let error = format_http_date(&time::macros::datetime!(-0001-12-31 00:00 UTC)).expect_err("year needs four digits");
+        assert_eq!(error.code(), &S3ErrorCode::InternalError);
+        assert_eq!(error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(error.message(), Some("We encountered an internal error, please try again."));
+        let Some(StorageError::Io(source)) = error.source().and_then(|cause| cause.downcast_ref::<StorageError>()) else {
+            panic!("invalid year must retain its storage I/O error");
+        };
+        assert_eq!(
+            source.to_string(),
+            "Invalid HTTP-date timestamp: time: The year component cannot be formatted into the requested format."
+        );
     }
 
     // classify_response_checksums is the single point that splits decrypted checksum
-    // pairs into the five s3s-typed fields and the additional-algorithm `extra`
+    // pairs into the five named checksum fields and the additional-algorithm `extra`
     // headers, replacing five copies of the loop. Lock its behaviour (#1252).
     #[test]
     fn classify_response_checksums_splits_typed_and_extra() {
@@ -1302,11 +1647,142 @@ mod tests {
         assert!(c.extra.is_empty() && c.crc32.is_none());
 
         let c = classify_response_checksums(vec![("CRC32".to_string(), "AAAAAA==-2".to_string())], true);
-        assert_eq!(c.checksum_type.as_ref().map(ChecksumType::as_str), Some("COMPOSITE"));
+        assert_eq!(c.checksum_type.as_deref(), Some("COMPOSITE"));
 
         // Empty input yields an all-default result.
         let c = classify_response_checksums(Vec::<(String, String)>::new(), false);
         assert!(c.crc32.is_none() && c.extra.is_empty() && c.checksum_type.is_none());
+    }
+
+    #[test]
+    fn checksum_type_metadata_keeps_unknown_and_empty_values() {
+        for (value, multipart) in [("UNKNOWN-TYPE", false), ("", true), (" mIxEd ", true)] {
+            let classified = classify_response_checksums(vec![(AMZ_CHECKSUM_TYPE.to_owned(), value.to_owned())], multipart);
+            assert_eq!(classified.checksum_type.as_deref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn native_range_core_preserves_boundaries() {
+        use rustfs_gateway_types::ByteRange;
+        for (range, expected) in [
+            (ByteRange::From { first: 0 }, (false, 0, -1)),
+            (
+                ByteRange::FromTo {
+                    first: 0,
+                    last: i64::MAX as u64,
+                },
+                (false, 0, i64::MAX),
+            ),
+            (ByteRange::Suffix { length: u64::MAX }, (true, i64::MAX, -1)),
+        ] {
+            let actual = byte_range_to_http_range_spec(range).unwrap();
+            assert_eq!((actual.is_suffix_length, actual.start, actual.end), expected);
+        }
+        native_range_core_rejects_invalid_boundaries();
+    }
+
+    #[test]
+    fn native_range_core_rejects_invalid_boundaries() {
+        use rustfs_gateway_types::ByteRange;
+        for range in [
+            ByteRange::Suffix { length: 0 },
+            ByteRange::From {
+                first: i64::MAX as u64 + 1,
+            },
+            ByteRange::From { first: u64::MAX },
+            ByteRange::FromTo {
+                first: 0,
+                last: i64::MAX as u64 + 1,
+            },
+            ByteRange::FromTo {
+                first: 0,
+                last: u64::MAX,
+            },
+        ] {
+            assert_eq!(
+                byte_range_to_http_range_spec(range).unwrap_err().code(),
+                &rustfs_s3_types::S3ErrorCode::InvalidRange
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_checksums_select_the_exact_algorithm_and_preserve_trailer_state() {
+        use rustfs_rio::{SharedTrailerSource, TrailerSource, TrailerValue};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Trailer {
+            header: Option<String>,
+            value: TrailerValue,
+            reads: AtomicUsize,
+        }
+
+        impl TrailerSource for Trailer {
+            fn lookup(&self, name: &str) -> TrailerValue {
+                assert_eq!(Some(name), self.header.as_deref());
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.value.clone()
+            }
+        }
+
+        let supported = ["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"];
+        let ignored = [
+            "",
+            "crc32",
+            "Sha256",
+            "UNKNOWN",
+            "MD5",
+            "SHA512",
+            "XXHASH64",
+            "XXHASH3",
+            "XXHASH128",
+        ];
+        for name in supported.into_iter().chain(ignored).map(Some).chain([None]) {
+            let target = supported.iter().position(|&algorithm| Some(algorithm) == name);
+            for value in [
+                TrailerValue::Pending,
+                TrailerValue::Missing,
+                TrailerValue::Present("trailer".into()),
+                TrailerValue::Present(String::new()),
+            ] {
+                let trailer = Arc::new(Trailer {
+                    header: target.map(|slot| format!("x-amz-checksum-{}", supported[slot].to_ascii_lowercase())),
+                    value: value.clone(),
+                    reads: AtomicUsize::new(0),
+                });
+                let source: SharedTrailerSource = trailer.clone();
+                let mut sums = PutObjectChecksums {
+                    crc32: Some("input".into()),
+                    crc32c: Some("input".into()),
+                    sha1: Some("input".into()),
+                    sha256: Some("input".into()),
+                    crc64nvme: Some("input".into()),
+                };
+                apply_trailing_checksums_native(name, &Some(source), &mut sums);
+                assert_eq!(trailer.reads.load(Ordering::Relaxed), usize::from(target.is_some()), "{name:?}");
+
+                let mut expected = [Some("input"); 5];
+                if let Some(slot) = target {
+                    expected[slot] = match &value {
+                        TrailerValue::Pending => Some("input"),
+                        TrailerValue::Missing => None,
+                        TrailerValue::Present(value) => Some(value.as_str()),
+                    };
+                }
+                assert_eq!(
+                    [
+                        sums.crc32.as_deref(),
+                        sums.crc32c.as_deref(),
+                        sums.sha1.as_deref(),
+                        sums.sha256.as_deref(),
+                        sums.crc64nvme.as_deref()
+                    ],
+                    expected,
+                    "{name:?} {value:?}"
+                );
+            }
+        }
     }
 
     // additional_checksum_echo_pairs derives the PutObject/UploadPart response echo for
@@ -1386,8 +1862,8 @@ mod tests {
         ServerSideEncryptionConfiguration {
             rules: vec![ServerSideEncryptionRule {
                 apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                    sse_algorithm: ServerSideEncryption::from(String::from(algorithm)),
-                    kms_master_key_id: kms_key_id.map(|id| SSEKMSKeyId::from(id.to_string())),
+                    sse_algorithm: algorithm.to_owned(),
+                    kms_master_key_id: kms_key_id.map(str::to_owned),
                 }),
                 blocked_encryption_types: None,
                 bucket_key_enabled: None,
@@ -1397,41 +1873,70 @@ mod tests {
 
     #[test]
     fn resolve_bucket_default_sse_prefers_the_request_over_the_bucket_default() {
-        let config = bucket_sse_config_with(ServerSideEncryption::AWS_KMS, Some("bucket-key"));
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("bucket-key"));
 
         let (sse, kms_key_id) = resolve_bucket_default_sse(
             Some(&config),
-            Some(ServerSideEncryption::from_static(ServerSideEncryption::AES256)),
-            Some(SSEKMSKeyId::from("request-key".to_string())),
+            Some(String::from(AMZ_ENCRYPTION_AES)),
+            Some("request-key".to_string()),
             false,
         );
 
-        assert_eq!(sse.as_ref().map(|sse| sse.as_str()), Some(ServerSideEncryption::AES256));
+        assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_AES));
         assert_eq!(kms_key_id.as_deref(), Some("request-key"));
     }
 
     #[test]
+    fn resolve_bucket_default_sse_reduces_an_arn_prefixed_key_name_in_the_request() {
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("bucket-key"));
+        let aws_key_arn = "arn:aws:kms:eu-north-1:111122223333:key/74e5921e-107a-4584-bfda-a5dadeb3e13e";
+
+        for (requested, resolved) in [
+            ("arn:aws:kms:request-key", "request-key"),
+            ("request-key", "request-key"),
+            (aws_key_arn, aws_key_arn),
+        ] {
+            for bucket_sse_config in [None, Some(&config)] {
+                let (sse, kms_key_id) = resolve_bucket_default_sse(
+                    bucket_sse_config,
+                    Some(String::from(AMZ_ENCRYPTION_KMS)),
+                    Some(requested.to_string()),
+                    false,
+                );
+
+                assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_KMS));
+                assert_eq!(kms_key_id.as_deref(), Some(resolved), "requested {requested}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_bucket_default_sse_returns_the_bucket_default_key_id_as_configured() {
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("arn:aws:kms:bucket-key"));
+
+        let (sse, kms_key_id) = resolve_bucket_default_sse(Some(&config), None, None, false);
+
+        assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_KMS));
+        assert_eq!(kms_key_id.as_deref(), Some("arn:aws:kms:bucket-key"));
+    }
+
+    #[test]
     fn resolve_bucket_default_sse_does_not_inherit_a_kms_key_for_an_explicit_sse_s3_request() {
-        let config = bucket_sse_config_with(ServerSideEncryption::AWS_KMS, Some("bucket-key"));
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("bucket-key"));
 
-        let (sse, kms_key_id) = resolve_bucket_default_sse(
-            Some(&config),
-            Some(ServerSideEncryption::from_static(ServerSideEncryption::AES256)),
-            None,
-            false,
-        );
+        let (sse, kms_key_id) = resolve_bucket_default_sse(Some(&config), Some(String::from(AMZ_ENCRYPTION_AES)), None, false);
 
-        assert_eq!(sse.as_ref().map(|sse| sse.as_str()), Some(ServerSideEncryption::AES256));
+        assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_AES));
         assert!(kms_key_id.is_none(), "an SSE-S3 request must not inherit the bucket KMS key");
     }
 
     #[test]
     fn resolve_bucket_default_sse_fills_gaps_from_the_bucket_default() {
-        let config = bucket_sse_config_with(ServerSideEncryption::AWS_KMS, Some("bucket-key"));
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("bucket-key"));
 
         let (sse, kms_key_id) = resolve_bucket_default_sse(Some(&config), None, None, false);
 
-        assert_eq!(sse.as_ref().map(|sse| sse.as_str()), Some(ServerSideEncryption::AWS_KMS));
+        assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_KMS));
         assert_eq!(kms_key_id.as_deref(), Some("bucket-key"));
     }
 
@@ -1445,13 +1950,13 @@ mod tests {
 
         let (sse, kms_key_id) = resolve_bucket_default_sse(Some(&config), None, None, false);
 
-        assert_eq!(sse.as_ref().map(|sse| sse.as_str()), Some(ServerSideEncryption::AES256));
+        assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_AES));
         assert!(kms_key_id.is_none());
     }
 
     #[test]
     fn resolve_bucket_default_sse_suppresses_the_default_for_explicit_ssec() {
-        let config = bucket_sse_config_with(ServerSideEncryption::AES256, Some("bucket-key"));
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_AES, Some("bucket-key"));
 
         let (sse, kms_key_id) = resolve_bucket_default_sse(Some(&config), None, None, true);
 
@@ -1469,11 +1974,11 @@ mod tests {
 
     #[test]
     fn build_put_like_object_lock_metadata_rejects_mode_without_retain_until_date() {
-        let err = build_put_like_object_lock_metadata(
+        let err = build_put_like_object_lock_metadata_native(
             "test-bucket",
             &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
             None,
-            Some(ObjectLockMode::from_static(ObjectLockMode::GOVERNANCE)),
+            Some("GOVERNANCE".to_owned()),
             None,
         )
         .unwrap_err();
@@ -1489,8 +1994,8 @@ mod tests {
         ));
 
         let configured = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            config: rustfs_gateway_types::persistence::PersistedObjectLockConfiguration {
+                object_lock_enabled: Some("Enabled".to_owned()),
                 rule: None,
             },
             updated_at: OffsetDateTime::now_utc(),
@@ -1501,8 +2006,8 @@ mod tests {
 
     #[test]
     fn build_put_like_object_lock_metadata_rejects_retain_until_date_without_mode() {
-        let retain_until = Timestamp::from(OffsetDateTime::now_utc() + time::Duration::days(1));
-        let err = build_put_like_object_lock_metadata(
+        let retain_until = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let err = build_put_like_object_lock_metadata_native(
             "test-bucket",
             &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
             None,
@@ -1519,11 +2024,11 @@ mod tests {
 
     fn bucket_default_retention_state(mode: &'static str) -> metadata_sys::ObjectLockConfigState {
         metadata_sys::ObjectLockConfigState::Configured {
-            config: s3s::dto::ObjectLockConfiguration {
-                object_lock_enabled: Some(s3s::dto::ObjectLockEnabled::from_static(s3s::dto::ObjectLockEnabled::ENABLED)),
-                rule: Some(s3s::dto::ObjectLockRule {
-                    default_retention: Some(s3s::dto::DefaultRetention {
-                        mode: Some(ObjectLockRetentionMode::from_static(mode)),
+            config: rustfs_gateway_types::persistence::PersistedObjectLockConfiguration {
+                object_lock_enabled: Some("Enabled".to_owned()),
+                rule: Some(rustfs_gateway_types::persistence::PersistedObjectLockRule {
+                    default_retention: Some(rustfs_gateway_types::persistence::PersistedDefaultRetention {
+                        mode: Some(mode.to_owned()),
                         days: Some(1),
                         years: None,
                     }),
@@ -1543,14 +2048,14 @@ mod tests {
 
     fn compliance_retained_object_info() -> ObjectInfo {
         let mut metadata = HashMap::new();
-        metadata.insert(AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), ObjectLockRetentionMode::COMPLIANCE.to_string());
+        metadata.insert(AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), "COMPLIANCE".to_string());
         metadata.insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_string(), "2030-01-01T00:00:00Z".to_string());
         object_info_with_lock_metadata(metadata)
     }
 
     fn legal_hold_object_info() -> ObjectInfo {
         let mut metadata = HashMap::new();
-        metadata.insert(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.to_string(), ObjectLockLegalHoldStatus::ON.to_string());
+        metadata.insert(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.to_string(), "ON".to_string());
         object_info_with_lock_metadata(metadata)
     }
 
@@ -1605,6 +2110,18 @@ mod tests {
     }
 
     #[test]
+    fn validate_existing_object_lock_preserves_named_version_on_suspended_put() {
+        let mut current = compliance_retained_object_info();
+        current.version_id = Some(Uuid::new_v4());
+        let opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &current, &opts)
+            .expect("a suspended PUT keeps the named version and its retention");
+    }
+
+    #[test]
     fn validate_existing_object_lock_blocks_explicit_version_compliance_overwrite() {
         let opts = ObjectOptions {
             versioned: true,
@@ -1619,23 +2136,45 @@ mod tests {
 
     /// The source's lock state governs the replica (rustfs/backlog#1953):
     /// an authorized replication write carrying the locking category's source
-    /// timestamp may overwrite a locked version; the set layer's LWW then
-    /// decides per category.
+    /// timestamp and compatible lock metadata passes to the set layer's
+    /// metadata-only LWW commit, while forged timestamps cannot clear or weaken
+    /// active COMPLIANCE retention or strip LegalHold without explicit ON|OFF.
     #[test]
     fn validate_existing_object_lock_allows_authorized_replication_overwrite() {
+        let mut preserved_lock = (*compliance_retained_object_info().user_defined).clone();
+        preserved_lock.insert(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.to_string(), "OFF".to_string());
         let opts = ObjectOptions {
             versioned: true,
             version_id: Some(Uuid::new_v4().to_string()),
             replication_request: true,
             replication_retention_timestamp: Some(OffsetDateTime::UNIX_EPOCH),
             replication_legalhold_timestamp: Some(OffsetDateTime::UNIX_EPOCH),
+            user_defined: preserved_lock,
             ..Default::default()
         };
 
         validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &compliance_retained_object_info(), &opts)
-            .expect("replication write must bypass the destination COMPLIANCE lock");
+            .expect("replication write preserving COMPLIANCE retention must pass pre-check");
         validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &legal_hold_object_info(), &opts)
-            .expect("replication write must bypass the destination legal hold");
+            .expect("replication write carrying explicit legal-hold OFF must pass pre-check");
+
+        // Forged future timestamps with absent lock headers must never clear COMPLIANCE or legal hold.
+        let forged = ObjectOptions {
+            replication_retention_timestamp: Some(
+                OffsetDateTime::parse("2099-01-01T00:00:00Z", &time::format_description::well_known::Rfc3339).expect("valid"),
+            ),
+            replication_legalhold_timestamp: Some(
+                OffsetDateTime::parse("2099-01-01T00:00:00Z", &time::format_description::well_known::Rfc3339).expect("valid"),
+            ),
+            user_defined: HashMap::new(),
+            ..opts
+        };
+        let err = validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &compliance_retained_object_info(), &forged)
+            .expect_err("forged replication timestamps must not clear COMPLIANCE retention");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        let err = validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &legal_hold_object_info(), &forged)
+            .expect_err("forged replication timestamps without explicit legal-hold status must not strip hold");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
     }
 
     /// Without the locking category's source timestamp the LWW merge cannot
@@ -1660,8 +2199,8 @@ mod tests {
 
     /// The bucket default retention locks a version without explicit
     /// retention keys; the pre-check judges the same authoritative state as
-    /// the set-layer gate, so a tagging-only replication write is rejected
-    /// and one carrying the retention source timestamp passes to LWW.
+    /// the set-layer gate, so a tagging-only or lock-clearing replication
+    /// write is rejected and only a compatible retention decision passes.
     #[test]
     fn validate_existing_object_lock_judges_bucket_default_retention_for_replication_overwrite() {
         let default_protected = object_info_with_lock_metadata(HashMap::new());
@@ -1672,18 +2211,31 @@ mod tests {
             replication_tagging_timestamp: Some(OffsetDateTime::UNIX_EPOCH),
             ..Default::default()
         };
-        let with_retention_decision = ObjectOptions {
-            replication_retention_timestamp: Some(OffsetDateTime::UNIX_EPOCH),
-            ..tagging_only.clone()
-        };
 
-        for mode in [ObjectLockRetentionMode::COMPLIANCE, ObjectLockRetentionMode::GOVERNANCE] {
+        for mode in ["COMPLIANCE", "GOVERNANCE"] {
             let state = bucket_default_retention_state(mode);
             let err = validate_existing_object_lock_for_write(&state, &default_protected, &tagging_only)
                 .expect_err("bucket default retention must hold without a retention source timestamp");
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{mode}");
-            validate_existing_object_lock_for_write(&state, &default_protected, &with_retention_decision)
-                .expect("the retention source timestamp hands the default retention to LWW");
+
+            let forged_clear = ObjectOptions {
+                replication_retention_timestamp: Some(OffsetDateTime::UNIX_EPOCH),
+                ..tagging_only.clone()
+            };
+            let err = validate_existing_object_lock_for_write(&state, &default_protected, &forged_clear)
+                .expect_err("bucket default retention must not be cleared without valid retention/bypass");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{mode}");
+
+            let with_preserving_retention = ObjectOptions {
+                replication_retention_timestamp: Some(OffsetDateTime::UNIX_EPOCH),
+                user_defined: HashMap::from([
+                    (AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), mode.to_string()),
+                    (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_string(), "2099-01-01T00:00:00Z".to_string()),
+                ]),
+                ..tagging_only.clone()
+            };
+            validate_existing_object_lock_for_write(&state, &default_protected, &with_preserving_retention)
+                .expect("compatible retention metadata with source timestamp hands the default retention to LWW");
         }
 
         // Without a bucket default the same version is simply unlocked.
@@ -1713,14 +2265,15 @@ mod tests {
 
     #[test]
     fn s3s_body_error_to_io_preserves_upload_stream_error_source() {
-        let error = s3s_body_error_to_io(Box::new(MockUploadStreamSha256Mismatch));
+        let error = s3s_body_error_to_io(Box::new(rustfs_rio::IncompleteBody { remaining: 7 }));
 
-        assert!(matches!(
+        assert_eq!(
             error
                 .get_ref()
-                .and_then(|source| source.downcast_ref::<MockUploadStreamSha256Mismatch>()),
-            Some(MockUploadStreamSha256Mismatch)
-        ));
+                .and_then(|source| source.downcast_ref::<rustfs_rio::IncompleteBody>())
+                .map(|err| err.remaining),
+            Some(7)
+        );
     }
 
     #[test]
@@ -1731,7 +2284,7 @@ mod tests {
             user_defined: Arc::new(metadata.clone()),
             ..Default::default()
         };
-        assert!(response_storage_class(&standard_info, &metadata).is_none());
+        assert!(response_storage_class_name(&standard_info, &metadata).is_none());
 
         let mut metadata = HashMap::new();
         metadata.insert(AMZ_STORAGE_CLASS.to_string(), storageclass::STANDARD_IA.to_string());
@@ -1741,7 +2294,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            response_storage_class(&label_only_info, &metadata).is_none(),
+            response_storage_class_name(&label_only_info, &metadata).is_none(),
             "historical STANDARD_IA labels must report the effective implicit STANDARD layout"
         );
 
@@ -1750,25 +2303,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            response_storage_class(&rrs_info, &HashMap::new())
-                .as_ref()
-                .map(StorageClass::as_str),
+            response_storage_class_name(&rrs_info, &HashMap::new()).as_deref(),
             Some(storageclass::RRS)
         );
 
         let mut transitioned_info = label_only_info;
         transitioned_info.transitioned_object.tier = "WARM-TIER".to_string();
         assert!(
-            response_storage_class(&transitioned_info, &metadata).is_none(),
+            response_storage_class_name(&transitioned_info, &metadata).is_none(),
             "a tier name without a completed transition must not override the effective local class"
         );
         transitioned_info.transitioned_object.status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
-        assert_eq!(
-            response_storage_class(&transitioned_info, &metadata)
-                .as_ref()
-                .map(StorageClass::as_str),
-            Some("WARM-TIER")
-        );
+        assert_eq!(response_storage_class_name(&transitioned_info, &metadata).as_deref(), Some("WARM-TIER"));
 
         let mut metadata = HashMap::new();
         metadata.insert(AMZ_STORAGE_CLASS.to_string(), storageclass::STANDARD.to_string());
@@ -1778,7 +2324,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            response_storage_class(&standard_metadata_info, &metadata).is_none(),
+            response_storage_class_name(&standard_metadata_info, &metadata).is_none(),
             "STANDARD must be omitted even when it only arrives via metadata fallback"
         );
     }
@@ -1793,9 +2339,7 @@ mod tests {
         };
 
         assert_eq!(
-            response_storage_class_for_object_attributes(&info, &metadata, true)
-                .as_ref()
-                .map(StorageClass::as_str),
+            response_storage_class_for_object_attributes(&info, &metadata, true).as_deref(),
             Some(storageclass::STANDARD)
         );
 
@@ -1804,9 +2348,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            response_storage_class_for_object_attributes(&legacy_info, &HashMap::new(), true)
-                .as_ref()
-                .map(StorageClass::as_str),
+            response_storage_class_for_object_attributes(&legacy_info, &HashMap::new(), true).as_deref(),
             Some(storageclass::STANDARD)
         );
     }
@@ -1858,9 +2400,31 @@ mod tests {
             noncurrent_days: 0,
             newer_noncurrent_versions: 0,
             storage_class: String::new(),
+            expiry_policy: None,
         };
 
         assert!(build_put_object_expiration_header(&event).is_none());
+    }
+
+    #[test]
+    fn expiration_header_ignores_unsafe_legacy_rule_ids() {
+        let mut event = lifecycle::Event {
+            action: lifecycle::IlmAction::DeleteAction,
+            rule_id: String::new(),
+            due: Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid expiry")),
+            noncurrent_days: 0,
+            newer_noncurrent_versions: 0,
+            storage_class: String::new(),
+            expiry_policy: None,
+        };
+        for id in ["rule\nname", "rule\rname", "rule\0name", "rule\u{7f}name"] {
+            event.rule_id = id.to_owned();
+            assert!(build_put_object_expiration_header(&event).is_none(), "{id:?}");
+        }
+        event.rule_id = "保留策略".to_owned();
+        let header = build_put_object_expiration_header(&event).expect("valid UTF-8 IDs remain supported");
+        assert!(http::HeaderValue::from_bytes(header.as_bytes()).is_ok());
+        assert!(header.contains("保留策略"));
     }
 
     #[test]
@@ -1873,6 +2437,7 @@ mod tests {
             noncurrent_days: 0,
             newer_noncurrent_versions: 0,
             storage_class: String::new(),
+            expiry_policy: None,
         };
 
         // HTTP-date, not RFC 3339: the AWS SDKs parse this field with an
@@ -1890,6 +2455,7 @@ mod tests {
             noncurrent_days: 0,
             newer_noncurrent_versions: 0,
             storage_class: String::new(),
+            expiry_policy: None,
         };
 
         assert!(build_put_object_expiration_header(&event).is_none());
@@ -1901,6 +2467,7 @@ mod tests {
             noncurrent_days: 0,
             newer_noncurrent_versions: 0,
             storage_class: String::new(),
+            expiry_policy: None,
         };
 
         assert!(build_put_object_expiration_header(&event).is_none());
@@ -1910,7 +2477,7 @@ mod tests {
 
     const I64_MAX_AS_U64: u64 = i64::MAX as u64;
 
-    /// The conversion itself: s3s `Range` (u64) -> internal `HTTPRangeSpec`
+    /// The conversion itself: native `ByteRange` (u64) -> internal `HTTPRangeSpec`
     /// (i64). This directly guards the suffix truncation fix. Reverting to
     /// `length as i64` regresses the zero-suffix, `i64::MAX + 1` and `u64::MAX`
     /// rows below.
@@ -1918,10 +2485,10 @@ mod tests {
     fn range_to_http_range_spec_is_lossless() {
         // Zero-length suffix (`bytes=-0`) is unsatisfiable -> InvalidRange (416),
         // never a 0-length 206.
-        let zero_suffix = range_to_http_range_spec(Range::Suffix { length: 0 });
+        let zero_suffix = byte_range_to_http_range_spec(rustfs_gateway_types::ByteRange::Suffix { length: 0 });
         assert_eq!(
             zero_suffix.as_ref().err().map(|e| e.code()),
-            Some(&S3ErrorCode::InvalidRange),
+            Some(&rustfs_s3_types::S3ErrorCode::InvalidRange),
             "bytes=-0 must map to InvalidRange (416)"
         );
 
@@ -1934,7 +2501,7 @@ mod tests {
             (u64::MAX, i64::MAX),           // was -1 under `as i64` -> read as "last 1 byte"
         ];
         for (length, expected_start) in suffix_cases {
-            let spec = range_to_http_range_spec(Range::Suffix { length })
+            let spec = byte_range_to_http_range_spec(rustfs_gateway_types::ByteRange::Suffix { length })
                 .unwrap_or_else(|_| panic!("suffix {length} must convert losslessly"));
             assert!(spec.is_suffix_length, "suffix {length} must stay a suffix spec");
             assert_eq!(spec.start, expected_start, "suffix {length} start");
@@ -1943,20 +2510,18 @@ mod tests {
 
         // Int ranges: s3s already rejects first/last > i64::MAX, so the checked
         // cast never truncates. first-last and open-ended must not regress.
-        let int_first_last = range_to_http_range_spec(Range::Int {
-            first: 10,
-            last: Some(20),
-        })
-        .expect("first-last converts");
+        let int_first_last = byte_range_to_http_range_spec(rustfs_gateway_types::ByteRange::FromTo { first: 10, last: 20 })
+            .expect("first-last converts");
         assert!(!int_first_last.is_suffix_length);
         assert_eq!((int_first_last.start, int_first_last.end), (10, 20));
 
-        let int_open = range_to_http_range_spec(Range::Int { first: 5, last: None }).expect("open-ended converts");
+        let int_open =
+            byte_range_to_http_range_spec(rustfs_gateway_types::ByteRange::From { first: 5 }).expect("open-ended converts");
         assert_eq!((int_open.start, int_open.end), (5, -1));
 
-        let int_max = range_to_http_range_spec(Range::Int {
+        let int_max = byte_range_to_http_range_spec(rustfs_gateway_types::ByteRange::FromTo {
             first: I64_MAX_AS_U64,
-            last: Some(I64_MAX_AS_U64),
+            last: I64_MAX_AS_U64,
         })
         .expect("i64::MAX int converts");
         assert_eq!((int_max.start, int_max.end), (i64::MAX, i64::MAX));
@@ -1976,8 +2541,8 @@ mod tests {
             Unsatisfiable,
         }
 
-        fn derive(range: Range, size: i64) -> Outcome {
-            let spec = match range_to_http_range_spec(range) {
+        fn derive(range: rustfs_gateway_types::ByteRange, size: i64) -> Outcome {
+            let spec = match byte_range_to_http_range_spec(range) {
                 Ok(spec) => spec,
                 Err(_) => return Outcome::Unsatisfiable,
             };
@@ -1990,7 +2555,7 @@ mod tests {
             }
         }
 
-        let suffix = |length: u64| Range::Suffix { length };
+        let suffix = |length: u64| rustfs_gateway_types::ByteRange::Suffix { length };
 
         // size, range, expected
         let normal = 100_i64;
@@ -2015,15 +2580,12 @@ mod tests {
             // Normal first-last and open-ended int ranges must not regress.
             (
                 normal,
-                Range::Int {
-                    first: 10,
-                    last: Some(19),
-                },
+                rustfs_gateway_types::ByteRange::FromTo { first: 10, last: 19 },
                 Outcome::Partial(10, 10, "bytes 10-19/100".into()),
             ),
             (
                 normal,
-                Range::Int { first: 90, last: None },
+                rustfs_gateway_types::ByteRange::From { first: 90 },
                 Outcome::Partial(90, 10, "bytes 90-99/100".into()),
             ),
         ];
@@ -2059,6 +2621,15 @@ mod tests {
     fn quota_admission_rejects_over_limit() {
         let err = map_quota_check_outcome("bucket", Ok(quota_result(false))).expect_err("an over-limit result rejects the write");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(err.message(), Some("Bucket quota exceeded. Current usage: 1024 bytes, limit: 2048 bytes"));
+        assert!(matches!(
+            err.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::QuotaExceeded {
+                current: 1024,
+                limit: 2048
+            })
+        ));
     }
 
     #[test]
@@ -2075,6 +2646,12 @@ mod tests {
         let err =
             apply_quota_admission(&mut opts, &result).expect_err("legacy completion must not bypass an already exceeded quota");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(err.message(), Some("Bucket quota exceeded. Current usage: 6 bytes, limit: 5 bytes"));
+        assert!(matches!(
+            err.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::QuotaExceeded { current: 6, limit: 5 })
+        ));
     }
 
     #[test]
@@ -2087,7 +2664,9 @@ mod tests {
             }),
         )
         .expect_err("a checker fault must fail closed");
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        assert!(err.source().is_none());
+        assert_eq!(err.message(), Some("Bucket quota check temporarily unavailable, please retry"));
     }
 
     #[test]
@@ -2106,18 +2685,63 @@ mod tests {
         let err = ensure_object_size_within_quota(&stale_full_usage, 4097)
             .expect_err("an object larger than the whole quota can never fit");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(err.message(), Some("Bucket quota exceeded. Current usage: 4096 bytes, limit: 4096 bytes"));
+        assert!(matches!(
+            err.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::QuotaExceeded {
+                current: 4096,
+                limit: 4096
+            })
+        ));
     }
 
     #[test]
     fn quota_admission_fails_closed_on_unknown_authoritative_usage() {
+        // Only the snapshot protocol still surfaces this: the checker never
+        // returns it for a bucket the durable reservation ledger admits.
         let err = map_quota_check_outcome(
             "bucket",
             Err(QuotaError::UsageUnavailable {
                 bucket: "bucket".to_string(),
             }),
         )
-        .expect_err("unknown authoritative usage must not admit a quota-controlled write");
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        .expect_err("unknown authoritative usage must not admit a snapshot-protocol write");
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        assert!(err.source().is_none());
+        assert_eq!(err.message(), Some("Bucket quota check temporarily unavailable, please retry"));
+
+        let result = QuotaCheckResult {
+            current_usage: None,
+            uses_durable_reservations: false,
+            ..quota_result(true)
+        };
+        let error = apply_quota_admission(&mut ObjectOptions::default(), &result).expect_err("snapshot admission needs usage");
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        assert_eq!(error.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(error.message(), Some("Bucket quota check temporarily unavailable, please retry"));
+    }
+
+    /// rustfs/backlog#2904: a durable-quota check whose scanner usage is
+    /// unknown admits the write at the handler and leaves the decision to the
+    /// ledger; nothing on the handler path treats the absent usage as zero.
+    #[test]
+    fn durable_quota_without_scanner_usage_admits_the_write() {
+        let unknown_usage = QuotaCheckResult {
+            allowed: true,
+            current_usage: None,
+            quota_limit: Some(2048),
+            operation_size: 512,
+            remaining: None,
+            uses_durable_reservations: true,
+        };
+        let result = map_quota_check_outcome("bucket", Ok(unknown_usage)).expect("the ledger settles admission at commit");
+        assert_eq!(result.current_usage, None);
+
+        let mut opts = ObjectOptions::default();
+        apply_quota_admission(&mut opts, &result).expect("durable admission carries no snapshot into the write");
+        assert!(opts.quota_admission.is_none());
+        ensure_object_size_within_quota(&result, 4096).expect("unknown usage cannot pre-reject an object");
     }
 }
 
@@ -2204,6 +2828,7 @@ mod on_demand_migration_tests {
             ..Default::default()
         };
         let err = odm_source_error_response(&hide, "timeout");
+        assert_eq!(err.message(), Some("The specified key does not exist."));
         assert_eq!(err.code(), &S3ErrorCode::NoSuchKey);
         assert_eq!(err.status_code(), Some(StatusCode::NOT_FOUND));
     }
@@ -2250,6 +2875,7 @@ mod on_demand_migration_tests {
         )
         .expect_err("matching If-None-Match is 304");
         assert_eq!(err.code(), &S3ErrorCode::NotModified);
+        assert_eq!(err.message(), Some("Not Modified"));
         assert_eq!(err.status_code(), Some(StatusCode::NOT_MODIFIED));
         let echoed = err.headers().expect("304 echoes validators");
         assert_eq!(
@@ -2266,6 +2892,7 @@ mod on_demand_migration_tests {
         let err = odm_check_source_preconditions(&headers_with(http::header::IF_MATCH, "\"other\""), &head)
             .expect_err("mismatching If-Match is 412");
         assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+        assert_eq!(err.message(), Some("At least one of the preconditions you specified did not hold."));
         assert!(
             odm_check_source_preconditions(&headers_with(http::header::IF_MATCH, "\"0123456789abcdef0123456789abcdef\""), &head)
                 .is_ok()

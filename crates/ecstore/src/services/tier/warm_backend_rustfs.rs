@@ -21,46 +21,38 @@ use std::collections::HashMap;
 use crate::services::tier::{
     tier_config::TierRustFS,
     warm_backend::{
-        S3CompatibleWarmBackendParams, TransitionCandidateProbe, WarmBackend, WarmBackendGetOpts, build_transition_put_options,
-        new_s3_compatible_warm_backend, optimal_part_size,
+        S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, WarmBackend, WarmBackendGetOpts,
+        build_transition_put_options, new_s3_compatible_warm_backend, optimal_part_size,
     },
     warm_backend_s3::WarmBackendS3,
 };
 use rustfs_s3_client::transition_api::{BucketLookupType, ReadCloser, ReaderImpl};
-use rustfs_utils::egress::{OutboundUrlError, validate_outbound_url};
+#[cfg(test)]
+use rustfs_utils::egress::{OutboundPolicy, OutboundPolicyError};
 
 const _MAX_PART_SIZE: i64 = 1024 * 1024 * 1024 * 5;
 const MIN_PART_SIZE: i64 = 1024 * 1024 * 128;
 // Debug-only opt-in for single-host test/dev setups; release builds always reject loopback.
 const ALLOW_LOOPBACK_TIER_ENDPOINT_ENV: &str = "RUSTFS_TIER_RUSTFS_ALLOW_LOOPBACK_ENDPOINT";
 
-fn validate_rustfs_tier_endpoint(url: &url::Url) -> Result<(), OutboundUrlError> {
-    let allow_loopback = cfg!(debug_assertions)
+fn allow_loopback_rustfs_tier_endpoint() -> bool {
+    cfg!(debug_assertions)
         && std::env::var(ALLOW_LOOPBACK_TIER_ENDPOINT_ENV)
             .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-    validate_rustfs_tier_endpoint_inner(url, allow_loopback)
+            .unwrap_or(false)
 }
 
-fn validate_rustfs_tier_endpoint_inner(url: &url::Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
-    match validate_outbound_url(url) {
-        Err(OutboundUrlError::ForbiddenHost {
-            reason: "loopback address" | "loopback host",
-            ..
-        }) if allow_loopback => Ok(()),
-        result => result,
-    }
+#[cfg(test)]
+fn validate_rustfs_tier_endpoint_inner(url: &url::Url, allow_loopback: bool) -> Result<(), OutboundPolicyError> {
+    OutboundPolicy::default().validate_storage_url(url, true, allow_loopback)
 }
 
 pub struct WarmBackendRustFS(WarmBackendS3);
 
 impl WarmBackendRustFS {
     pub async fn new(conf: &TierRustFS, tier: &str) -> Result<Self, std::io::Error> {
-        // This provider reports endpoint problems with its own wording (and keeps the
-        // `url::ParseError` as the io::Error source) while the shared constructor carries the
-        // MinIO-derived texts. Unifying the two is a separate change, so the endpoint is
-        // pre-validated here, after the credential and bucket checks so the order in which the
-        // shared constructor would report the same failures is preserved.
+        // Check credentials and bucket before parsing the endpoint to preserve error order.
+        // Parsing here keeps the RustFS tier's error message and its url::ParseError source.
         if conf.access_key.is_empty() || conf.secret_key.is_empty() {
             return Err(std::io::Error::other("both access and secret keys are required"));
         }
@@ -90,10 +82,11 @@ impl WarmBackendRustFS {
                 // `BucketLookupAuto`; pinning DNS here would break those endpoints.
                 bucket_lookup: BucketLookupType::BucketLookupAuto,
                 provider_tag: "rustfs",
-                // Debug-only, env-gated loopback exception for this provider's own e2e tier
-                // tests (rustfs/rustfs#6773); every other provider passes plain
-                // `validate_outbound_url`.
-                validate_endpoint: validate_rustfs_tier_endpoint,
+                // Private storage endpoints are allowed; loopback remains a debug-only,
+                // env-gated exception for this provider's own e2e tier tests.
+                endpoint_policy: TierEndpointPolicy::AllowPrivateAndDebugLoopback {
+                    allow_loopback: allow_loopback_rustfs_tier_endpoint(),
+                },
             })
             .await?,
         ))
@@ -213,11 +206,27 @@ mod tests {
     }
 
     #[test]
-    fn loopback_opt_in_does_not_allow_other_private_endpoints() {
-        let loopback = url::Url::parse("https://127.0.0.1:9000").unwrap();
-        assert!(validate_rustfs_tier_endpoint_inner(&loopback, true).is_ok());
+    fn loopback_opt_in_preserves_private_storage_and_metadata_boundaries() {
+        let loopback = url::Url::parse("https://127.0.0.1:9000").expect("loopback URL should parse");
+        let private = url::Url::parse("https://10.0.0.1:9000").expect("private URL should parse");
+        for allow_loopback in [false, true] {
+            assert_eq!(validate_rustfs_tier_endpoint_inner(&loopback, allow_loopback).is_ok(), allow_loopback);
+            assert!(validate_rustfs_tier_endpoint_inner(&private, allow_loopback).is_ok());
+            for endpoint in ["http://169.254.169.254", "http://[fd00:ec2::254]", "http://[fe80::1]"] {
+                let url = url::Url::parse(endpoint).expect("restricted URL should parse");
+                assert!(validate_rustfs_tier_endpoint_inner(&url, allow_loopback).is_err(), "{endpoint}");
+            }
+        }
+    }
 
-        let private = url::Url::parse("https://10.0.0.1:9000").unwrap();
-        assert!(validate_rustfs_tier_endpoint_inner(&private, true).is_err());
+    #[tokio::test]
+    async fn issue_8717_private_endpoint_constructs_without_network_setup() {
+        for endpoint in ["http://192.168.10.200:9000", "https://[fd12:3456::1]:9443"] {
+            let backend = WarmBackendRustFS::new(&rustfs_tier(endpoint), "tier")
+                .await
+                .expect("private RustFS tier should initialize offline");
+            assert_eq!(backend.0.client.endpoint_url.as_str().trim_end_matches('/'), endpoint);
+            assert_eq!(backend.0.bucket, "bucket");
+        }
     }
 }

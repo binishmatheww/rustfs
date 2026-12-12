@@ -39,6 +39,7 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use metrics::counter;
 use rustfs_trusted_proxies::ClientInfo;
+#[cfg(test)]
 use rustfs_utils::http::headers::{
     AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_ALGORITHM, AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY,
     AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY_MD5, AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
@@ -49,6 +50,7 @@ use std::task::{Context, Poll};
 use tower::{Layer, Service};
 use tracing::warn;
 
+use crate::shared_types::NativeTlsTransport;
 use crate::storage_api::server::layer::request_context::RequestContext;
 
 /// Opt in to refusing SSE-C on a plaintext transport. Default `false` for this
@@ -63,20 +65,16 @@ pub(crate) const METRIC_SSEC_PLAINTEXT_REQUESTS_TOTAL: &str = "rustfs_ssec_plain
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 
-/// Set only by the listener stack; proxy protocol assertions do not establish this marker.
-#[derive(Clone, Copy)]
-pub(crate) struct NativeTlsTransport(pub(crate) bool);
-
 /// Every header that carries, or announces, a customer-provided key: the
 /// object's own triple and the copy-source triple that CopyObject and
 /// UploadPartCopy use to read an SSE-C source.
-const SSEC_HEADERS: [&str; 6] = [
-    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
-    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
-    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
-    AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_ALGORITHM,
-    AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY,
-    AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY_MD5,
+static SSEC_HEADERS: [http::HeaderName; 6] = [
+    http::HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm"),
+    http::HeaderName::from_static("x-amz-server-side-encryption-customer-key"),
+    http::HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5"),
+    http::HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-algorithm"),
+    http::HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-key"),
+    http::HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-key-md5"),
 ];
 
 /// Whether the request carries any SSE-C header.
@@ -85,8 +83,8 @@ const SSEC_HEADERS: [&str; 6] = [
 /// and it is rejected later for being incomplete — but the key may already
 /// have crossed the wire. The copy-source triple counts the same as the
 /// object's own: it is the source object's key, sent in the clear just the same.
-fn carries_ssec_headers(headers: &HeaderMap) -> bool {
-    SSEC_HEADERS.iter().any(|name| headers.contains_key(*name))
+pub(crate) fn carries_ssec_headers(headers: &HeaderMap) -> bool {
+    SSEC_HEADERS.iter().any(|name| headers.contains_key(name))
 }
 
 /// Whether this request reached the server over TLS.
@@ -95,7 +93,7 @@ fn carries_ssec_headers(headers: &HeaderMap) -> bool {
 /// protocol is only consulted as a second source because the trusted-proxy
 /// layer has already decided whether the peer is allowed to assert it; a
 /// request that arrives direct carries no such assertion.
-fn is_secure_transport(connection_is_tls: bool, client_info: Option<&ClientInfo>) -> bool {
+pub(crate) fn is_secure_transport(connection_is_tls: bool, client_info: Option<&ClientInfo>) -> bool {
     if connection_is_tls {
         return true;
     }
@@ -104,8 +102,32 @@ fn is_secure_transport(connection_is_tls: bool, client_info: Option<&ClientInfo>
         .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
-fn require_tls() -> bool {
+pub(crate) fn require_tls() -> bool {
     rustfs_utils::get_env_bool(ENV_SSE_C_REQUIRE_TLS, DEFAULT_SSE_C_REQUIRE_TLS)
+}
+
+/// Reports one SSE-C request observed on a plaintext transport: increments
+/// `rustfs_ssec_plaintext_requests_total` and emits the once-per-process warning.
+pub(crate) fn report_plaintext_ssec() {
+    counter!(METRIC_SSEC_PLAINTEXT_REQUESTS_TOTAL).increment(1);
+    warn_once_about_plaintext_ssec();
+}
+
+/// Reports a `POST Object` request carrying SSE-C form fields on a plaintext
+/// transport without double-counting requests that already carried SSE-C headers
+/// (which [`SsecTransportLayer`] already reported).
+///
+/// Returns `true` when the request was counted and warned as plaintext SSE-C.
+pub(crate) fn report_plaintext_ssec_form_fields(
+    headers: &HeaderMap,
+    connection_is_tls: bool,
+    client_info: Option<&ClientInfo>,
+) -> bool {
+    if carries_ssec_headers(headers) || is_secure_transport(connection_is_tls, client_info) {
+        return false;
+    }
+    report_plaintext_ssec();
+    true
 }
 
 /// One warning per process: plaintext SSE-C traffic is driven by clients, so a
@@ -140,9 +162,7 @@ fn ssec_requires_tls_response(request_id: Option<&str>) -> Response<BoxBody> {
          <Message>Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.</Message>\
          {request_id_xml}</Error>"
     );
-    let body: BoxBody = Full::new(Bytes::from(body))
-        .map_err(|e| -> BoxError { Box::new(e) })
-        .boxed_unsync();
+    let body: BoxBody = Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync();
 
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::BAD_REQUEST;
@@ -203,8 +223,7 @@ where
             return Either::Left(self.inner.call(req));
         }
 
-        counter!(METRIC_SSEC_PLAINTEXT_REQUESTS_TOTAL).increment(1);
-        warn_once_about_plaintext_ssec();
+        report_plaintext_ssec();
 
         if !require_tls() {
             return Either::Left(self.inner.call(req));
@@ -244,6 +263,21 @@ mod tests {
 
     fn direct() -> ClientInfo {
         ClientInfo::direct(SocketAddr::new(IpAddr::from([203, 0, 113, 10]), 443))
+    }
+
+    #[test]
+    fn ssec_headers_match_canonical_constants() {
+        let actual: [&str; 6] = std::array::from_fn(|i| SSEC_HEADERS[i].as_str());
+        let expected = [
+            AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
+            AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
+            AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
+            AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_ALGORITHM,
+            AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY,
+            AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY_MD5,
+        ]
+        .map(str::to_ascii_lowercase);
+        assert_eq!(actual, expected.each_ref().map(String::as_str));
     }
 
     #[test]
@@ -310,5 +344,100 @@ mod tests {
         // rather than escaped into the XML body.
         let injected = ssec_requires_tls_response(Some("<injected>"));
         assert_eq!(injected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn plaintext_ssec_counter_value(recorder: &metrics_util::debugging::DebuggingRecorder) -> u64 {
+        recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, _, _, _)| key.key().name() == METRIC_SSEC_PLAINTEXT_REQUESTS_TOTAL)
+            .map_or(0, |(_, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Counter(count) => count,
+                other => panic!("unexpected metric value for {METRIC_SSEC_PLAINTEXT_REQUESTS_TOTAL}: {other:?}"),
+            })
+    }
+
+    #[test]
+    fn plaintext_ssec_form_fields_increment_counter_and_emit_warning_once() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(buffer.clone())
+            .finish();
+
+        metrics::with_local_recorder(&recorder, || {
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(report_plaintext_ssec_form_fields(&HeaderMap::new(), false, None));
+                assert!(report_plaintext_ssec_form_fields(&HeaderMap::new(), false, Some(&direct())));
+                assert!(report_plaintext_ssec_form_fields(&HeaderMap::new(), false, Some(&proxied("http"))));
+            });
+        });
+
+        assert_eq!(
+            plaintext_ssec_counter_value(&recorder),
+            3,
+            "every plaintext POST Object SSE-C form upload must increment the counter"
+        );
+        let logs = String::from_utf8(buffer.0.lock().expect("log buffer").clone()).expect("UTF-8 logs");
+        let warning_count = logs.lines().filter(|line| line.contains("ssec_request_without_tls")).count();
+        assert_eq!(warning_count, 1, "the plaintext SSE-C warning must fire once per process");
+    }
+
+    #[test]
+    fn tls_and_header_ssec_requests_do_not_report_through_form_fields_path() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(buffer.clone())
+            .finish();
+
+        metrics::with_local_recorder(&recorder, || {
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(
+                    !report_plaintext_ssec_form_fields(&HeaderMap::new(), true, None),
+                    "native TLS POST form must not be reported"
+                );
+                assert!(
+                    !report_plaintext_ssec_form_fields(&HeaderMap::new(), false, Some(&proxied("https"))),
+                    "trusted-proxy HTTPS POST form must not be reported"
+                );
+                assert!(
+                    !report_plaintext_ssec_form_fields(&ssec_headers(), false, None),
+                    "header-based SSE-C was already counted by SsecTransportLayer"
+                );
+            });
+        });
+
+        assert_eq!(plaintext_ssec_counter_value(&recorder), 0);
+        let logs = String::from_utf8(buffer.0.lock().expect("log buffer").clone()).expect("UTF-8 logs");
+        assert!(!logs.contains("ssec_request_without_tls"));
     }
 }

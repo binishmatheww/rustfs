@@ -63,6 +63,7 @@ use crate::services::tier::{
 };
 use crate::set_disk::{
     MAX_PARTS_COUNT, RUSTFS_MULTIPART_BUCKET_KEY, RUSTFS_MULTIPART_OBJECT_KEY, SetDisks, get_lock_acquire_timeout,
+    multipart_part_logical_size, should_persist_encryption_original_size,
 };
 use crate::storage_api_contracts::{
     lifecycle::ExpirationOptions,
@@ -87,12 +88,14 @@ use rustfs_filemeta::{
     FileInfo, FileInfoOpts, NULL_VERSION_ID, RestoreStatus, RestoreStatusOps, TRANSITION_COMPLETE, get_file_info,
     is_restored_object_on_disk,
 };
+use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
+use rustfs_gateway_types::persistence::{PersistedLifecycleConfiguration, PersistedLifecycleFilter};
+use rustfs_lifecycle::{RestoreRequest, RestoreS3Location};
 use rustfs_lock::{NamespaceLockGuard, error::LockError};
 use rustfs_scanner_metrics::metrics::{
     IlmAction, Metrics, ScannerLifecycleExpiryStateUpdate, ScannerLifecycleTransitionStateUpdate, global_metrics,
 };
 use rustfs_utils::{get_env_i64, get_env_usize, path::encode_dir_object, string::parse_bool};
-use s3s::dto::{BucketLifecycleConfiguration, ExpirationStatus, ObjectLockConfiguration, RestoreRequest, RestoreRequestType};
 use sha2::{Digest, Sha256};
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,34 +117,26 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 use xxhash_rust::xxh64;
 
-const LOG_COMPONENT_ECSTORE: &str = "ecstore";
-const LOG_SUBSYSTEM_LIFECYCLE: &str = "lifecycle";
-const EVENT_LIFECYCLE_WORKER_STATE: &str = "lifecycle_worker_state";
+pub(super) const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+pub(super) const LOG_SUBSYSTEM_LIFECYCLE: &str = "lifecycle";
+pub(super) const EVENT_LIFECYCLE_WORKER_STATE: &str = "lifecycle_worker_state";
 const EVENT_LIFECYCLE_TRANSITION_COMPENSATION: &str = "lifecycle_transition_compensation";
 const EVENT_LIFECYCLE_STALE_MULTIPART_CLEANUP: &str = "lifecycle_stale_multipart_cleanup";
+const METRIC_STALE_MULTIPART_CLEANUP_BLOCKED_TOTAL: &str = "rustfs_stale_multipart_cleanup_blocked_total";
 const EVENT_LIFECYCLE_SCAN_SKIPPED: &str = "lifecycle_scan_skipped";
 const EVENT_LIFECYCLE_EVALUATION_FAILED: &str = "lifecycle_evaluation_failed";
 const EVENT_LIFECYCLE_EXPIRED_DETECTED: &str = "lifecycle_expired_detected";
 const EVENT_LIFECYCLE_NOT_ENQUEUED: &str = "lifecycle_not_enqueued";
 const EVENT_LIFECYCLE_DELETE_DISPATCHED: &str = "lifecycle_delete_dispatched";
 const EVENT_LIFECYCLE_DELETE_COMPLETED: &str = "lifecycle_delete_completed";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "event name used by the tier audit callback (backlog#1823)")]
 const EVENT_LIFECYCLE_TIER_AUDIT: &str = "lifecycle_tier_audit";
 const EVENT_LIFECYCLE_TIER_OPERATION_FAILED: &str = "lifecycle_tier_operation_failed";
 const EVENT_LIFECYCLE_DELETE_FAILED: &str = "lifecycle_delete_failed";
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "deferred callback for recording tier actions (backlog#1823)")]
 pub type TimeFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "callback for tracing lifecycle actions (backlog#1823)")]
 pub type TraceFn =
     Arc<dyn Fn(String, HashMap<String, String>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
 pub type ExpiryOpType = Box<dyn ExpiryOp + Send + Sync + 'static>;
@@ -164,20 +159,11 @@ tokio::task_local! {
 }
 
 pub const AMZ_OBJECT_TAGGING: &str = "X-Amz-Tagging";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "tag count header for lifecycle operations (backlog#1823)")]
 pub const AMZ_TAG_COUNT: &str = "x-amz-tagging-count";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "tagging directive header for lifecycle operations (backlog#1823)")]
 pub const AMZ_TAG_DIRECTIVE: &str = "X-Amz-Tagging-Directive";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "KMS encryption identifier for lifecycle operations (backlog#1823)")]
 pub const AMZ_ENCRYPTION_KMS: &str = "aws:kms";
 
 pub const ERR_INVALID_STORAGECLASS: &str = "invalid tier.";
@@ -193,7 +179,10 @@ const TIER_FREE_VERSION_RECOVERY_MAX_IDLE_INTERVAL: StdDuration = StdDuration::f
 const TIER_FREE_VERSION_RECOVERY_JITTER_PERCENT: u64 = 10;
 const TIER_FREE_VERSION_RECOVERY_LEADER_LOCK: &str = "tier-free-version-recovery/leader.lock";
 const TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(1);
-const DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS: i64 = 5;
+const TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK: &str = "tier-delete-journal-recovery/leader.lock";
+const TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK: &str = "transition-transaction-recovery/leader.lock";
+const RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK: &str = "recovery-disposition-maintenance/leader.lock";
+const DATE_EXPIRY_EXISTING_OBJECTS_GRACE: StdDuration = StdDuration::from_secs(5);
 const EXPIRY_WORKER_QUEUE_CAPACITY: usize = 1000;
 const DEFAULT_MANUAL_TRANSITION_JOB_RECOVERY_LIMIT: usize = 100;
 
@@ -208,17 +197,18 @@ pub fn get_global_transition_state() -> Arc<TransitionState> {
     crate::runtime::global::current_ctx().transition_state()
 }
 
-fn resolve_transition_worker_count() -> (i64, i64, i64) {
-    let fallback = std::cmp::min(num_cpus::get() as i64, DEFAULT_TRANSITION_WORKERS_CAP);
+fn resolve_transition_worker_count(parallelism: std::num::NonZeroUsize) -> (i64, i64, i64) {
     let configured = env::var(ENV_TRANSITION_WORKERS)
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(fallback);
-    let mut effective = configured;
+        .unwrap_or_else(|| {
+            i64::try_from(parallelism.get())
+                .unwrap_or(i64::MAX)
+                .min(DEFAULT_TRANSITION_WORKERS_CAP)
+        });
     let absolute_max = resolve_transition_workers_absolute_max();
-    effective = std::cmp::min(effective, absolute_max);
-    (configured, absolute_max, effective)
+    (configured, absolute_max, configured.min(absolute_max))
 }
 
 fn resolve_transition_workers_absolute_max() -> i64 {
@@ -298,7 +288,7 @@ impl LifecycleSys {
         Arc::new(Self)
     }
 
-    pub async fn get(&self, bucket: &str) -> Option<BucketLifecycleConfiguration> {
+    pub async fn get(&self, bucket: &str) -> Option<PersistedLifecycleConfiguration> {
         match metadata_boundary::get_lifecycle_config(bucket).await {
             Ok((lc, _)) => Some(lc),
             Err(Error::ConfigNotFound) => None,
@@ -317,10 +307,7 @@ impl LifecycleSys {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional lifecycle trace callback (backlog#1823)")]
     pub fn trace(oi: &ObjectInfo) -> TraceFn {
         let bucket = oi.bucket.clone();
         let name = oi.name.clone();
@@ -879,7 +866,11 @@ fn free_version_cleanup_fences_current(
         && free_version_physical_topology_generation(api) == topology_generation
 }
 
-async fn cleanup_free_version_exact(api: Arc<ECStore>, oi: &ObjectInfo, cancel: &CancellationToken) -> std::io::Result<bool> {
+pub(crate) async fn cleanup_free_version_exact(
+    api: Arc<ECStore>,
+    oi: &ObjectInfo,
+    cancel: &CancellationToken,
+) -> std::io::Result<bool> {
     const FREE_VERSION_REMOTE_DEADLINE: StdDuration = StdDuration::from_secs(30);
 
     let topology_generation = free_version_physical_topology_generation(&api);
@@ -992,7 +983,7 @@ async fn delete_free_version_remote_object(
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
+    reason = "free-version deletion helper with a completion callback (backlog#1823)"
 )]
 async fn delete_free_version_remote_object_then<T, F, Fut>(
     oi: &ObjectInfo,
@@ -1038,6 +1029,32 @@ pub struct ExpiryState {
     recovery_notify: Arc<Notify>,
 }
 
+/// Keeps every lifecycle expiry task the process enqueues in its queue until
+/// released, as if the expiry workers were busy.
+#[cfg(all(test, feature = "test-util"))]
+pub(crate) struct HeldExpiryQueue {
+    state: Arc<RwLock<ExpiryState>>,
+    previous: ExpiryState,
+}
+
+#[cfg(all(test, feature = "test-util"))]
+impl HeldExpiryQueue {
+    pub(crate) async fn hold() -> Self {
+        let held = Arc::try_unwrap(ExpiryState::new_with_unconsumed_worker_channel(16))
+            .ok()
+            .expect("a new expiry state has a single owner")
+            .into_inner();
+        let state = runtime_sources::expiry_state_handle();
+        let previous = std::mem::replace(&mut *state.write().await, held);
+        Self { state, previous }
+    }
+
+    /// Drops the held tasks unrun and restores the previous expiry state.
+    pub(crate) async fn release(self) {
+        *self.state.write().await = self.previous;
+    }
+}
+
 impl ExpiryState {
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Arc<RwLock<Self>> {
@@ -1056,8 +1073,9 @@ impl ExpiryState {
         }))
     }
 
-    #[cfg(test)]
-    fn new_with_unconsumed_worker_channel(capacity: usize) -> Arc<RwLock<Self>> {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn new_with_unconsumed_worker_channel(capacity: usize) -> Arc<RwLock<Self>> {
         let (tx, rx) = mpsc::channel(capacity);
         Arc::new(RwLock::new(Self {
             tasks_tx: vec![tx],
@@ -1231,7 +1249,8 @@ impl ExpiryState {
 
         while state.tasks_tx.len() < n {
             let (tx, rx) = mpsc::channel(EXPIRY_WORKER_QUEUE_CAPACITY);
-            let api = Arc::downgrade(&api);
+            let instance_ctx = api.ctx.clone();
+            let fallback_api = Arc::downgrade(&api);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
             let stats = Arc::clone(&state.stats);
             let recovery_notify = Arc::clone(&state.recovery_notify);
@@ -1240,8 +1259,7 @@ impl ExpiryState {
             state.stats.increment_workers();
             tokio::spawn(async move {
                 let mut rx = rx.lock().await;
-                //let mut expiry_state = runtime_sources::expiry_state_handle().read().await;
-                ExpiryState::worker(&mut rx, api, stats, recovery_notify).await;
+                ExpiryState::worker_with_instance_ctx(&mut rx, Some(instance_ctx), fallback_api, stats, recovery_notify).await;
             });
         }
 
@@ -1257,20 +1275,31 @@ impl ExpiryState {
         state.stats.record_scanner_expiry_state();
     }
 
+    #[cfg(test)]
     async fn worker(
         rx: &mut Receiver<Option<ExpiryOpType>>,
-        api: Weak<ECStore>,
+        fallback_api: Weak<ECStore>,
         stats: Arc<ExpiryStats>,
         recovery_notify: Arc<Notify>,
     ) {
-        let Some(initial_api) = api.upgrade() else {
-            return;
-        };
-        let cancel_token = initial_api.ctx.background_cancel_token().unwrap_or_else(|| {
-            static FALLBACK: std::sync::OnceLock<tokio_util::sync::CancellationToken> = std::sync::OnceLock::new();
-            FALLBACK.get_or_init(tokio_util::sync::CancellationToken::new).clone()
-        });
-        drop(initial_api);
+        let instance_ctx = fallback_api.upgrade().map(|s| s.ctx.clone());
+        Self::worker_with_instance_ctx(rx, instance_ctx, fallback_api, stats, recovery_notify).await;
+    }
+
+    async fn worker_with_instance_ctx(
+        rx: &mut Receiver<Option<ExpiryOpType>>,
+        instance_ctx: Option<Arc<crate::runtime::instance::InstanceContext>>,
+        fallback_api: Weak<ECStore>,
+        stats: Arc<ExpiryStats>,
+        recovery_notify: Arc<Notify>,
+    ) {
+        let cancel_token = instance_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.background_cancel_token())
+            .unwrap_or_else(|| {
+                static FALLBACK: std::sync::OnceLock<tokio_util::sync::CancellationToken> = std::sync::OnceLock::new();
+                FALLBACK.get_or_init(tokio_util::sync::CancellationToken::new).clone()
+            });
 
         loop {
             select! {
@@ -1299,7 +1328,11 @@ impl ExpiryState {
                     let v = v.expect("received None after None check");
                     stats.decrement_pending_tasks();
                     let _active_task = ExpiryActiveTask::begin(Arc::clone(&stats));
-                    let Some(api) = api.upgrade() else {
+                    let Some(api) = instance_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.live_store())
+                        .or_else(|| fallback_api.upgrade())
+                    else {
                         return;
                     };
                     if v.as_any().is::<ExpiryTask>() {
@@ -1327,6 +1360,11 @@ impl ExpiryState {
                             .await
                         };
                         if deleted {
+                            runtime_sources::notify_scanner_dirty_usage_mutation(
+                                &v.obj_info.bucket,
+                                &v.obj_info.name,
+                                runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                            );
                             trace.emit(EVENT_LIFECYCLE_DELETE_COMPLETED, "delete_completed", None);
                         } else {
                             record_scanner_lifecycle_expiry_delete_failed(&v.src, 1);
@@ -1350,6 +1388,15 @@ impl ExpiryState {
                             v.bucket_incarnation_id,
                         )
                         .await;
+                        if v.versions.len() > failed {
+                            for ver in &v.versions {
+                                runtime_sources::notify_scanner_dirty_usage_mutation(
+                                    &v.bucket,
+                                    &ver.object_name,
+                                    runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                                );
+                            }
+                        }
                         if failed == 0 {
                             trace.emit(EVENT_LIFECYCLE_DELETE_COMPLETED, "delete_completed", None);
                         } else {
@@ -1531,7 +1578,12 @@ pub(super) async fn enqueue_recovered_free_version_with_cancel(
     queued
 }
 
+type TransitionKey = (Option<Uuid>, String, String, String);
+
 struct TransitionTask {
+    // Captured with the source object; recovery without this provenance must
+    // never bind notification authority from the bucket name at execution.
+    notification_bucket_incarnation: Option<Uuid>,
     obj_info: ObjectInfo,
     src: LcEventSrc,
     event: lifecycle::Event,
@@ -1571,12 +1623,12 @@ pub struct TransitionState {
     compensation_scheduled_tasks: AtomicI64,
     compensation_running_tasks: AtomicI64,
     compensation_buckets: Arc<Mutex<HashSet<String>>>,
-    // (bucket, object, version) currently queued or being transitioned. A single
+    // (incarnation, bucket, object, version) currently queued or being transitioned. A single
     // PUT can enqueue the same object twice (immediate transition + startup
     // compensation backfill); without this guard the duplicates run concurrently,
     // and the loser races the winner's source cleanup — reading data the winner
     // already removed and logging a spurious NotFound failure (rustfs/backlog#1268).
-    in_flight_transitions: Arc<Mutex<HashSet<(String, String, String)>>>,
+    in_flight_transitions: Arc<Mutex<HashSet<TransitionKey>>>,
     last_day_stats: Arc<Mutex<HashMap<String, LastDayTierStats>>>,
 }
 
@@ -1642,28 +1694,29 @@ impl TransitionState {
         })
     }
 
-    fn transition_key(oi: &ObjectInfo) -> (String, String, String) {
+    fn transition_key(oi: &ObjectInfo, incarnation: Option<Uuid>) -> TransitionKey {
         (
+            incarnation,
             oi.bucket.clone(),
             oi.name.clone(),
             oi.version_id.map(|v| v.to_string()).unwrap_or_default(),
         )
     }
 
-    /// Try to claim a transition for this exact (bucket, object, version). Returns
+    /// Try to claim a transition for this exact (incarnation, bucket, object, version). Returns
     /// `false` when one is already queued or running, so the caller can skip the
     /// duplicate enqueue (rustfs/backlog#1268). The claim is released in the
     /// worker once the transition finishes, or here if the enqueue fails.
-    fn reserve_transition(&self, oi: &ObjectInfo) -> bool {
-        let key = Self::transition_key(oi);
+    fn reserve_transition(&self, oi: &ObjectInfo, incarnation: Option<Uuid>) -> bool {
+        let key = Self::transition_key(oi, incarnation);
         match self.in_flight_transitions.lock() {
             Ok(mut set) => set.insert(key),
             Err(poisoned) => poisoned.into_inner().insert(key),
         }
     }
 
-    fn release_transition(&self, oi: &ObjectInfo) {
-        let key = Self::transition_key(oi);
+    fn release_transition(&self, oi: &ObjectInfo, incarnation: Option<Uuid>) {
+        let key = Self::transition_key(oi, incarnation);
         match self.in_flight_transitions.lock() {
             Ok(mut set) => set.remove(&key),
             Err(poisoned) => poisoned.into_inner().remove(&key),
@@ -1867,6 +1920,7 @@ impl TransitionState {
         event: &lifecycle::Event,
         src: &LcEventSrc,
         manual_job_id: Option<Uuid>,
+        notification_bucket_incarnation: Option<Uuid>,
     ) -> TransitionEnqueueOutcome {
         if is_immediate_transition_source(src) && should_force_immediate_transition_enqueue_timeout() {
             self.handle_immediate_enqueue_failure(oi, src, ImmediateEnqueueFailure::ForcedTimeout);
@@ -1879,7 +1933,7 @@ impl TransitionState {
         // released by the worker after the transition finishes (rustfs/backlog#1268).
         // This is a no-op, not a new enqueue, so it must not touch the enqueue
         // counters (the first enqueue already counted this object).
-        if !self.reserve_transition(oi) {
+        if !self.reserve_transition(oi, notification_bucket_incarnation) {
             self.record_scanner_transition_state();
             return TransitionEnqueueOutcome::AlreadyInFlight;
         }
@@ -1888,7 +1942,7 @@ impl TransitionState {
             manual_job_id.map(|_| manual_transition_worker_result_task_key(&oi.bucket, &oi.name, oi.version_id));
         if let (Some(job_id), Some(result_key)) = (manual_job_id, manual_result_key.as_deref()) {
             let Some(api) = api else {
-                self.release_transition(oi);
+                self.release_transition(oi, notification_bucket_incarnation);
                 warn!(
                     event = EVENT_LIFECYCLE_WORKER_STATE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -1913,7 +1967,7 @@ impl TransitionState {
             )
             .with_object_metadata(oi.etag.clone(), oi.mod_time, oi.size, oi.is_latest);
             if let Err(err) = save_manual_transition_task_if_absent(api, &task_record).await {
-                self.release_transition(oi);
+                self.release_transition(oi, notification_bucket_incarnation);
                 warn!(
                     event = EVENT_LIFECYCLE_WORKER_STATE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -1932,6 +1986,7 @@ impl TransitionState {
         }
 
         let task = TransitionTask {
+            notification_bucket_incarnation,
             obj_info: oi.clone(),
             src: src.clone(),
             event: event.clone(),
@@ -1975,7 +2030,7 @@ impl TransitionState {
             };
             let queued = outcome == TransitionEnqueueOutcome::Queued;
             if !queued {
-                self.release_transition(oi);
+                self.release_transition(oi, notification_bucket_incarnation);
             }
             record_scanner_transition_enqueue_result(src, 1, queued);
             self.record_scanner_transition_state();
@@ -2028,7 +2083,7 @@ impl TransitionState {
         };
         let queued = outcome == TransitionEnqueueOutcome::Queued;
         if !queued {
-            self.release_transition(oi);
+            self.release_transition(oi, notification_bucket_incarnation);
         }
         record_scanner_transition_enqueue_result(src, 1, queued);
         self.record_scanner_transition_state();
@@ -2036,13 +2091,13 @@ impl TransitionState {
     }
 
     pub async fn queue_transition_task(self: &Arc<Self>, oi: &ObjectInfo, event: &lifecycle::Event, src: &LcEventSrc) -> bool {
-        self.queue_transition_task_outcome(None, oi, event, src, None)
+        self.queue_transition_task_outcome(None, oi, event, src, None, None)
             .await
             .is_handled()
     }
 
     pub async fn init(api: Arc<ECStore>) {
-        let (configured, absolute_max, n) = resolve_transition_worker_count();
+        let (configured, absolute_max, n) = resolve_transition_worker_count(api.ctx.worker_parallelism());
         let transition_state = runtime_sources::transition_state_handle();
         debug!(
             event = EVENT_LIFECYCLE_WORKER_STATE,
@@ -2057,8 +2112,7 @@ impl TransitionState {
             "Lifecycle worker configuration resolved"
         );
 
-        //self.objAPI = objAPI
-        Self::update_workers(api, n).await;
+        Self::resize_workers_to(api, n, n, absolute_max);
     }
 
     pub fn pending_tasks(&self) -> usize {
@@ -2097,7 +2151,11 @@ impl TransitionState {
         Self::counter_value(&self.compensation_running_tasks)
     }
 
-    async fn worker_with_cancel(api: Arc<ECStore>, cancel_token: CancellationToken) {
+    async fn worker_with_cancel(
+        instance_ctx: Arc<crate::runtime::instance::InstanceContext>,
+        fallback_api: Weak<ECStore>,
+        cancel_token: CancellationToken,
+    ) {
         let transition_state = runtime_sources::transition_state_handle();
         loop {
             select! {
@@ -2117,6 +2175,9 @@ impl TransitionState {
                         return;
                     }
                     let task = task.expect("received None after None check");
+                    let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+                        return;
+                    };
                     if task.as_any().is::<TransitionTask>() {
                         let task = task.as_any().downcast_ref::<TransitionTask>().expect("TransitionTask downcast failed");
 
@@ -2131,9 +2192,10 @@ impl TransitionState {
                             ..Default::default()
                         };
 
-                        if let Err(err) =
-                            transition_object(api.clone(), &task.obj_info, LcAuditEvent::new(task.event.clone(), task.src.clone()))
-                                .await
+                        let (incarnation_id, transition_result) =
+                            transition_object(api.clone(), &task.obj_info, LcAuditEvent::new(task.event.clone(), task.src.clone()), task.notification_bucket_incarnation)
+                                .await;
+                        if let Err(err) = transition_result
                         {
                             if let (Some(job_id), Some(result_key)) = (task.manual_job_id, task.manual_result_key.as_deref()) {
                                 record_manual_transition_worker_result_for_task_with_reason(
@@ -2160,7 +2222,7 @@ impl TransitionState {
                                     "Lifecycle tier operation failed"
                                 );
                             }
-                            emit_transition_failed_event(obj_info_for_event);
+                            emit_transition_failed_event(obj_info_for_event, incarnation_id);
                         } else {
                             if let (Some(job_id), Some(result_key)) = (task.manual_job_id, task.manual_result_key.as_deref()) {
                                 record_manual_transition_worker_result_for_task(
@@ -2181,12 +2243,17 @@ impl TransitionState {
                                 ts.num_objects = 1;
                             }
                             transition_state.add_lastday_stats(&task.event.storage_class, ts);
+                            runtime_sources::notify_scanner_dirty_usage_mutation(
+                                &task.obj_info.bucket,
+                                &task.obj_info.name,
+                                runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                            );
 
-                            emit_transition_complete_event(obj_info_for_event);
+                            emit_transition_complete_event(obj_info_for_event, incarnation_id);
                         }
                         // Release the dedup claim so a later lifecycle pass can
                         // re-transition this object if needed (rustfs/backlog#1268).
-                        transition_state.release_transition(&task.obj_info);
+                        transition_state.release_transition(&task.obj_info, task.notification_bucket_incarnation);
                         TransitionState::add_counter(&transition_state.active_tasks, -1);
                         transition_state.record_scanner_transition_state();
                     }
@@ -2226,18 +2293,15 @@ impl TransitionState {
         Self::update_workers_inner(api, n).await;
     }
 
-    pub async fn update_workers_inner(api: Arc<ECStore>, n: i64) {
-        let mut n = n;
-        let requested = n;
-        if n == 0 {
-            let (_, _, effective) = resolve_transition_worker_count();
-            n = effective;
-        }
-        // Allow environment override of maximum workers
-        let absolute_max = resolve_transition_workers_absolute_max();
-        n = n.clamp(0, absolute_max);
-
-        Self::resize_workers_to(api, n, requested, absolute_max);
+    pub async fn update_workers_inner(api: Arc<ECStore>, requested: i64) {
+        let (effective, absolute_max) = if requested == 0 {
+            let (_, absolute_max, effective) = resolve_transition_worker_count(api.ctx.worker_parallelism());
+            (effective, absolute_max)
+        } else {
+            let absolute_max = resolve_transition_workers_absolute_max();
+            (requested.clamp(0, absolute_max), absolute_max)
+        };
+        Self::resize_workers_to(api, effective, requested, absolute_max);
     }
 
     fn resize_workers_to(api: Arc<ECStore>, n: i64, requested: i64, absolute_max: i64) {
@@ -2270,11 +2334,12 @@ impl TransitionState {
         let previous_num_workers = workers.len() as i64;
 
         while workers.len() < target {
-            let clone_api = api.clone();
+            let instance_ctx = api.ctx.clone();
+            let fallback_api = Arc::downgrade(&api);
             let cancel = CancellationToken::new();
             let worker_cancel = cancel.clone();
             let handle = runtime.spawn(async move {
-                TransitionState::worker_with_cancel(clone_api, worker_cancel).await;
+                TransitionState::worker_with_cancel(instance_ctx, fallback_api, worker_cancel).await;
             });
             workers.push(TransitionWorker { cancel, handle });
         }
@@ -2433,25 +2498,53 @@ fn is_lifecycle_expiry_already_gone(err: &Error) -> bool {
 /// `_RUSTFS_ILM_EXPIRATION_WORKERS` silent override and the
 /// `RUSTFS_DEFAULT_EXPIRY_WORKERS` zero-fallback were undocumented, unset in
 /// every known deployment, and are removed (backlog#1832).
-fn expiry_worker_count() -> usize {
-    let default = std::cmp::min(num_cpus::get(), 16);
-    match env::var(ENV_MAX_EXPIRY_WORKERS) {
-        Ok(value) => match value.parse::<usize>() {
-            Ok(workers) if workers > 0 => workers,
-            _ => default,
-        },
-        Err(_) => default,
-    }
+fn expiry_worker_count(parallelism: std::num::NonZeroUsize) -> usize {
+    env::var(ENV_MAX_EXPIRY_WORKERS)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|workers| *workers > 0)
+        .unwrap_or(parallelism.get().min(16))
+}
+
+fn cluster_total_drives_for_ilm_recovery(api: &ECStore) -> usize {
+    api.pools
+        .iter()
+        .map(|pool| pool.set_count.saturating_mul(pool.set_drive_count))
+        .sum()
 }
 
 pub async fn init_background_expiry(api: Arc<ECStore>) {
-    let workers = expiry_worker_count();
+    let workers = expiry_worker_count(api.ctx.worker_parallelism());
 
     ExpiryState::resize_workers(workers, api.clone()).await;
+    // Every survivor immediately competes for each periodic worker's lease.
+    // A configured first node is not required for discovery or takeover.
     let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
     spawn_tier_delete_journal_recovery_once(api.clone());
     spawn_transition_transaction_recovery_once(api.clone());
     spawn_recovery_disposition_maintenance_once(api.clone());
+    if cluster_total_drives_for_ilm_recovery(&api) >= 256 {
+        // Manual job recovery is a one-time startup action, not a periodic
+        // sweep. Retain its existing wide-cluster stagger independently.
+        let is_pool0_leader = api
+            .pools
+            .first()
+            .is_some_and(|pool| pool.endpoints.endpoints.as_ref().first().is_some_and(|ep| ep.is_local));
+        let initial_delay = if is_pool0_leader {
+            StdDuration::from_secs(140)
+        } else {
+            StdDuration::from_secs(240 + rand::random::<u64>() % 300)
+        };
+        let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
+        tokio::spawn(async move {
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(initial_delay) => {}
+            }
+            spawn_manual_transition_job_recovery_once(api);
+        });
+        return;
+    }
     spawn_manual_transition_job_recovery_once(api);
 }
 
@@ -2460,15 +2553,21 @@ fn spawn_recovery_disposition_maintenance_once(api: Arc<ECStore>) -> Option<Join
     if RECOVERY_DISPOSITION_MAINTENANCE_STARTED.set(()).is_err() {
         return None;
     }
-    Some(tokio::spawn(async move {
-        let maintenance = run_recovery_disposition_maintenance_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let maintenance = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::RecoveryDispositionMaintenance,
-            maintenance,
-        );
-        maintenance.await;
-    }))
+    Some(spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let maintenance = run_recovery_disposition_maintenance_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let maintenance = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::RecoveryDispositionMaintenance,
+                maintenance,
+            );
+            maintenance.await;
+        },
+    ))
 }
 
 fn spawn_manual_transition_job_recovery_once(api: Arc<ECStore>) -> Option<JoinHandle<()>> {
@@ -2791,7 +2890,7 @@ async fn replay_manual_transition_pending_tasks(
         };
 
         match transition_state
-            .queue_transition_task_outcome(Some(api.clone()), &object, &event, &LcEventSrc::Scanner, Some(job_id))
+            .queue_transition_task_outcome(Some(api.clone()), &object, &event, &LcEventSrc::Scanner, Some(job_id), None)
             .await
         {
             TransitionEnqueueOutcome::Queued | TransitionEnqueueOutcome::AlreadyInFlight => {
@@ -2983,18 +3082,72 @@ fn spawn_tier_free_version_recovery_once_with_options(
         return None;
     }
 
-    Some(tokio::spawn(async move {
-        let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
-        let acquire_api = Arc::clone(&api);
-        let acquire_lock_name = Arc::<str>::from(leader_lock_name);
-        run_tier_free_version_recovery_coordinator(
-            cancel_token,
+    let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
+    Some(spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        leader_lock_name,
+        retry_delay,
+        |api, leader_cancel| async move {
+            let ctx = api.ctx.clone();
+            let fallback = Arc::downgrade(&api);
+            drop(api);
+            run_tier_free_version_recovery_loop(
+                leader_cancel,
+                ctx.expiry_state(),
+                jitter_tier_free_version_recovery_delay,
+                move |bucket_marker, object_marker, recovery_cancel| {
+                    let ctx = Arc::clone(&ctx);
+                    let fallback = fallback.clone();
+                    async move {
+                        let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "tier free-version recovery store dropped",
+                            )
+                            .into());
+                        };
+                        recover_configured_tier_free_versions(api, bucket_marker, object_marker, recovery_cancel).await
+                    }
+                },
+            )
+            .await;
+        },
+    ))
+}
+
+fn spawn_leased_ilm_recovery<F, Fut>(
+    api: Arc<ECStore>,
+    cancel: CancellationToken,
+    leader_lock_name: String,
+    retry_delay: fn() -> StdDuration,
+    recover: F,
+) -> JoinHandle<()>
+where
+    F: Fn(Arc<ECStore>, CancellationToken) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let ctx = api.ctx.clone();
+    let fallback = Arc::downgrade(&api);
+    drop(api);
+    tokio::spawn(async move {
+        let acquire_ctx = Arc::clone(&ctx);
+        let acquire_fallback = fallback.clone();
+        let lock_name = Arc::<str>::from(leader_lock_name);
+        let acquire_name = Arc::clone(&lock_name);
+        run_ilm_recovery_coordinator(
+            cancel,
             retry_delay,
+            &lock_name,
             move || {
-                let api = Arc::clone(&acquire_api);
-                let lock_name = Arc::clone(&acquire_lock_name);
+                let ctx = Arc::clone(&acquire_ctx);
+                let fallback = acquire_fallback.clone();
+                let name = Arc::clone(&acquire_name);
                 async move {
-                    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &lock_name).await?;
+                    let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
+                        return Ok(None);
+                    };
+                    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &name).await?;
                     match lock.get_write_lock_quiet(TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT).await {
                         Ok(guard) => Ok(Some(guard)),
                         Err(LockError::Timeout { .. }) => Ok(None),
@@ -3003,41 +3156,62 @@ fn spawn_tier_free_version_recovery_once_with_options(
                 }
             },
             move |leader_cancel| {
-                let api = Arc::clone(&api);
+                let ctx = Arc::clone(&ctx);
+                let fallback = fallback.clone();
+                let recover = recover.clone();
                 async move {
-                    run_tier_free_version_recovery_loop(
-                        leader_cancel,
-                        api.ctx.expiry_state(),
-                        jitter_tier_free_version_recovery_delay,
-                        move |bucket_marker, object_marker, recovery_cancel| {
-                            let api = Arc::clone(&api);
-                            async move {
-                                recover_tier_free_versions_with_cancel(
-                                    api,
-                                    DEFAULT_FREE_VERSION_RECOVERY_LIMIT,
-                                    bucket_marker,
-                                    object_marker,
-                                    recovery_cancel,
-                                )
-                                .await
-                            }
-                        },
-                    )
-                    .await
+                    if let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) {
+                        recover(api, leader_cancel).await;
+                    }
                 }
             },
         )
         .await;
-    }))
+    })
+}
+
+async fn recover_configured_tier_free_versions(
+    api: Arc<ECStore>,
+    bucket_marker: Option<String>,
+    object_marker: Option<String>,
+    cancel_token: CancellationToken,
+) -> crate::error::Result<FreeVersionRecoveryStats> {
+    let tier_config_mgr = api.tier_config_mgr();
+    let has_tiers = select! {
+        biased;
+        _ = cancel_token.cancelled() => {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "tier free-version recovery cancelled").into());
+        }
+        manager = tier_config_mgr.read() => !manager.empty(),
+    };
+    // Startup can launch recovery before tier configuration is loaded. Keep
+    // polling, but release the manager lock before any namespace I/O.
+    if !has_tiers {
+        return Ok(FreeVersionRecoveryStats {
+            scanned: 0,
+            enqueued: 0,
+            failed: 0,
+            next_bucket_marker: None,
+            next_object_marker: None,
+            scanned_entries: 0,
+            buckets_scanned: 0,
+            unreadable_objects: 0,
+            truncated: false,
+        });
+    }
+
+    recover_tier_free_versions_with_cancel(api, DEFAULT_FREE_VERSION_RECOVERY_LIMIT, bucket_marker, object_marker, cancel_token)
+        .await
 }
 
 fn tier_free_version_recovery_leader_retry_delay() -> StdDuration {
     StdDuration::from_secs(rand::rng().random_range(15..=30))
 }
 
-async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
+async fn run_ilm_recovery_coordinator<A, AF, R, RF>(
     cancel: CancellationToken,
     retry_delay: fn() -> StdDuration,
+    leader_lock_name: &str,
     mut acquire: A,
     mut recover: R,
 ) where
@@ -3063,9 +3237,13 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                     event = EVENT_LIFECYCLE_WORKER_STATE,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                    state = "free_version_recovery_leader_acquired",
-                    lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
-                    "Tier free-version recovery leader acquired"
+                    state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                        "free_version_recovery_leader_acquired"
+                    } else {
+                        "ilm_recovery_leader_acquired"
+                    },
+                    lock_name = leader_lock_name,
+                    "ILM recovery leader acquired"
                 );
                 select! {
                     biased;
@@ -3078,9 +3256,13 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                             event = EVENT_LIFECYCLE_WORKER_STATE,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                            state = "free_version_recovery_leader_lost",
-                            lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
-                            "Tier free-version recovery leader lost"
+                            state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                                "free_version_recovery_leader_lost"
+                            } else {
+                                "ilm_recovery_leader_lost"
+                            },
+                            lock_name = leader_lock_name,
+                            "ILM recovery leader lost"
                         );
                         // Dropping the recovery future would detach its active
                         // walk. Cancel it and poll the same future through cleanup.
@@ -3097,10 +3279,14 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                 event = EVENT_LIFECYCLE_WORKER_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                state = "free_version_recovery_leader_acquire_failed",
-                lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
+                state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                    "free_version_recovery_leader_acquire_failed"
+                } else {
+                    "ilm_recovery_leader_acquire_failed"
+                },
+                lock_name = leader_lock_name,
                 error = %err,
-                "Tier free-version recovery leader acquisition failed"
+                "ILM recovery leader acquisition failed"
             ),
         }
         select! {
@@ -3162,6 +3348,7 @@ async fn run_tier_free_version_recovery_loop<F, Fut>(
                     scanned = stats.scanned,
                     scanned_entries = stats.scanned_entries,
                     buckets_scanned = stats.buckets_scanned,
+                    unreadable_objects = stats.unreadable_objects,
                     enqueued = stats.enqueued,
                     failed = stats.failed,
                     truncated = stats.truncated,
@@ -3349,15 +3536,21 @@ fn spawn_tier_delete_journal_recovery_once(api: Arc<ECStore>) {
     if !api.ctx.mark_tier_delete_journal_recovery_started(api.id) {
         return;
     }
-    tokio::spawn(async move {
-        let recovery = run_tier_delete_journal_recovery_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
-            recovery,
-        );
-        recovery.await;
-    });
+    spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let recovery = run_tier_delete_journal_recovery_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
+                recovery,
+            );
+            recovery.await;
+        },
+    );
 }
 
 fn spawn_transition_transaction_recovery_once(api: Arc<ECStore>) {
@@ -3374,15 +3567,21 @@ fn spawn_transition_transaction_recovery_once(api: Arc<ECStore>) {
     if !api.ctx.mark_transition_transaction_recovery_started(api.id) {
         return;
     }
-    tokio::spawn(async move {
-        let recovery = run_transition_transaction_recovery_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
-            recovery,
-        );
-        recovery.await;
-    });
+    spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let recovery = run_transition_transaction_recovery_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
+                recovery,
+            );
+            recovery.await;
+        },
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -3426,10 +3625,7 @@ fn stale_upload_default_due(initiated: OffsetDateTime, default_expiry: StdDurati
     initiated + time::Duration::seconds(default_expiry.as_secs() as i64)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "stale upload size lookup with default options (backlog#1823)")]
 async fn stale_upload_current_size(set: &Arc<SetDisks>, metadata: &HashMap<String, String>, upload_dir: &str) -> Option<usize> {
     stale_upload_current_size_with_opts(set, metadata, upload_dir, false).await
 }
@@ -3454,19 +3650,29 @@ async fn stale_upload_current_size_with_opts(
             &ObjectOptions {
                 data_movement,
                 no_lock,
+                strict_multipart_part_sizes: true,
                 ..Default::default()
             },
         )
         .await
         .ok()?;
 
-    Some(
-        parts
-            .parts
-            .iter()
-            .map(|part| part.actual_size.max(part.size as i64).max(0) as usize)
-            .sum(),
-    )
+    stale_upload_size_from_parts(&parts)
+}
+
+fn stale_upload_size_from_parts(parts: &crate::storage_api_contracts::multipart::ListPartsInfo) -> Option<usize> {
+    if parts.is_truncated {
+        return None;
+    }
+    let transformed = rustfs_utils::http::contains_key_str(&parts.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION)
+        || should_persist_encryption_original_size(&parts.user_defined);
+    parts.parts.iter().try_fold(0usize, |total, part| {
+        // ListParts represents a quorum-confirmed missing part with an empty ETag.
+        if part.etag.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        total.checked_add(multipart_part_logical_size(part.size, part.actual_size, transformed)?)
+    })
 }
 
 async fn stale_upload_lifecycle_due(
@@ -3483,18 +3689,44 @@ async fn stale_upload_lifecycle_due(
     let bucket = metadata.get(RUSTFS_MULTIPART_BUCKET_KEY)?;
     let object = metadata.get(RUSTFS_MULTIPART_OBJECT_KEY)?;
 
-    let lifecycle = match metadata_boundary::get_lifecycle_config(bucket).await {
+    let mut lifecycle = match metadata_boundary::get_lifecycle_config(bucket).await {
         Ok((lifecycle, _)) => lifecycle,
         Err(_) => return None,
     };
 
+    let has_size_filter = |filter: &PersistedLifecycleFilter| {
+        filter.object_size_greater_than.is_some()
+            || filter.object_size_less_than.is_some()
+            || filter
+                .and
+                .as_ref()
+                .is_some_and(|and| and.object_size_greater_than.is_some() || and.object_size_less_than.is_some())
+    };
+    let needs_size = lifecycle.rules.iter().any(|rule| {
+        rule.status.as_str() != "Disabled"
+            && rule.abort_incomplete_multipart_upload.is_some()
+            && rule.filter.as_ref().is_some_and(has_size_filter)
+    });
+    let size = if needs_size {
+        match stale_upload_current_size_with_opts(set, metadata, upload_dir, no_lock).await {
+            Some(size) => size,
+            None => {
+                // An unknown size cannot authorize a size-filtered abort.
+                // Unrelated rules can still be evaluated independently.
+                lifecycle
+                    .rules
+                    .retain(|rule| !rule.filter.as_ref().is_some_and(has_size_filter));
+                0
+            }
+        }
+    } else {
+        0
+    };
     let object_opts = ObjectOpts {
         name: object.clone(),
         user_tags: metadata.get(AMZ_OBJECT_TAGGING).cloned().unwrap_or_default(),
         mod_time: Some(initiated),
-        size: stale_upload_current_size_with_opts(set, metadata, upload_dir, no_lock)
-            .await
-            .unwrap_or_default(),
+        size,
         is_latest: true,
         delete_marker: false,
         user_defined: metadata.clone(),
@@ -3651,6 +3883,23 @@ async fn cleanup_empty_multipart_sha_dirs_on_local_disks(set: &Arc<SetDisks>) {
     }
 }
 
+fn record_stale_multipart_cleanup_blocked(stage: &'static str) {
+    metrics::counter!(METRIC_STALE_MULTIPART_CLEANUP_BLOCKED_TOTAL, "stage" => stage).increment(1);
+}
+
+fn record_stale_multipart_cleanup_lock_lost(path: &str) {
+    record_stale_multipart_cleanup_blocked("lock_lost");
+    debug!(
+        event = EVENT_LIFECYCLE_STALE_MULTIPART_CLEANUP,
+        component = LOG_COMPONENT_ECSTORE,
+        subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+        state = "skipped",
+        path = %path,
+        reason = "multipart_cleanup_lock_lost",
+        "Skipped stale multipart cleanup"
+    );
+}
+
 async fn cleanup_stale_multipart_uploads_in_set(set: &Arc<SetDisks>, now: OffsetDateTime, default_expiry: StdDuration) -> usize {
     let mut deleted = 0usize;
     let mut candidates = HashMap::new();
@@ -3747,7 +3996,8 @@ async fn cleanup_stale_multipart_uploads_in_set(set: &Arc<SetDisks>, now: Offset
     for candidate in candidates.into_values() {
         let upload_dir = candidate.path.rsplit('/').next().unwrap_or_default().to_string();
         let mut due = stale_upload_default_due(candidate.initiated, default_expiry);
-        if let Some(metadata) = candidate.metadata.as_ref()
+        if now < due
+            && let Some(metadata) = candidate.metadata.as_ref()
             && let Some(lifecycle_due) = stale_upload_lifecycle_due(set, metadata, candidate.initiated, &upload_dir, false).await
             && lifecycle_due < due
         {
@@ -3761,6 +4011,7 @@ async fn cleanup_stale_multipart_uploads_in_set(set: &Arc<SetDisks>, now: Offset
         let cleanup_guard = match set.lock_stale_multipart_cleanup(&candidate.path).await {
             Ok(guard) => guard,
             Err(err) => {
+                record_stale_multipart_cleanup_blocked("recheck");
                 debug!(
                     event = EVENT_LIFECYCLE_STALE_MULTIPART_CLEANUP,
                     component = LOG_COMPONENT_ECSTORE,
@@ -3776,13 +4027,18 @@ async fn cleanup_stale_multipart_uploads_in_set(set: &Arc<SetDisks>, now: Offset
         let current_metadata = cleanup_guard.file_info().metadata.clone();
         let current_initiated = initiated_from_upload_dir(&upload_dir, cleanup_guard.file_info().mod_time);
         let mut current_due = stale_upload_default_due(current_initiated, default_expiry);
-        if let Some(lifecycle_due) =
-            stale_upload_lifecycle_due(set, &current_metadata, current_initiated, &upload_dir, true).await
+        if now < current_due
+            && let Some(lifecycle_due) =
+                stale_upload_lifecycle_due(set, &current_metadata, current_initiated, &upload_dir, true).await
             && lifecycle_due < current_due
         {
             current_due = lifecycle_due;
         }
-        if now < current_due || cleanup_guard.is_lock_lost() {
+        if now < current_due {
+            continue;
+        }
+        if cleanup_guard.is_lock_lost() {
+            record_stale_multipart_cleanup_lock_lost(&candidate.path);
             continue;
         }
 
@@ -3802,15 +4058,18 @@ async fn cleanup_stale_multipart_uploads_in_set(set: &Arc<SetDisks>, now: Offset
                     "Removed stale multipart upload"
                 );
             }
-            Err(err) => debug!(
-                event = EVENT_LIFECYCLE_STALE_MULTIPART_CLEANUP,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                path = %candidate.path,
-                error = ?err,
-                reason = "multipart_remove_failed",
-                "Failed to remove stale multipart upload"
-            ),
+            Err(err) => {
+                record_stale_multipart_cleanup_blocked("delete");
+                debug!(
+                    event = EVENT_LIFECYCLE_STALE_MULTIPART_CLEANUP,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    path = %candidate.path,
+                    error = ?err,
+                    reason = "multipart_remove_failed",
+                    "Failed to remove stale multipart upload"
+                );
+            }
         }
     }
 
@@ -3852,7 +4111,8 @@ pub fn schedule_stale_multipart_upload_cleanup_once(api: Arc<ECStore>) {
 pub fn init_background_stale_multipart_upload_cleanup(api: Arc<ECStore>) {
     let cleanup_interval = stale_uploads_cleanup_interval();
     let default_expiry = stale_uploads_expiry();
-    let api = Arc::downgrade(&api);
+    let instance_ctx = api.ctx.clone();
+    let fallback_api = Arc::downgrade(&api);
 
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(cleanup_interval);
@@ -3860,7 +4120,7 @@ pub fn init_background_stale_multipart_upload_cleanup(api: Arc<ECStore>) {
         loop {
             interval.tick().await;
 
-            let Some(api) = Weak::upgrade(&api) else {
+            let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&fallback_api)) else {
                 return;
             };
 
@@ -3878,7 +4138,7 @@ pub fn init_background_stale_multipart_upload_cleanup(api: Arc<ECStore>) {
     });
 }
 
-pub async fn validate_transition_tier(lc: &BucketLifecycleConfiguration) -> Result<(), std::io::Error> {
+pub async fn validate_transition_tier(lc: &PersistedLifecycleConfiguration) -> Result<(), std::io::Error> {
     for rule in &lc.rules {
         if let Some(transitions) = &rule.transitions {
             for transition in transitions {
@@ -3914,10 +4174,7 @@ pub async fn validate_transition_tier(lc: &BucketLifecycleConfiguration) -> Resu
     Ok(())
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "cleanup flag for successful remote deletes (backlog#1823)")]
 fn mark_delete_opts_skip_decommissioned_on_remote_success(opts: &mut ObjectOptions, remote_delete_succeeded: bool) {
     if remote_delete_succeeded {
         opts.skip_decommissioned = true;
@@ -3935,13 +4192,20 @@ fn transitioned_cleanup_tuple(oi: &ObjectInfo) -> Result<(&str, &str, &str), std
     Ok((&transitioned.name, &transitioned.version_id, &transitioned.tier))
 }
 
-pub async fn enqueue_transition_immediate(oi: &ObjectInfo, src: LcEventSrc) {
+/// Queue a committed object with its storage-validated bucket identity.
+/// `None` permits the transition but withholds external notifications.
+pub async fn enqueue_transition_immediate(oi: &ObjectInfo, src: LcEventSrc, notification_bucket_incarnation: Option<Uuid>) {
     if let Some(lc) = runtime_sources::bucket_lifecycle_config(&oi.bucket).await {
-        enqueue_transition_with_lifecycle(oi, &lc, &src).await;
+        enqueue_transition_with_lifecycle(oi, &lc, &src, notification_bucket_incarnation).await;
     }
 }
 
 pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo, src: LcEventSrc, opts: &ObjectOptions) {
+    // Without a lifecycle document there is nothing to expire; skip the
+    // metadata-transaction lock and incarnation read that only validate it.
+    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket, oi.mod_time).await {
+        return;
+    }
     let configs = match metadata_boundary::get_expiry_configs_for_options(&api, &oi.bucket, opts).await {
         Ok(configs) => configs,
         Err(err) => {
@@ -3962,9 +4226,10 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
     if configs.table_bucket_enabled {
         return;
     }
-    let Some(lifecycle) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return;
-    };
+    }
+    let lifecycle = configs.lifecycle.unwrap_or_default();
 
     let object_infos = match api
         .get_object_versions_for_lifecycle(&oi.bucket, &oi.name, opts, configs.bucket_incarnation_id)
@@ -3992,11 +4257,19 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| {
+            let mut opts = lifecycle::object_opts_from_object_info(object);
+            if configs.hourly.is_some() {
+                opts.hourly_logical_size = object.get_actual_size().ok();
+            }
+            opts
+        })
         .collect::<Vec<ObjectOpts>>();
     let lock_config = configs.object_lock;
+    let evaluator_lock_config = lock_config.clone();
     let events = match Evaluator::new(lifecycle)
-        .with_lock_retention(lock_config.clone())
+        .with_hourly(configs.hourly)
+        .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
     {
@@ -4404,10 +4677,20 @@ pub async fn enqueue_transition_for_existing_objects_scoped(
     let deadline = options.max_duration.map(|duration| tokio::time::Instant::now() + duration);
 
     loop {
-        let page = api
-            .clone()
-            .list_object_versions(bucket, &options.prefix, marker.clone(), version_marker.clone(), None, LIST_PAGE_SIZE)
-            .await?;
+        let (page, bucket_incarnation_id) = {
+            // Lock order: lifecycle read -> metadata transaction -> listing locks.
+            // Release the lifecycle fence before enqueue or progress persistence.
+            let guard = api.acquire_bucket_lifecycle_read_lock(bucket).await?;
+            let incarnation = api.bucket_incarnation_id_from_disk(bucket).await?;
+            let page = api
+                .clone()
+                .list_object_versions(bucket, &options.prefix, marker.clone(), version_marker.clone(), None, LIST_PAGE_SIZE)
+                .await?;
+            if guard.is_lock_lost() {
+                return Err(Error::other("bucket lifecycle lock was lost while listing transition candidates"));
+            }
+            (page, incarnation)
+        };
 
         for (index, object) in page.objects.iter().enumerate() {
             if manual_transition_cancel_requested(&options).await {
@@ -4429,7 +4712,16 @@ pub async fn enqueue_transition_for_existing_objects_scoped(
                 return Ok(report);
             }
             report.scanned = report.scanned.saturating_add(1);
-            enqueue_transition_with_lifecycle_report(Some(api.clone()), object, &lc, &src, &options, &mut report).await;
+            enqueue_transition_with_lifecycle_report(
+                Some(api.clone()),
+                object,
+                &lc,
+                &src,
+                &options,
+                &mut report,
+                Some(bucket_incarnation_id),
+            )
+            .await;
             if report.has_enqueue_backpressure() {
                 report.next_marker.clone_from(&previous_marker);
                 report.next_version_idmarker.clone_from(&previous_version_marker);
@@ -4476,19 +4768,26 @@ pub async fn enqueue_transition_for_existing_objects_scoped(
     }
 }
 
-fn lifecycle_rule_has_date_expiration(lc: &BucketLifecycleConfiguration, rule_id: &str) -> bool {
+fn lifecycle_rule_has_date_expiration(lc: &PersistedLifecycleConfiguration, rule_id: &str) -> bool {
     lc.rules.iter().any(|rule| {
-        rule.status == ExpirationStatus::from_static(ExpirationStatus::ENABLED)
+        rule.status == "Enabled"
             && rule.id.as_deref() == Some(rule_id)
             && rule.expiration.as_ref().is_some_and(|expiration| expiration.date.is_some())
     })
 }
 
-fn should_defer_date_expiry_for_recent_config_update(lc: &BucketLifecycleConfiguration, now: OffsetDateTime) -> bool {
-    lc.expiry_updated_at.as_ref().is_some_and(|updated_at| {
-        let updated_at = OffsetDateTime::from(updated_at.clone());
-        now.unix_timestamp().saturating_sub(updated_at.unix_timestamp()) < DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS
-    })
+fn existing_date_expiry_grace_remaining(lc: &PersistedLifecycleConfiguration, now: OffsetDateTime) -> StdDuration {
+    let Some(updated_at) = lc.expiry_updated_at.as_deref() else {
+        return StdDuration::ZERO;
+    };
+    let elapsed = match rustfs_lifecycle::parse_lifecycle_date(updated_at) {
+        Ok(updated_at) => StdDuration::try_from(now - updated_at).unwrap_or_default(),
+        Err(error) => {
+            warn!(error = %error, "Deferring date expiry with an unreadable update timestamp");
+            StdDuration::ZERO
+        }
+    };
+    DATE_EXPIRY_EXISTING_OBJECTS_GRACE.saturating_sub(elapsed)
 }
 
 async fn apply_existing_object_expiry(
@@ -4506,30 +4805,35 @@ async fn apply_existing_object_expiry(
 }
 
 struct ExistingObjectExpiryContext<'a> {
+    hourly: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     api: Arc<ECStore>,
     bucket: &'a str,
-    lc: Arc<BucketLifecycleConfiguration>,
+    lc: Arc<PersistedLifecycleConfiguration>,
     lock_config: Option<Arc<ObjectLockConfiguration>>,
     bucket_incarnation_id: Uuid,
     src: &'a LcEventSrc,
-    defer_date_expiry_once: bool,
+    date_grace_deadline: Option<tokio::time::Instant>,
 }
 
-async fn enqueue_expiry_for_existing_object_group(
-    context: &ExistingObjectExpiryContext<'_>,
-    object_infos: &[ObjectInfo],
-    date_expiry_deferred_once: &mut bool,
-) {
+async fn enqueue_expiry_for_existing_object_group(context: &mut ExistingObjectExpiryContext<'_>, object_infos: &[ObjectInfo]) {
     if object_infos.is_empty() {
         return;
     }
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| {
+            let mut opts = lifecycle::object_opts_from_object_info(object);
+            if context.hourly.is_some() {
+                opts.hourly_logical_size = object.get_actual_size().ok();
+            }
+            opts
+        })
         .collect::<Vec<ObjectOpts>>();
+    let evaluator_lock_config = context.lock_config.clone();
     let events = match Evaluator::new(context.lc.clone())
-        .with_lock_retention(context.lock_config.clone())
+        .with_hourly(context.hourly.clone())
+        .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
     {
@@ -4575,12 +4879,12 @@ async fn enqueue_expiry_for_existing_object_group(
                 }
                 let now = OffsetDateTime::now_utc();
                 if event.due.is_some_and(|due| due.unix_timestamp() <= now.unix_timestamp()) {
-                    if context.defer_date_expiry_once
-                        && !*date_expiry_deferred_once
+                    if context.date_grace_deadline.is_some()
                         && lifecycle_rule_has_date_expiration(&context.lc, &event.rule_id)
+                        && let Some(deadline) = context.date_grace_deadline.take()
+                        && deadline > tokio::time::Instant::now()
                     {
-                        tokio::time::sleep(StdDuration::from_secs(DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS as u64)).await;
-                        *date_expiry_deferred_once = true;
+                        tokio::time::sleep_until(deadline).await;
                     }
 
                     if event.action == IlmAction::DeleteVersionAction {
@@ -4650,24 +4954,26 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
     if configs.table_bucket_enabled {
         return Ok(());
     }
-    let Some(lc) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return Ok(());
-    };
+    }
+    let lc = configs.lifecycle.unwrap_or_default();
     let lock_config = configs.object_lock;
     let mut marker = None;
     let mut version_marker = None;
     let src = LcEventSrc::Scanner;
-    let defer_date_expiry_once = should_defer_date_expiry_for_recent_config_update(&lc, OffsetDateTime::now_utc());
-    let expiry_context = ExistingObjectExpiryContext {
+    // Listing and evaluation count towards the grace period of this policy update.
+    let grace_remaining = existing_date_expiry_grace_remaining(&lc, OffsetDateTime::now_utc());
+    let mut expiry_context = ExistingObjectExpiryContext {
+        hourly: configs.hourly,
         api: api.clone(),
         bucket,
         lc: lc.clone(),
         lock_config: lock_config.clone(),
         bucket_incarnation_id: configs.bucket_incarnation_id,
         src: &src,
-        defer_date_expiry_once,
+        date_grace_deadline: (!grace_remaining.is_zero()).then(|| tokio::time::Instant::now() + grace_remaining),
     };
-    let mut date_expiry_deferred_once = false;
     let mut pending_group = Vec::new();
     let mut pending_object = None::<String>;
 
@@ -4679,7 +4985,7 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
 
         for object in page.objects {
             if pending_object.as_ref().is_some_and(|name| name != &object.name) {
-                enqueue_expiry_for_existing_object_group(&expiry_context, &pending_group, &mut date_expiry_deferred_once).await;
+                enqueue_expiry_for_existing_object_group(&mut expiry_context, &pending_group).await;
                 pending_group.clear();
             }
             pending_object = Some(object.name.clone());
@@ -4687,7 +4993,7 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
         }
 
         if !page.is_truncated {
-            enqueue_expiry_for_existing_object_group(&expiry_context, &pending_group, &mut date_expiry_deferred_once).await;
+            enqueue_expiry_for_existing_object_group(&mut expiry_context, &pending_group).await;
             return Ok(());
         }
 
@@ -4723,10 +5029,11 @@ fn manual_transition_version_marker(oi: &ObjectInfo) -> String {
 async fn enqueue_transition_with_lifecycle_report(
     api: Option<Arc<ECStore>>,
     oi: &ObjectInfo,
-    lc: &BucketLifecycleConfiguration,
+    lc: &PersistedLifecycleConfiguration,
     src: &LcEventSrc,
     options: &ManualTransitionRunOptions,
     report: &mut ManualTransitionRunReport,
+    notification_bucket_incarnation: Option<Uuid>,
 ) -> bool {
     if oi.transitioned_object.status == TRANSITION_COMPLETE {
         if options
@@ -4779,7 +5086,7 @@ async fn enqueue_transition_with_lifecycle_report(
                 return true;
             }
             let outcome = runtime_sources::transition_state_handle()
-                .queue_transition_task_outcome(api.clone(), oi, &event, src, options.job_id)
+                .queue_transition_task_outcome(api.clone(), oi, &event, src, options.job_id, notification_bucket_incarnation)
                 .await;
             report.record_enqueue_outcome(outcome);
             return outcome.is_handled();
@@ -4789,7 +5096,12 @@ async fn enqueue_transition_with_lifecycle_report(
     false
 }
 
-async fn enqueue_transition_with_lifecycle(oi: &ObjectInfo, lc: &BucketLifecycleConfiguration, src: &LcEventSrc) -> bool {
+async fn enqueue_transition_with_lifecycle(
+    oi: &ObjectInfo,
+    lc: &PersistedLifecycleConfiguration,
+    src: &LcEventSrc,
+    notification_bucket_incarnation: Option<Uuid>,
+) -> bool {
     let event = lc.eval(&oi.to_lifecycle_opts()).await;
     match event.action {
         IlmAction::TransitionAction | IlmAction::TransitionVersionAction => {
@@ -4800,8 +5112,9 @@ async fn enqueue_transition_with_lifecycle(oi: &ObjectInfo, lc: &BucketLifecycle
                 return false;
             }
             runtime_sources::transition_state_handle()
-                .queue_transition_task(oi, &event, src)
+                .queue_transition_task_outcome(None, oi, &event, src, None, notification_bucket_incarnation)
                 .await
+                .is_handled()
         }
         _ => false,
     }
@@ -4886,6 +5199,14 @@ fn lifecycle_expiry_target_version_id(
     Ok(None)
 }
 
+fn expiry_needs_current_identity(event: &lifecycle::Event) -> bool {
+    event.action == IlmAction::DeleteAction
+        || event
+            .expiry_policy
+            .as_ref()
+            .is_some_and(|policy| policy.hourly_revision().is_some())
+}
+
 pub async fn expire_transitioned_object(
     api: Arc<ECStore>,
     oi: &ObjectInfo,
@@ -4912,6 +5233,17 @@ async fn expire_transitioned_object_with_lock_lost_signal(
     let (versioned, version_suspended) = snapshot.versioning_config().delete_state(&oi.name);
     let mut opts = transitioned_object_delete_opts(oi, lc_event.action, versioned, version_suspended, bucket_incarnation_id)
         .map_err(std::io::Error::other)?;
+    if lc_event.requires_expiry_policy() {
+        opts.lifecycle_expiry_policy = Some(
+            lc_event
+                .expiry_policy
+                .clone()
+                .ok_or_else(|| std::io::Error::other("lifecycle expiration is missing its policy snapshot"))?,
+        );
+    }
+    if expiry_needs_current_identity(lc_event) {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
+    }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
@@ -4975,7 +5307,7 @@ async fn expire_transitioned_object_with_lock_lost_signal(
         }
     };
 
-    schedule_lifecycle_replication_delete_if_needed(oi, &dobj).await;
+    schedule_lifecycle_replication_delete_if_needed(oi, &dobj, bucket_incarnation_id).await;
 
     // The transitioned version is gone; evict any cached body for this object
     // so it does not linger until TTL (ODC-26).
@@ -4988,15 +5320,12 @@ async fn expire_transitioned_object_with_lock_lost_signal(
 
     //audit_log_lifecycle(oi, ILMExpiry, tags);
 
-    emit_transitioned_expiration_event(oi, &dobj);
+    emit_transitioned_expiration_event(oi, &dobj, bucket_incarnation_id);
 
     Ok(dobj)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "remote object naming helper for transitions (backlog#1823)")]
 pub fn gen_transition_objname(bucket: &str) -> Result<String, Error> {
     let us = Uuid::new_v4().to_string();
     let mut hasher = Sha256::new();
@@ -5006,12 +5335,22 @@ pub fn gen_transition_objname(bucket: &str) -> Result<String, Error> {
     Ok(obj)
 }
 
-pub async fn transition_object(api: Arc<ECStore>, oi: &ObjectInfo, lae: LcAuditEvent) -> Result<(), Error> {
+async fn transition_object(
+    api: Arc<ECStore>,
+    oi: &ObjectInfo,
+    lae: LcAuditEvent,
+    notification_bucket_incarnation: Option<Uuid>,
+) -> (Option<Uuid>, Result<(), Error>) {
     let time_ilm = Metrics::time_ilm(lae.event.action);
 
-    let (publication_guard, bucket_incarnation_id) = lifecycle_transition_publication_guard(&api, oi)
-        .await
-        .ok_or_else(|| Error::other("lifecycle transition is not allowed for this bucket"))?;
+    let Some((publication_guard, bucket_incarnation_id)) =
+        lifecycle_transition_publication_guard(&api, oi, notification_bucket_incarnation).await
+    else {
+        return (
+            notification_bucket_incarnation,
+            Err(Error::other("lifecycle transition is not allowed for this bucket")),
+        );
+    };
 
     let etag = if let Some(etag) = &oi.etag { etag } else { "" };
     let etag = etag.to_string();
@@ -5029,18 +5368,16 @@ pub async fn transition_object(api: Arc<ECStore>, oi: &ObjectInfo, lae: LcAuditE
         version_suspended: BucketVersioningSys::prefix_suspended(&oi.bucket, &oi.name).await,
         mod_time: oi.mod_time,
         expected_bucket_incarnation_id: Some(bucket_incarnation_id),
+        notification_bucket_incarnation_id: notification_bucket_incarnation,
         ..Default::default()
     };
     opts.add_namespace_lock_guard(&publication_guard);
     let result = api.transition_object(&oi.bucket, &oi.name, &opts).await;
     time_ilm(1)();
-    result
+    (notification_bucket_incarnation, result)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "optional audit callback for tier operations (backlog#1823)")]
 pub fn audit_tier_actions(_tier: &str, bytes: i64) -> TimeFn {
     let tier = _tier.to_string();
     Arc::new(move || {
@@ -5061,7 +5398,7 @@ pub fn audit_tier_actions(_tier: &str, bytes: i64) -> TimeFn {
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
+    reason = "reader for objects that have transitioned to a remote tier (backlog#1823)"
 )]
 pub async fn get_transitioned_object_reader(
     bucket: &str,
@@ -5295,12 +5632,8 @@ pub async fn post_restore_opts(version_id: &str, bucket: &str, object: &str) -> 
     })
 }
 
-fn select_restore_s3_location(rreq: &RestoreRequest) -> Result<Option<&s3s::dto::S3Location>, std::io::Error> {
-    if rreq
-        .type_
-        .as_ref()
-        .is_none_or(|type_| type_.as_str() != RestoreRequestType::SELECT)
-    {
+fn select_restore_s3_location(rreq: &RestoreRequest) -> Result<Option<&RestoreS3Location>, std::io::Error> {
+    if rreq.type_.as_ref().is_none_or(|type_| type_.as_str() != "SELECT") {
         return Ok(None);
     }
     let output_location = rreq
@@ -5342,27 +5675,33 @@ pub async fn put_restore_opts(
     // the OutputLocation metadata instead of a write to `OutputLocation.S3`
     // (backlog#1341). RestoreObject rejects SELECT at the API boundary; this
     // is the fail-closed backstop for any other caller.
-    if rreq
-        .type_
-        .as_ref()
-        .is_some_and(|type_| type_.as_str() == RestoreRequestType::SELECT)
-    {
+    if rreq.type_.as_ref().is_some_and(|type_| type_.as_str() == "SELECT") {
         return Err(std::io::Error::other("SELECT restore requests are not supported"));
     }
     for (k, v) in oi.user_defined.iter() {
         meta.insert(k.to_string(), v.clone());
     }
+    // The fleet capability gate guarantees physical copy-back support. Keep
+    // the completed transition identity for orphan recovery and remote cleanup.
     rustfs_utils::http::metadata_compat::remove_str(&mut meta, rustfs_utils::http::metadata_compat::SUFFIX_RESTORE_OPERATION_ID);
-    rustfs_utils::http::metadata_compat::remove_str(&mut meta, rustfs_utils::http::metadata_compat::SUFFIX_RESTORE_WORKER_LOCK);
     if !oi.user_tags.is_empty() {
         meta.insert(AMZ_OBJECT_TAGGING.to_string(), (*oi.user_tags).clone());
     }
-    let restore_expiry = lifecycle::expected_expiry_time(OffsetDateTime::now_utc(), rreq.days.unwrap_or(1));
+    // Finalization publishes completion and its expiry under the object lock.
+    // The local copy-back commit must not make unfinished work eligible for expiry.
+    if let Some(expires) = oi.expires {
+        meta.insert(
+            "expires".to_string(),
+            expires
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(std::io::Error::other)?,
+        );
+    }
     meta.insert(
         metadata_keys::RESTORE.to_string(),
         RestoreStatus {
-            is_restore_in_progress: Some(false),
-            restore_expiry_date: Some(restore_expiry),
+            is_restore_in_progress: Some(true),
+            restore_expiry_date: None,
         }
         .to_string(),
     );
@@ -5376,7 +5715,7 @@ pub async fn put_restore_opts(
         // computed MD5 is not the object's public plaintext ETag.
         preserve_etag: oi.etag.clone(),
         shard_integrity_write_mode: Some(oi.shard_integrity_write_mode()),
-        //expires:           oi.expires,
+        restore_copyback: true,
         ..Default::default()
     })
 }
@@ -5395,6 +5734,18 @@ impl LifecycleOps for ObjectInfo {
         if self.transitioned_object.status != lifecycle::TRANSITION_COMPLETE {
             return false;
         }
+        if rustfs_utils::http::metadata_compat::get_consistent_str(
+            &self.user_defined,
+            rustfs_utils::http::metadata_compat::SUFFIX_RESTORE_COPYBACK,
+        ) == Some(rustfs_utils::http::metadata_compat::RESTORE_COPYBACK_PROTOCOL_V1)
+            && self
+                .user_defined
+                .get(metadata_keys::RESTORE)
+                .and_then(|value| rustfs_filemeta::parse_restore_obj_status(value).ok())
+                .is_some_and(|status| status.is_restore_in_progress == Some(true))
+        {
+            return false;
+        }
         !is_restored_object_on_disk(&self.user_defined)
     }
 }
@@ -5406,32 +5757,32 @@ pub trait RestoreRequestOps {
 impl RestoreRequestOps for RestoreRequest {
     fn validate(&self, _api: Arc<ECStore>) -> Result<(), std::io::Error> {
         // SELECT type requires select_parameters, and vice versa
-        if self.type_.as_ref().is_none_or(|t| t.as_str() != RestoreRequestType::SELECT) && self.select_parameters.is_some() {
+        if self.type_.as_ref().is_none_or(|t| t.as_str() != "SELECT") && self.select_parameters.is_some() {
             return Err(std::io::Error::other("Select parameters can only be specified with SELECT request type"));
         }
         if let Some(type_) = &self.type_
-            && type_.as_str() == RestoreRequestType::SELECT
+            && type_.as_str() == "SELECT"
             && self.select_parameters.is_none()
         {
             return Err(std::io::Error::other("SELECT restore request requires select parameters to be specified"));
         }
 
         // OutputLocation is only valid for SELECT requests
-        if self.type_.as_ref().is_none_or(|t| t.as_str() != RestoreRequestType::SELECT) && self.output_location.is_some() {
+        if self.type_.as_ref().is_none_or(|t| t.as_str() != "SELECT") && self.output_location.is_some() {
             return Err(std::io::Error::other("OutputLocation can only be specified with SELECT request type"));
         }
         select_restore_s3_location(self)?;
 
         // Days must not be specified with SELECT requests
         if let Some(type_) = &self.type_
-            && type_.as_str() == RestoreRequestType::SELECT
+            && type_.as_str() == "SELECT"
             && self.days.is_some_and(|d| d > 0)
         {
             return Err(std::io::Error::other("Days cannot be specified with SELECT restore request"));
         }
 
         // For non-SELECT requests, days must be at least 1
-        if self.type_.is_none() && self.days.is_none_or(|d| d <= 0) {
+        if !valid_restore_days(self) {
             return Err(std::io::Error::other("restoration days should be at least 1"));
         }
 
@@ -5439,34 +5790,37 @@ impl RestoreRequestOps for RestoreRequest {
     }
 }
 
+fn valid_restore_days(request: &RestoreRequest) -> bool {
+    request.type_.as_deref() == Some("SELECT") || request.days.is_some_and(|days| days > 0)
+}
+
 const _MAX_RESTORE_OBJECT_REQUEST_SIZE: i64 = 2 << 20;
 
 /// Builds an exact-version lifecycle delete target with the concrete
 /// generation observed by the evaluator. The null S3 version ID is reusable,
-/// so null data versions additionally require a write-unique data directory.
+/// so a null data version needs a body revision that survives pool movement.
 pub fn lifecycle_version_delete_target(oi: &ObjectInfo) -> Option<ObjectToDelete> {
     let version_id = oi.version_id?;
-    if version_id.is_nil()
-        && ((!oi.delete_marker && oi.data_dir.is_none_or(|data_dir| data_dir.is_nil()))
-            || (oi.delete_marker && oi.mod_time.is_none_or(|mod_time| mod_time == OffsetDateTime::UNIX_EPOCH)))
-    {
-        return None;
-    }
-
     let target = ObjectToDelete {
         object_name: oi.name.clone(),
         version_id: Some(version_id),
         ..Default::default()
     };
-    Some(if version_id.is_nil() {
-        target.with_expected_identity(oi.data_dir, oi.mod_time, oi.delete_marker)
+    if !version_id.is_nil() {
+        return Some(target);
+    }
+    let revision = if oi.delete_marker {
+        oi.mod_time.filter(|time| *time != OffsetDateTime::UNIX_EPOCH)?;
+        oi.data_dir
     } else {
-        target
-    })
+        oi.data_dir.filter(|id| !id.is_nil())?;
+        oi.logical_body_revision()
+    };
+    Some(target.with_expected_identity(revision, oi.mod_time, oi.delete_marker))
 }
 
 pub async fn eval_action_from_lifecycle(
-    lc: &BucketLifecycleConfiguration,
+    lc: &PersistedLifecycleConfiguration,
     lock_config: Option<&ObjectLockConfiguration>,
     oi: &ObjectInfo,
 ) -> lifecycle::Event {
@@ -5622,17 +5976,27 @@ fn lifecycle_action_blocked_by_replication(action: IlmAction, oi: &ObjectInfo) -
     replication_sink::lifecycle_action_waits_for_replication(action) && lifecycle_replication_blocks_action(oi)
 }
 
-fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
+pub(crate) fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
     replication_sink::replication_status_blocks_lifecycle(&oi.replication_status) || oi.version_purge_status.is_pending()
 }
 
 pub async fn apply_transition_rule(event: &lifecycle::Event, src: &LcEventSrc, oi: &ObjectInfo) -> bool {
+    apply_transition_rule_with_incarnation(event, src, oi, None).await
+}
+
+pub async fn apply_transition_rule_with_incarnation(
+    event: &lifecycle::Event,
+    src: &LcEventSrc,
+    oi: &ObjectInfo,
+    notification_bucket_incarnation: Option<Uuid>,
+) -> bool {
     if oi.delete_marker || oi.is_dir {
         return false;
     }
     runtime_sources::transition_state_handle()
-        .queue_transition_task(oi, event, src)
+        .queue_transition_task_outcome(None, oi, event, src, None, notification_bucket_incarnation)
         .await
+        .is_handled()
 }
 
 async fn acquire_lifecycle_publication_guard(api: &ECStore, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard, Error> {
@@ -5681,10 +6045,14 @@ pub(crate) async fn lifecycle_expiry_publication_guard(
 async fn lifecycle_transition_publication_guard(
     api: &ECStore,
     oi: &ObjectInfo,
+    expected_incarnation: Option<Uuid>,
 ) -> Option<(rustfs_lock::NamespaceLockGuard, Uuid)> {
     let result: std::result::Result<(rustfs_lock::NamespaceLockGuard, Uuid), Error> = async {
         let guard = acquire_lifecycle_publication_guard(api, &oi.bucket).await?;
         let configs = metadata_boundary::get_expiry_configs(api, &oi.bucket).await?;
+        if expected_incarnation.is_some_and(|expected| expected != configs.bucket_incarnation_id) {
+            return Err(Error::PreconditionFailed);
+        }
         Ok((guard, configs.bucket_incarnation_id))
     }
     .await;
@@ -5762,6 +6130,9 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
     bucket_incarnation_id: Uuid,
     lock_lost_signal: Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
 ) -> bool {
+    let Some(expiry_policy) = lc_event.expiry_policy.clone() else {
+        return false;
+    };
     let Some(publication_guard) = lifecycle_expiry_publication_guard(&api, &oi.bucket, &oi.name, bucket_incarnation_id).await
     else {
         return false;
@@ -5792,10 +6163,14 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
         versioned,
         version_suspended,
         expiration: ExpirationOptions { expire: true },
+        lifecycle_expiry_policy: Some(expiry_policy),
         delete_replication_config_snapshot: Some(Arc::new(snapshot)),
         expected_bucket_incarnation_id: Some(bucket_incarnation_id),
         ..Default::default()
     };
+    if expiry_needs_current_identity(lc_event) {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
+    }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
@@ -5866,7 +6241,7 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
     {
         accounting.commit(size).await;
     }
-    schedule_lifecycle_replication_delete_if_needed(oi, &dobj).await;
+    schedule_lifecycle_replication_delete_if_needed(oi, &dobj, bucket_incarnation_id).await;
 
     // The object (or all its versions, for delete_all) was expired; evict any
     // cached body so dead bytes do not sit resident until TTL (ODC-26). The
@@ -5882,7 +6257,7 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
     //let tags = LcAuditEvent::new(lc_event.clone(), src.clone()).tags();
     //tags["version-id"] = dobj.version_id;
 
-    emit_non_transitioned_expiration_event(lc_event.action, oi, dobj);
+    emit_non_transitioned_expiration_event(lc_event.action, oi, dobj, bucket_incarnation_id);
 
     if lc_event.action != IlmAction::NoneAction {
         let mut num_versions = 1_u64;
@@ -6034,22 +6409,19 @@ fn lifecycle_deleted_object(oi: &ObjectInfo, dobj: &ObjectInfo) -> DeletedObject
     }
 }
 
-async fn schedule_lifecycle_replication_delete_if_needed(oi: &ObjectInfo, dobj: &ObjectInfo) {
+async fn schedule_lifecycle_replication_delete_if_needed(oi: &ObjectInfo, dobj: &ObjectInfo, bucket_incarnation_id: Uuid) {
     let delete_object = lifecycle_deleted_object(oi, dobj);
     if delete_object.replication_state.is_none() {
         return;
     }
-    replication_sink::schedule_delete(oi.bucket.clone(), delete_object).await;
+    replication_sink::schedule_delete(oi.bucket.clone(), delete_object, Some(bucket_incarnation_id)).await;
 }
 
 async fn lifecycle_delete_config_snapshot(api: &ECStore, oi: &ObjectInfo) -> Result<DeleteReplicationConfigSnapshot, Error> {
     ReplicationObjectBridge::delete_request_config(api, &oi.bucket).await
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "lifecycle action dispatcher (backlog#1823)")]
 pub async fn apply_lifecycle_action(event: &lifecycle::Event, src: &LcEventSrc, oi: &ObjectInfo) -> bool {
     let mut success = false;
     match event.action {
@@ -6073,8 +6445,9 @@ pub async fn apply_lifecycle_action(event: &lifecycle::Event, src: &LcEventSrc, 
 mod tests {
     use super::expiry_worker_count;
     use super::lifecycle_transition_publication_guard;
+    use super::metadata_boundary::get_expiry_configs;
     use super::{
-        DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS, DEFAULT_TRANSITION_QUEUE_CAPACITY, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX,
+        DATE_EXPIRY_EXISTING_OBJECTS_GRACE, DEFAULT_TRANSITION_QUEUE_CAPACITY, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX,
         DEFAULT_TRANSITION_WORKERS_CAP, EVENT_LIFECYCLE_EVALUATION_FAILED, EVENT_LIFECYCLE_EXPIRED_DETECTED,
         EVENT_LIFECYCLE_NOT_ENQUEUED, ExpiryState, ExpiryTask, FreeVersionTask, ManualTransitionJobRecoveryOutcome,
         ManualTransitionQueueSnapshot, ManualTransitionRunOptions, ManualTransitionRunReport, StaleMultipartUploadCandidate,
@@ -6083,18 +6456,18 @@ mod tests {
         cleanup_empty_multipart_sha_dirs_on_local_disks, cleanup_stale_multipart_uploads_once_at,
         enqueue_recovered_free_version_with_state, enqueue_transition_for_existing_objects_scoped,
         enqueue_transition_with_lifecycle, enqueue_transition_with_lifecycle_report, eval_action_from_lifecycle,
-        get_lock_acquire_timeout, is_lifecycle_expiry_already_gone, jitter_tier_free_version_recovery_delay,
-        lifecycle_action_blocked_by_replication, lifecycle_delete_all_versions_replication_scan, lifecycle_deleted_object,
-        lifecycle_replication_blocks_action, lifecycle_rule_has_date_expiration, lifecycle_version_delete_target,
-        manual_transition_duration_elapsed, manual_transition_has_more_after_limit, manual_transition_recovery_progress_sink,
-        manual_transition_version_marker, manual_transition_worker_failure_reason,
-        mark_delete_opts_skip_decommissioned_on_remote_success, merge_stale_multipart_candidate,
-        persist_manual_transition_job_progress_if_owned, persist_manual_transition_page_checkpoint,
-        recover_manual_transition_job, recover_manual_transition_jobs, resolve_tier_free_version_recovery_enabled,
-        resolve_transition_queue_capacity, resolve_transition_queue_send_timeout, resolve_transition_worker_count,
-        resolve_transition_workers_absolute_max, run_tier_free_version_recovery_coordinator, run_tier_free_version_recovery_loop,
-        select_restore_s3_location, set_lifecycle_observability_observer, set_recovered_free_version_enqueue_observer,
-        should_defer_date_expiry_for_recent_config_update, transitioned_cleanup_tuple, transitioned_object_delete_opts,
+        existing_date_expiry_grace_remaining, get_lock_acquire_timeout, is_lifecycle_expiry_already_gone,
+        jitter_tier_free_version_recovery_delay, lifecycle_action_blocked_by_replication,
+        lifecycle_delete_all_versions_replication_scan, lifecycle_deleted_object, lifecycle_replication_blocks_action,
+        lifecycle_rule_has_date_expiration, lifecycle_version_delete_target, manual_transition_duration_elapsed,
+        manual_transition_has_more_after_limit, manual_transition_recovery_progress_sink, manual_transition_version_marker,
+        manual_transition_worker_failure_reason, mark_delete_opts_skip_decommissioned_on_remote_success,
+        merge_stale_multipart_candidate, persist_manual_transition_job_progress_if_owned,
+        persist_manual_transition_page_checkpoint, recover_manual_transition_job, recover_manual_transition_jobs,
+        resolve_tier_free_version_recovery_enabled, resolve_transition_queue_capacity, resolve_transition_queue_send_timeout,
+        resolve_transition_worker_count, resolve_transition_workers_absolute_max, run_ilm_recovery_coordinator,
+        run_tier_free_version_recovery_loop, select_restore_s3_location, set_lifecycle_observability_observer,
+        set_recovered_free_version_enqueue_observer, transitioned_cleanup_tuple, transitioned_object_delete_opts,
         wait_for_tier_free_version_recovery,
     };
     #[cfg(feature = "test-util")]
@@ -6121,7 +6494,7 @@ mod tests {
         save_manual_transition_scope_admission_if_current, save_manual_transition_task_if_absent,
         save_manual_transition_worker_result_if_absent,
     };
-    use crate::bucket::lifecycle::replication_sink::{ReplicationStatusType, VersionPurgeStatusType};
+    use crate::bucket::lifecycle::replication_sink::{self, ReplicationStatusType, VersionPurgeStatusType};
     use crate::bucket::lifecycle::runtime_boundary as runtime_sources;
     use crate::bucket::lifecycle::tier_free_version_recovery::{
         FreeVersionRecoveryStats, RecoveryWalkTestAction, RecoveryWorkBudget, list_tier_free_versions,
@@ -6166,14 +6539,19 @@ mod tests {
     use rustfs_data_usage::TierStats;
     use rustfs_filemeta::metadata_keys;
     use rustfs_filemeta::{FileInfo, FileMeta};
+    use rustfs_gateway_types::dto::MetadataEntry;
+    use rustfs_gateway_types::persistence::{
+        PersistedDefaultRetention as DefaultRetention, PersistedObjectLockConfiguration as ObjectLockConfiguration,
+        PersistedObjectLockRule as ObjectLockRule,
+    };
+    use rustfs_gateway_types::persistence::{
+        PersistedLifecycleConfiguration, PersistedLifecycleExpiration, PersistedLifecycleRule,
+        PersistedNoncurrentVersionExpiration, PersistedTransition,
+    };
+    use rustfs_lifecycle::{RestoreOutputLocation as OutputLocation, RestoreRequest, RestoreS3Location as S3Location};
     #[cfg(feature = "test-util")]
     use rustfs_s3_client::transition_api::ReaderImpl;
     use rustfs_scanner_metrics::metrics::{IlmAction, global_metrics};
-    use s3s::dto::{
-        BucketLifecycleConfiguration, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, MetadataEntry,
-        NoncurrentVersionExpiration, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule,
-        OutputLocation, RestoreRequest, RestoreRequestType, S3Location, Timestamp, Transition, TransitionStorageClass,
-    };
     use serial_test::serial;
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
@@ -6205,10 +6583,18 @@ mod tests {
         lock: Arc<rustfs_lock::NamespaceLock>,
         owner: String,
     ) -> crate::error::Result<Option<rustfs_lock::NamespaceLockGuard>> {
+        acquire_ilm_recovery_test_lock(lock, owner, super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK).await
+    }
+
+    async fn acquire_ilm_recovery_test_lock(
+        lock: Arc<rustfs_lock::NamespaceLock>,
+        owner: String,
+        lock_name: &'static str,
+    ) -> crate::error::Result<Option<rustfs_lock::NamespaceLockGuard>> {
         // Keep this lease longer than the virtual-time cooldown/idle advances;
         // production uses the namespace wrapper's renewable 30-second lease.
         lock.lock_guard(
-            rustfs_lock::ObjectKey::new(crate::disk::RUSTFS_META_BUCKET, super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK),
+            rustfs_lock::ObjectKey::new(crate::disk::RUSTFS_META_BUCKET, lock_name),
             &owner,
             StdDuration::from_millis(5),
             StdDuration::from_secs(3600),
@@ -6219,6 +6605,154 @@ mod tests {
 
     fn recovery_test_retry_delay() -> StdDuration {
         StdDuration::from_secs(15)
+    }
+
+    fn ilm_worker_test_retry_delay() -> StdDuration {
+        StdDuration::from_millis(10)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ilm_periodic_workers_hold_namespace_lease_through_cleanup_and_survivor_takeover() {
+        let (_, store) = setup_test_env().await;
+        for worker_lock in [
+            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+            super::TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK,
+            super::RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK,
+        ] {
+            let lock_name = format!("{worker_lock}/test-{}", Uuid::new_v4());
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (cleanup_tx, mut cleanup_rx) = tokio::sync::mpsc::unbounded_channel();
+            let finish_cleanup = Arc::new(tokio::sync::Notify::new());
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut tasks = Vec::new();
+            let mut cancels = Vec::new();
+
+            for node in 0..2 {
+                let cancel = CancellationToken::new();
+                cancels.push(cancel.clone());
+                let started_tx = started_tx.clone();
+                let cleanup_tx = cleanup_tx.clone();
+                let finish_cleanup = Arc::clone(&finish_cleanup);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                tasks.push(super::spawn_leased_ilm_recovery(
+                    Arc::clone(&store),
+                    cancel,
+                    lock_name.clone(),
+                    ilm_worker_test_retry_delay,
+                    move |_store, leader_cancel| {
+                        let started_tx = started_tx.clone();
+                        let cleanup_tx = cleanup_tx.clone();
+                        let finish_cleanup = Arc::clone(&finish_cleanup);
+                        let active = Arc::clone(&active);
+                        let peak = Arc::clone(&peak);
+                        async move {
+                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(count, Ordering::SeqCst);
+                            started_tx.send(node).expect("observe periodic recovery entry");
+                            leader_cancel.cancelled().await;
+                            if node == 0 {
+                                cleanup_tx.send(()).expect("observe cancelled leader cleanup");
+                                finish_cleanup.notified().await;
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    },
+                ));
+                if node == 0 {
+                    assert_eq!(
+                        tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv())
+                            .await
+                            .expect("first worker acquires"),
+                        Some(0)
+                    );
+                }
+            }
+
+            cancels[0].cancel();
+            tokio::time::timeout(StdDuration::from_secs(5), cleanup_rx.recv())
+                .await
+                .expect("leader observes cancellation")
+                .expect("leader begins cleanup");
+            // Probe the real namespace rather than assuming a quiet observer
+            // means that the competing worker has already tried acquiring it.
+            let probe = store
+                .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, &lock_name)
+                .await
+                .expect("probe namespace");
+            let held_during_cleanup = match probe.get_write_lock_quiet(StdDuration::from_millis(20)).await {
+                Ok(mut guard) => {
+                    guard.release();
+                    false
+                }
+                Err(rustfs_lock::LockError::Timeout { .. }) => true,
+                Err(err) => panic!("unexpected namespace probe error: {err}"),
+            };
+            let active_during_cleanup = active.load(Ordering::SeqCst);
+            finish_cleanup.notify_one();
+            let successor = tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv()).await;
+            cancels[1].cancel();
+            for task in tasks {
+                tokio::time::timeout(StdDuration::from_secs(5), task)
+                    .await
+                    .expect("periodic worker shuts down after cleanup")
+                    .expect("periodic worker does not panic");
+            }
+            assert!(held_during_cleanup, "{worker_lock}: lease released before recovery cleanup finished");
+            assert_eq!(active_during_cleanup, 1, "{worker_lock}: no concurrent recovery during cleanup");
+            assert_eq!(successor.expect("survivor acquires without startup stagger"), Some(1));
+            assert_eq!(peak.load(Ordering::SeqCst), 1, "{worker_lock}: single recovery owner");
+            assert_eq!(active.load(Ordering::SeqCst), 0, "{worker_lock}: all recovery cleanup completed");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ilm_periodic_workers_use_independent_namespace_leases() {
+        let (_, store) = setup_test_env().await;
+        let round = Uuid::new_v4();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        let mut cancels = Vec::new();
+        for worker_lock in [
+            super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
+            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+            super::TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK,
+            super::RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK,
+        ] {
+            let cancel = CancellationToken::new();
+            cancels.push(cancel.clone());
+            let started_tx = started_tx.clone();
+            tasks.push(super::spawn_leased_ilm_recovery(
+                Arc::clone(&store),
+                cancel,
+                format!("{worker_lock}/{round}"),
+                ilm_worker_test_retry_delay,
+                move |_store, leader_cancel| {
+                    let started_tx = started_tx.clone();
+                    async move {
+                        started_tx.send(worker_lock).expect("observe independently leased worker");
+                        leader_cancel.cancelled().await;
+                    }
+                },
+            ));
+        }
+        let mut started = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let worker = tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv())
+                .await
+                .expect("unrelated periodic sweeps must not serialize behind one lease")
+                .expect("periodic recovery starts");
+            assert!(started.insert(worker), "each worker starts exactly once while its lease is held");
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            task.await.expect("independently leased worker shuts down");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6234,9 +6768,10 @@ mod tests {
             let lock = Arc::clone(&lock);
             let pages_tx = pages_tx.clone();
             tasks.push(tokio::spawn(async move {
-                run_tier_free_version_recovery_coordinator(
+                run_ilm_recovery_coordinator(
                     cancel,
                     recovery_test_retry_delay,
+                    super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                     move || acquire_recovery_test_lock(Arc::clone(&lock), format!("node-{node}")),
                     move |leader_cancel| {
                         let pages_tx = pages_tx.clone();
@@ -6308,9 +6843,10 @@ mod tests {
         let observed_cleanup = Arc::clone(&cleanup_started);
         let release_cleanup = Arc::clone(&finish_cleanup);
         let task = tokio::spawn(async move {
-            run_tier_free_version_recovery_coordinator(
+            run_ilm_recovery_coordinator(
                 loop_cancel,
                 recovery_test_retry_delay,
+                super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                 move || acquire_recovery_test_lock(Arc::clone(&lock), "old-leader".to_string()),
                 move |leader_cancel| {
                     let page_tx = page_tx.clone();
@@ -6360,9 +6896,10 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let observed_attempts = Arc::clone(&attempts);
         let task = tokio::spawn(async move {
-            run_tier_free_version_recovery_coordinator(
+            run_ilm_recovery_coordinator(
                 loop_cancel,
                 recovery_test_retry_delay,
+                super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                 move || {
                     observed_attempts.fetch_add(1, Ordering::SeqCst);
                     std::future::ready(Err(rustfs_lock::LockError::InsufficientNodes {
@@ -6384,6 +6921,80 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         cancel.cancel();
         task.await.expect("a follower should respond to shutdown during retry wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn wide_cluster_ilm_recovery_leader_coordinator_elects_single_leader_and_fails_over() {
+        let (lock, _clients) = recovery_test_lock();
+        let active_leaders = Arc::new(AtomicUsize::new(0));
+        let (elected_tx, mut elected_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        let mut cancels = Vec::new();
+        for node in 0..8 {
+            let cancel = CancellationToken::new();
+            cancels.push(cancel.clone());
+            let lock = Arc::clone(&lock);
+            let active_leaders = Arc::clone(&active_leaders);
+            let elected_tx = elected_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                super::run_ilm_recovery_coordinator(
+                    cancel,
+                    recovery_test_retry_delay,
+                    super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+                    move || {
+                        acquire_ilm_recovery_test_lock(
+                            Arc::clone(&lock),
+                            format!("ilm-node-{node}"),
+                            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+                        )
+                    },
+                    move |leader_cancel| {
+                        let active_leaders = Arc::clone(&active_leaders);
+                        let elected_tx = elected_tx.clone();
+                        async move {
+                            let concurrent = active_leaders.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert_eq!(concurrent, 1, "at most one node may run wide-cluster ILM recovery sweeps");
+                            elected_tx.send(node).expect("leader observer should remain open");
+                            leader_cancel.cancelled().await;
+                            active_leaders.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await;
+            }));
+        }
+        let first_leader = tokio::time::timeout(StdDuration::from_secs(5), elected_rx.recv())
+            .await
+            .expect("one node should win ILM recovery lease")
+            .expect("elected leader id");
+        // Advance across several follower retry intervals: no second leader may start.
+        for _ in 0..4 {
+            tokio::time::advance(StdDuration::from_secs(20)).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                elected_rx.try_recv().is_err(),
+                "non-leader survivors must remain idle while leader holds the lease"
+            );
+            assert_eq!(active_leaders.load(Ordering::SeqCst), 1);
+        }
+        // Simulate leader stop/failure: a surviving node must seamlessly take over.
+        cancels[first_leader].cancel();
+        let failover_leader = tokio::time::timeout(StdDuration::from_secs(30), elected_rx.recv())
+            .await
+            .expect("a surviving node must take over ILM recovery after leader exits")
+            .expect("failover leader id");
+        assert_ne!(failover_leader, first_leader);
+        assert_eq!(active_leaders.load(Ordering::SeqCst), 1);
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            task.await.expect("all ILM recovery coordinators should shut down cleanly");
+        }
+        assert_eq!(active_leaders.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -6423,6 +7034,7 @@ mod tests {
             next_object_marker: truncated.then(|| "object".to_string()),
             scanned_entries: 1,
             buckets_scanned: 1,
+            unreadable_objects: 0,
             truncated,
         }
     }
@@ -7008,6 +7620,25 @@ mod tests {
             TierConfigMgr::active_operation_lease_count(&manager, &tier).await,
             0,
             "tier generation lease should release after EOF"
+        );
+        let unread = get_transitioned_object_reader_with_tier_manager(
+            &object_info.bucket,
+            &object_info.name,
+            &None,
+            &HeaderMap::new(),
+            &object_info,
+            &ObjectOptions::default(),
+            &manager,
+            None,
+        )
+        .await
+        .expect("open an unread transitioned response");
+        assert_eq!(TierConfigMgr::active_operation_lease_count(&manager, &tier).await, 1);
+        drop(unread);
+        assert_eq!(
+            TierConfigMgr::active_operation_lease_count(&manager, &tier).await,
+            0,
+            "canceling an unread response must release the tier lease"
         );
     }
 
@@ -8922,6 +9553,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transition_dedup_keeps_recreated_bucket_admissions_independent() {
+        let state = TransitionState::new_with_capacity(2);
+        let object = ObjectInfo {
+            bucket: "bucket".to_string(),
+            name: "same-key".to_string(),
+            ..Default::default()
+        };
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let event = lifecycle::Event {
+            action: IlmAction::TransitionAction,
+            ..Default::default()
+        };
+        for identity in [first, second] {
+            assert_eq!(
+                state
+                    .queue_transition_task_outcome(None, &object, &event, &LcEventSrc::Scanner, None, Some(identity))
+                    .await,
+                TransitionEnqueueOutcome::Queued
+            );
+        }
+        state.release_transition(&object, Some(first));
+        assert!(
+            !state.reserve_transition(&object, Some(second)),
+            "finishing the old incarnation must retain the new claim"
+        );
+        assert!(state.reserve_transition(&object, Some(first)), "only the old claim was released");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn queued_transition_notifications_keep_the_admitted_bucket_incarnation() {
+        use super::metadata_boundary::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::services::event_notification::test_recorder;
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "queued-transition-notification-origin";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create original bucket");
+        let original = store.bucket_incarnation_id(bucket).await.expect("original identity");
+        let state = TransitionState::new_with_capacity(2);
+        let event = lifecycle::Event {
+            action: IlmAction::TransitionVersionAction,
+            storage_class: "missing-tier".to_string(),
+            ..Default::default()
+        };
+        for (name, identity) in [("known-old", Some(original)), ("unknown-replay", None)] {
+            let object = ObjectInfo {
+                bucket: bucket.to_string(),
+                name: name.to_string(),
+                version_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            };
+            assert_eq!(
+                state
+                    .queue_transition_task_outcome(None, &object, &event, &LcEventSrc::Scanner, None, identity)
+                    .await,
+                TransitionEnqueueOutcome::Queued
+            );
+        }
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("delete original bucket");
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("recreate bucket");
+        let replacement = store.bucket_incarnation_id(bucket).await.expect("replacement identity");
+        assert_ne!(original, replacement);
+        test_recorder::install();
+        for expected in [Some(original), None] {
+            let task = state
+                .transition_rx
+                .recv()
+                .await
+                .expect("receive queued transition")
+                .expect("transition task");
+            assert_eq!(task.notification_bucket_incarnation, expected);
+            let (identity, result) = super::transition_object(
+                store.clone(),
+                &task.obj_info,
+                super::LcAuditEvent::new(task.event, task.src),
+                task.notification_bucket_incarnation,
+            )
+            .await;
+            assert!(result.is_err(), "the old version cannot transition in the replacement");
+            assert_eq!(identity, expected);
+            super::emit_transition_failed_event(task.obj_info, identity);
+        }
+        let events = test_recorder::recorded_for_bucket(bucket);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].bucket_incarnation_id, Some(original));
+        assert_eq!(events[1].bucket_incarnation_id, None);
+        assert!(events.iter().all(|event| event.bucket_incarnation_id != Some(replacement)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn successful_recovered_transition_keeps_unknown_notification_origin_unbound() {
+        use super::metadata_boundary::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::services::event_notification::test_recorder;
+        use crate::services::tier::test_util::register_mock_tier;
+        use rustfs_s3_types::EventName;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("recovered-notify-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let object = "object";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create transition bucket");
+        let mut reader = PutObjReader::from_vec(b"transition payload".to_vec());
+        store
+            .put_object(&bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("seed transition object");
+        let object_info = store
+            .get_object_info(&bucket, object, &ObjectOptions::default())
+            .await
+            .expect("read transition object");
+        let tier = format!("COLDTIER{}", &Uuid::new_v4().simple().to_string()[..8]).to_uppercase();
+        register_mock_tier(&store.tier_config_mgr(), &tier).await;
+        test_recorder::install();
+
+        let (origin, result) = super::transition_object(
+            store,
+            &object_info,
+            super::LcAuditEvent::new(
+                lifecycle::Event {
+                    action: IlmAction::TransitionAction,
+                    storage_class: tier,
+                    ..Default::default()
+                },
+                LcEventSrc::Scanner,
+            ),
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "recovered transition should complete: {result:?}");
+        assert_eq!(origin, None);
+
+        let events = test_recorder::recorded_for_bucket(&bucket);
+        let transition = events
+            .iter()
+            .find(|event| event.event_name == EventName::LifecycleTransition.as_str())
+            .expect("successful transition should emit its native lifecycle event");
+        assert_eq!(transition.bucket_incarnation_id, None);
+    }
+
+    #[tokio::test]
     #[serial]
     async fn scanner_transition_enqueue_reports_full_queue() {
         let state = TransitionState::new_with_capacity(1);
@@ -8988,7 +9773,7 @@ mod tests {
             .await
             .expect("queue should remain open")
             .expect("first queued transition task should be present");
-        state.release_transition(&first_task.obj_info);
+        state.release_transition(&first_task.obj_info, first_task.notification_bucket_incarnation);
 
         assert!(
             deferred.await,
@@ -9180,7 +9965,19 @@ mod tests {
             output_location,
             select_parameters: None,
             tier: None,
-            type_: Some(RestoreRequestType::from_static(RestoreRequestType::SELECT)),
+            type_: Some("SELECT".to_owned()),
+        }
+    }
+
+    #[test]
+    fn standard_restore_days_are_positive_with_or_without_type() {
+        let mut request = select_restore_request(None);
+        for kind in [None, Some("STANDARD".to_owned())] {
+            request.type_ = kind;
+            for days in [None, Some(0), Some(-1), Some(1)] {
+                request.days = days;
+                assert_eq!(super::valid_restore_days(&request), days == Some(1));
+            }
         }
     }
 
@@ -9316,19 +10113,24 @@ mod tests {
     #[test]
     #[serial]
     fn expiry_worker_count_resolves_all_env_states() {
-        let default = std::cmp::min(num_cpus::get(), 16);
+        let default = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+        let parallelism = crate::runtime::instance::InstanceContext::new().worker_parallelism();
 
         with_expiry_worker_env(None, || {
-            assert_eq!(expiry_worker_count(), default, "unset env must fall back to min(cpus, 16)");
+            assert_eq!(expiry_worker_count(parallelism), default, "unset env must fall back to min(cpus, 16)");
         });
         with_expiry_worker_env(Some("0"), || {
-            assert_eq!(expiry_worker_count(), default, "zero must fall back instead of spawning zero workers");
+            assert_eq!(
+                expiry_worker_count(parallelism),
+                default,
+                "zero must fall back instead of spawning zero workers"
+            );
         });
-        with_expiry_worker_env(Some("4"), || {
-            assert_eq!(expiry_worker_count(), 4, "a valid positive value must win");
+        with_expiry_worker_env(Some("32"), || {
+            assert_eq!(expiry_worker_count(parallelism), 32, "an explicit count may exceed the default cap");
         });
         with_expiry_worker_env(Some("not-a-number"), || {
-            assert_eq!(expiry_worker_count(), default, "garbage must fall back to the default");
+            assert_eq!(expiry_worker_count(parallelism), default, "garbage must fall back to the default");
         });
     }
 
@@ -9497,12 +10299,12 @@ mod tests {
 
     #[test]
     fn lifecycle_rule_has_date_expiration_detects_enabled_date_rule() {
-        let lc = BucketLifecycleConfiguration {
+        let lc = PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
-                    date: Some(Timestamp::from(OffsetDateTime::now_utc())),
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
+                    date: Some(lifecycle::format_lifecycle_date(OffsetDateTime::now_utc()).unwrap()),
                     ..Default::default()
                 }),
                 id: Some("rule-date".to_string()),
@@ -9524,9 +10326,13 @@ mod tests {
     #[serial]
     fn resolve_transition_worker_count_uses_fallback_when_env_missing() {
         with_transition_worker_env(None, None, || {
-            let (configured, absolute_max, effective) = resolve_transition_worker_count();
+            let parallelism = crate::runtime::instance::InstanceContext::new().worker_parallelism();
+            let (configured, absolute_max, effective) = resolve_transition_worker_count(parallelism);
 
-            let fallback = std::cmp::min(num_cpus::get() as i64, DEFAULT_TRANSITION_WORKERS_CAP);
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            let fallback = i64::try_from(cpus)
+                .expect("available parallelism fits in i64")
+                .min(DEFAULT_TRANSITION_WORKERS_CAP);
             assert_eq!(configured, fallback);
             assert_eq!(absolute_max, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX);
             assert_eq!(effective, fallback);
@@ -9537,7 +10343,7 @@ mod tests {
     #[serial]
     fn resolve_transition_worker_count_honors_positive_env_value() {
         with_transition_worker_env(Some("4"), Some("32"), || {
-            let (configured, absolute_max, effective) = resolve_transition_worker_count();
+            let (configured, absolute_max, effective) = resolve_transition_worker_count(std::num::NonZeroUsize::MIN);
 
             assert_eq!(configured, 4);
             assert_eq!(absolute_max, 32);
@@ -9549,7 +10355,7 @@ mod tests {
     #[serial]
     fn resolve_transition_worker_count_clamps_to_absolute_max() {
         with_transition_worker_env(Some("64"), Some("16"), || {
-            let (configured, absolute_max, effective) = resolve_transition_worker_count();
+            let (configured, absolute_max, effective) = resolve_transition_worker_count(std::num::NonZeroUsize::MIN);
 
             assert_eq!(configured, 64);
             assert_eq!(absolute_max, 16);
@@ -9561,7 +10367,7 @@ mod tests {
     #[serial]
     fn resolve_transition_worker_count_ignores_non_positive_absolute_max() {
         with_transition_worker_env(Some("4"), Some("0"), || {
-            let (configured, absolute_max, effective) = resolve_transition_worker_count();
+            let (configured, absolute_max, effective) = resolve_transition_worker_count(std::num::NonZeroUsize::MIN);
 
             assert_eq!(configured, 4);
             assert_eq!(absolute_max, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX);
@@ -9569,7 +10375,7 @@ mod tests {
         });
 
         with_transition_worker_env(Some("4"), Some("-1"), || {
-            let (configured, absolute_max, effective) = resolve_transition_worker_count();
+            let (configured, absolute_max, effective) = resolve_transition_worker_count(std::num::NonZeroUsize::MIN);
 
             assert_eq!(configured, 4);
             assert_eq!(absolute_max, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX);
@@ -9581,9 +10387,13 @@ mod tests {
     #[serial]
     fn resolve_transition_worker_count_falls_back_for_zero_value() {
         with_transition_worker_env(Some("0"), Some("32"), || {
-            let (configured, absolute_max, effective) = resolve_transition_worker_count();
+            let parallelism = crate::runtime::instance::InstanceContext::new().worker_parallelism();
+            let (configured, absolute_max, effective) = resolve_transition_worker_count(parallelism);
 
-            let fallback = std::cmp::min(num_cpus::get() as i64, DEFAULT_TRANSITION_WORKERS_CAP);
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            let fallback = i64::try_from(cpus)
+                .expect("available parallelism fits in i64")
+                .min(DEFAULT_TRANSITION_WORKERS_CAP);
             assert_eq!(configured, fallback);
             assert_eq!(absolute_max, 32);
             assert_eq!(effective, fallback);
@@ -9735,8 +10545,8 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(state.reserve_transition(&oi), "first claim must succeed");
-        assert!(!state.reserve_transition(&oi), "duplicate claim must be rejected");
+        assert!(state.reserve_transition(&oi, None), "first claim must succeed");
+        assert!(!state.reserve_transition(&oi, None), "duplicate claim must be rejected");
 
         // A different object is independent.
         let other = ObjectInfo {
@@ -9745,11 +10555,11 @@ mod tests {
             version_id: None,
             ..Default::default()
         };
-        assert!(state.reserve_transition(&other), "distinct object must claim independently");
+        assert!(state.reserve_transition(&other, None), "distinct object must claim independently");
 
         // After release, the same object can be re-claimed (later lifecycle pass).
-        state.release_transition(&oi);
-        assert!(state.reserve_transition(&oi), "re-claim after release must succeed");
+        state.release_transition(&oi, None);
+        assert!(state.reserve_transition(&oi, None), "re-claim after release must succeed");
     }
 
     #[tokio::test]
@@ -9791,10 +10601,10 @@ mod tests {
         };
 
         let first = state
-            .queue_transition_task_outcome(None, &object, &event, &LcEventSrc::Scanner, None)
+            .queue_transition_task_outcome(None, &object, &event, &LcEventSrc::Scanner, None, None)
             .await;
         let second = state
-            .queue_transition_task_outcome(None, &object, &event, &LcEventSrc::Scanner, None)
+            .queue_transition_task_outcome(None, &object, &event, &LcEventSrc::Scanner, None, None)
             .await;
 
         assert_eq!(first, TransitionEnqueueOutcome::Queued);
@@ -9822,10 +10632,10 @@ mod tests {
         };
 
         let first = state
-            .queue_transition_task_outcome(None, &first_object, &event, &LcEventSrc::Scanner, None)
+            .queue_transition_task_outcome(None, &first_object, &event, &LcEventSrc::Scanner, None, None)
             .await;
         let second = state
-            .queue_transition_task_outcome(None, &second_object, &event, &LcEventSrc::Scanner, None)
+            .queue_transition_task_outcome(None, &second_object, &event, &LcEventSrc::Scanner, None, None)
             .await;
 
         assert_eq!(first, TransitionEnqueueOutcome::Queued);
@@ -9858,7 +10668,7 @@ mod tests {
         let task_key = manual_transition_worker_result_task_key(&object.bucket, &object.name, object.version_id);
 
         let outcome = state
-            .queue_transition_task_outcome(Some(ecstore.clone()), &object, &event, &LcEventSrc::Scanner, Some(job_id))
+            .queue_transition_task_outcome(Some(ecstore.clone()), &object, &event, &LcEventSrc::Scanner, Some(job_id), None)
             .await;
 
         assert_eq!(outcome, TransitionEnqueueOutcome::Queued);
@@ -9895,14 +10705,14 @@ mod tests {
         };
 
         let failed = state
-            .queue_transition_task_outcome(Some(ecstore.clone()), &object, &event, &LcEventSrc::Scanner, Some(Uuid::nil()))
+            .queue_transition_task_outcome(Some(ecstore.clone()), &object, &event, &LcEventSrc::Scanner, Some(Uuid::nil()), None)
             .await;
 
         assert_eq!(failed, TransitionEnqueueOutcome::TaskJournalFailed);
         assert_eq!(state.transition_rx.len(), 0);
 
         let retried = state
-            .queue_transition_task_outcome(Some(ecstore), &object, &event, &LcEventSrc::Scanner, Some(Uuid::new_v4()))
+            .queue_transition_task_outcome(Some(ecstore), &object, &event, &LcEventSrc::Scanner, Some(Uuid::new_v4()), None)
             .await;
         assert_eq!(retried, TransitionEnqueueOutcome::Queued);
         assert_eq!(state.transition_rx.len(), 1);
@@ -10017,21 +10827,33 @@ mod tests {
     }
 
     #[test]
-    fn should_defer_date_expiry_for_recent_config_update_respects_grace_window() {
-        let now = OffsetDateTime::now_utc();
-        let recent = BucketLifecycleConfiguration {
-            expiry_updated_at: Some(Timestamp::from(now - time::Duration::seconds(1))),
-            rules: Vec::new(),
-        };
-        let stale = BucketLifecycleConfiguration {
-            expiry_updated_at: Some(Timestamp::from(
-                now - time::Duration::seconds(DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS + 1),
-            )),
-            rules: Vec::new(),
+    fn existing_date_expiry_grace_counts_time_since_policy_update() {
+        let now = rustfs_lifecycle::parse_lifecycle_date("2026-01-10T00:00:10Z").expect("fixed clock");
+        let config = |stamp: &str| PersistedLifecycleConfiguration {
+            expiry_updated_at: Some(stamp.to_owned()),
+            ..Default::default()
         };
 
-        assert!(should_defer_date_expiry_for_recent_config_update(&recent, now));
-        assert!(!should_defer_date_expiry_for_recent_config_update(&stale, now));
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:08.750Z"), now),
+            StdDuration::from_millis(3_750)
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:05Z"), now),
+            StdDuration::ZERO
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:12Z"), now),
+            DATE_EXPIRY_EXISTING_OBJECTS_GRACE
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&PersistedLifecycleConfiguration::default(), now),
+            StdDuration::ZERO
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("unreadable"), now),
+            DATE_EXPIRY_EXISTING_OBJECTS_GRACE
+        );
     }
 
     #[test]
@@ -10154,12 +10976,12 @@ mod tests {
         assert_eq!(deleted.version_id, None);
     }
 
-    fn expired_delete_marker_lifecycle() -> BucketLifecycleConfiguration {
-        BucketLifecycleConfiguration {
+    fn expired_delete_marker_lifecycle() -> PersistedLifecycleConfiguration {
+        PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     expired_object_delete_marker: Some(true),
                     ..Default::default()
                 }),
@@ -10175,12 +10997,12 @@ mod tests {
         }
     }
 
-    fn latest_expiration_lifecycle() -> BucketLifecycleConfiguration {
-        BucketLifecycleConfiguration {
+    fn latest_expiration_lifecycle() -> PersistedLifecycleConfiguration {
+        PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(1),
                     ..Default::default()
                 }),
@@ -10196,12 +11018,12 @@ mod tests {
         }
     }
 
-    fn current_and_noncurrent_expiration_lifecycle() -> BucketLifecycleConfiguration {
-        BucketLifecycleConfiguration {
+    fn current_and_noncurrent_expiration_lifecycle() -> PersistedLifecycleConfiguration {
+        PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(30),
                     ..Default::default()
                 }),
@@ -10209,7 +11031,7 @@ mod tests {
                 del_marker_expiration: None,
                 filter: None,
                 id: Some("expire-current-and-noncurrent".to_string()),
-                noncurrent_version_expiration: Some(NoncurrentVersionExpiration {
+                noncurrent_version_expiration: Some(PersistedNoncurrentVersionExpiration {
                     noncurrent_days: Some(1),
                     newer_noncurrent_versions: None,
                 }),
@@ -10220,12 +11042,12 @@ mod tests {
         }
     }
 
-    fn all_versions_expiration_lifecycle() -> BucketLifecycleConfiguration {
-        BucketLifecycleConfiguration {
+    fn all_versions_expiration_lifecycle() -> PersistedLifecycleConfiguration {
+        PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
-                expiration: Some(LifecycleExpiration {
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
                     days: Some(1),
                     expired_object_all_versions: Some(true),
                     ..Default::default()
@@ -10244,29 +11066,29 @@ mod tests {
 
     fn lock_enabled_without_default_retention() -> ObjectLockConfiguration {
         ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: None,
         }
     }
 
     fn lock_enabled_with_default_retention() -> ObjectLockConfiguration {
         ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: Some(ObjectLockRule {
                 default_retention: Some(DefaultRetention {
                     days: Some(30),
-                    mode: Some(ObjectLockRetentionMode::from_static(ObjectLockRetentionMode::COMPLIANCE)),
+                    mode: Some("COMPLIANCE".to_owned()),
                     years: None,
                 }),
             }),
         }
     }
 
-    fn latest_transition_lifecycle() -> BucketLifecycleConfiguration {
-        BucketLifecycleConfiguration {
+    fn latest_transition_lifecycle() -> PersistedLifecycleConfiguration {
+        PersistedLifecycleConfiguration {
             expiry_updated_at: None,
-            rules: vec![LifecycleRule {
-                status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
                 expiration: None,
                 abort_incomplete_multipart_upload: None,
                 del_marker_expiration: None,
@@ -10275,10 +11097,10 @@ mod tests {
                 noncurrent_version_expiration: None,
                 noncurrent_version_transitions: None,
                 prefix: None,
-                transitions: Some(vec![Transition {
+                transitions: Some(vec![PersistedTransition {
                     days: Some(1),
                     date: None,
-                    storage_class: Some(TransitionStorageClass::from_static("WARM")),
+                    storage_class: Some("WARM".to_owned()),
                 }]),
             }],
         }
@@ -10402,7 +11224,7 @@ mod tests {
         let lc = latest_transition_lifecycle();
         let object = current_object(ReplicationStatusType::Pending);
 
-        let queued = enqueue_transition_with_lifecycle(&object, &lc, &LcEventSrc::Scanner).await;
+        let queued = enqueue_transition_with_lifecycle(&object, &lc, &LcEventSrc::Scanner, None).await;
 
         assert!(!queued);
     }
@@ -10418,7 +11240,7 @@ mod tests {
         let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
 
         let handled =
-            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report).await;
+            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report, None).await;
 
         assert!(handled);
         assert_eq!(report.eligible, 1);
@@ -10440,7 +11262,7 @@ mod tests {
         let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
 
         let handled =
-            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report).await;
+            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report, None).await;
 
         assert!(!handled);
         assert_eq!(report.eligible, 0);
@@ -10459,7 +11281,7 @@ mod tests {
         let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
 
         let handled =
-            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report).await;
+            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report, None).await;
 
         assert!(!handled);
         assert_eq!(report.eligible, 0);
@@ -10474,7 +11296,7 @@ mod tests {
         let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
 
         let handled =
-            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report).await;
+            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report, None).await;
 
         assert!(!handled);
         assert_eq!(report.eligible, 0);
@@ -10587,7 +11409,7 @@ mod tests {
         let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
 
         let handled =
-            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report).await;
+            enqueue_transition_with_lifecycle_report(None, &object, &lc, &LcEventSrc::Scanner, &options, &mut report, None).await;
 
         assert!(!handled);
         assert_eq!(report.eligible, 0);
@@ -11245,13 +12067,7 @@ mod tests {
         let marker = marker
             .as_deref()
             .expect("production checkpoint should persist an object marker");
-        let marker_suffix = marker
-            .strip_prefix(&expected_marker)
-            .expect("production checkpoint should stop at the first page boundary");
-        assert!(
-            marker_suffix.is_empty() || marker_suffix.starts_with("[rustfs_cache:v2,"),
-            "unexpected production checkpoint marker suffix: {marker_suffix}"
-        );
+        assert_eq!(marker, expected_marker, "production checkpoint should stop at the first page boundary");
         assert_eq!(version_marker.as_deref(), Some("null"));
     }
 
@@ -12821,8 +13637,9 @@ mod tests {
 
         for (name, object, lock_config, expected) in cases {
             let object_opts = lifecycle::object_opts_from_object_info(&object);
+            let evaluator_lock_config = lock_config.clone().map(Arc::new);
             let batch_event = Evaluator::new(Arc::new(lifecycle.clone()))
-                .with_lock_retention(lock_config.clone().map(Arc::new))
+                .with_lock_retention(evaluator_lock_config)
                 .eval(&[object_opts])
                 .await
                 .expect("batch lifecycle evaluation should succeed")
@@ -12895,6 +13712,7 @@ mod tests {
             .await
             .expect("bucket incarnation should be available");
 
+        let expiry_policy = install_test_expiry_policy(&ecstore, &bucket).await;
         test_recorder::install();
 
         // One version that exists and one that never did: `delete_objects`
@@ -12913,15 +13731,24 @@ mod tests {
                 ..Default::default()
             },
         ];
+        let _ = replication_sink::take_scheduled_deletes_for_test();
         let failed = crate::bucket::lifecycle::object_handlers_common::delete_object_versions(
             &ecstore,
             &bucket,
             &targets,
-            lifecycle::Event::default(),
+            lifecycle::Event {
+                action: IlmAction::DeleteVersionAction,
+                expiry_policy: Some(expiry_policy.into()),
+                ..Default::default()
+            },
             incarnation,
         )
         .await;
         assert_eq!(failed, 0, "a missing version is not a batch failure");
+        assert!(
+            replication_sink::take_scheduled_deletes_for_test().is_empty(),
+            "a bucket without replication must not schedule deletes for removed or missing versions"
+        );
 
         let events = test_recorder::recorded_for_bucket(&bucket);
         let announced = events.iter().map(|event| event.version_id).collect::<Vec<_>>();
@@ -12946,6 +13773,97 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].version_id, Some(current_version_id));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn lifecycle_noncurrent_batch_expiry_schedules_only_matching_delete_rules() {
+        use crate::bucket::metadata::BUCKET_REPLICATION_CONFIG;
+
+        let (_disk_paths, ecstore) = setup_test_env().await;
+        for (prefix, delete_status, should_replicate) in [
+            ("other/", "Enabled", false),
+            ("logs/", "Disabled", false),
+            ("logs/", "Enabled", true),
+        ] {
+            let bucket = format!("lifecycle-repl-admission-{}", Uuid::new_v4().simple());
+            let object = "logs/object";
+            create_test_bucket(&ecstore, &bucket).await;
+            metadata_sys::update_in(
+                &ecstore.ctx,
+                &bucket,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .expect("versioning should be enabled");
+
+            let mut versions = Vec::new();
+            for body in [b"noncurrent".as_slice(), b"current".as_slice()] {
+                let mut reader = PutObjReader::from_vec(body.to_vec());
+                let version = ecstore
+                    .put_object(
+                        &bucket,
+                        object,
+                        &mut reader,
+                        &ObjectOptions {
+                            versioned: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("source version should be created");
+                versions.push(version.version_id.expect("versioned PUT must have an identity"));
+            }
+            let config = format!(
+                "<ReplicationConfiguration><Role></Role><Rule><ID>delete-rule</ID><Status>Enabled</Status>\
+                 <Prefix>{prefix}</Prefix><Destination><Bucket>arn:test</Bucket></Destination>\
+                 <DeleteReplication><Status>{delete_status}</Status></DeleteReplication>\
+                 </Rule></ReplicationConfiguration>"
+            );
+            metadata_sys::update_in(&ecstore.ctx, &bucket, BUCKET_REPLICATION_CONFIG, config.into_bytes())
+                .await
+                .expect("replication configuration should be persisted");
+            let expiry_policy = install_test_expiry_policy(&ecstore, &bucket).await;
+            let incarnation = ecstore
+                .bucket_incarnation_id_from_disk(&bucket)
+                .await
+                .expect("bucket incarnation should be available");
+            let _ = replication_sink::take_scheduled_deletes_for_test();
+            let failed = crate::bucket::lifecycle::object_handlers_common::delete_object_versions(
+                &ecstore,
+                &bucket,
+                &[ObjectToDelete {
+                    object_name: object.to_string(),
+                    version_id: Some(versions[0]),
+                    ..Default::default()
+                }],
+                lifecycle::Event {
+                    action: IlmAction::DeleteVersionAction,
+                    expiry_policy: Some(expiry_policy.into()),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await;
+            assert_eq!(failed, 0, "batch expiry should commit");
+            let scheduled = replication_sink::take_scheduled_deletes_for_test();
+            assert_eq!(scheduled.len(), usize::from(should_replicate), "prefix={prefix}, delete={delete_status}");
+            if should_replicate {
+                assert_eq!(scheduled[0].version_id, Some(versions[0]));
+                let state = scheduled[0]
+                    .replication_state
+                    .as_ref()
+                    .expect("admitted purge state must survive");
+                assert_eq!(state.version_purge_status_internal.as_deref(), Some("arn:test=PENDING;"));
+                assert!(state.purge_targets.contains_key("arn:test"));
+            }
+            let current = ecstore
+                .get_object_info(&bucket, object, &ObjectOptions::default())
+                .await
+                .expect("batch expiry must retain the current version");
+            assert_eq!(current.version_id, Some(versions[1]));
+        }
     }
 
     #[tokio::test]
@@ -13035,6 +13953,14 @@ mod tests {
         assert!(!object_infos[null_index].is_latest);
 
         let lifecycle = current_and_noncurrent_expiration_lifecycle();
+        metadata_sys::update_in(
+            &ecstore.ctx,
+            &bucket,
+            BUCKET_LIFECYCLE_CONFIG,
+            crate::bucket::utils::serialize(&lifecycle).unwrap(),
+        )
+        .await
+        .unwrap();
         let object_opts = object_infos
             .iter()
             .map(lifecycle::object_opts_from_object_info)
@@ -13282,6 +14208,105 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn immediate_expiry_without_lifecycle_skips_metadata_transaction() {
+        let (_paths, ecstore) = setup_test_env().await;
+        let bucket = format!("lifecycle-absent-expiry-{}", Uuid::new_v4().simple());
+        create_test_bucket(&ecstore, &bucket).await;
+        let oi = ecstore
+            .put_object(
+                &bucket,
+                "object",
+                &mut PutObjReader::from_vec(b"payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("create object without lifecycle");
+        let state = install_unconsumed_runtime_expiry_worker(&ecstore, 4).await;
+        let transaction = ecstore
+            .new_ns_lock(
+                crate::disk::RUSTFS_META_BUCKET,
+                &metadata_sys::bucket_metadata_transaction_lock_key(&bucket),
+            )
+            .await
+            .expect("metadata transaction namespace");
+        let opts = ObjectOptions::default();
+
+        // A configuration writer outlasts the hook's lock wait; without
+        // lifecycle there is no incarnation to validate.
+        let writer = transaction
+            .get_write_lock(StdDuration::from_secs(5))
+            .await
+            .expect("hold metadata transaction");
+        tokio::time::timeout(
+            StdDuration::from_secs(1),
+            super::enqueue_immediate_expiry(Arc::clone(&ecstore), &oi, LcEventSrc::S3PutObject, &opts),
+        )
+        .await
+        .expect("no lifecycle must not wait for the metadata transaction");
+        assert_eq!(state.read().await.stats.pending_tasks(), 0, "nothing to expire");
+        drop(writer);
+
+        // An unreadable lifecycle document keeps the authoritative path, which
+        // reports the metadata failure instead of treating it as absent.
+        let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system");
+        let sys = sys.read().await.clone();
+        let mut metadata = (*sys.get(&bucket).await.expect("bucket metadata")).clone();
+        metadata.lifecycle_config_xml = b"<LifecycleConfiguration>".to_vec();
+        metadata.lifecycle_config = None;
+        sys.persist_and_set(metadata).await.expect("persist unreadable lifecycle");
+        let observed = Arc::new(StdMutex::new(Vec::new()));
+        let observed_events = Arc::clone(&observed);
+        let _observer = set_lifecycle_observability_observer(move |event, state, reason| {
+            observed_events
+                .lock()
+                .expect("lifecycle observer should not poison")
+                .push((event, state, reason));
+        });
+        super::enqueue_immediate_expiry(Arc::clone(&ecstore), &oi, LcEventSrc::S3PutObject, &opts).await;
+        assert!(
+            observed.lock().expect("observed events should not poison").contains(&(
+                EVENT_LIFECYCLE_EVALUATION_FAILED,
+                "failed",
+                Some("metadata_unavailable")
+            )),
+            "an unreadable lifecycle document must keep the authoritative path"
+        );
+        assert_eq!(state.read().await.stats.pending_tasks(), 0, "nothing enqueued");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn cached_lifecycle_check_keeps_creation_pending_and_uncached_buckets() {
+        let (_paths, ecstore) = setup_test_env().await;
+        let bucket = format!("lifecycle-cached-check-{}", Uuid::new_v4().simple());
+        create_test_bucket(&ecstore, &bucket).await;
+        let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system");
+        let sys = sys.read().await.clone();
+        assert!(
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
+            "a cached bucket without lifecycle skips the lookup"
+        );
+
+        let mut pending = (*sys.get(&bucket).await.expect("bucket metadata")).clone();
+        pending.lock_enabled = true;
+        pending.bucket_incarnation_sidecar = true;
+        pending.bucket_creation_committed = false;
+        assert!(pending.needs_bucket_creation_commit(), "fixture is creation-pending");
+        sys.set(bucket.clone(), Arc::new(pending)).await;
+        assert!(
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
+            "a creation-pending bucket keeps the migration path"
+        );
+
+        assert!(sys.remove(&bucket).await, "cached entry removed");
+        assert!(
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
+            "an uncached bucket keeps the authoritative path"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn lifecycle_expiry_fails_closed_on_corrupt_object_lock_metadata() {
         let (_disk_paths, ecstore) = setup_test_env().await;
         let bucket = format!("lifecycle-lock-metadata-error-{}", Uuid::new_v4().simple());
@@ -13389,6 +14414,7 @@ mod tests {
             .await
             .expect("table data object should be created");
 
+        let expiry_policy = install_test_expiry_policy(&ecstore, &bucket).await;
         let publication_lock = ecstore
             .new_ns_lock(&bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
             .await
@@ -13403,6 +14429,7 @@ mod tests {
         let mut expiry = tokio::spawn(async move {
             let event = crate::bucket::lifecycle::lifecycle::Event {
                 action: IlmAction::DeleteAction,
+                expiry_policy: Some(expiry_policy.into()),
                 ..Default::default()
             };
             let bucket_incarnation_id = expiry_store
@@ -13430,7 +14457,9 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system should be initialized");
         let sys = sys.read().await.clone();
         let mut metadata = (*sys.get(&bucket).await.expect("bucket metadata should exist")).clone();
-        metadata.table_bucket_config_json = br#"{"enabled":true}"#.to_vec();
+        metadata
+            .update_config(crate::bucket::metadata::BUCKET_TABLE_CONFIG, br#"{"enabled":true}"#.to_vec())
+            .expect("table bucket configuration should update its identity");
         sys.persist_and_set(metadata)
             .await
             .expect("table bucket marker should be persisted");
@@ -13517,6 +14546,7 @@ mod tests {
             queued.size = 1;
             let event = lifecycle::Event {
                 action: IlmAction::DeleteAction,
+                expiry_policy: Some(install_test_expiry_policy(&ecstore, &bucket).await.into()),
                 ..Default::default()
             };
             let incarnation = ecstore
@@ -13628,6 +14658,7 @@ mod tests {
             .bucket_incarnation_id_from_disk(&bucket)
             .await
             .expect("bucket incarnation should be available");
+        let expiry_policy = install_test_expiry_policy(&ecstore, &bucket).await;
         let publication_lock = ecstore
             .new_ns_lock(&bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
             .await
@@ -13650,7 +14681,11 @@ mod tests {
                 &delete_store,
                 &delete_bucket,
                 std::slice::from_ref(&target),
-                lifecycle::Event::default(),
+                lifecycle::Event {
+                    action: IlmAction::DeleteVersionAction,
+                    expiry_policy: Some(expiry_policy.into()),
+                    ..Default::default()
+                },
                 incarnation,
             )
             .await
@@ -13666,7 +14701,9 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system should be initialized");
         let sys = sys.read().await.clone();
         let mut metadata = (*sys.get(&bucket).await.expect("bucket metadata should exist")).clone();
-        metadata.table_bucket_config_json = br#"{"enabled":true}"#.to_vec();
+        metadata
+            .update_config(crate::bucket::metadata::BUCKET_TABLE_CONFIG, br#"{"enabled":true}"#.to_vec())
+            .expect("table bucket configuration should update its identity");
         sys.persist_and_set(metadata)
             .await
             .expect("table bucket marker should be persisted");
@@ -13721,7 +14758,7 @@ mod tests {
         let admission_store = ecstore.clone();
         let admission_object = object_info.clone();
         let mut admission =
-            tokio::spawn(async move { lifecycle_transition_publication_guard(&admission_store, &admission_object).await });
+            tokio::spawn(async move { lifecycle_transition_publication_guard(&admission_store, &admission_object, None).await });
         assert!(
             tokio::time::timeout(StdDuration::from_millis(100), &mut admission)
                 .await
@@ -13806,6 +14843,7 @@ mod tests {
         let queued_event = crate::bucket::lifecycle::lifecycle::Event {
             action: IlmAction::DelMarkerDeleteAllVersionsAction,
             rule_id: "delete-marker-history".to_string(),
+            expiry_policy: get_expiry_configs(&ecstore, &bucket).await.unwrap().lifecycle.map(Into::into),
             ..Default::default()
         };
         metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, lifecycle_xml(30).into_bytes())
@@ -13923,6 +14961,7 @@ mod tests {
             &crate::bucket::lifecycle::lifecycle::Event {
                 action: IlmAction::DeleteAllVersionsAction,
                 rule_id: "delete-all-versions".to_string(),
+                expiry_policy: get_expiry_configs(&ecstore, &bucket).await.unwrap().lifecycle.map(Into::into),
                 ..Default::default()
             },
             &LcEventSrc::Scanner,
@@ -13960,10 +14999,7 @@ mod tests {
         let object = current_object_with_metadata(
             ReplicationStatusType::Completed,
             HashMap::from([
-                (
-                    metadata_keys::OBJECT_LOCK_MODE.to_string(),
-                    s3s::dto::ObjectLockRetentionMode::COMPLIANCE.to_string(),
-                ),
+                (metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
                 (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until),
             ]),
         );
@@ -13975,7 +15011,7 @@ mod tests {
 
     #[tokio::test]
     async fn restored_copy_expiry_is_not_blocked_by_retention() {
-        let lifecycle = BucketLifecycleConfiguration {
+        let lifecycle = PersistedLifecycleConfiguration {
             expiry_updated_at: None,
             rules: Vec::new(),
         };
@@ -13985,10 +15021,7 @@ mod tests {
         let mut object = current_object_with_metadata(
             ReplicationStatusType::Completed,
             HashMap::from([
-                (
-                    metadata_keys::OBJECT_LOCK_MODE.to_string(),
-                    ObjectLockRetentionMode::COMPLIANCE.to_string(),
-                ),
+                (metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
                 (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until),
             ]),
         );
@@ -14088,9 +15121,14 @@ mod tests {
 
         crate::store::init_local_disks(endpoint_pools.clone()).await.unwrap();
 
-        let ecstore = ECStore::new("127.0.0.1:0".parse().unwrap(), endpoint_pools, CancellationToken::new())
-            .await
-            .unwrap();
+        // Tests start the recovery loop they observe. An automatic startup loop
+        // would race that loop for the same unconsumed worker queue.
+        let ecstore = temp_env::async_with_vars(
+            [(super::ENV_TIER_FREE_VERSION_RECOVERY_ENABLED, Some("false"))],
+            ECStore::new("127.0.0.1:0".parse().unwrap(), endpoint_pools, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
 
         let buckets = ecstore
             .list_bucket(&BucketOptions {
@@ -14107,6 +15145,490 @@ mod tests {
         let _ = STALE_MULTIPART_TEST_ENV.set((disk_paths.clone(), ecstore.clone()));
 
         (disk_paths, ecstore)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn scanner_queued_expiry_cannot_delete_batch_replacement() {
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("scanner-expiry-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(3)),
+            ..Default::default()
+        };
+        for key in ["recreated", "batch-peer", "still-due"] {
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(b"old payload".to_vec()), &old_opts)
+                .await
+                .expect("seed old object");
+        }
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_LIFECYCLE_CONFIG,
+            crate::bucket::utils::serialize(&latest_expiration_lifecycle()).expect("encode expiration policy"),
+        )
+        .await
+        .expect("install standard expiration policy");
+        let configs = get_expiry_configs(&store, &bucket).await.expect("load expiration policy");
+        let lifecycle = configs.lifecycle.expect("standard lifecycle configuration");
+        let old = store
+            .get_object_info(&bucket, "recreated", &ObjectOptions::default())
+            .await
+            .expect("read old object");
+        let still_due = store
+            .get_object_info(&bucket, "still-due", &ObjectOptions::default())
+            .await
+            .expect("read unchanged object");
+        let old_event = eval_action_from_lifecycle(&lifecycle, None, &old).await;
+        let unchanged_event = eval_action_from_lifecycle(&lifecycle, None, &still_due).await;
+        assert_eq!(old_event.action, IlmAction::DeleteAction);
+        assert_eq!(unchanged_event.action, IlmAction::DeleteAction);
+
+        let targets = ["recreated", "batch-peer"]
+            .into_iter()
+            .map(|name| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(&bucket, targets, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete failed: {errors:?}");
+        let replacement = store
+            .put_object(
+                &bucket,
+                "recreated",
+                &mut PutObjReader::from_vec(b"fresh payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("recreate the same key");
+
+        assert!(
+            !super::apply_expiry_on_non_transitioned_objects(
+                store.clone(),
+                &old,
+                &old_event,
+                &LcEventSrc::Scanner,
+                configs.bucket_incarnation_id,
+            )
+            .await,
+            "queued expiry must reject the replacement"
+        );
+        let current = store
+            .get_object_info(&bucket, "recreated", &ObjectOptions::default())
+            .await
+            .expect("replacement remains readable");
+        assert_eq!(current.etag, replacement.etag);
+        assert!(
+            super::apply_expiry_on_non_transitioned_objects(
+                store.clone(),
+                &still_due,
+                &unchanged_event,
+                &LcEventSrc::Scanner,
+                configs.bucket_incarnation_id,
+            )
+            .await,
+            "an unchanged object must still expire"
+        );
+        let error = store
+            .get_object_info(&bucket, "still-due", &ObjectOptions::default())
+            .await
+            .expect_err("the unchanged due object must be absent");
+        assert!(is_lifecycle_expiry_already_gone(&error), "{error}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_respects_overwrite_and_policy_changes() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(3)),
+            ..Default::default()
+        };
+        for key in ["overwritten", "withdrawn", "expired", "fresh"] {
+            let opts = if key == "fresh" {
+                ObjectOptions::default()
+            } else {
+                old_opts.clone()
+            };
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &opts)
+                .await
+                .expect("seed object");
+        }
+        let update = |hours| HourlyLifecycleUpdate {
+            version: 1,
+            rules: vec![HourlyLifecycleRule {
+                id: "cache".into(),
+                status: HourlyLifecycleStatus::Enabled,
+                hours,
+                filter: Default::default(),
+            }],
+        };
+        let config = metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            update(1),
+        )
+        .await
+        .expect("install hourly rules");
+        assert!(
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, Some(OffsetDateTime::now_utc())).await,
+            "fresh writes cannot yet meet an hourly rule"
+        );
+        assert!(super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, old_opts.mod_time).await);
+        let evaluator = Evaluator::new(Arc::default()).with_hourly(Some(Arc::new(config.clone())));
+        for key in ["overwritten", "withdrawn"] {
+            let info = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current object");
+            let mut obj = lifecycle::object_opts_from_object_info(&info);
+            obj.num_versions = 1;
+            let events = evaluator.eval(&[obj]).await.expect("evaluate current object");
+            let event = &events[0];
+            assert_eq!(event.action, IlmAction::DeleteAction);
+            if key == "overwritten" {
+                store
+                    .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &ObjectOptions::default())
+                    .await
+                    .expect("overwrite with identical content");
+            } else {
+                metadata_sys::replace_hourly_lifecycle_config(
+                    &store,
+                    &bucket,
+                    incarnation,
+                    config.revision,
+                    store.topology_generation(),
+                    update(2),
+                )
+                .await
+                .expect("change policy after assessment");
+            }
+            assert!(
+                !super::apply_expiry_on_non_transitioned_objects(store.clone(), &info, event, &LcEventSrc::Scanner, incarnation)
+                    .await
+            );
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("stale deletion cannot remove object");
+        }
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("evaluate existing bucket without standard rules");
+        for key in ["fresh", "overwritten"] {
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("fresh object survives");
+        }
+        for key in ["expired", "withdrawn"] {
+            let error = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect_err("old object is removed under current two-hour rule");
+            assert!(super::is_lifecycle_expiry_already_gone(&error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_preserves_history_in_versioned_buckets() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-versioned-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_VERSIONING_CONFIG,
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+        )
+        .await
+        .expect("enable versioning");
+        let version = store
+            .put_object(
+                &bucket,
+                "cache",
+                &mut PutObjReader::from_vec(vec![1; 32]),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(2)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed old version")
+            .version_id
+            .expect("stored version ID");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            HourlyLifecycleUpdate {
+                version: 1,
+                rules: vec![HourlyLifecycleRule {
+                    id: "cache".into(),
+                    hours: 1,
+                    status: HourlyLifecycleStatus::Enabled,
+                    filter: Default::default(),
+                }],
+            },
+        )
+        .await
+        .expect("install hourly expiration");
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("sweep versions");
+        let versions = store
+            .clone()
+            .list_object_versions(&bucket, "cache", None, None, None, 10)
+            .await
+            .expect("read object history")
+            .objects;
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().any(|v| v.delete_marker && v.is_latest));
+        assert!(
+            versions
+                .iter()
+                .any(|v| !v.delete_marker && !v.is_latest && v.version_id == Some(version))
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn queued_expiry_rejects_withdrawn_or_changed_policy() {
+        let (_disk_paths, ecstore) = setup_test_env().await;
+        for case in [
+            "removed",
+            "disabled",
+            "longer-days",
+            "different-prefix",
+            "unreadable",
+            "missing-snapshot",
+            "unchanged",
+        ] {
+            let bucket = format!("expiry-policy-{case}");
+            create_test_bucket(&ecstore, &bucket).await;
+            metadata_sys::update_in(
+                &ecstore.ctx,
+                &bucket,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+            for object in ["single", "batch"] {
+                for age in [40, 2] {
+                    let mut reader = PutObjReader::from_vec(vec![1; 8]);
+                    ecstore
+                        .put_object(
+                            &bucket,
+                            object,
+                            &mut reader,
+                            &ObjectOptions {
+                                versioned: true,
+                                mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(age)),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            let policy = current_and_noncurrent_expiration_lifecycle();
+            metadata_sys::update_in(
+                &ecstore.ctx,
+                &bucket,
+                BUCKET_LIFECYCLE_CONFIG,
+                crate::bucket::utils::serialize(&policy).unwrap(),
+            )
+            .await
+            .unwrap();
+            let incarnation = ecstore.bucket_incarnation_id_from_disk(&bucket).await.unwrap();
+            let state = install_unconsumed_runtime_expiry_worker(&ecstore, 3).await;
+            for object in ["single", "batch"] {
+                let versions = ecstore
+                    .clone()
+                    .list_object_versions(&bucket, object, None, None, None, 10)
+                    .await
+                    .unwrap()
+                    .objects;
+                let opts = versions
+                    .iter()
+                    .map(lifecycle::object_opts_from_object_info)
+                    .collect::<Vec<_>>();
+                let events = Evaluator::new(Arc::new(policy.clone())).eval(&opts).await.unwrap();
+                let index = versions.iter().position(|version| !version.is_latest).unwrap();
+                let mut event = events[index].clone();
+                assert_eq!(event.action, IlmAction::DeleteVersionAction);
+                if case == "missing-snapshot" {
+                    event.expiry_policy = None;
+                }
+                let queued = if object == "single" {
+                    state
+                        .write()
+                        .await
+                        .enqueue_by_days(&versions[index], &event, &LcEventSrc::Scanner, incarnation)
+                } else {
+                    state.write().await.enqueue_by_newer_noncurrent(
+                        &bucket,
+                        vec![lifecycle_version_delete_target(&versions[index]).unwrap()],
+                        event,
+                        &LcEventSrc::Scanner,
+                        incarnation,
+                    )
+                };
+                assert!(queued);
+            }
+            let mut changed = policy.clone();
+            match case {
+                "removed" => {
+                    metadata_sys::delete(&bucket, BUCKET_LIFECYCLE_CONFIG).await.unwrap();
+                }
+                "disabled" => changed.rules[0].status = "Disabled".to_owned(),
+                "longer-days" => {
+                    changed.rules[0]
+                        .noncurrent_version_expiration
+                        .as_mut()
+                        .unwrap()
+                        .noncurrent_days = Some(60)
+                }
+                "different-prefix" => changed.rules[0].prefix = Some("keep/".to_string()),
+                "unreadable" => {
+                    let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx)
+                        .unwrap()
+                        .read()
+                        .await
+                        .clone();
+                    let mut metadata = (*sys.get(&bucket).await.unwrap()).clone();
+                    metadata.lifecycle_config_xml = b"<LifecycleConfiguration>".to_vec();
+                    metadata.lifecycle_config = None;
+                    sys.persist_and_set(metadata).await.unwrap();
+                }
+                _ => {}
+            }
+            if !matches!(case, "removed" | "unchanged" | "missing-snapshot" | "unreadable") {
+                metadata_sys::update_in(
+                    &ecstore.ctx,
+                    &bucket,
+                    BUCKET_LIFECYCLE_CONFIG,
+                    crate::bucket::utils::serialize(&changed).unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            let (rx, stats, recovery_notify) = {
+                let state = state.read().await;
+                state.tasks_tx[0].try_send(None).unwrap();
+                (state.tasks_rx[0].clone(), state.stats.clone(), state.recovery_notify.clone())
+            };
+            tokio::time::timeout(StdDuration::from_secs(30), async {
+                let mut receiver = rx.lock().await;
+                ExpiryState::worker(&mut receiver, Arc::downgrade(&ecstore), stats, recovery_notify).await;
+            })
+            .await
+            .expect("queued expiry worker must drain");
+            let versions = ecstore
+                .clone()
+                .list_object_versions(&bucket, "", None, None, None, 10)
+                .await
+                .unwrap()
+                .objects;
+            assert_eq!(versions.len(), if case == "unchanged" { 2 } else { 4 }, "case: {case}");
+            assert_eq!(versions.iter().filter(|version| version.is_latest).count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn lifecycle_policy_update_waits_for_admitted_delete_commit() {
+        let (_disk_paths, ecstore) = setup_test_env().await;
+        let bucket = "expiry-policy-commit-fence";
+        create_test_bucket(&ecstore, bucket).await;
+        let mut reader = PutObjReader::from_vec(b"expired".to_vec());
+        let object = ecstore
+            .put_object(
+                bucket,
+                "object",
+                &mut reader,
+                &ObjectOptions {
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(40)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let policy = install_test_expiry_policy(&ecstore, bucket).await;
+        let event = eval_action_from_lifecycle(&policy, None, &object).await;
+        assert_eq!(event.action, IlmAction::DeleteAction);
+        let incarnation = ecstore.bucket_incarnation_id_from_disk(bucket).await.unwrap();
+        let barrier = crate::store::DeleteAfterObjectLockSnapshotBarrier::install(bucket);
+        let deleting_store = ecstore.clone();
+        let deleting = tokio::spawn(async move {
+            super::apply_expiry_on_non_transitioned_objects(deleting_store, &object, &event, &LcEventSrc::Scanner, incarnation)
+                .await
+        });
+        tokio::time::timeout(StdDuration::from_secs(30), barrier.wait_until_paused())
+            .await
+            .unwrap();
+        let probe = metadata_sys::ConfigWriteLockProbe::install(bucket);
+        let mut removing = tokio::spawn(async move { metadata_sys::delete(bucket, BUCKET_LIFECYCLE_CONFIG).await });
+        probe.wait_until_attempted().await;
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(100), &mut removing)
+                .await
+                .is_err(),
+            "configuration removal must wait for the admitted delete"
+        );
+        barrier.release();
+        assert!(
+            tokio::time::timeout(StdDuration::from_secs(30), deleting)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        tokio::time::timeout(StdDuration::from_secs(30), removing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(get_expiry_configs(&ecstore, bucket).await.unwrap().lifecycle.is_none());
+        assert!(
+            ecstore
+                .get_object_info(bucket, "object", &ObjectOptions::default())
+                .await
+                .is_err()
+        );
+    }
+
+    async fn install_test_expiry_policy(ecstore: &Arc<ECStore>, bucket: &str) -> Arc<PersistedLifecycleConfiguration> {
+        let xml = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>0</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>0</NoncurrentDays></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>"#;
+        metadata_sys::update_in(&ecstore.ctx, bucket, BUCKET_LIFECYCLE_CONFIG, xml.to_vec())
+            .await
+            .expect("install expiration policy");
+        get_expiry_configs(ecstore, bucket).await.unwrap().lifecycle.unwrap()
     }
 
     async fn create_test_bucket(ecstore: &Arc<ECStore>, bucket: &str) {
@@ -14324,6 +15846,37 @@ mod tests {
         }
     }
 
+    async fn seed_corrupt_free_version(disk_paths: &[PathBuf], bucket: &str, object: &str) -> Vec<u8> {
+        use rustfs_utils::http::metadata_compat::{SUFFIX_TRANSITIONED_VERSION_STATE, insert_bytes};
+
+        seed_recoverable_free_version(disk_paths, bucket, object, None, None).await;
+        let path = PathBuf::from(bucket).join(object).join(STORAGE_FORMAT_FILE);
+        let original = fs::read(disk_paths[0].join(&path))
+            .await
+            .expect("read the seeded free version");
+        let mut metadata = FileMeta::load(&original).expect("load the seeded metadata");
+        let mut version = metadata.versions[0].parse_version_meta().expect("decode the seeded version");
+        let marker = version.delete_marker.as_mut().expect("the free version is a delete marker");
+        insert_bytes(&mut marker.meta_sys, SUFFIX_TRANSITIONED_VERSION_STATE, b"invalid".to_vec());
+        metadata.versions[0] = version
+            .try_into()
+            .expect("encode the malformed marker with a consistent header");
+        let encoded = metadata.marshal_msg().expect("encode the metadata with a valid checksum");
+        let reloaded = FileMeta::load(&encoded).expect("the metadata envelope must remain readable");
+        assert_eq!(
+            reloaded
+                .get_file_info_versions(bucket, object, false)
+                .expect_err("decoding the marker must fail"),
+            rustfs_filemeta::Error::FileCorrupt
+        );
+        for disk in disk_paths {
+            fs::write(disk.join(&path), &encoded)
+                .await
+                .expect("persist the same malformed marker on every disk");
+        }
+        encoded
+    }
+
     async fn remove_seeded_free_version(disk_paths: &[PathBuf], bucket: &str, object: &str) {
         for disk_path in disk_paths {
             fs::remove_dir_all(disk_path.join(bucket).join(object))
@@ -14353,8 +15906,463 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn tier_free_version_recovery_production_entrypoint_enqueues_seeded_item() {
+    async fn tier_free_version_recovery_without_tiers_skips_listing_and_resets_cursor() {
         let (disk_paths, ecstore) = setup_test_env().await;
+        let manager = ecstore.tier_config_mgr();
+        let saved_tiers = std::mem::take(&mut manager.write().await.tiers);
+        let runtime_state = install_unconsumed_runtime_expiry_worker(&ecstore, 1).await;
+        let recovery_rx = Arc::clone(&runtime_state.read().await.tasks_rx[0]);
+        let bucket = format!("recovery-no-tiers-{}", Uuid::new_v4());
+        let object = "free-version";
+        create_test_bucket(&ecstore, &bucket).await;
+        seed_recoverable_free_version(&disk_paths, &bucket, object, None, None).await;
+        let metadata_path = disk_paths[0].join(&bucket).join(object).join(STORAGE_FORMAT_FILE);
+        let metadata_before = fs::read(&metadata_path).await.expect("seeded metadata should be readable");
+
+        let list_started = Arc::new(tokio::sync::Notify::new());
+        let list_wait = set_recovery_bucket_list_wait_hook(Arc::clone(&list_started));
+        let walk_calls = Arc::new(AtomicUsize::new(0));
+        let counted_walks = Arc::clone(&walk_calls);
+        let walk_hook = set_recovery_walk_test_hook(move |_| {
+            counted_walks.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let mut schedule = super::TierFreeVersionRecoverySchedule::default();
+        schedule.record_success(&free_version_recovery_stats(1, 0, true));
+        let stats = tokio::select! {
+            biased;
+            _ = list_started.notified() => panic!("empty tier configuration must not list buckets"),
+            result = super::recover_configured_tier_free_versions(
+                Arc::clone(&ecstore),
+                schedule.bucket_marker.clone(),
+                schedule.object_marker.clone(),
+                CancellationToken::new(),
+            ) => result.expect("empty tier configuration should be an idle recovery result"),
+        };
+        assert_eq!(
+            stats,
+            FreeVersionRecoveryStats {
+                scanned: 0,
+                enqueued: 0,
+                failed: 0,
+                next_bucket_marker: None,
+                next_object_marker: None,
+                scanned_entries: 0,
+                buckets_scanned: 0,
+                unreadable_objects: 0,
+                truncated: false,
+            }
+        );
+        schedule.record_success(&stats);
+        assert!(schedule.bucket_marker.is_none());
+        assert!(schedule.object_marker.is_none());
+        assert!(!schedule.follow_up_sweep);
+        assert_eq!(walk_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            recovery_rx.lock().await.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            fs::read(&metadata_path).await.expect("paused recovery must retain metadata"),
+            metadata_before
+        );
+        drop(list_wait);
+        drop(walk_hook);
+
+        remove_seeded_free_version(&disk_paths, &bucket, object).await;
+        ecstore
+            .delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("test bucket should be removed");
+        manager.write().await.tiers = saved_tiers;
+        reset_runtime_expiry_state(&ecstore).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn tier_free_version_recovery_tier_snapshot_wait_is_cancellable() {
+        let (_disk_paths, ecstore) = setup_test_env().await;
+        let manager = ecstore.tier_config_mgr();
+        let _write_guard = manager.write().await;
+        let cancel = CancellationToken::new();
+        let recovery = super::recover_configured_tier_free_versions(ecstore, None, None, cancel.clone());
+        tokio::pin!(recovery);
+        assert!(
+            futures::poll!(&mut recovery).is_pending(),
+            "recovery should wait for the tier manager lock"
+        );
+        cancel.cancel();
+        let err = recovery
+            .await
+            .expect_err("cancellation must not wait for the tier manager writer");
+        assert!(matches!(err, crate::error::Error::Io(ref err) if err.kind() == std::io::ErrorKind::Interrupted));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn tier_free_version_recovery_loop_observes_tier_configuration_changes() {
+        let automatic_recovery_started = super::TIER_FREE_VERSION_RECOVERY_STARTED.get().copied();
+        let (disk_paths, ecstore) = setup_test_env().await;
+        assert_eq!(
+            super::TIER_FREE_VERSION_RECOVERY_STARTED.get().copied(),
+            automatic_recovery_started,
+            "fixture must not start an unowned automatic recovery loop"
+        );
+        let manager = ecstore.tier_config_mgr();
+        let saved_tiers = std::mem::take(&mut manager.write().await.tiers);
+        let runtime_state = install_unconsumed_runtime_expiry_worker(&ecstore, 1).await;
+        let recovery_rx = Arc::clone(&runtime_state.read().await.tasks_rx[0]);
+        let bucket = format!("recovery-dynamic-tier-{}", Uuid::new_v4());
+        let object = "free-version";
+        create_test_bucket(&ecstore, &bucket).await;
+        seed_recoverable_free_version(&disk_paths, &bucket, object, None, None).await;
+
+        let page_permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let worker_permits = Arc::clone(&page_permits);
+        let (page_tx, mut page_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let loop_cancel = cancel.clone();
+        let recovery_store = Arc::clone(&ecstore);
+        let worker = tokio::spawn(async move {
+            run_tier_free_version_recovery_loop(
+                loop_cancel,
+                runtime_state,
+                std::convert::identity,
+                move |bucket, object, cancel| {
+                    let api = Arc::clone(&recovery_store);
+                    let page_tx = page_tx.clone();
+                    let page_permits = Arc::clone(&worker_permits);
+                    async move {
+                        // Advance the scheduler clock only while real disk I/O is
+                        // parked. Otherwise its timeout can win while the blocking
+                        // filesystem operation is still running on wall-clock time.
+                        let permit = tokio::select! {
+                            _ = cancel.cancelled() => return Err(crate::error::Error::other("test recovery canceled")),
+                            permit = page_permits.acquire() => permit.expect("test controls page admission"),
+                        };
+                        permit.forget();
+                        let stats =
+                            super::recover_configured_tier_free_versions(api, bucket.clone(), object.clone(), cancel).await?;
+                        page_tx
+                            .send((bucket, object, stats.clone()))
+                            .expect("test should observe each recovery result");
+                        Ok(stats)
+                    }
+                },
+            )
+            .await;
+        });
+        let (_, _, idle) = page_rx
+            .recv()
+            .await
+            .expect("worker should check the initially empty configuration");
+        assert_eq!(idle.buckets_scanned, 0);
+        assert!(matches!(
+            recovery_rx.lock().await.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        let tier = format!("RECOVERY{}", Uuid::new_v4().simple()).to_uppercase();
+        crate::services::tier::test_util::register_mock_tier(&manager, &tier).await;
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(TIER_FREE_VERSION_RECOVERY_BASE_INTERVAL).await;
+        tokio::time::resume();
+        page_permits.add_permits(1);
+        let (bucket_marker, object_marker, active) = tokio::time::timeout(StdDuration::from_secs(30), page_rx.recv())
+            .await
+            .expect("new tier should enable the next recovery page")
+            .expect("worker should remain running");
+        assert!(bucket_marker.is_none());
+        assert!(object_marker.is_none());
+        assert_eq!(active.enqueued, 1, "recovery page: {active:?}");
+        let task = recovery_rx
+            .lock()
+            .await
+            .try_recv()
+            .expect("new tier should enable discovery")
+            .expect("queue item should exist");
+        let recovered = task
+            .as_any()
+            .downcast_ref::<FreeVersionTask>()
+            .expect("seeded free version should be queued");
+        assert_eq!(recovered.0.bucket, bucket);
+        assert_eq!(recovered.0.name, object);
+
+        // Simulate a historical or temporarily missing configuration without
+        // bypassing the admin removal path's persisted-reference proof.
+        let configured_tiers = std::mem::take(&mut manager.write().await.tiers);
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(TIER_FREE_VERSION_RECOVERY_BASE_INTERVAL).await;
+        tokio::time::resume();
+        page_permits.add_permits(1);
+        let (_, _, idle_again) = tokio::time::timeout(StdDuration::from_secs(30), page_rx.recv())
+            .await
+            .expect("empty configuration should still produce an idle check")
+            .expect("worker should remain running");
+        assert_eq!(idle_again.buckets_scanned, 0);
+        assert_eq!(idle_again.enqueued, 0);
+        assert!(matches!(
+            recovery_rx.lock().await.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        cancel.cancel();
+        worker.await.expect("worker should exit on cancellation");
+        manager.write().await.tiers = configured_tiers;
+        manager
+            .write()
+            .await
+            .remove(&tier, true)
+            .await
+            .expect("mock tier should be removed");
+        manager.write().await.tiers = saved_tiers;
+        remove_seeded_free_version(&disk_paths, &bucket, object).await;
+        ecstore
+            .delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("test bucket should be removed");
+        reset_runtime_expiry_state(&ecstore).await;
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial]
+    async fn tier_cleanup_retry_enqueues_only_target_and_retains_durable_marker() {
+        use crate::bucket::lifecycle::tier_free_version_recovery::{TierCleanupRetryStatus, retry_tier_free_version_cleanup};
+        let (disks, api) = setup_test_env().await;
+        let (_backend, identity) = register_recovery_mock_tier(&api).await;
+        let state = install_unconsumed_runtime_expiry_worker(&api, 4).await;
+        let bucket = format!("tier-retry-{}", Uuid::new_v4());
+        create_test_bucket(&api, &bucket).await;
+        seed_recoverable_free_version(&disks, &bucket, "owned", None, Some(identity)).await;
+        let check = TierConfigMgr::deletion_check(&api.tier_config_mgr(), api.clone(), "WARM")
+            .await
+            .expect("physical free-version must be diagnosed through ECStore");
+        assert!(!check.proof_complete);
+        assert_eq!(
+            check.scan_status,
+            crate::services::tier::tier::TierDeletionScanStatus::StoppedAfterBlocker
+        );
+        assert_eq!(check.reasons.len(), 1);
+        assert_eq!(check.reasons[0].kind, crate::services::tier::tier::TierDeletionReasonKind::CleanupPending);
+        seed_corrupt_free_version(&disks, &bucket, "corrupt").await;
+        let report = retry_tier_free_version_cleanup(api.clone(), "WARM")
+            .await
+            .expect("retry should enqueue durable cleanup");
+        assert_eq!(report.status, TierCleanupRetryStatus::Accepted);
+        assert_eq!(report.enqueued, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.unreadable_objects, 1);
+        let rx = Arc::clone(&state.read().await.tasks_rx[0]);
+        let task = rx.lock().await.try_recv().expect("cleanup was queued").expect("queue item");
+        let task = task
+            .as_any()
+            .downcast_ref::<FreeVersionTask>()
+            .expect("existing free-version worker task");
+        assert_eq!(
+            (&task.0.bucket, task.0.name.as_str(), task.0.transitioned_object.tier.as_str()),
+            (&bucket, "owned", "WARM")
+        );
+        assert_eq!(
+            crate::services::tier::test_util::free_version_count(&disks[0], &bucket, "owned").await,
+            1,
+            "enqueue acceptance must retain ownership until remote cleanup commits"
+        );
+        crate::services::tier::test_util::register_mock_tier(&api.tier_config_mgr(), "OTHER").await;
+        let other = retry_tier_free_version_cleanup(api.clone(), "OTHER")
+            .await
+            .expect("other tier retry should be bounded");
+        assert_eq!(other.status, TierCleanupRetryStatus::Accepted);
+        assert_eq!(other.enqueued, 0, "retry must not enqueue a different tier's marker");
+        assert_eq!(other.failed, 0);
+        let json = serde_json::to_value(&other).expect("serialize the public retry report");
+        assert_eq!(json["unreadableObjects"], 1, "unreadable keys cannot be attributed to a tier");
+        assert!(rx.lock().await.try_recv().is_err());
+        reset_runtime_expiry_state(&api).await;
+        let failed = retry_tier_free_version_cleanup(api.clone(), "WARM")
+            .await
+            .expect("queue failure remains retryable");
+        assert_eq!(failed.failed, 1);
+        assert_eq!(failed.enqueued, 0);
+        assert_eq!(failed.unreadable_objects, 1);
+        assert_eq!(crate::services::tier::test_util::free_version_count(&disks[0], &bucket, "owned").await, 1);
+        remove_seeded_free_version(&disks, &bucket, "corrupt").await;
+        api.tier_config_mgr()
+            .write()
+            .await
+            .remove("OTHER", true)
+            .await
+            .expect("remove other mock tier");
+        remove_seeded_free_version(&disks, &bucket, "owned").await;
+        api.tier_config_mgr()
+            .write()
+            .await
+            .remove("WARM", true)
+            .await
+            .expect("remove mock tier");
+        api.delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("remove test bucket");
+        reset_runtime_expiry_state(&api).await;
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial]
+    async fn tier_cleanup_retry_strictly_bounds_versions_within_one_key() {
+        use crate::bucket::lifecycle::tier_free_version_recovery::{
+            DEFAULT_FREE_VERSION_RECOVERY_LIMIT, RecoveryWalkTestAction, retry_tier_free_version_cleanup,
+            set_recovery_walk_test_hook,
+        };
+        let (_disks, api) = setup_test_env().await;
+        let (_backend, _) = register_recovery_mock_tier(&api).await;
+        let state = install_unconsumed_runtime_expiry_worker(&api, DEFAULT_FREE_VERSION_RECOVERY_LIMIT + 2).await;
+        let bucket = format!("retry-version-limit-{}", Uuid::new_v4());
+        create_test_bucket(&api, &bucket).await;
+        let selected_bucket = bucket.clone();
+        let hook = set_recovery_walk_test_hook(move |name| {
+            (name == selected_bucket).then(|| {
+                RecoveryWalkTestAction::SendItems(
+                    (0..DEFAULT_FREE_VERSION_RECOVERY_LIMIT + 1)
+                        .map(|_| {
+                            let mut object = ObjectInfo {
+                                bucket: selected_bucket.clone(),
+                                name: "same-key".to_string(),
+                                version_id: Some(Uuid::new_v4()),
+                                ..Default::default()
+                            };
+                            object.transitioned_object.free_version = true;
+                            object.transitioned_object.name = "remote/object".to_string();
+                            object.transitioned_object.tier = "WARM".to_string();
+                            object
+                        })
+                        .collect(),
+                )
+            })
+        });
+        let report = retry_tier_free_version_cleanup(api.clone(), "WARM")
+            .await
+            .expect("bounded retry succeeds");
+        assert_eq!(report.enqueued, DEFAULT_FREE_VERSION_RECOVERY_LIMIT);
+        assert_eq!(report.failed, 0);
+        assert!(report.scan_truncated, "a partial key must remain visibly truncated");
+        let receiver = Arc::clone(&state.read().await.tasks_rx[0]);
+        let mut queued = 0;
+        while receiver.lock().await.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, DEFAULT_FREE_VERSION_RECOVERY_LIMIT);
+        drop(hook);
+        reset_runtime_expiry_state(&api).await;
+        api.tier_config_mgr()
+            .write()
+            .await
+            .remove("WARM", true)
+            .await
+            .expect("remove mock tier");
+        api.delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("remove empty test bucket");
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial]
+    async fn tier_cleanup_retry_coalesces_by_backend_identity() {
+        use crate::bucket::lifecycle::tier_free_version_recovery::{TierCleanupRetryStatus, retry_tier_free_version_cleanup};
+        let (_disks, api) = setup_test_env().await;
+        let (_backend, _) = register_recovery_mock_tier(&api).await;
+        let state = install_unconsumed_runtime_expiry_worker(&api, 1).await;
+        let lease = TierConfigMgr::acquire_operation_lease(&api.tier_config_mgr(), "WARM")
+            .await
+            .expect("test lease");
+        let name = format!(
+            "tier-cleanup-retry/{}",
+            hex_simd::encode_to_string(lease.backend_identity(), hex_simd::AsciiCase::Lower)
+        );
+        let lock = api
+            .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, &name)
+            .await
+            .expect("retry lock");
+        let mut guard = lock
+            .get_write_lock_quiet(StdDuration::from_secs(1))
+            .await
+            .expect("hold concurrent retry");
+        let report = retry_tier_free_version_cleanup(api.clone(), "WARM")
+            .await
+            .expect("busy retry is observable");
+        assert_eq!(report.status, TierCleanupRetryStatus::Busy);
+        assert_eq!(report.enqueued, 0);
+        assert_eq!(report.scanned, 0);
+        assert!(state.read().await.tasks_rx[0].lock().await.try_recv().is_err());
+        guard.release();
+        drop(lease);
+        api.tier_config_mgr()
+            .write()
+            .await
+            .remove("WARM", true)
+            .await
+            .expect("remove mock tier");
+        reset_runtime_expiry_state(&api).await;
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial]
+    async fn tier_cleanup_retry_cancels_walk_without_dropping_cleanup_ownership() {
+        use crate::bucket::lifecycle::tier_free_version_recovery::{
+            RecoveryWalkTestAction, retry_tier_free_version_cleanup_with_cancel, set_recovery_walk_test_hook,
+        };
+        let (disks, api) = setup_test_env().await;
+        let (_backend, identity) = register_recovery_mock_tier(&api).await;
+        let bucket = format!("retry-cancel-{}", Uuid::new_v4());
+        create_test_bucket(&api, &bucket).await;
+        seed_recoverable_free_version(&disks, &bucket, "owned", None, Some(identity)).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let notify = started.clone();
+        let selected_bucket = bucket.clone();
+        let hook = set_recovery_walk_test_hook(move |name| {
+            (name == selected_bucket).then(|| RecoveryWalkTestAction::WaitForCancellation(notify.clone()))
+        });
+        let cancel = CancellationToken::new();
+        let task_api = api.clone();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move { retry_tier_free_version_cleanup_with_cancel(task_api, "WARM", task_cancel).await });
+        tokio::time::timeout(StdDuration::from_secs(5), started.notified())
+            .await
+            .expect("retry starts a walk");
+        cancel.cancel();
+        let error = tokio::time::timeout(StdDuration::from_secs(2), task)
+            .await
+            .expect("cancelled retry must stop")
+            .expect("retry joins")
+            .expect_err("cancelled scan cannot report acceptance");
+        assert_eq!(error.status_code, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(crate::services::tier::test_util::free_version_count(&disks[0], &bucket, "owned").await, 1);
+        drop(hook);
+        remove_seeded_free_version(&disks, &bucket, "owned").await;
+        api.tier_config_mgr()
+            .write()
+            .await
+            .remove("WARM", true)
+            .await
+            .expect("remove mock tier");
+        api.delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("remove test bucket");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn tier_free_version_recovery_production_entrypoint_enqueues_seeded_item() {
+        let (disk_paths, ecstore) =
+            temp_env::async_with_vars([(super::ENV_TIER_FREE_VERSION_RECOVERY_ENABLED, Some("false"))], async {
+                setup_test_env().await
+            })
+            .await;
+        let tier = format!("RECOVERY{}", Uuid::new_v4().simple()).to_uppercase();
+        crate::services::tier::test_util::register_mock_tier(&ecstore.tier_config_mgr(), &tier).await;
         let runtime_state = install_unconsumed_runtime_expiry_worker(&ecstore, 1).await;
         let recovery_rx = {
             let state = runtime_state.read().await;
@@ -14390,12 +16398,134 @@ mod tests {
             .await
             .expect_err("aborted production recovery task should report cancellation");
         assert!(join_error.is_cancelled());
+        ecstore
+            .tier_config_mgr()
+            .write()
+            .await
+            .remove(&tier, true)
+            .await
+            .expect("mock tier should be removed");
         remove_seeded_free_version(&disk_paths, &bucket, object).await;
         ecstore
             .delete_bucket(&bucket, &DeleteBucketOptions::default())
             .await
             .expect("empty recovery test bucket should be removed");
         reset_runtime_expiry_state(&ecstore).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn tier_free_version_recovery_enqueues_past_a_corrupt_free_version() {
+        let (disk_paths, ecstore) = setup_test_env().await;
+        let prefix = format!("zzzz-recovery-corrupt-{}", Uuid::new_v4().simple());
+        let first_bucket = format!("{prefix}-a");
+        let second_bucket = format!("{prefix}-b");
+        for bucket in [&first_bucket, &second_bucket] {
+            create_test_bucket(&ecstore, bucket).await;
+        }
+        let healthy = [
+            (first_bucket.as_str(), "a"),
+            (first_bucket.as_str(), "c"),
+            (second_bucket.as_str(), "d"),
+        ];
+        for (bucket, object) in healthy {
+            seed_recoverable_free_version(&disk_paths, bucket, object, None, None).await;
+        }
+        let corrupt = seed_corrupt_free_version(&disk_paths, &first_bucket, "b").await;
+        let state = install_unconsumed_runtime_expiry_worker(&ecstore, healthy.len()).await;
+
+        let stats = recover_tier_free_versions_with_cancel(
+            Arc::clone(&ecstore),
+            healthy.len() + 1,
+            Some(first_bucket.clone()),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("a corrupt free version must not discard other recovery candidates");
+        assert!(!stats.truncated);
+        assert_eq!(stats.enqueued, healthy.len());
+        let receiver = Arc::clone(&state.read().await.tasks_rx[0]);
+        let mut receiver = receiver.lock().await;
+        for (bucket, object) in healthy {
+            let task = receiver
+                .try_recv()
+                .expect("receive a healthy cleanup task")
+                .expect("the queue carries a task");
+            let task = task
+                .as_any()
+                .downcast_ref::<FreeVersionTask>()
+                .expect("a free-version cleanup task");
+            assert_eq!((task.0.bucket.as_str(), task.0.name.as_str()), (bucket, object));
+        }
+        drop(receiver);
+        reset_runtime_expiry_state(&ecstore).await;
+        for disk in &disk_paths {
+            let stored = fs::read(disk.join(&first_bucket).join("b").join(STORAGE_FORMAT_FILE))
+                .await
+                .expect("discovery must preserve the unreadable marker");
+            assert_eq!(stored, corrupt);
+        }
+        for (bucket, object) in healthy.into_iter().chain([(first_bucket.as_str(), "b")]) {
+            remove_seeded_free_version(&disk_paths, bucket, object).await;
+        }
+        for bucket in [&first_bucket, &second_bucket] {
+            ecstore
+                .delete_bucket(bucket, &DeleteBucketOptions::default())
+                .await
+                .expect("delete the empty test bucket");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn tier_free_version_recovery_counts_a_corrupt_boundary_once_per_sweep() {
+        let (disk_paths, ecstore) = setup_test_env().await;
+        let bucket = format!("zzzz-recovery-boundary-{}", Uuid::new_v4().simple());
+        create_test_bucket(&ecstore, &bucket).await;
+        seed_corrupt_free_version(&disk_paths, &bucket, "b").await;
+        seed_recoverable_free_version(&disk_paths, &bucket, "c", None, None).await;
+        let page_from = |marker| {
+            list_tier_free_versions_with_budget(
+                Arc::clone(&ecstore),
+                2,
+                Some(bucket.clone()),
+                marker,
+                CancellationToken::new(),
+                RecoveryWorkBudget {
+                    max_objects: 1,
+                    max_buckets: 1,
+                },
+            )
+        };
+
+        let first = page_from(None)
+            .await
+            .expect("the unreadable key should consume the first page");
+        assert!(first.items.is_empty());
+        assert_eq!(first.unreadable_objects, 1);
+        assert!(first.truncated);
+        assert_eq!(first.next_bucket_marker.as_deref(), Some(bucket.as_str()));
+        assert_eq!(first.next_object_marker.as_deref(), Some("b"));
+
+        let second = page_from(first.next_object_marker)
+            .await
+            .expect("resume past the unreadable boundary");
+        assert_eq!(second.unreadable_objects, 0);
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].name, "c");
+
+        let next_sweep = page_from(None).await.expect("a later sweep must revisit the unreadable key");
+        assert_eq!(next_sweep.unreadable_objects, 1);
+        assert_eq!(next_sweep.next_object_marker.as_deref(), Some("b"));
+
+        for object in ["b", "c"] {
+            remove_seeded_free_version(&disk_paths, &bucket, object).await;
+        }
+        ecstore
+            .delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("delete the empty test bucket");
     }
 
     #[tokio::test]
@@ -15235,6 +17365,539 @@ mod tests {
 
         let ecstore = ECStore::new("127.0.0.1:0".parse().unwrap(), endpoint_pools, CancellationToken::new()).await;
         assert!(ecstore.is_ok(), "fresh local ECStore boot should succeed, got {ecstore:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn stale_multipart_cleanup_preserves_partial_metadata_without_upload_part_warning() {
+        use tracing::instrument::WithSubscriber as _;
+        #[derive(Clone, Default)]
+        struct CapturedLogs(Arc<StdMutex<Vec<u8>>>);
+        struct LogWriter(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+            type Writer = LogWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                LogWriter(self.0.clone())
+            }
+        }
+
+        let (paths, ecstore) = setup_test_env().await;
+        let bucket = format!("stale-partial-{}", Uuid::new_v4().simple());
+        create_test_bucket(&ecstore, &bucket).await;
+        for copies in [1, 2] {
+            let object = format!("partial-{copies}.bin");
+            let initiated = OffsetDateTime::now_utc() - time::Duration::hours(30);
+            let upload = ecstore
+                .new_multipart_upload(
+                    &bucket,
+                    &object,
+                    &ObjectOptions {
+                        mod_time: Some(initiated),
+                        max_parity: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("multipart upload should be created");
+            let decoded = base64_simd::URL_SAFE_NO_PAD
+                .decode_to_vec(upload.upload_id.as_bytes())
+                .unwrap();
+            let decoded = String::from_utf8(decoded).unwrap();
+            let (_, upload_dir) = decoded.split_once('.').expect("deployment-prefixed upload id");
+            let upload_path = format!("{}/{upload_dir}", multipart_sha_dir(&bucket, &object));
+            let physical_paths: Vec<_> = paths
+                .iter()
+                .map(|path| path.join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path))
+                .collect();
+            let original: Vec<_> = physical_paths
+                .iter()
+                .take(copies)
+                .map(|path| std::fs::read(path.join(STORAGE_FORMAT_FILE)).unwrap())
+                .collect();
+            let info = super::get_file_info(
+                &original[0],
+                RUSTFS_META_MULTIPART_BUCKET,
+                &upload_path,
+                "",
+                super::FileInfoOpts {
+                    data: false,
+                    include_free_versions: false,
+                    include_part_checksums: false,
+                },
+            )
+            .unwrap();
+            assert_eq!((info.erasure.data_blocks, info.erasure.parity_blocks), (2, 2));
+            for path in physical_paths.iter().skip(copies) {
+                // Keep the roots present so these slots do not prove quorum retirement.
+                fs::remove_file(path.join(STORAGE_FORMAT_FILE))
+                    .await
+                    .expect("remove selected metadata copies while retaining their upload roots");
+            }
+            if copies == 2 {
+                ecstore
+                    .get_multipart_info(&bucket, &object, &upload.upload_id, &ObjectOptions::default())
+                    .await
+                    .expect("two metadata copies must meet read quorum");
+            }
+
+            let logs = CapturedLogs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .without_time()
+                .finish();
+            let recorder = crate::test_metrics::CapturingRecorder::default();
+            let recorder_guard = metrics::set_default_local_recorder(&recorder);
+            cleanup_stale_multipart_uploads_once_at(
+                ecstore.clone(),
+                OffsetDateTime::now_utc(),
+                StdDuration::from_secs(24 * 60 * 60),
+            )
+            .with_subscriber(subscriber)
+            .await;
+            drop(recorder_guard);
+            for (path, expected) in physical_paths.iter().zip(&original) {
+                assert_eq!(fs::read(path.join(STORAGE_FORMAT_FILE)).await.unwrap(), *expected);
+            }
+            let log_output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let rechecks = log_output
+                .lines()
+                .filter(|line| line.contains("multipart_cleanup_lock_or_recheck_failed"));
+            let matching_path = rechecks.clone().any(|line| line.contains(&upload_path));
+            assert!(
+                matching_path,
+                "missing path-specific background diagnostic for {upload_path}: {log_output}"
+            );
+            assert_eq!(
+                recorder.counter_value(super::METRIC_STALE_MULTIPART_CLEANUP_BLOCKED_TOTAL, &[("stage", "recheck")]),
+                u64::try_from(rechecks.count()).expect("diagnostic count fits u64"),
+                "each observed recheck failure must increment the metric exactly once"
+            );
+            assert!(!log_output.contains("op=\"upload_part\""), "unexpected upload-part warning: {log_output}");
+            for path in &physical_paths {
+                fs::remove_dir_all(path).await.unwrap();
+            }
+        }
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let recorder = crate::test_metrics::CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            tracing::subscriber::with_default(subscriber, || {
+                super::record_stale_multipart_cleanup_lock_lost("test-hash/test-upload");
+            })
+        });
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("multipart_cleanup_lock_lost") && output.contains("test-hash/test-upload"),
+            "{output}"
+        );
+        assert!(!output.contains("op=\"upload_part\""), "{output}");
+        assert_eq!(
+            recorder.counter_value(super::METRIC_STALE_MULTIPART_CLEANUP_BLOCKED_TOTAL, &[("stage", "lock_lost")]),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn stale_multipart_cleanup_lists_parts_only_when_size_is_needed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::prelude::*;
+
+        struct PartListCounter {
+            calls: Arc<AtomicUsize>,
+            bucket: String,
+            object: &'static str,
+        }
+        struct PartListFields<'a> {
+            bucket: &'a str,
+            object: &'a str,
+            matching_bucket: bool,
+            matching_object: bool,
+        }
+        impl tracing::field::Visit for PartListFields<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "bucket" => self.matching_bucket = value == self.bucket,
+                    "object" => self.matching_object = value == self.object,
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let value = format!("{value:?}");
+                match field.name() {
+                    "bucket" => self.matching_bucket = value == format!("{:?}", self.bucket),
+                    "object" => self.matching_object = value == format!("{:?}", self.object),
+                    _ => {}
+                }
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PartListCounter {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                _id: &tracing::span::Id,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if attrs.metadata().name() != "list_object_parts" {
+                    return;
+                }
+                let mut fields = PartListFields {
+                    bucket: &self.bucket,
+                    object: self.object,
+                    matching_bucket: false,
+                    matching_object: false,
+                };
+                attrs.record(&mut fields);
+                if fields.matching_bucket && fields.matching_object {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let (_, ecstore) = setup_test_env().await;
+        let bucket = format!("stale-list-parts-{}", Uuid::new_v4().simple());
+        create_test_bucket(&ecstore, &bucket).await;
+        set_abort_incomplete_lifecycle(&bucket, "logs/", 0).await;
+        let now = OffsetDateTime::now_utc();
+        for (object, age, size_filter, should_list) in [
+            ("logs/default-expired", time::Duration::hours(30), false, false),
+            ("logs/lifecycle-only", time::Duration::minutes(5), false, false),
+            ("logs/size-filter", time::Duration::minutes(5), true, true),
+            ("logs/disabled-size-filter", time::Duration::minutes(5), false, false),
+        ] {
+            if size_filter {
+                set_abort_incomplete_lifecycle_with_size(&bucket, "logs/", 0, 0).await;
+            } else if object == "logs/disabled-size-filter" {
+                let rules = r#"<LifecycleConfiguration><Rule><ID>enabled</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule><Rule><ID>disabled-size</ID><Status>Disabled</Status><Filter><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>"#;
+                metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, rules.as_bytes().to_vec())
+                    .await
+                    .expect("install enabled rule and disabled size rule");
+            }
+            let upload = ecstore
+                .new_multipart_upload(
+                    &bucket,
+                    object,
+                    &ObjectOptions {
+                        mod_time: Some(now - age),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create multipart upload");
+            if size_filter {
+                let mut data = PutObjReader::from_vec(vec![1, 2, 3, 4]);
+                ecstore
+                    .put_object_part(&bucket, object, &upload.upload_id, 1, &mut data, &ObjectOptions::default())
+                    .await
+                    .expect("upload a part for size filtering");
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry().with(PartListCounter {
+                calls: Arc::clone(&calls),
+                bucket: bucket.clone(),
+                object,
+            });
+            cleanup_stale_multipart_uploads_once_at(ecstore.clone(), now, StdDuration::from_secs(24 * 60 * 60))
+                .with_subscriber(subscriber)
+                .await;
+            let listed = calls.load(Ordering::Relaxed);
+            assert_eq!(listed > 0, should_list, "unexpected ListParts calls for {object}: {listed}");
+            let result = ecstore
+                .get_multipart_info(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+                .await;
+            assert!(
+                matches!(result, Err(ref err) if is_err_invalid_upload_id(err)),
+                "upload must be removed: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_multipart_cleanup_rejects_incomplete_or_overflowing_part_sizes() {
+        use crate::storage_api_contracts::multipart::{ListPartsInfo, PartInfo};
+
+        let part = |size, actual_size, etag: &str| PartInfo {
+            size,
+            actual_size,
+            etag: Some(etag.to_owned()),
+            ..Default::default()
+        };
+        let mut parts = ListPartsInfo {
+            parts: vec![part(6, 6, "valid")],
+            ..Default::default()
+        };
+        assert_eq!(super::stale_upload_size_from_parts(&parts), Some(6));
+        parts.is_truncated = true;
+        assert_eq!(super::stale_upload_size_from_parts(&parts), None);
+        parts.is_truncated = false;
+        parts.parts = vec![part(0, 0, "")];
+        assert_eq!(super::stale_upload_size_from_parts(&parts), None);
+        parts.parts = vec![part(1, -1, "valid")];
+        assert_eq!(super::stale_upload_size_from_parts(&parts), None);
+        parts.parts = vec![part(8, 6, "valid")];
+        assert_eq!(super::stale_upload_size_from_parts(&parts), None);
+        parts.parts = vec![part(4, 6, "valid")];
+        assert_eq!(super::stale_upload_size_from_parts(&parts), None);
+        rustfs_utils::http::insert_str(&mut parts.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION, "test".to_owned());
+        assert_eq!(super::stale_upload_size_from_parts(&parts), Some(6));
+        parts.parts = vec![part(8, 6, "valid")];
+        assert_eq!(super::stale_upload_size_from_parts(&parts), Some(6));
+        rustfs_utils::http::remove_str(&mut parts.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
+        parts
+            .user_defined
+            .insert("x-amz-server-side-encryption".to_owned(), "AES256".to_owned());
+        assert_eq!(super::stale_upload_size_from_parts(&parts), Some(6));
+        parts.user_defined.clear();
+        parts.parts = vec![part(usize::MAX, 0, "valid"), part(1, 1, "valid")];
+        assert_eq!(super::stale_upload_size_from_parts(&parts), None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stale_multipart_cleanup_handles_unknown_size_without_false_abort() {
+        let (_, ecstore) = setup_test_env().await;
+        let bucket = format!("stale-unknown-size-{}", Uuid::new_v4().simple());
+        let object = "logs/object";
+        create_test_bucket(&ecstore, &bucket).await;
+        let size_rule = r#"<Rule><ID>size</ID><Status>Enabled</Status><Filter><ObjectSizeLessThan>5</ObjectSizeLessThan></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>"#;
+        let independent_rule = r#"<Rule><ID>prefix</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>"#;
+        let lifecycle = |rules: &str| format!("<LifecycleConfiguration>{rules}</LifecycleConfiguration>").into_bytes();
+        metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, lifecycle(size_rule))
+            .await
+            .expect("install upper-size lifecycle rule");
+        let metadata = HashMap::from([
+            (super::RUSTFS_MULTIPART_BUCKET_KEY.to_owned(), bucket.clone()),
+            (super::RUSTFS_MULTIPART_OBJECT_KEY.to_owned(), object.to_owned()),
+        ]);
+        let initiated = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let set = &ecstore.pools[0].disk_set[0];
+        let upload = ecstore
+            .new_multipart_upload(&bucket, object, &ObjectOptions::default())
+            .await
+            .expect("create empty multipart upload");
+        let decoded = base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(upload.upload_id.as_bytes())
+            .expect("decode upload ID");
+        let decoded = String::from_utf8(decoded).expect("upload ID must be UTF-8");
+        let (_, upload_dir) = decoded.split_once('.').expect("deployment-prefixed upload ID");
+        assert!(
+            super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false)
+                .await
+                .is_some(),
+            "a known empty upload must match the upper-size rule"
+        );
+        let missing_upload = format!("{}x{}", Uuid::new_v4(), initiated.unix_timestamp_nanos());
+        assert!(
+            super::stale_upload_lifecycle_due(set, &metadata, initiated, &missing_upload, false)
+                .await
+                .is_none(),
+            "an unreadable size must not match the upper-size rule"
+        );
+        metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, lifecycle(&format!("{size_rule}{independent_rule}")))
+            .await
+            .expect("install size-independent lifecycle rule");
+        assert!(
+            super::stale_upload_lifecycle_due(set, &metadata, initiated, &missing_upload, false)
+                .await
+                .is_some(),
+            "a size-independent rule remains eligible when size is unknown"
+        );
+        ecstore
+            .abort_multipart_upload(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+            .await
+            .expect("remove this test's remaining upload from the shared fixture");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn strict_multipart_lifecycle_size_skips_unavailable_participant_and_recovers() {
+        let (_, ecstore) = setup_test_env().await;
+        let bucket = format!("stale-strict-size-{}", Uuid::new_v4().simple());
+        let object = "logs/object";
+        create_test_bucket(&ecstore, &bucket).await;
+        let rule = br#"<LifecycleConfiguration><Rule><ID>size</ID><Status>Enabled</Status><Filter><ObjectSizeLessThan>5</ObjectSizeLessThan></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>"#;
+        metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, rule.to_vec())
+            .await
+            .expect("install upper-size rule");
+        let upload = ecstore
+            .new_multipart_upload(&bucket, object, &ObjectOptions::default())
+            .await
+            .expect("create empty upload");
+        let decoded = base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(upload.upload_id.as_bytes())
+            .expect("decode upload ID");
+        let decoded = String::from_utf8(decoded).expect("upload ID is UTF-8");
+        let (_, upload_dir) = decoded.split_once('.').expect("deployment-prefixed upload ID");
+        let metadata = HashMap::from([
+            (super::RUSTFS_MULTIPART_BUCKET_KEY.to_owned(), bucket.clone()),
+            (super::RUSTFS_MULTIPART_OBJECT_KEY.to_owned(), object.to_owned()),
+        ]);
+        let initiated = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let set = &ecstore.pools[0].disk_set[0];
+        assert!(
+            super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false)
+                .await
+                .is_some()
+        );
+        let disk = set.disks.write().await[3].take();
+        assert!(disk.is_some());
+        let due = super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false).await;
+        set.disks.write().await[3] = disk;
+        assert!(due.is_none(), "unknown size must not match an upper-size rule");
+        assert!(
+            super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false)
+                .await
+                .is_some()
+        );
+        ecstore
+            .abort_multipart_upload(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+            .await
+            .expect("remove this test's remaining upload from the shared fixture");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn strict_multipart_lifecycle_does_not_treat_a_minority_part_as_empty() {
+        let (paths, ecstore) = setup_test_env().await;
+        let bucket = format!("stale-part-minority-{}", Uuid::new_v4().simple());
+        let object = "logs/object";
+        create_test_bucket(&ecstore, &bucket).await;
+        let initiated = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let upload = ecstore
+            .new_multipart_upload(
+                &bucket,
+                object,
+                &ObjectOptions {
+                    mod_time: Some(initiated),
+                    max_parity: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create upload");
+        let mut body = PutObjReader::from_vec(vec![7; 6]);
+        ecstore
+            .put_object_part(&bucket, object, &upload.upload_id, 1, &mut body, &ObjectOptions::default())
+            .await
+            .expect("write a known six-byte part");
+        let decoded = base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(upload.upload_id.as_bytes())
+            .expect("decode upload ID");
+        let decoded = String::from_utf8(decoded).expect("upload ID is UTF-8");
+        let (_, upload_dir) = decoded.split_once('.').expect("deployment-prefixed upload ID");
+        let upload_path = format!("{}/{upload_dir}", multipart_sha_dir(&bucket, object));
+        let root = paths[0].join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path);
+        let bytes = fs::read(root.join(STORAGE_FORMAT_FILE)).await.expect("read source metadata");
+        let info = super::get_file_info(
+            &bytes,
+            RUSTFS_META_MULTIPART_BUCKET,
+            &upload_path,
+            "",
+            super::FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: false,
+            },
+        )
+        .expect("decode source metadata");
+        let data_dir = info.data_dir.expect("upload data directory").to_string();
+        let metadata = HashMap::from([
+            (super::RUSTFS_MULTIPART_BUCKET_KEY.to_owned(), bucket.clone()),
+            (super::RUSTFS_MULTIPART_OBJECT_KEY.to_owned(), object.to_owned()),
+        ]);
+        let set = &ecstore.pools[0].disk_set[0];
+        let rule = |filter: &str| {
+            format!("<LifecycleConfiguration><Rule><ID>size</ID><Status>Enabled</Status><Filter>{filter}</Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>").into_bytes()
+        };
+        let filters = [
+            "<ObjectSizeLessThan>10</ObjectSizeLessThan>",
+            "<ObjectSizeGreaterThan>5</ObjectSizeGreaterThan>",
+        ];
+        for filter in filters {
+            metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, rule(filter))
+                .await
+                .expect("install baseline size filter");
+            assert!(
+                super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false)
+                    .await
+                    .is_some(),
+                "known six-byte part must satisfy {filter} before the fault"
+            );
+        }
+        let mut saved = Vec::new();
+        for path in paths.iter().take(3) {
+            for file in ["part.1", "part.1.meta"] {
+                let path = path
+                    .join(RUSTFS_META_MULTIPART_BUCKET)
+                    .join(&upload_path)
+                    .join(&data_dir)
+                    .join(file);
+                let bytes = fs::read(&path).await.expect("snapshot original part");
+                fs::remove_file(&path).await.expect("simulate a missing part on this disk");
+                saved.push((path, bytes));
+            }
+        }
+        for filter in filters {
+            metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, rule(filter))
+                .await
+                .expect("install size filter");
+            super::metadata_boundary::get_lifecycle_config(&bucket)
+                .await
+                .expect("size filter must be readable during the fault");
+            assert!(
+                super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false)
+                    .await
+                    .is_none(),
+                "a minority part must not satisfy {filter}"
+            );
+        }
+        cleanup_stale_multipart_uploads_once_at(
+            ecstore.clone(),
+            OffsetDateTime::now_utc(),
+            StdDuration::from_secs(7 * 24 * 60 * 60),
+        )
+        .await;
+        ecstore
+            .get_multipart_info(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+            .await
+            .expect("unknown size must preserve the upload during cleanup");
+        for (path, bytes) in saved {
+            fs::write(path, bytes).await.expect("restore original part");
+        }
+        let size = super::stale_upload_current_size_with_opts(set, &metadata, upload_dir, false).await;
+        assert_eq!(size, Some(6), "restored part must have its original logical size");
+        for filter in filters {
+            metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, rule(filter))
+                .await
+                .expect("restore size filter");
+            let config = super::metadata_boundary::get_lifecycle_config(&bucket)
+                .await
+                .expect("read lifecycle");
+            let due = super::stale_upload_lifecycle_due(set, &metadata, initiated, upload_dir, false).await;
+            assert!(due.is_some(), "restored part must satisfy {filter}; size={size:?}, config={config:?}");
+        }
+        ecstore
+            .abort_multipart_upload(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+            .await
+            .expect("remove the restored test upload from the shared fixture");
     }
 
     #[tokio::test]

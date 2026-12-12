@@ -16,23 +16,30 @@ use crate::{Error, Result};
 use async_trait::async_trait;
 use base64_simd::URL_SAFE_NO_PAD;
 use rustfs_common::mrf_channel::MrfDeleteMarkerPurge;
+use rustfs_concurrency::adaptive::NodeAdmission;
+use rustfs_concurrency::adaptive::permit_set::NodeResourcePermit;
 use rustfs_heal_contracts::heal_channel::{DriveState, HealOpts, HealScanMode};
 use rustfs_madmin::heal_commands::HealResultItem;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use super::outcome::{HealObjectDisposition, HealObjectIdentity, HealObjectKind, HealObjectReceipt};
 use super::progress::stable_generation;
 pub use super::replacement_execution::ReplacementExecution;
-use super::storage_api::owner::{EcstoreHealLifecycleExpiryContext, ecstore_load_admin_data_usage_from_backend_cached};
+use super::storage_api::owner::{
+    EcstoreDynamicStoreHandle, EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan,
+    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_disk_io, ecstore_with_background_resource_set,
+    ecstore_with_rpc_background_request,
+};
 use super::storage_api::storage::{
     BucketInfo, BucketOperations, DiskSetSelector, EcstoreHealObjectStorageResult, HealOperations as _, ListOperations as _,
     ObjectIO as _, ObjectOperations as _, StorageAdminApi,
 };
 use super::{
-    DiskError, DiskStore, ECStore, HealDiskExt as _, StorageError, local_disk_map_read,
+    DiskError, DiskStore, ECStore, HealDiskExt as _, StorageError,
     resume::{ReplacementRecoveryCandidate, ReplacementTargetIdentity, merge_replacement_recovery_candidate},
 };
 pub use super::{HealObjectInfo, HealObjectOptions, HealPutObjReader};
@@ -91,6 +98,17 @@ fn incarnation_storage_error(bucket: &str, expected: Uuid, error: StorageError) 
     }
 }
 
+fn admitted_bucket_incarnation(bucket: &str, identity: std::result::Result<Uuid, StorageError>) -> Result<Uuid> {
+    match identity {
+        Ok(id) if !id.is_nil() => Ok(id),
+        Ok(_) | Err(StorageError::BucketNotFound(_)) => Err(Error::StaleBucketIncarnation {
+            bucket: bucket.to_owned(),
+            expected: None,
+        }),
+        Err(error) => Err(Error::Storage(error)),
+    }
+}
+
 impl From<(HealResultItem, Option<Error>)> for HealStorageObjectResult {
     fn from((item, error): (HealResultItem, Option<Error>)) -> Self {
         Self {
@@ -134,6 +152,10 @@ fn verified_object_receipt(
     } else {
         Some(resolved_version.to_string())
     };
+    let quorum_selected_data_dir = item
+        .quorum_selected_data_dir
+        .map(Uuid::from_bytes)
+        .filter(|generation| !generation.is_nil());
     Some(HealObjectReceipt {
         identity: HealObjectIdentity {
             kind: HealObjectKind::Object,
@@ -153,6 +175,8 @@ fn verified_object_receipt(
         } else {
             return None;
         },
+        quorum_selected_data_dir,
+        deep_check_observed: item.integrity_verified && quorum_selected_data_dir.is_some(),
     })
 }
 
@@ -422,6 +446,16 @@ pub struct HealListItem {
 /// Heal storage layer interface
 #[async_trait]
 pub trait HealStorageAPI: Send + Sync {
+    /// Existing process scheduling capability; snapshots alone do not admit I/O.
+    fn background_node_admission(&self) -> Option<Arc<NodeAdmission>> {
+        None
+    }
+
+    /// Total configured drive slots across active pools, or `0` if unavailable.
+    fn total_cluster_drives(&self) -> usize {
+        0
+    }
+
     /// Delete one exact marker from every member of its original erasure set.
     async fn purge_delete_marker(
         &self,
@@ -457,6 +491,15 @@ pub trait HealStorageAPI: Send + Sync {
     /// incomplete identity.
     async fn mrf_bucket_incarnation_id(&self, _bucket: &str) -> Result<Option<Uuid>> {
         Ok(None)
+    }
+
+    /// Published identity for a replacement pass; None proves missing metadata only.
+    async fn replacement_bucket_incarnation(&self, bucket: &str) -> Result<Option<Uuid>> {
+        match self.admit_bucket_incarnation(bucket).await {
+            Ok(id) => Ok(Some(id)),
+            Err(Error::StaleBucketIncarnation { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the exact old bucket generation has a durable deletion record.
@@ -503,7 +546,7 @@ pub trait HealStorageAPI: Send + Sync {
         Ok(None)
     }
 
-    /// Admission must use authoritative metadata, not an outcome cache.
+    /// Read the authoritative identity for a dry run, validation or recovery.
     async fn admit_bucket_incarnation(&self, bucket: &str) -> Result<Uuid> {
         self.bucket_incarnation_id(bucket)
             .await?
@@ -512,6 +555,15 @@ pub trait HealStorageAPI: Send + Sync {
                 bucket: bucket.to_owned(),
                 expected: None,
             })
+    }
+
+    /// Admit a new heal. A storage backend may initialize legacy identity for a
+    /// repair that will run with namespace locking.
+    ///
+    /// # Errors
+    /// Returns an error if the bucket generation cannot be established.
+    async fn admit_bucket_heal(&self, bucket: &str, _initialize_legacy_identity: bool) -> Result<Uuid> {
+        self.admit_bucket_incarnation(bucket).await
     }
 
     async fn validate_bucket_incarnation(&self, bucket: &str, expected: Option<Uuid>) -> Result<()> {
@@ -556,6 +608,10 @@ pub trait HealStorageAPI: Send + Sync {
             .await
     }
 
+    async fn probe_mrf_unversioned_absence(&self, _anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Heal object using ecstore
     async fn heal_object(
         &self,
@@ -564,6 +620,39 @@ pub trait HealStorageAPI: Send + Sync {
         version_id: Option<&str>,
         opts: &HealOpts,
     ) -> Result<(HealResultItem, Option<Error>)>;
+
+    /// Preserve an issued replacement mutation while yielding its task's node
+    /// scheduling unit on logical cancellation. New objects remain fenced.
+    async fn heal_object_with_task_cancel(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        opts: &HealOpts,
+        task_cancel: &CancellationToken,
+    ) -> Result<(HealResultItem, Option<Error>)> {
+        if task_cancel.is_cancelled() {
+            return Err(Error::TaskCancelled);
+        }
+        self.heal_object(bucket, object, version_id, opts).await
+    }
+
+    /// Replacement writes retain both cancellation ownership and the admitted bucket fence.
+    async fn heal_replacement_object_at_incarnation(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        expected: Uuid,
+        opts: &HealOpts,
+        task_cancel: &CancellationToken,
+    ) -> Result<HealStorageObjectResult> {
+        if task_cancel.is_cancelled() {
+            return Err(Error::TaskCancelled);
+        }
+        self.heal_object_at_incarnation(bucket, object, version_id, expected, opts)
+            .await
+    }
 
     async fn heal_object_with_receipt(
         &self,
@@ -625,8 +714,29 @@ pub trait HealStorageAPI: Send + Sync {
         Err(Error::other("replacement pool metadata placement is unsupported"))
     }
 
+    /// Inspect locally admitted pool metadata shards without repairing them.
+    async fn unclean_pool_metadata_needs_repair(&self, _pool: usize, _set: usize, _disks: &[(String, Uuid)]) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Verify and restore absent pool metadata after an unclean set rejoin.
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(StorageError::PreconditionFailed))
+    }
+
     /// Heal and physically verify bucket configuration on its replacement targets.
     async fn heal_replacement_bucket_metadata(&self, _bucket: &str, _opts: &HealOpts, _targets: &[String]) -> Result<()> {
+        Err(Error::Storage(StorageError::PreconditionFailed))
+    }
+
+    async fn heal_replacement_bucket_metadata_at_incarnation(
+        &self,
+        _bucket: &str,
+        _expected: Uuid,
+        _opts: &HealOpts,
+        _targets: &[String],
+    ) -> Result<()> {
+        // An unfenced fallback could certify a different same-name bucket.
         Err(Error::Storage(StorageError::PreconditionFailed))
     }
 
@@ -668,6 +778,12 @@ pub trait HealStorageAPI: Send + Sync {
         Ok(None)
     }
 
+    /// Return online formatted drive counts per `(pool_index, set_index)` so
+    /// MRF backoff timers can wake immediately when an offline drive recovers.
+    async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        Vec::new()
+    }
+
     /// List versions for healing via a per-erasure-set DISK-WALK union enumerator
     /// (backlog#920). Unlike `list_objects_for_heal_page` (which reflects only the
     /// READ-QUORUM metadata view via `list_object_versions`), this surfaces every
@@ -701,7 +817,13 @@ pub trait HealStorageAPI: Send + Sync {
     /// Return every formatted disk that may durably host or expose a
     /// replacement intent. Implementations should order local disks first so
     /// discovery remains deterministic and preserves the local preference.
-    async fn replacement_intent_disks(&self, _set_disk_id: &str) -> Result<Vec<DiskStore>> {
+    /// A supplied token uses attached admission for known-local probes; None
+    /// keeps startup discovery on its original direct path.
+    async fn replacement_intent_disks(
+        &self,
+        _set_disk_id: &str,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<DiskStore>> {
         Ok(Vec::new())
     }
 
@@ -748,19 +870,342 @@ pub trait HealStorageAPI: Send + Sync {
     }
 }
 
+// One bounded local metadata operation owns only its selected disk. Permanent
+// tickers retain the controller capability, never a permit between operations.
+pub(super) async fn run_local_metadata<T>(
+    disk: &super::DiskStore,
+    admission: Option<&Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
+    cancellation: &CancellationToken,
+    operation: impl Future<Output = T>,
+) -> Result<T> {
+    let Some(admission) = admission else {
+        return Ok(operation.await);
+    };
+    let plan = disk
+        .physical_admission()
+        .and_then(|binding| binding.plan())
+        .ok_or_else(|| Error::transient_skip("local metadata physical resource discovery unavailable"))?;
+    let permit = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(Error::transient_skip("local metadata admission cancelled")),
+        result = tokio::time::timeout(Duration::from_millis(250), plan.acquire(admission)) => {
+            result.ok().flatten()
+                .ok_or_else(|| Error::transient_skip("local metadata node or physical resource admission deferred"))?
+        }
+    };
+    if !plan.is_current() {
+        return Err(Error::transient_skip("local metadata physical resource discovery expired"));
+    }
+    let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
+        false,
+        ecstore_with_background_disk_io(
+            cancellation.clone(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    ));
+    let mut started = false;
+    let selected = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => None,
+        result = std::future::poll_fn(|cx| {
+            started = true;
+            std::future::Future::poll(operation.as_mut(), cx)
+        }) => Some(result),
+    };
+    // Cancellation yields only the node unit; the same started operation owns
+    // its physical/native resources until it finishes. Never credit diagnostics.
+    drop(permit);
+    match selected {
+        Some(result) => Ok(result),
+        None if started => Ok(operation.await),
+        None => Err(Error::transient_skip("local metadata cancelled before first poll")),
+    }
+}
+
+// An object heal future is hundreds of KiB and unoptimized builds copy it into
+// every awaiting frame. Create it here, where the temporary leaves the stack as
+// soon as it is boxed, so the admission layers carry only a pointer.
+fn boxed_object_operation<F, Fut>(operation: F) -> std::pin::Pin<Box<Fut>>
+where
+    F: FnOnce() -> Fut,
+{
+    Box::pin(operation())
+}
+
+// Scheduling precedes the operation's first poll and therefore its namespace
+// locks. No-lock callers may already own a namespace lock: never park them.
+async fn run_background_object<T>(
+    admission: Option<&Arc<NodeAdmission>>,
+    physical_plan: impl FnOnce() -> Result<Option<PhysicalResourcePlan>>,
+    opts: &HealOpts,
+    completed: impl FnOnce(&T) -> bool,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    run_background_object_inner(admission, physical_plan, opts, None, completed, operation).await
+}
+
+async fn run_background_object_inner<T>(
+    admission: Option<&Arc<NodeAdmission>>,
+    physical_plan: impl FnOnce() -> Result<Option<PhysicalResourcePlan>>,
+    opts: &HealOpts,
+    task_cancel: Option<&CancellationToken>,
+    completed: impl FnOnce(&T) -> bool,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if task_cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::TaskCancelled);
+    }
+    let Some(admission) = admission else {
+        return operation.await;
+    };
+    let plan = physical_plan()?.ok_or_else(|| Error::transient_skip("physical resource discovery unavailable"))?;
+    let acquire = async {
+        if opts.no_lock {
+            plan.try_acquire(admission)
+        } else {
+            tokio::time::timeout(std::time::Duration::from_millis(250), plan.acquire(admission))
+                .await
+                .ok()
+                .flatten()
+        }
+    };
+    let permit = match task_cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::TaskCancelled),
+            permit = acquire => permit,
+        },
+        None => acquire.await,
+    }
+    .ok_or_else(|| Error::transient_skip("node or physical resource admission deferred"))?;
+    if let Some(cancel) = task_cancel {
+        return await_admitted_object(permit, opts, cancel, completed, operation).await;
+    }
+    let result = ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    )
+    .await;
+    if !opts.dry_run && result.as_ref().is_ok_and(completed) {
+        permit.complete();
+    }
+    result
+}
+
+// The permit accounts for one logical object, not each shard/native dispatch.
+// Physical units live in the pinned operation scope after scheduling is yielded.
+async fn await_admitted_object<T>(
+    permit: NodeResourcePermit,
+    opts: &HealOpts,
+    task_cancel: &CancellationToken,
+    completed: impl FnOnce(&T) -> bool,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            task_cancel.clone(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    ));
+    let mut started = false;
+    let selected = {
+        tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => None,
+            result = std::future::poll_fn(|cx| {
+                started = true;
+                std::future::Future::poll(operation.as_mut(), cx)
+            }) => Some(result),
+        }
+    };
+    match selected {
+        None => {
+            drop(permit);
+            if started { operation.await } else { Err(Error::TaskCancelled) }
+        }
+        Some(result) => {
+            if !task_cancel.is_cancelled() && !opts.dry_run && result.as_ref().is_ok_and(completed) {
+                permit.complete();
+            }
+            result
+        }
+    }
+}
+
 /// ECStore Heal storage layer implementation
 pub struct ECStoreHealStorage {
-    ecstore: Arc<ECStore>,
+    store_handle: EcstoreDynamicStoreHandle,
+    admission: Option<Arc<NodeAdmission>>,
 }
 
 impl ECStoreHealStorage {
     pub fn new(ecstore: Arc<ECStore>) -> Self {
-        Self { ecstore }
+        Self {
+            store_handle: ecstore.dynamic_handle(),
+            admission: None,
+        }
+    }
+
+    /// Attach the process owner's scheduling gate. Physical I/O and memory
+    /// ownership remain separate; the existing storage locks are unchanged.
+    pub fn with_admission(mut self, admission: Option<Arc<NodeAdmission>>) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Resolve the live hot-reloaded `ECStore` generation for this instance
+    /// context without pinning retired generations in memory.
+    fn live_ecstore(&self) -> Arc<ECStore> {
+        self.store_handle.current()
+    }
+
+    async fn heal_object_admitted(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        opts: &HealOpts,
+        task_cancel: Option<&CancellationToken>,
+    ) -> Result<(HealResultItem, Option<Error>)> {
+        run_background_object_inner(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            task_cancel,
+            |result: &(HealResultItem, Option<Error>)| result.1.is_none(),
+            boxed_object_operation(|| async {
+                debug!(
+                    target: "rustfs::heal::storage",
+                    event = EVENT_HEAL_STORAGE_REPAIR_OP,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    operation = "heal_object",
+                    bucket,
+                    object,
+                    version_id = ?version_id,
+                    scan_mode = %opts.scan_mode.as_str(),
+                    dry_run = opts.dry_run,
+                    state = "started",
+                    "Heal storage repair started"
+                );
+
+                let version_id_str = version_id.unwrap_or("");
+                let store = self.live_ecstore();
+                let backend_result = if !opts.dry_run
+                    && !opts.no_lock
+                    && !crate::heal::storage_api::owner::ecstore_is_reserved_or_invalid_bucket(bucket, false)
+                {
+                    store
+                        .heal_object_with_proof(bucket, object, version_id_str, opts)
+                        .await
+                        .map(|result| (result.item, result.error))
+                } else {
+                    store.heal_object(bucket, object, version_id_str, opts).await
+                };
+
+                Self::adapt_object_heal_result(bucket, object, version_id, opts, backend_result)
+            }),
+        )
+        .await
+    }
+
+    fn log_object_heal_storage_failure(
+        operation: &'static str,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        opts: &HealOpts,
+        error: &Error,
+    ) {
+        crate::heal::task::demote_to_debug_when!(
+            matches!(error, Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous))
+                && !crate::heal::failure_logging::log_legacy_ambiguity(bucket, object, version_id, opts.pool, opts.set),
+            error, target: "rustfs::heal::storage", {
+            event = EVENT_HEAL_STORAGE_REPAIR_OP,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            result = "failed",
+            operation,
+            bucket,
+            object,
+            version_id = ?version_id,
+            error = %error,
+            "Heal storage repair failed"
+        });
+    }
+
+    async fn adapt_object_heal_result_with_receipt(
+        &self,
+        operation: &'static str,
+        target: (&str, &str, Option<&str>),
+        expected: Option<Uuid>,
+        opts: &HealOpts,
+        backend_result: Result<EcstoreHealObjectStorageResult>,
+    ) -> Result<HealStorageObjectResult> {
+        let (bucket, object, version_id) = target;
+        match backend_result {
+            Ok(result) => {
+                let adapted = self
+                    .object_result_with_receipt(bucket, object, version_id, opts, result, expected)
+                    .await;
+                if let Some(err @ Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)) = &adapted.error {
+                    Self::log_object_heal_storage_failure(operation, bucket, object, version_id, opts, err);
+                }
+                Ok(adapted)
+            }
+            Err(err) => {
+                if !matches!(&err, Error::StaleBucketIncarnation { .. }) {
+                    Self::log_object_heal_storage_failure(operation, bucket, object, version_id, opts, &err);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn adapt_object_heal_result(
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        opts: &HealOpts,
+        backend_result: std::result::Result<(HealResultItem, Option<StorageError>), StorageError>,
+    ) -> Result<(HealResultItem, Option<Error>)> {
+        match backend_result {
+            Ok((result, ecstore_error)) => {
+                let error = ecstore_error.map(Error::Storage);
+                if let Some(err @ Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)) = &error {
+                    Self::log_object_heal_storage_failure("heal_object", bucket, object, version_id, opts, err);
+                }
+                debug!(
+                    target: "rustfs::heal::storage",
+                    event = EVENT_HEAL_STORAGE_REPAIR_OP,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    result = "ok",
+                    operation = "heal_object",
+                    bucket,
+                    object,
+                    version_id = ?version_id,
+                    drives_after = result.after.drives.len(),
+                    has_error = error.is_some(),
+                    "Heal storage object repair completed"
+                );
+                Ok((result, error))
+            }
+            Err(e) => {
+                let err = Error::Storage(e);
+                Self::log_object_heal_storage_failure("heal_object", bucket, object, version_id, opts, &err);
+                Err(err)
+            }
+        }
     }
 
     async fn resume_disk_inventory(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
         let (pool_idx, set_idx) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        let disks = StorageAdminApi::disk_set_inventory(self.ecstore.as_ref(), DiskSetSelector::new(pool_idx, set_idx))
+        let disks = StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
             .await
             .map_err(|e| Error::TaskExecutionFailed {
                 message: format!("Failed to get disks for pool {pool_idx} set {set_idx}: {e}"),
@@ -795,6 +1240,8 @@ impl ECStoreHealStorage {
                 })
             {
                 Some(HealObjectReceipt {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
                     identity: HealObjectIdentity {
                         kind: HealObjectKind::Object,
                         bucket: proof.bucket,
@@ -821,7 +1268,7 @@ impl ECStoreHealStorage {
         {
             let bucket_incarnation_id = match expected {
                 Some(expected) => Some(expected),
-                None => self.ecstore.bucket_incarnation_id(bucket).await.ok(),
+                None => self.live_ecstore().bucket_incarnation_id(bucket).await.ok(),
             };
             bucket_incarnation_id
                 .and_then(|incarnation| verified_object_receipt(bucket, object, version_id, opts, &item, incarnation))
@@ -847,7 +1294,7 @@ impl ECStoreHealStorage {
             "Heal storage request started"
         );
 
-        let reader = match (*self.ecstore)
+        let reader = match (*self.live_ecstore())
             .get_object_reader(bucket, object, None, Default::default(), &Default::default())
             .await
         {
@@ -922,39 +1369,25 @@ impl ECStoreHealStorage {
     }
 }
 
-fn is_transient_object_exists_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-
-    [
-        "failed to acquire read lock",
-        "lock acquisition failed",
-        "lock acquisition timeout",
-        "quorum not reached",
-        "deadline has elapsed",
-        "timed out",
-        "network error",
-        "transport error",
-        "connection refused",
-    ]
-    .iter()
-    .any(|pattern| message.contains(pattern))
-}
-
+/// A transient or contended existence check is skipped and retried; it is
+/// never reported as object absence or as a failure. One classifier decides
+/// (backlog#2900).
 fn is_transient_object_exists_error(err: &StorageError) -> bool {
-    if err.is_quorum_error() {
-        return true;
-    }
-
-    match err {
-        StorageError::Lock(lock_err) => lock_err.is_retryable() || is_transient_object_exists_message(&lock_err.to_string()),
-        StorageError::Io(io_err) => is_transient_object_exists_message(&io_err.to_string()),
-        StorageError::SlowDown | StorageError::OperationCanceled => true,
-        _ => false,
-    }
+    crate::error::classify_storage_error(err).is_retryable()
 }
 
 #[async_trait]
 impl HealStorageAPI for ECStoreHealStorage {
+    fn background_node_admission(&self) -> Option<Arc<NodeAdmission>> {
+        self.admission.clone()
+    }
+
+    fn total_cluster_drives(&self) -> usize {
+        self.live_ecstore()
+            .active_topology_node_and_drive_counts()
+            .map_or(0, |(_, drives)| drives)
+    }
+
     async fn purge_delete_marker(
         &self,
         bucket: &str,
@@ -964,7 +1397,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
         let removed = self
-            .ecstore
+            .live_ecstore()
             .purge_delete_marker_with_proof(bucket, object, version_id, purge, opts)
             .await
             .map_err(Error::Storage)?;
@@ -972,6 +1405,8 @@ impl HealStorageAPI for ECStoreHealStorage {
             item: HealResultItem::default(),
             error: None,
             receipt: Some(HealObjectReceipt {
+                deep_check_observed: false,
+                quorum_selected_data_dir: None,
                 identity: HealObjectIdentity {
                     kind: HealObjectKind::DeleteMarkerPurge,
                     bucket: bucket.to_owned(),
@@ -991,18 +1426,19 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn admit_bucket_incarnation(&self, bucket: &str) -> Result<Uuid> {
-        match self.ecstore.bucket_incarnation_id_from_disk(bucket).await {
-            Ok(id) if !id.is_nil() => Ok(id),
-            Ok(_) | Err(StorageError::BucketNotFound(_)) => Err(Error::StaleBucketIncarnation {
-                bucket: bucket.to_owned(),
-                expected: None,
-            }),
-            Err(error) => Err(Error::Storage(error)),
+        admitted_bucket_incarnation(bucket, self.live_ecstore().bucket_incarnation_id_from_disk(bucket).await)
+    }
+
+    async fn admit_bucket_heal(&self, bucket: &str, initialize_legacy_identity: bool) -> Result<Uuid> {
+        if initialize_legacy_identity {
+            admitted_bucket_incarnation(bucket, self.live_ecstore().admit_bucket_heal(bucket).await)
+        } else {
+            self.admit_bucket_incarnation(bucket).await
         }
     }
 
     async fn heal_bucket_at_incarnation(&self, bucket: &str, expected: Uuid, opts: &HealOpts) -> Result<HealResultItem> {
-        self.ecstore
+        self.live_ecstore()
             .heal_bucket_at_incarnation(bucket, expected, opts)
             .await
             .map_err(|error| incarnation_storage_error(bucket, expected, error))
@@ -1016,14 +1452,62 @@ impl HealStorageAPI for ECStoreHealStorage {
         expected: Uuid,
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
-        let result = self
-            .ecstore
-            .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
-            .await
-            .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
-        Ok(self
-            .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
-            .await)
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &HealStorageObjectResult| result.error.is_none(),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
+                    .await
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_object_at_incarnation",
+                    (bucket, object, version_id),
+                    Some(expected),
+                    opts,
+                    backend,
+                )
+                .await
+            }),
+        )
+        .await
+    }
+
+    async fn heal_replacement_object_at_incarnation(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        expected: Uuid,
+        opts: &HealOpts,
+        task_cancel: &CancellationToken,
+    ) -> Result<HealStorageObjectResult> {
+        run_background_object_inner(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            Some(task_cancel),
+            |result: &HealStorageObjectResult| result.error.is_none(),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
+                    .await
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_replacement_object_at_incarnation",
+                    (bucket, object, version_id),
+                    Some(expected),
+                    opts,
+                    backend,
+                )
+                .await
+            }),
+        )
+        .await
     }
 
     async fn heal_mrf_object_at_incarnation(
@@ -1034,14 +1518,57 @@ impl HealStorageAPI for ECStoreHealStorage {
         expected: Uuid,
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
-        let result = self
-            .ecstore
-            .heal_mrf_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
-            .await
-            .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
-        Ok(self
-            .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
-            .await)
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &HealStorageObjectResult| result.error.is_none(),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .heal_mrf_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
+                    .await
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                let mut result = self
+                    .adapt_object_heal_result_with_receipt(
+                        "heal_mrf_object_at_incarnation",
+                        (bucket, object, version_id),
+                        Some(expected),
+                        opts,
+                        backend,
+                    )
+                    .await?;
+                // A proven delete marker is the complete stored value; there are no payload shards to verify.
+                if result.item.verified_delete_marker_incarnation == Some(*expected.as_bytes())
+                    && let Some(receipt) = result.receipt.as_mut()
+                    && receipt.disposition == HealObjectDisposition::MetadataHealthy
+                {
+                    receipt.disposition = HealObjectDisposition::VerifiedHealthy;
+                }
+                Ok(result)
+            }),
+        )
+        .await
+    }
+
+    async fn probe_mrf_unversioned_absence(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        let Some(scope) = anchor.scope else {
+            return Ok(false);
+        };
+        let opts = HealOpts {
+            pool: Some(scope.pool_index as usize),
+            set: Some(scope.set_index as usize),
+            ..Default::default()
+        };
+        let store = self.live_ecstore();
+        run_background_object(
+            self.admission.as_ref(),
+            || store.physical_heal_plan(&anchor.object, &opts).map_err(Error::Storage),
+            &opts,
+            |_| true,
+            boxed_object_operation(|| async { store.probe_mrf_unversioned_absence(anchor).await.map_err(Error::Storage) }),
+        )
+        .await
     }
 
     async fn get_object_meta(&self, bucket: &str, object: &str) -> Result<Option<HealObjectInfo>> {
@@ -1056,7 +1583,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage request started"
         );
 
-        match self.ecstore.get_object_info(bucket, object, &Default::default()).await {
+        match self.live_ecstore().get_object_info(bucket, object, &Default::default()).await {
             Ok(info) => Ok(Some(info)),
             Err(e) => {
                 // Map ObjectNotFound to None to align with Option return type
@@ -1192,8 +1719,9 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage admin operation started"
         );
 
-        match self.ecstore.get_bucket_info(bucket, &Default::default()).await {
+        match self.live_ecstore().get_bucket_info(bucket, &Default::default()).await {
             Ok(info) => Ok(Some(info)),
+            Err(StorageError::VolumeNotFound | StorageError::BucketNotFound(_)) => Ok(None),
             Err(e) => {
                 error!(
                     target: "rustfs::heal::storage",
@@ -1212,15 +1740,19 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn mrf_bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        self.ecstore
-            .bucket_incarnation_id(bucket)
+        // A missing identity leaves the source generation unresolved for MRF replay.
+        self.bucket_incarnation_id(bucket).await
+    }
+
+    async fn replacement_bucket_incarnation(&self, bucket: &str) -> Result<Option<Uuid>> {
+        self.live_ecstore()
+            .replacement_bucket_incarnation_from_disk(bucket)
             .await
-            .map(Some)
             .map_err(Error::Storage)
     }
 
     async fn mrf_bucket_incarnation_retired(&self, bucket: &str, expected: Uuid) -> Result<bool> {
-        self.ecstore
+        self.live_ecstore()
             .is_bucket_incarnation_retired(bucket, expected)
             .await
             .map_err(Error::Storage)
@@ -1231,7 +1763,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             return Ok(None);
         }
 
-        let info = match ecstore_load_admin_data_usage_from_backend_cached(self.ecstore.clone()).await {
+        let info = match ecstore_load_admin_data_usage_from_backend_cached(self.live_ecstore()).await {
             Ok(info) if info.is_complete_bucket_usage_snapshot() => info,
             Ok(_) | Err(_) => return Ok(None),
         };
@@ -1289,7 +1821,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn load_heal_lifecycle_expiry_context(&self, bucket: &str) -> Result<Option<HealLifecycleExpiryContext>> {
-        match self.ecstore.load_heal_lifecycle_expiry_context(bucket).await {
+        match self.live_ecstore().load_heal_lifecycle_expiry_context(bucket).await {
             Ok(Some(context)) => Ok(Some(HealLifecycleExpiryContext::ecstore(context))),
             Ok(None) => Ok(None),
             Err(err) => {
@@ -1322,7 +1854,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             HealLifecycleExpiryContextInner::Test => return Ok(false),
         };
         match self
-            .ecstore
+            .live_ecstore()
             .enqueue_heal_lifecycle_expiry(context, bucket, object, version_id, object_info)
             .await
         {
@@ -1347,7 +1879,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn list_buckets_for_admin_heal(&self, selector: Option<DiskSetSelector>) -> Result<Vec<BucketInfo>> {
-        let listing = self.ecstore.list_buckets_for_admin_heal(selector).await?;
+        let listing = self.live_ecstore().list_buckets_for_admin_heal(selector).await?;
         if !listing.topology_complete {
             return Err(Error::BucketDiscoveryIncomplete);
         }
@@ -1365,7 +1897,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage admin operation started"
         );
 
-        match self.ecstore.list_bucket(&Default::default()).await {
+        match self.live_ecstore().list_bucket(&Default::default()).await {
             Ok(buckets) => Ok(buckets),
             Err(e) => {
                 error!(
@@ -1402,7 +1934,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             ..Default::default()
         };
 
-        match self.ecstore.get_object_info(bucket, object, &opts).await {
+        match self.live_ecstore().get_object_info(bucket, object, &opts).await {
             Ok(_) => Ok(true), // Object exists
             Err(e) => {
                 if matches!(e, StorageError::ObjectNotFound(_, _)) {
@@ -1454,11 +1986,11 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        self.ecstore
-            .bucket_incarnation_id(bucket)
-            .await
-            .map(Some)
-            .map_err(Error::Storage)
+        match self.live_ecstore().bucket_incarnation_id(bucket).await {
+            Ok(id) => Ok(Some(id)),
+            Err(StorageError::BucketNotFound(_)) => Ok(None),
+            Err(error) => Err(Error::Storage(error)),
+        }
     }
 
     async fn heal_object(
@@ -1468,59 +2000,19 @@ impl HealStorageAPI for ECStoreHealStorage {
         version_id: Option<&str>,
         opts: &HealOpts,
     ) -> Result<(HealResultItem, Option<Error>)> {
-        debug!(
-            target: "rustfs::heal::storage",
-            event = EVENT_HEAL_STORAGE_REPAIR_OP,
-            component = LOG_COMPONENT_HEAL,
-            subsystem = LOG_SUBSYSTEM_STORAGE,
-            operation = "heal_object",
-            bucket,
-            object,
-            version_id = ?version_id,
-            scan_mode = %opts.scan_mode.as_str(),
-            dry_run = opts.dry_run,
-            state = "started",
-            "Heal storage repair started"
-        );
+        self.heal_object_admitted(bucket, object, version_id, opts, None).await
+    }
 
-        let version_id_str = version_id.unwrap_or("");
-
-        match self.ecstore.heal_object(bucket, object, version_id_str, opts).await {
-            Ok((result, ecstore_error)) => {
-                let error = ecstore_error.map(Error::Storage);
-                debug!(
-                    target: "rustfs::heal::storage",
-                    event = EVENT_HEAL_STORAGE_REPAIR_OP,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    operation = "heal_object",
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    drives_after = result.after.drives.len(),
-                    has_error = error.is_some(),
-                    result = "ok",
-                    "Heal storage object repair completed"
-                );
-                Ok((result, error))
-            }
-            Err(e) => {
-                error!(
-                    target: "rustfs::heal::storage",
-                    event = EVENT_HEAL_STORAGE_REPAIR_OP,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    operation = "heal_object",
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    result = "failed",
-                    error = %e,
-                    "Heal storage repair failed"
-                );
-                Err(Error::Storage(e))
-            }
-        }
+    async fn heal_object_with_task_cancel(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        opts: &HealOpts,
+        task_cancel: &CancellationToken,
+    ) -> Result<(HealResultItem, Option<Error>)> {
+        self.heal_object_admitted(bucket, object, version_id, opts, Some(task_cancel))
+            .await
     }
 
     async fn heal_object_with_receipt(
@@ -1530,14 +2022,28 @@ impl HealStorageAPI for ECStoreHealStorage {
         version_id: Option<&str>,
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
-        let result = self
-            .ecstore
-            .heal_object_with_proof(bucket, object, version_id.unwrap_or(""), opts)
-            .await
-            .map_err(Error::Storage)?;
-        Ok(self
-            .object_result_with_receipt(bucket, object, version_id, opts, result, None)
-            .await)
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &HealStorageObjectResult| result.error.is_none(),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .heal_object_with_proof(bucket, object, version_id.unwrap_or(""), opts)
+                    .await
+                    .map_err(Error::Storage);
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_object_with_receipt",
+                    (bucket, object, version_id),
+                    None,
+                    opts,
+                    backend,
+                )
+                .await
+            }),
+        )
+        .await
     }
 
     async fn recover_delete_transactions(
@@ -1547,10 +2053,19 @@ impl HealStorageAPI for ECStoreHealStorage {
         expected: Option<Uuid>,
         opts: &HealOpts,
     ) -> Result<Option<HealResultItem>> {
-        self.ecstore
+        self.live_ecstore()
             .recover_delete_transactions_at_incarnation(bucket, object, expected, opts)
             .await
-            .map_err(Error::Storage)
+            .map_err(|error| {
+                let err = match expected {
+                    Some(expected) => incarnation_storage_error(bucket, expected, error),
+                    None => Error::Storage(error),
+                };
+                if let (Some(object), Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)) = (object, &err) {
+                    Self::log_object_heal_storage_failure("recover_delete_transactions", bucket, object, None, opts, &err);
+                }
+                err
+            })
     }
 
     async fn recover_delete_prefix_transactions(
@@ -1560,10 +2075,13 @@ impl HealStorageAPI for ECStoreHealStorage {
         expected: Option<Uuid>,
         opts: &HealOpts,
     ) -> Result<Option<HealResultItem>> {
-        self.ecstore
+        self.live_ecstore()
             .recover_delete_prefix_at_incarnation(bucket, prefix, expected, opts)
             .await
-            .map_err(Error::Storage)
+            .map_err(|error| match expected {
+                Some(expected) => incarnation_storage_error(bucket, expected, error),
+                None => Error::Storage(error),
+            })
     }
 
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
@@ -1580,7 +2098,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage repair started"
         );
 
-        match self.ecstore.heal_bucket(bucket, opts).await {
+        match self.live_ecstore().heal_bucket(bucket, opts).await {
             Ok(result) => {
                 debug!(
                     target: "rustfs::heal::storage",
@@ -1624,7 +2142,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage repair started"
         );
 
-        match self.ecstore.heal_format(dry_run).await {
+        match self.live_ecstore().heal_format(dry_run).await {
             Ok((result, ecstore_error)) => {
                 let error = ecstore_error.map(Error::Storage);
                 debug!(
@@ -1663,7 +2181,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         set_index: usize,
         targets: &[String],
     ) -> Result<(HealResultItem, Option<Error>)> {
-        self.ecstore
+        self.live_ecstore()
             .heal_replacement_format(dry_run, pool_index, set_index, targets)
             .await
             .map(|(result, error)| (result, error.map(Error::Storage)))
@@ -1677,16 +2195,43 @@ impl HealStorageAPI for ECStoreHealStorage {
         let set_index = opts
             .set
             .ok_or_else(|| Error::other("replacement pool metadata placement is missing set scope"))?;
-        self.ecstore
+        self.live_ecstore()
             .replacement_pool_metadata_required(pool_index, set_index)
             .map_err(Error::Storage)
     }
 
+    async fn unclean_pool_metadata_needs_repair(&self, pool: usize, set: usize, disks: &[(String, Uuid)]) -> Result<bool> {
+        self.live_ecstore()
+            .unclean_pool_metadata_needs_repair(pool, set, disks)
+            .await
+            .map_err(Error::Storage)
+    }
+
+    async fn repair_unclean_pool_metadata(&self, pool: usize, set: usize, disks: Vec<(String, Uuid)>) -> Result<()> {
+        self.live_ecstore()
+            .repair_unclean_pool_metadata(pool, set, disks)
+            .await
+            .map_err(Error::Storage)
+    }
+
     async fn heal_replacement_bucket_metadata(&self, bucket: &str, opts: &HealOpts, targets: &[String]) -> Result<()> {
-        self.ecstore
+        self.live_ecstore()
             .heal_replacement_bucket_metadata(bucket, opts, targets)
             .await
             .map_err(Error::Storage)
+    }
+
+    async fn heal_replacement_bucket_metadata_at_incarnation(
+        &self,
+        bucket: &str,
+        expected: Uuid,
+        opts: &HealOpts,
+        targets: &[String],
+    ) -> Result<()> {
+        self.live_ecstore()
+            .heal_replacement_bucket_metadata_at_incarnation(bucket, expected, opts, targets)
+            .await
+            .map_err(|error| incarnation_storage_error(bucket, expected, error))
     }
 
     async fn replacement_targets_have_version(
@@ -1703,7 +2248,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         let set_index = opts
             .set
             .ok_or_else(|| Error::other("replacement target readback is missing set scope"))?;
-        self.ecstore
+        self.live_ecstore()
             .replacement_targets_have_version(bucket, object, version_id.unwrap_or(""), pool_index, set_index, targets)
             .await
             .map_err(Error::Storage)
@@ -1738,8 +2283,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         // Enumerate EVERY version (not just the latest) so old versions and
         // delete-marker-latest objects are healed too.
         let list_info = match self
-            .ecstore
-            .clone()
+            .live_ecstore()
             .list_object_versions(bucket, prefix, marker, version_marker, None, MAX_KEYS)
             .await
         {
@@ -1819,11 +2363,15 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn heal_erasure_set_scopes(&self, opts: &HealOpts) -> Result<Option<Vec<(usize, usize)>>> {
-        self.ecstore
+        self.live_ecstore()
             .heal_erasure_set_scopes(opts)
             .await
             .map(Some)
             .map_err(Error::Storage)
+    }
+
+    async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        self.live_ecstore().online_drive_counts_by_set().await
     }
 
     async fn list_versions_for_heal_page_disk_walk(
@@ -1860,7 +2408,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         let forward_to = decode_disk_walk_token(continuation_token.unwrap_or(""));
 
         let (versions, next_forward, is_truncated) = self
-            .ecstore
+            .live_ecstore()
             .heal_walk_versions_page(
                 pool_idx,
                 set_idx,
@@ -1979,15 +2527,35 @@ impl HealStorageAPI for ECStoreHealStorage {
         })
     }
 
-    async fn replacement_intent_disks(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
+    async fn replacement_intent_disks(
+        &self,
+        set_disk_id: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<DiskStore>> {
         let disks = self.resume_disk_inventory(set_disk_id).await?;
         let mut formatted = Vec::with_capacity(disks.len());
+        let admitted_scan = self.admission.as_ref().zip(cancellation);
         for prefer_local in [true, false] {
             for disk in &disks {
                 if disk.endpoint().is_local != prefer_local {
                     continue;
                 }
-                match disk.get_disk_id().await {
+                if admitted_scan.is_some_and(|(_, cancellation)| cancellation.is_cancelled()) {
+                    return Err(Error::transient_skip("replacement inventory admission cancelled"));
+                }
+                let disk_id = if prefer_local && let Some((admission, cancellation)) = admitted_scan {
+                    let result = run_local_metadata(disk, Some(admission), cancellation, disk.get_disk_id()).await?;
+                    if cancellation.is_cancelled() {
+                        return Err(Error::transient_skip("replacement inventory admission cancelled"));
+                    }
+                    if matches!(&result, Err(DiskError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock) {
+                        return Err(Error::transient_skip("replacement inventory native resources unavailable"));
+                    }
+                    result
+                } else {
+                    disk.get_disk_id().await
+                };
+                match disk_id {
                     Ok(Some(id)) if !id.is_nil() => formatted.push(disk.clone()),
                     Ok(_) | Err(DiskError::UnformattedDisk) => {}
                     Err(error) => {
@@ -2012,6 +2580,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     ) -> Result<ReplacementResumeDisk> {
         let disks = self.resume_disk_inventory(set_disk_id).await?;
         let mut selected = None;
+        let mut inspected_other_tasks = HashSet::new();
         let mut observed_other_tasks = HashSet::new();
         for disk_store in &disks {
             if excluded_targets.contains(&disk_store.endpoint().to_string())
@@ -2033,7 +2602,7 @@ impl HealStorageAPI for ECStoreHealStorage {
                 // generation while another durable intent already owns this
                 // set. Inspect one copy of each other task and let the
                 // caller reconcile it through the normal recovery scanner.
-                if candidate_task_id != task_id && !observed_other_tasks.insert(candidate_task_id.clone()) {
+                if candidate_task_id != task_id && !inspected_other_tasks.insert(candidate_task_id.clone()) {
                     continue;
                 }
                 let manager =
@@ -2046,6 +2615,16 @@ impl HealStorageAPI for ECStoreHealStorage {
                     });
                 }
                 if candidate_task_id != task_id {
+                    // A retired record (committed handoff or approved legacy
+                    // migration) transferred its responsibility and no longer
+                    // owns the set (rustfs/rustfs#8664). An orphaned abandoned
+                    // record releases its slots once another generation's
+                    // markers own them.
+                    if super::resume::replacement_generation_reserves_targets(&state)
+                        && !super::resume::abandoned_targets_are_owned_by_another_generation(&state, &disks).await
+                    {
+                        observed_other_tasks.insert(candidate_task_id);
+                    }
                     continue;
                 }
                 let candidate =
@@ -2070,9 +2649,13 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn replacement_target_identities(&self, targets: &[String]) -> Result<Vec<ReplacementTargetIdentity>> {
-        super::replacement_readiness::auto_replacement_target_identities(targets)
+        let error = || Error::ReplacementTargetNotReady("replacement target is not a stable mounted disk".to_string());
+        super::replacement_readiness::ReplacementTargets::open(targets)
             .await
-            .ok_or_else(|| Error::ReplacementTargetNotReady("replacement target is not a stable mounted disk".to_string()))
+            .ok_or_else(error)?
+            .identities()
+            .await
+            .ok_or_else(error)
     }
 
     async fn replacement_targets_ready_for_retry(
@@ -2081,25 +2664,14 @@ impl HealStorageAPI for ECStoreHealStorage {
         targets: &[String],
         expected_identities: &[ReplacementTargetIdentity],
     ) -> Result<bool> {
-        let identities = match self.replacement_target_identities(targets).await {
-            Ok(identities) => identities,
-            Err(_) => return Ok(false),
+        let Some(targets) = super::replacement_readiness::ReplacementTargets::open(targets).await else {
+            return Ok(false);
         };
-        if identities != expected_identities {
+        if targets.identities().await.as_deref() != Some(expected_identities) {
             return Ok(false);
         }
 
-        let local_disks = local_disk_map_read()
-            .await
-            .values()
-            .flatten()
-            .filter(|disk| disk.endpoint().is_local)
-            .cloned()
-            .collect::<Vec<_>>();
-        for target in targets {
-            let Some(disk) = local_disks.iter().find(|disk| disk.endpoint().to_string() == *target) else {
-                return Ok(false);
-            };
+        for disk in targets.disks {
             let endpoint = disk.endpoint();
             if crate::heal::utils::format_set_disk_id_from_i32(endpoint.pool_idx, endpoint.set_idx).as_deref()
                 != Some(set_disk_id)
@@ -2119,7 +2691,7 @@ impl HealStorageAPI for ECStoreHealStorage {
 
     async fn replacement_preformat_retry_is_safe(&self, set_disk_id: &str, targets: &[String]) -> Result<bool> {
         let (pool_index, set_index) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        self.ecstore
+        self.live_ecstore()
             .replacement_preformat_retry_is_safe(pool_index, set_index, targets)
             .await
             .map_err(Error::Storage)
@@ -2131,9 +2703,396 @@ mod tests {
     use super::super::StorageError;
     use super::{
         decode_disk_walk_token, decode_heal_token, encode_disk_walk_token, encode_heal_token, is_transient_object_exists_error,
-        is_transient_object_exists_message, next_heal_listing_token, replacement_resume_conflict_for_other_tasks,
+        next_heal_listing_token, replacement_resume_conflict_for_other_tasks,
     };
+    use rustfs_concurrency::adaptive::{FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure};
     use std::collections::HashSet;
+    use std::{num::NonZeroU16, sync::Arc, time::Duration};
+
+    fn admission(open: bool) -> Arc<NodeAdmission> {
+        let gate = NodeAdmission::new(NonZeroU16::new(1).expect("one slot"));
+        gate.update(
+            &mut FeedbackController::new(),
+            open.then_some(FeedbackObservation {
+                generation: 1,
+                max_concurrency: 1,
+                pressure: ResourcePressure::Unknown,
+                completed_units: None,
+            }),
+        );
+        gate
+    }
+
+    fn physical_plan() -> crate::Result<Option<super::PhysicalResourcePlan>> {
+        let binding = super::super::storage_api::owner::PhysicalDiskBinding::default();
+        binding
+            .set_test_capacity(vec![rustfs_concurrency::adaptive::AdaptiveAdmission::new(NonZeroU16::MIN, 1)])
+            .expect("synthetic physical capacity");
+        Ok(Some(binding.plan().expect("live physical binding").resource_plan()))
+    }
+
+    #[tokio::test]
+    async fn object_admission_releases_node_and_retains_only_a_running_native_disk() {
+        use super::super::storage_api::owner::{PhysicalDiskBinding, ecstore_spawn_blocking_with_resource_ownership};
+        let node = admission(true);
+        let disk = rustfs_concurrency::adaptive::AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+        let binding = PhysicalDiskBinding::default();
+        binding.set_test_capacity(vec![disk.clone()]).expect("physical binding");
+        let plan = binding.plan().expect("physical plan").resource_plan();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle = tokio::spawn({
+            let node = node.clone();
+            async move {
+                super::run_background_object(Some(&node), || Ok(Some(plan)), &super::HealOpts::default(), |_: &()| true, async {
+                    ecstore_spawn_blocking_with_resource_ownership(move || {
+                        started_tx.send(()).expect("native started");
+                        release_rx.recv().expect("release native");
+                    })
+                    .await
+                    .expect("native job");
+                    Ok(())
+                })
+                .await
+            }
+        });
+        started_rx.await.expect("native dispatched");
+        assert_eq!((node.snapshot().active, disk.snapshot().active), (1, 1));
+        handle.abort();
+        assert!(handle.await.expect_err("waiter aborted").is_cancelled());
+        assert_eq!((node.snapshot().active, disk.snapshot().active), (0, 1));
+        assert_eq!((node.completed(), disk.completed()), (Some(0), Some(0)));
+        release_tx.send(()).expect("release native");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while disk.snapshot().active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("native releases physical resource");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn object_admission_closed_physical_capacity_defers_before_storage_locks() {
+        use super::super::storage_api::owner::PhysicalDiskBinding;
+        let node = admission(true);
+        let disk = rustfs_concurrency::adaptive::AdaptiveAdmission::new(NonZeroU16::MIN, 0);
+        let binding = PhysicalDiskBinding::default();
+        binding.set_test_capacity(vec![disk.clone()]).expect("physical binding");
+        let plan = binding.plan().expect("physical plan").resource_plan();
+        for no_lock in [false, true] {
+            let began = tokio::time::Instant::now();
+            let opts = super::HealOpts {
+                no_lock,
+                ..Default::default()
+            };
+            let result = super::run_background_object(Some(&node), || Ok(Some(plan.clone())), &opts, |_: &()| true, async {
+                panic!("closed disk must prevent storage polling");
+            })
+            .await;
+            assert!(matches!(result, Err(super::Error::TransientSkip { .. })));
+            assert_eq!(began.elapsed(), if no_lock { Duration::ZERO } else { Duration::from_millis(250) });
+            assert_eq!((node.snapshot().active, disk.snapshot().active), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn object_admission_is_wired_to_all_four_real_storage_entry_points() {
+        use super::{ECStoreHealStorage, Error, HealOpts, HealStorageAPI};
+        let root = tempfile::tempdir().expect("owned storage fixture");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(root.path())
+            .build()
+            .await;
+        let gate = admission(true);
+        let storage = ECStoreHealStorage::new(env.ecstore.clone()).with_admission(Some(gate.clone()));
+        let opts = HealOpts {
+            no_lock: true,
+            ..Default::default()
+        };
+        let expected = uuid::Uuid::new_v4();
+        let results = [
+            storage.heal_object("missing-bucket", "object", None, &opts).await.map(|_| ()),
+            storage
+                .heal_object_with_receipt("missing-bucket", "object", None, &opts)
+                .await
+                .map(|_| ()),
+            storage
+                .heal_object_at_incarnation("missing-bucket", "object", None, expected, &opts)
+                .await
+                .map(|_| ()),
+            storage
+                .heal_mrf_object_at_incarnation("missing-bucket", "object", None, expected, &opts)
+                .await
+                .map(|_| ()),
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(Error::TransientSkip { .. })),
+                "unknown physical ownership precedes even bucket validation: {result:?}"
+            );
+        }
+        assert_eq!(gate.completed(), Some(0));
+        assert_eq!(gate.snapshot().active, 0);
+        let ungated = ECStoreHealStorage::new(env.ecstore.clone());
+        let (item, error) = ungated
+            .heal_object("missing-bucket", "object", None, &opts)
+            .await
+            .expect("the real backend returns the inspected drives with its embedded quorum error");
+        assert!(matches!(error, Some(Error::Storage(StorageError::ErasureReadQuorum))));
+        assert_eq!(
+            (item.bucket.as_str(), item.object.as_str(), item.disk_count),
+            ("missing-bucket", "object", 4)
+        );
+        assert_eq!(item.before.drives.len(), 4);
+        assert!(item.before.drives.iter().all(|drive| drive.state == "missing"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn object_admission_defers_before_polling_storage_and_keeps_a_typed_transient() {
+        let gate = admission(false);
+        let polled = std::cell::Cell::new(false);
+        let began = tokio::time::Instant::now();
+        let result =
+            super::run_background_object(Some(&gate), physical_plan, &super::HealOpts::default(), |_: &()| true, async {
+                polled.set(true);
+                Ok(())
+            })
+            .await;
+        assert!(matches!(result, Err(super::Error::TransientSkip { .. })));
+        assert!(!polled.get(), "no locks or storage mutation before admission");
+        assert_eq!(began.elapsed(), Duration::from_millis(250));
+        assert_eq!(gate.completed(), Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn object_admission_never_parks_a_caller_that_already_owns_the_namespace_lock() {
+        let gate = admission(false);
+        let opts = super::HealOpts {
+            no_lock: true,
+            ..Default::default()
+        };
+        let began = tokio::time::Instant::now();
+        let result = super::run_background_object(Some(&gate), physical_plan, &opts, |_: &()| true, async {
+            panic!("storage must remain unpolled")
+        })
+        .await;
+        assert!(matches!(result, Err(super::Error::TransientSkip { .. })));
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn object_admission_returns_capacity_on_cancel_and_preserves_backend_errors() {
+        use std::task::{Context, Poll, Waker};
+        let gate = admission(true);
+        let opts = super::HealOpts::default();
+        let future = super::run_background_object(Some(&gate), physical_plan, &opts, |_: &()| true, std::future::pending());
+        let mut future = Box::pin(future);
+        assert!(matches!(future.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending));
+        assert_eq!(gate.snapshot().active, 1);
+        drop(future);
+        assert_eq!(gate.snapshot().active, 0);
+        assert_eq!(gate.completed(), Some(0));
+        let result = super::run_background_object(Some(&gate), physical_plan, &opts, |_: &()| true, async {
+            Err(super::Error::TaskCancelled)
+        })
+        .await;
+        assert!(matches!(result, Err(super::Error::TaskCancelled)));
+        assert_eq!(gate.completed(), Some(0));
+        assert_eq!(gate.snapshot().active, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn object_admission_applies_to_queued_read_repair_before_storage_poll() {
+        let gate = admission(false);
+        let opts = super::HealOpts {
+            read_repair: true,
+            ..Default::default()
+        };
+        let result = super::run_background_object(Some(&gate), physical_plan, &opts, |_: &()| true, async {
+            panic!("queued read repair must not bypass the closed node gate");
+        })
+        .await;
+        assert!(matches!(result, Err(super::Error::TransientSkip { .. })));
+        assert_eq!(gate.completed(), Some(0));
+        assert_eq!(gate.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn object_admission_counts_only_successful_non_dry_runs() {
+        let gate = admission(true);
+        for (dry_run, successful, expected) in [(true, true, 0), (false, false, 0), (false, true, 1)] {
+            let opts = super::HealOpts {
+                dry_run,
+                ..Default::default()
+            };
+            assert_eq!(
+                super::run_background_object(Some(&gate), physical_plan, &opts, |ok: &bool| *ok, async { Ok(successful) })
+                    .await
+                    .expect("operation"),
+                successful
+            );
+            assert_eq!(gate.completed(), Some(expected));
+            assert_eq!(gate.snapshot().active, 0);
+        }
+        gate.update(&mut FeedbackController::new(), None);
+        assert_eq!(gate.completed(), Some(1));
+        super::run_background_object(
+            None,
+            || panic!("disabled admission must not read discovery"),
+            &super::HealOpts::default(),
+            |_: &()| true,
+            async { Ok(()) },
+        )
+        .await
+        .expect("default path stays available");
+    }
+
+    #[test]
+    fn legacy_ambiguity_storage_adapter_suppresses_repeated_errors_without_erasing_them() {
+        use super::{ECStoreHealStorage, Error, HealOpts};
+        use crate::heal::failure_logging::test_support::FailureLogCapture;
+        let capture = FailureLogCapture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+        let object = format!("adapter-ambiguity-{}", uuid::Uuid::new_v4());
+        let opts = HealOpts {
+            pool: Some(0),
+            set: Some(1),
+            ..Default::default()
+        };
+        for version in [None, Some(""), None] {
+            let error = ECStoreHealStorage::adapt_object_heal_result(
+                "bucket",
+                &object,
+                version,
+                &opts,
+                Err(StorageError::DeleteRecoveryLegacyAmbiguous),
+            )
+            .expect_err("the actual storage result adapter must preserve every failure");
+            assert!(matches!(error, Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)));
+        }
+        assert_eq!(capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")), 1);
+        assert_eq!(capture.count(tracing::Level::DEBUG, Some("rustfs::heal::storage")), 2);
+        for _ in 0..2 {
+            let error = ECStoreHealStorage::adapt_object_heal_result("bucket", &object, None, &opts, Err(StorageError::SlowDown))
+                .expect_err("other typed failures remain unchanged");
+            assert!(matches!(error, Error::Storage(StorageError::SlowDown)));
+        }
+        assert_eq!(capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")), 3);
+        let (item, error) = ECStoreHealStorage::adapt_object_heal_result(
+            "bucket",
+            &object,
+            None,
+            &opts,
+            Ok((
+                super::HealResultItem {
+                    object_size: 42,
+                    ..Default::default()
+                },
+                Some(StorageError::SlowDown),
+            )),
+        )
+        .expect("successful backend results keep their item and optional error");
+        assert_eq!(item.object_size, 42);
+        assert!(matches!(error, Some(Error::Storage(StorageError::SlowDown))));
+        assert_eq!(capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")), 3);
+        let inner_object = format!("adapter-inner-ambiguity-{}", uuid::Uuid::new_v4());
+        for _ in 0..3 {
+            let (_item, error) = ECStoreHealStorage::adapt_object_heal_result(
+                "bucket",
+                &inner_object,
+                None,
+                &opts,
+                Ok((super::HealResultItem::default(), Some(StorageError::DeleteRecoveryLegacyAmbiguous))),
+            )
+            .expect("inner legacy ambiguity keeps item and error");
+            assert!(matches!(error, Some(Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous))));
+        }
+        assert_eq!(
+            capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")),
+            4,
+            "inner DeleteRecoveryLegacyAmbiguous emits one keyed storage ERROR and suppresses repeats"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_ambiguity_receipt_adapter_logs_ordinary_and_dry_run_object_heals() {
+        use super::{ECStoreHealStorage, EcstoreHealObjectStorageResult, Error, HealOpts};
+        use crate::heal::failure_logging::test_support::FailureLogCapture;
+        use tracing::instrument::WithSubscriber;
+
+        let root = tempfile::tempdir().expect("owned storage fixture");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(root.path())
+            .build()
+            .await;
+        let storage = ECStoreHealStorage::new(env.ecstore.clone());
+
+        for dry_run in [false, true] {
+            let capture = FailureLogCapture::default();
+            let opts = HealOpts {
+                dry_run,
+                pool: Some(0),
+                set: Some(0),
+                ..Default::default()
+            };
+            let outer_object = format!("receipt-outer-ambiguity-{dry_run}-{}", uuid::Uuid::new_v4());
+            for _ in 0..3 {
+                let err = storage
+                    .adapt_object_heal_result_with_receipt(
+                        "heal_object_with_receipt",
+                        ("bucket", &outer_object, None),
+                        None,
+                        &opts,
+                        Err(Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)),
+                    )
+                    .with_subscriber(capture.clone())
+                    .await
+                    .expect_err("outer legacy ambiguity must stay typed");
+                assert!(matches!(err, Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)));
+            }
+            assert_eq!(
+                capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")),
+                1,
+                "outer DeleteRecoveryLegacyAmbiguous (dry_run={dry_run}) must emit 1 keyed storage ERROR"
+            );
+            assert_eq!(
+                capture.count(tracing::Level::DEBUG, Some("rustfs::heal::storage")),
+                2,
+                "repeats within suppression window must demote to DEBUG (dry_run={dry_run})"
+            );
+
+            let inner_object = format!("receipt-inner-ambiguity-{dry_run}-{}", uuid::Uuid::new_v4());
+            for _ in 0..3 {
+                let adapted = storage
+                    .adapt_object_heal_result_with_receipt(
+                        "heal_object_with_receipt",
+                        ("bucket", &inner_object, None),
+                        None,
+                        &opts,
+                        Ok(EcstoreHealObjectStorageResult {
+                            item: super::HealResultItem::default(),
+                            error: Some(StorageError::DeleteRecoveryLegacyAmbiguous),
+                            absence: None,
+                        }),
+                    )
+                    .with_subscriber(capture.clone())
+                    .await
+                    .expect("inner legacy ambiguity must preserve item and error");
+                assert!(matches!(adapted.error, Some(Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous))));
+            }
+            assert_eq!(
+                capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")),
+                2,
+                "inner DeleteRecoveryLegacyAmbiguous (dry_run={dry_run}) must emit 1 keyed storage ERROR"
+            );
+            assert_eq!(
+                capture.count(tracing::Level::DEBUG, Some("rustfs::heal::storage")),
+                4,
+                "inner repeats must demote to DEBUG (dry_run={dry_run})"
+            );
+        }
+    }
 
     #[test]
     fn object_receipt_requires_integrity_and_resolved_version_evidence() {
@@ -2223,6 +3182,42 @@ mod tests {
     }
 
     #[test]
+    fn receipt_retains_only_the_storage_selected_generation() {
+        use super::{HealOpts, HealResultItem, Uuid, verified_object_receipt};
+        use rustfs_madmin::heal_commands::HealDriveInfo;
+
+        let generation = Uuid::new_v4();
+        let mut item = HealResultItem {
+            integrity_verified: true,
+            resolved_version_id: Some([0; 16]),
+            quorum_selected_data_dir: Some(*generation.as_bytes()),
+            ..Default::default()
+        };
+        let healthy = HealDriveInfo {
+            state: "ok".to_string(),
+            ..Default::default()
+        };
+        item.before.drives.push(healthy.clone());
+        item.after.drives.push(healthy);
+        let incarnation = Uuid::new_v4();
+        let options = HealOpts::default();
+        let receipt =
+            verified_object_receipt("bucket", "object", None, &options, &item, incarnation).expect("healthy storage result");
+        assert_eq!(receipt.quorum_selected_data_dir, Some(generation));
+
+        for unresolved in [None, Some([0; 16])] {
+            item.quorum_selected_data_dir = unresolved;
+            let receipt = verified_object_receipt("bucket", "object", None, &options, &item, incarnation)
+                .expect("missing generation must not alter repair authorization");
+            assert_eq!(receipt.quorum_selected_data_dir, None);
+            assert!(
+                !receipt.deep_check_observed,
+                "a missing or nil selection cannot carry the Deep observation"
+            );
+        }
+    }
+
+    #[test]
     fn metadata_health_and_marker_repair_have_distinct_receipts() {
         use super::{HealObjectDisposition, HealOpts, HealResultItem, Uuid, verified_object_receipt};
         use rustfs_madmin::heal_commands::HealDriveInfo;
@@ -2238,6 +3233,7 @@ mod tests {
             metadata_verified: true,
             version_id: version.clone(),
             resolved_version_id: Some(*Uuid::parse_str(&version).expect("version UUID").as_bytes()),
+            quorum_selected_data_dir: Some(*Uuid::new_v4().as_bytes()),
             ..Default::default()
         };
         item.before.drives.push(healthy.clone());
@@ -2246,11 +3242,13 @@ mod tests {
         let receipt = verified_object_receipt("bucket", "object", Some(&version), &options, &item, incarnation)
             .expect("metadata quorum should certify metadata health");
         assert_eq!(receipt.disposition, HealObjectDisposition::MetadataHealthy);
+        assert!(!receipt.deep_check_observed);
 
         item.integrity_verified = true;
         let receipt = verified_object_receipt("bucket", "object", Some(&version), &options, &item, incarnation)
             .expect("stronger integrity proof should remain available");
         assert_eq!(receipt.disposition, HealObjectDisposition::VerifiedHealthy);
+        assert!(receipt.deep_check_observed);
 
         item.integrity_verified = false;
         item.metadata_verified = false;
@@ -2259,11 +3257,59 @@ mod tests {
         let receipt = verified_object_receipt("bucket", "object", Some(&version), &options, &item, incarnation)
             .expect("a committed metadata repair should certify the marker/version");
         assert_eq!(receipt.disposition, HealObjectDisposition::Repaired);
+        assert!(!receipt.deep_check_observed);
 
         item.before.drives[0].state = "ok".to_string();
         assert!(
             verified_object_receipt("bucket", "object", Some(&version), &options, &item, incarnation).is_none(),
             "repair proof without a repaired drive must fail closed"
+        );
+    }
+
+    #[test]
+    fn repaired_disposition_does_not_imply_a_deep_check_observation() {
+        use super::{HealObjectDisposition, HealOpts, HealResultItem, Uuid, verified_object_receipt};
+        use rustfs_madmin::heal_commands::HealDriveInfo;
+
+        let mut item = HealResultItem {
+            repair_verified: true,
+            resolved_version_id: Some([0; 16]),
+            quorum_selected_data_dir: Some(*Uuid::new_v4().as_bytes()),
+            ..Default::default()
+        };
+        item.before.drives.push(HealDriveInfo {
+            state: "missing".to_string(),
+            ..Default::default()
+        });
+        item.after.drives.push(HealDriveInfo {
+            state: "ok".to_string(),
+            ..Default::default()
+        });
+        let options = HealOpts::default();
+        let incarnation = Uuid::new_v4();
+        let normal = verified_object_receipt("bucket", "object", None, &options, &item, incarnation)
+            .expect("repair without a Deep observation still has a receipt");
+        assert_eq!(normal.disposition, HealObjectDisposition::Repaired);
+        assert!(!normal.deep_check_observed);
+
+        item.integrity_verified = true;
+        let deep =
+            verified_object_receipt("bucket", "object", None, &options, &item, incarnation).expect("storage Deep observation");
+        assert_eq!(deep.disposition, HealObjectDisposition::Repaired);
+        assert!(deep.deep_check_observed);
+        assert!(
+            verified_object_receipt(
+                "bucket",
+                "object",
+                None,
+                &HealOpts {
+                    dry_run: true,
+                    ..options
+                },
+                &item,
+                incarnation,
+            )
+            .is_none()
         );
     }
 
@@ -2364,19 +3410,22 @@ mod tests {
     }
 
     #[test]
-    fn transient_object_exists_message_matches_lock_quorum_failures() {
-        assert!(is_transient_object_exists_message(
-            "Failed to acquire read lock: ns_loc: read lock acquisition failed on bucket/object: Quorum not reached: required 2, achieved 0"
-        ));
-        assert!(is_transient_object_exists_message("deadline has elapsed"));
-    }
-
-    #[test]
-    fn transient_object_exists_error_matches_quorum_variants() {
+    fn transient_object_exists_error_matches_quorum_lock_and_offline_variants() {
         assert!(is_transient_object_exists_error(&StorageError::ErasureReadQuorum));
         assert!(is_transient_object_exists_error(&StorageError::InsufficientReadQuorum(
             "bucket".to_string(),
             "object".to_string(),
+        )));
+        assert!(is_transient_object_exists_error(&StorageError::Io(std::io::Error::other(
+            "Failed to acquire read lock: ns_loc: read lock acquisition failed on bucket/object: Quorum not reached: required 2, achieved 0"
+        ))));
+        assert!(is_transient_object_exists_error(&StorageError::Io(std::io::Error::other(
+            "deadline has elapsed"
+        ))));
+        assert!(is_transient_object_exists_error(&StorageError::DiskNotFound));
+        assert!(is_transient_object_exists_error(&StorageError::VolumeNotFound));
+        assert!(is_transient_object_exists_error(&StorageError::RemoteClientUnavailable(
+            "rebuild".to_string()
         )));
     }
 
@@ -2397,5 +3446,388 @@ mod tests {
                 .expect("an unmatched durable owner must produce a conflict");
         assert!(matches!(error, crate::Error::ReplacementGenerationConflict { .. }));
         assert!(replacement_resume_conflict_for_other_tasks("task", &HashSet::new(), "pool_0_set_0").is_none());
+    }
+    // Owner/resource composition only: this does not traverse an erasure page or namespace lock.
+    #[test]
+    fn replacement_outside_waiter_drop_keeps_cancelled_native_mutation_and_manager_drain_owned() {
+        const FLAG: &str = "RUSTFS_TEST_REPLACEMENT_OUTSIDE_WAITER_CHILD";
+        const NAME: &str =
+            "heal::storage::tests::replacement_outside_waiter_drop_keeps_cancelled_native_mutation_and_manager_drain_owned";
+        if std::env::var(FLAG).ok().as_deref() != Some("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+                .env(FLAG, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
+                "child failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            println!("OUTSIDE_WAITER_COMPOSITION_CHILD_OK");
+            return;
+        }
+        use super::super::storage_api::owner::{PhysicalDiskBinding, ecstore_spawn_blocking_with_resource_ownership};
+        use crate::heal::storage_api::{
+            EcstoreBackgroundEncodeBuffer as BackgroundEncodeBuffer, EcstoreBackgroundMemoryBudget as BackgroundMemoryBudget,
+        };
+        use std::io::Write as _;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(root.path().join("store"))
+                .build()
+                .await;
+            let manager = Arc::new(crate::HealManager::new_without_root_recovery_for_test(
+                Arc::new(super::ECStoreHealStorage::new(env.ecstore.clone())),
+                None,
+            ));
+            let parent = manager.test_work_parent();
+            let execution = super::ReplacementExecution::for_test(Vec::new(), Vec::new());
+            let ownership = Arc::downgrade(&execution);
+            let node = admission(true);
+            let disk = rustfs_concurrency::adaptive::AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+            let binding = PhysicalDiskBinding::default();
+            binding.set_test_capacity(vec![disk.clone()]).unwrap();
+            let plan = binding.plan().unwrap().resource_plan();
+            let memory = BackgroundMemoryBudget::new();
+            memory.set_sampled_limit(128 * 1024, Duration::from_secs(60));
+            let mut encoded = BackgroundEncodeBuffer::new(memory.clone(), 64 * 1024);
+            encoded.write_all(b"same outside waiter mutation").unwrap();
+            let bytes = encoded.into_bytes();
+            let charged = memory.snapshot().used;
+            let path = root.path().join("mutated-object");
+            let native_path = path.clone();
+            let task_cancel = tokio_util::sync::CancellationToken::new();
+            let cancel = task_cancel.clone();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+            let worker_node = node.clone();
+            let waiter = tokio::spawn(async move {
+                execution
+                    .run_owned(&parent, async move {
+                        let result = super::run_background_object_inner(
+                            Some(&worker_node),
+                            || Ok(Some(plan)),
+                            &super::HealOpts::default(),
+                            Some(&cancel),
+                            |_: &bool| true,
+                            async {
+                                ecstore_spawn_blocking_with_resource_ownership(move || -> std::io::Result<()> {
+                                    let _ = entered_tx.send(());
+                                    let _ = release_rx.recv();
+                                    std::fs::write(native_path, &bytes)
+                                })
+                                .await
+                                .map_err(|error| super::Error::other(error.to_string()))??;
+                                let _ = continued_tx.send(());
+                                let _ = finish_rx.await;
+                                Ok(true)
+                            },
+                        )
+                        .await;
+                        let _ = result_tx.send(result.as_ref().is_ok_and(|ok| *ok));
+                        result
+                    })
+                    .await
+            });
+            let entered = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .is_ok_and(|result| result.is_ok());
+            let admitted = (node.snapshot().active, disk.snapshot().active);
+            waiter.abort();
+            let waiter_cancelled = waiter.await.is_err_and(|error| error.is_cancelled());
+            // Observer Drop alone is not logical cancellation of the accepted object.
+            task_cancel.cancel();
+            let yielded = tokio::time::timeout(Duration::from_secs(2), async {
+                while node.snapshot().active != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+            let retained = (disk.snapshot().active, memory.snapshot().used, ownership.upgrade().is_some());
+            let credit = (node.completed(), disk.completed());
+            let stopping = manager.clone();
+            let mut stop = tokio::spawn(async move { stopping.stop().await });
+            let stop_entered = tokio::time::timeout(Duration::from_secs(5), async {
+                while !manager.stop_handoff_completed() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+            let first_stop = tokio::time::timeout(Duration::from_millis(30), &mut stop).await;
+            let stop_pending_while_native_held = first_stop.is_err();
+
+            // Always release native work and its continuation before asserting or removing roots.
+            let _ = release_tx.send(());
+            let continued = tokio::time::timeout(Duration::from_secs(5), continued_rx)
+                .await
+                .is_ok_and(|result| result.is_ok());
+            let stop_pending_through_continuation = !stop.is_finished();
+            let _ = finish_tx.send(());
+            let mutation_completed = tokio::time::timeout(Duration::from_secs(5), result_rx)
+                .await
+                .is_ok_and(|result| result.is_ok_and(|completed| completed));
+            let drained = match first_stop {
+                Ok(result) => Ok(result),
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), &mut stop).await,
+            };
+            if drained.is_err() {
+                stop.abort();
+                let _ = stop.await;
+            }
+            if !mutation_completed || drained.is_err() {
+                // Unknown native retirement must preserve its task-owned filesystem root.
+                let _ = root.keep();
+            }
+            assert!(entered && waiter_cancelled && yielded);
+            assert_eq!(admitted, (1, 1));
+            assert!(charged > 0);
+            assert_eq!(retained, (1, charged, true));
+            assert_eq!(credit, (Some(0), Some(0)));
+            assert!(stop_entered && stop_pending_while_native_held && continued && stop_pending_through_continuation);
+            assert!(mutation_completed, "the original owned operation must complete its actual continuation");
+            drained.unwrap().unwrap().unwrap();
+            assert!(ownership.upgrade().is_none());
+            assert_eq!(std::fs::read(path).unwrap(), b"same outside waiter mutation");
+            assert_eq!((node.snapshot().active, disk.snapshot().active, memory.snapshot().used), (0, 0, 0));
+            assert_eq!((node.completed(), disk.completed()), (Some(0), Some(0)));
+            manager.stop().await.unwrap();
+        });
+        drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn logical_cancel_yields_node_without_dropping_native_buffer_or_result_continuation() {
+        use super::super::storage_api::owner::{PhysicalDiskBinding, ecstore_spawn_blocking_with_resource_ownership};
+        use crate::heal::storage_api::{
+            EcstoreBackgroundEncodeBuffer as BackgroundEncodeBuffer, EcstoreBackgroundMemoryBudget as BackgroundMemoryBudget,
+        };
+        use std::io::Write as _;
+        let node = admission(true);
+        let disk = rustfs_concurrency::adaptive::AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+        let binding = PhysicalDiskBinding::default();
+        binding.set_test_capacity(vec![disk.clone()]).unwrap();
+        let plan = binding.plan().unwrap().resource_plan();
+        let memory = BackgroundMemoryBudget::new();
+        memory.set_sampled_limit(128 * 1024, Duration::from_secs(60));
+        let mut encoded = BackgroundEncodeBuffer::new(memory.clone(), 64 * 1024);
+        encoded.write_all(b"same accepted object mutation").unwrap();
+        let bytes = encoded.into_bytes();
+        let charged = memory.snapshot().used;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mutated-object");
+        let native_path = path.clone();
+        let task_cancel = tokio_util::sync::CancellationToken::new();
+        let cancel = task_cancel.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let worker_node = node.clone();
+        let task = tokio::spawn(async move {
+            super::run_background_object_inner(
+                Some(&worker_node),
+                || Ok(Some(plan)),
+                &super::HealOpts::default(),
+                Some(&cancel),
+                |_: &bool| true,
+                async {
+                    ecstore_spawn_blocking_with_resource_ownership(move || -> std::io::Result<()> {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        std::fs::write(native_path, &bytes)
+                    })
+                    .await
+                    .map_err(|error| super::Error::other(error.to_string()))??;
+                    let _ = continued_tx.send(());
+                    let _ = finish_rx.await;
+                    Ok(true)
+                },
+            )
+            .await
+        });
+        entered_rx.await.unwrap();
+        let admitted = (node.snapshot().active, disk.snapshot().active);
+        task_cancel.cancel();
+        let yielded = tokio::time::timeout(Duration::from_secs(2), async {
+            while node.snapshot().active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let retained = (disk.snapshot().active, memory.snapshot().used, !task.is_finished());
+        let credit = (node.completed(), disk.completed());
+        let new_object_polled = std::sync::atomic::AtomicBool::new(false);
+        let rejected = super::run_background_object_inner(
+            Some(&node),
+            physical_plan,
+            &super::HealOpts::default(),
+            Some(&task_cancel),
+            |_: &()| true,
+            async {
+                new_object_polled.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+        )
+        .await;
+        // Unconditionally release issued native work and its same-operation
+        // continuation before inspecting the observations, including red probes.
+        let _ = release_tx.send(());
+        let continued = tokio::time::timeout(Duration::from_secs(2), continued_rx)
+            .await
+            .is_ok_and(|r| r.is_ok());
+        let still_owned = !task.is_finished();
+        let _ = finish_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert_eq!(admitted, (1, 1));
+        assert!(yielded, "logical cancellation must return only the node scheduling unit");
+        assert!(charged > 0, "the buffer must have an actual reservation");
+        assert_eq!(retained, (1, charged, true));
+        assert_eq!(credit, (Some(0), Some(0)));
+        assert!(matches!(rejected, Err(super::Error::TaskCancelled)));
+        assert!(!new_object_polled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            continued && still_owned,
+            "the same issued operation cannot return before its continuation"
+        );
+        assert!(result.unwrap().unwrap().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"same accepted object mutation");
+        assert_eq!((node.snapshot().active, disk.snapshot().active, memory.snapshot().used), (0, 0, 0));
+        assert_eq!((node.completed(), disk.completed()), (Some(0), Some(0)));
+    }
+
+    #[tokio::test]
+    async fn logical_cancel_rejects_entry_and_unpolled_admitted_object() {
+        let node = admission(true);
+        let task_cancel = tokio_util::sync::CancellationToken::new();
+        task_cancel.cancel();
+        let planned = std::sync::atomic::AtomicBool::new(false);
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = super::run_background_object_inner(
+            Some(&node),
+            || {
+                planned.store(true, std::sync::atomic::Ordering::Release);
+                physical_plan()
+            },
+            &super::HealOpts::default(),
+            Some(&task_cancel),
+            |_: &()| true,
+            async {
+                polled.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(super::Error::TaskCancelled)));
+        assert!(!planned.load(std::sync::atomic::Ordering::Acquire));
+        let plan = physical_plan().unwrap().unwrap();
+        let permit = plan.try_acquire(&node).unwrap();
+        let result = super::await_admitted_object(permit, &super::HealOpts::default(), &task_cancel, |_: &()| true, async {
+            polled.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(super::Error::TaskCancelled)));
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::Acquire),
+            "do not start an unpaid object in cancellation's branch"
+        );
+        assert_eq!(node.snapshot().active, 0);
+        assert_eq!(node.completed(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn logical_cancel_interrupts_admission_without_polling_new_object() {
+        let node = admission(false);
+        let task_cancel = tokio_util::sync::CancellationToken::new();
+        let cancel = task_cancel.clone();
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = polled.clone();
+        let (planned_tx, planned_rx) = tokio::sync::oneshot::channel();
+        let worker_node = node.clone();
+        let task = tokio::spawn(async move {
+            super::run_background_object_inner(
+                Some(&worker_node),
+                || {
+                    let _ = planned_tx.send(());
+                    physical_plan()
+                },
+                &super::HealOpts::default(),
+                Some(&cancel),
+                |_: &()| true,
+                async {
+                    observed.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                },
+            )
+            .await
+        });
+        planned_rx.await.unwrap();
+        task_cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(matches!(result, Err(super::Error::TaskCancelled)));
+        assert!(!polled.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(node.snapshot().active, 0);
+        assert_eq!(node.completed(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn logical_cancel_entry_preserves_normal_dry_run_and_legacy_credit() {
+        for (logical, dry_run) in [(true, false), (true, true), (false, false)] {
+            let node = admission(true);
+            let task_cancel = tokio_util::sync::CancellationToken::new();
+            let opts = super::HealOpts {
+                dry_run,
+                ..Default::default()
+            };
+            let result = super::run_background_object_inner(
+                Some(&node),
+                physical_plan,
+                &opts,
+                logical.then_some(&task_cancel),
+                |ok: &bool| *ok,
+                async { Ok(true) },
+            )
+            .await;
+            assert!(result.unwrap());
+            assert_eq!(node.snapshot().active, 0);
+            assert_eq!(node.completed(), Some(u64::from(!dry_run)));
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_storage_logical_cancel_entry_refuses_an_already_cancelled_object() {
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("task_cancel_entry")
+            .build()
+            .await;
+        let node = admission(true);
+        let storage = super::ECStoreHealStorage::new(env.ecstore.clone()).with_admission(Some(node.clone()));
+        let task_cancel = tokio_util::sync::CancellationToken::new();
+        task_cancel.cancel();
+        let result = super::HealStorageAPI::heal_object_with_task_cancel(
+            &storage,
+            "bucket",
+            "object",
+            None,
+            &super::HealOpts::default(),
+            &task_cancel,
+        )
+        .await;
+        assert!(matches!(result, Err(super::Error::TaskCancelled)));
+        assert_eq!((node.snapshot().active, node.completed()), (0, Some(0)));
     }
 }

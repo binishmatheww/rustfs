@@ -14,12 +14,12 @@
 
 use std::collections::HashMap;
 
+use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use rustfs_storage_api::metadata_keys;
-use s3s::dto::{ObjectLockConfiguration, ObjectLockRetentionMode};
 use time::{OffsetDateTime, format_description};
 
 pub fn is_object_locked_by_metadata(user_defined: &HashMap<String, String>, is_delete_marker: bool) -> bool {
-    if is_delete_marker {
+    if is_delete_marker || user_defined.is_empty() {
         return false;
     }
 
@@ -57,11 +57,24 @@ pub fn is_object_locked(
     if is_delete_marker {
         return false;
     }
-    if is_object_locked_by_metadata(user_defined, false) {
-        return true;
-    }
-    if has_explicit_lock_metadata(user_defined) {
-        return !explicit_lock_metadata_is_well_formed(user_defined);
+    if !user_defined.is_empty() {
+        let legal_hold = persisted_lock_value(user_defined, metadata_keys::OBJECT_LOCK_LEGAL_HOLD);
+        if legal_hold.is_some_and(|value| value.eq_ignore_ascii_case("ON")) {
+            return true;
+        }
+        let mode = persisted_lock_value(user_defined, metadata_keys::OBJECT_LOCK_MODE);
+        let retain_until = persisted_lock_value(user_defined, metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE);
+        if let (Some(mode_val), Some(retain_val)) = (mode, retain_until)
+            && is_retention_mode(mode_val)
+            && let Ok(parsed_until) = OffsetDateTime::parse(retain_val, &format_description::well_known::Iso8601::DEFAULT)
+        {
+            if parsed_until.unix_timestamp() > OffsetDateTime::now_utc().unix_timestamp() {
+                return true;
+            }
+            return legal_hold.is_some_and(|value| !value.eq_ignore_ascii_case("OFF"));
+        } else if legal_hold.is_some_and(|value| !value.eq_ignore_ascii_case("OFF")) || mode.is_some() || retain_until.is_some() {
+            return true;
+        }
     }
 
     let Some(default_retention) = config.and_then(|config| config.rule.as_ref()?.default_retention.as_ref()) else {
@@ -84,34 +97,14 @@ pub fn is_object_locked(
     retain_until.unix_timestamp() > OffsetDateTime::now_utc().unix_timestamp()
 }
 
-fn has_explicit_lock_metadata(user_defined: &HashMap<String, String>) -> bool {
-    user_defined.contains_key(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
-        || user_defined.contains_key(metadata_keys::OBJECT_LOCK_MODE)
-        || user_defined.contains_key(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE)
+fn persisted_lock_value<'a>(user_defined: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+    user_defined.get(key).filter(|value| !value.is_empty())
 }
 
-fn explicit_lock_metadata_is_well_formed(user_defined: &HashMap<String, String>) -> bool {
-    if user_defined
-        .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
-        .is_some_and(|value| !value.eq_ignore_ascii_case("ON") && !value.eq_ignore_ascii_case("OFF"))
-    {
-        return false;
-    }
-
-    match (
-        user_defined.get(metadata_keys::OBJECT_LOCK_MODE),
-        user_defined.get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE),
-    ) {
-        (None, None) => true,
-        (Some(mode), Some(retain_until)) => {
-            is_retention_mode(mode)
-                && OffsetDateTime::parse(retain_until, &format_description::well_known::Iso8601::DEFAULT).is_ok()
-        }
-        _ => false,
-    }
-}
-
-fn default_retention_until(mod_time: OffsetDateTime, retention: &s3s::dto::DefaultRetention) -> Option<OffsetDateTime> {
+fn default_retention_until(
+    mod_time: OffsetDateTime,
+    retention: &rustfs_gateway_types::persistence::PersistedDefaultRetention,
+) -> Option<OffsetDateTime> {
     match (retention.days, retention.years) {
         (Some(days), None) if days > 0 => Some(mod_time.saturating_add(time::Duration::days(i64::from(days)))),
         (None, Some(years)) if years > 0 => add_years(mod_time, years),
@@ -128,15 +121,17 @@ fn add_years(mod_time: OffsetDateTime, years: i32) -> Option<OffsetDateTime> {
 }
 
 fn is_retention_mode(mode: &str) -> bool {
-    mode.eq_ignore_ascii_case(ObjectLockRetentionMode::COMPLIANCE)
-        || mode.eq_ignore_ascii_case(ObjectLockRetentionMode::GOVERNANCE)
+    mode.eq_ignore_ascii_case("COMPLIANCE") || mode.eq_ignore_ascii_case("GOVERNANCE")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use s3s::dto::{DefaultRetention, ObjectLockEnabled, ObjectLockRule};
+    use rustfs_gateway_types::persistence::{
+        PersistedDefaultRetention as DefaultRetention, PersistedObjectLockRule as ObjectLockRule,
+    };
+
     use time::Duration;
 
     #[test]
@@ -150,11 +145,11 @@ mod tests {
 
     fn default_retention_config(days: i32) -> ObjectLockConfiguration {
         ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: Some(ObjectLockRule {
                 default_retention: Some(DefaultRetention {
                     days: Some(days),
-                    mode: Some(ObjectLockRetentionMode::from_static(ObjectLockRetentionMode::GOVERNANCE)),
+                    mode: Some("GOVERNANCE".to_owned()),
                     years: None,
                 }),
             }),
@@ -195,11 +190,11 @@ mod tests {
     #[test]
     fn zero_default_retention_years_fail_closed() {
         let config = ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: Some(ObjectLockRule {
                 default_retention: Some(DefaultRetention {
                     days: None,
-                    mode: Some(ObjectLockRetentionMode::from_static(ObjectLockRetentionMode::GOVERNANCE)),
+                    mode: Some("GOVERNANCE".to_owned()),
                     years: Some(0),
                 }),
             }),
@@ -212,11 +207,11 @@ mod tests {
     #[test]
     fn default_retention_years_block_lifecycle_delete_until_expired() {
         let config = ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
+            object_lock_enabled: Some("Enabled".to_owned()),
             rule: Some(ObjectLockRule {
                 default_retention: Some(DefaultRetention {
                     days: None,
-                    mode: Some(ObjectLockRetentionMode::from_static(ObjectLockRetentionMode::COMPLIANCE)),
+                    mode: Some("COMPLIANCE".to_owned()),
                     years: Some(1),
                 }),
             }),
@@ -230,10 +225,7 @@ mod tests {
     fn expired_explicit_retention_does_not_reapply_default_retention() {
         let config = default_retention_config(30);
         let mut user_defined = HashMap::new();
-        user_defined.insert(
-            metadata_keys::OBJECT_LOCK_MODE.to_string(),
-            ObjectLockRetentionMode::GOVERNANCE.to_string(),
-        );
+        user_defined.insert(metadata_keys::OBJECT_LOCK_MODE.to_string(), "GOVERNANCE".to_owned());
         user_defined.insert(
             metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(),
             (OffsetDateTime::now_utc() - Duration::days(1))
@@ -248,10 +240,7 @@ mod tests {
     fn malformed_explicit_retention_fails_closed() {
         let config = default_retention_config(1);
         let mut user_defined = HashMap::new();
-        user_defined.insert(
-            metadata_keys::OBJECT_LOCK_MODE.to_string(),
-            ObjectLockRetentionMode::GOVERNANCE.to_string(),
-        );
+        user_defined.insert(metadata_keys::OBJECT_LOCK_MODE.to_string(), "GOVERNANCE".to_owned());
         let created = OffsetDateTime::now_utc() - Duration::days(2);
 
         assert!(is_object_locked(&user_defined, false, Some(&config), Some(created)));
@@ -262,5 +251,78 @@ mod tests {
         let config = default_retention_config(30);
 
         assert!(!is_object_locked(&HashMap::new(), true, Some(&config), None));
+    }
+
+    /// The metadata PutObjectRetention persists when it clears a retention.
+    fn cleared_retention_metadata() -> HashMap<String, String> {
+        HashMap::from([
+            (metadata_keys::OBJECT_LOCK_MODE.to_string(), String::new()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), String::new()),
+        ])
+    }
+
+    fn with_legal_hold(mut user_defined: HashMap<String, String>, status: &str) -> HashMap<String, String> {
+        user_defined.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), status.to_owned());
+        user_defined
+    }
+
+    #[test]
+    fn cleared_retention_does_not_lock() {
+        assert!(!is_object_locked(
+            &cleared_retention_metadata(),
+            false,
+            None,
+            Some(OffsetDateTime::now_utc())
+        ));
+    }
+
+    #[test]
+    fn cleared_retention_falls_back_to_default_retention() {
+        let user_defined = cleared_retention_metadata();
+
+        let expired = OffsetDateTime::now_utc() - Duration::days(2);
+        assert!(!is_object_locked(&user_defined, false, Some(&default_retention_config(1)), Some(expired)));
+
+        let active = OffsetDateTime::now_utc() - Duration::days(1);
+        assert!(is_object_locked(&user_defined, false, Some(&default_retention_config(30)), Some(active)));
+    }
+
+    #[test]
+    fn released_legal_hold_does_not_mask_default_retention() {
+        let active = OffsetDateTime::now_utc() - Duration::days(1);
+        let config = default_retention_config(30);
+
+        assert!(is_object_locked(
+            &with_legal_hold(HashMap::new(), "OFF"),
+            false,
+            Some(&config),
+            Some(active)
+        ));
+        assert!(is_object_locked(
+            &with_legal_hold(cleared_retention_metadata(), "OFF"),
+            false,
+            Some(&config),
+            Some(active)
+        ));
+
+        let expired = OffsetDateTime::now_utc() - Duration::days(2);
+        assert!(!is_object_locked(
+            &with_legal_hold(cleared_retention_metadata(), "OFF"),
+            false,
+            Some(&default_retention_config(1)),
+            Some(expired)
+        ));
+    }
+
+    #[test]
+    fn legal_hold_on_and_malformed_legal_hold_lock() {
+        assert!(is_object_locked(&with_legal_hold(HashMap::new(), "ON"), false, None, None));
+        assert!(is_object_locked(&with_legal_hold(cleared_retention_metadata(), "ON"), false, None, None));
+        assert!(is_object_locked(&with_legal_hold(HashMap::new(), "MAYBE"), false, None, None));
+    }
+
+    #[test]
+    fn empty_legal_hold_reads_as_absent() {
+        assert!(!is_object_locked(&with_legal_hold(HashMap::new(), ""), false, None, None));
     }
 }

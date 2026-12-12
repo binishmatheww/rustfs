@@ -1,0 +1,88 @@
+# Retained MRF responsibilities
+
+**Use this when:** inspecting cluster MRF responsibilities, resolving an unverified legacy responsibility, or recovering an unreadable checkpoint.
+
+**Source of truth:** `crates/heal/src/heal/mrf_queue.rs` (`read_replay_source`, `MrfRuntime::flush`), `crates/heal/src/heal/mrf_queue/partial_write.rs` (`probe_unknown_generation`, `list_unverified_legacy`), and `rustfs/src/admin/handlers/heal.rs` (`MrfLegacyResponsibilitiesHandler`).
+
+## Cluster inspection and disposition
+
+Use a signed admin client with `admin:Heal`. The cluster routes are rooted at `/rustfs/admin/v4/heal/mrf/cluster`; the existing node-local endpoints remain available. The [management contract](../architecture/mrf-management-contract.md) defines observation and durability boundaries.
+
+| Method and suffix | Purpose |
+|---|---|
+| `GET` at the root path, without a trailing slash | Cached per-node summary; `limit` is 1–32 |
+| `GET /responsibilities` | Bounded parked-responsibility pages; `limit` is 1–256 |
+| `GET /responsibilities/{node_id}/{id}` | Observe one retained ID, including a source-bound `active` responsibility |
+| `POST /responsibilities/actions` | Route an explicit refresh, recheck, or risk acceptance to its owning node |
+
+Follow `nextCursor` from the same endpoint until absent and preserve `topologyFingerprint`, node outcomes, and observation timestamps. Cursors cannot be reused across summary and responsibility endpoints or across a topology change. `pageComplete` describes only the current page; it does not certify the entire cluster. A summary uses the consumer's last sample, so retain `sampledAtMs` when comparing observations. Summary and list requests have a five-second deadline; a summary page contacts at most four nodes concurrently and a list page visits at most four nodes.
+
+Treat `unsupported`, `unavailable`, `timed_out`, `budget_exceeded`, `invalid_peer_response`, and node errors as gaps in observation. They must not be converted to zero responsibilities. A `busy` node has exhausted query admission; back off rather than issuing parallel page scans. A `budget_exceeded` node has not started and remains in the continuation. After a topology-change error, restart observation and correlate retained IDs without mixing old and new page completeness.
+
+An action body has a topology-derived `nodeId` and a `request` object. Refresh needs `action: "refresh"` and `responsibilityId`; use the latest observed `expectedBucketIncarnationId` when known. Recheck additionally requires a known current incarnation, and the owner validates whether the source identity permits retry. Risk acceptance uses `action: "acceptUnverifiedRisk"`, the same ID/incarnation preconditions, `acknowledgeUnverifiedDataRisk: true`, explicit boolean `acknowledgeUnknownSourceIncarnation` and `acknowledgeBucketIncarnationMismatch`, a nonempty `reason` and `reference`, and a stable non-nil UUID `requestId`. The server supplies the authenticated operator identity.
+
+Read the returned per-node outcome before treating an action as acknowledged. Successful action replies retain the durable responsibility and explicitly report `dataVerified: false`. A timeout is ambiguous: observe the same ID on the same node before retrying, and retain the original risk-acceptance request ID. Disappearance from a parked list can mean the entry became `active`; disappearance from a single-ID lookup is not a verification receipt.
+
+## Held legacy object deleted after the repair
+
+A `held_unverified_legacy` responsibility leaves automatic Deep heal dispatch. The owner can release a held unversioned partial-write responsibility after a read-only probe establishes absence on every member in its original pool/set and finds no pending delete transactions. This requires the recorded bucket incarnation and the same responsibility lease. A live object, incomplete evidence, unavailable disks, or a changed identity leaves the responsibility pending.
+
+The owner starts at most one probe per second with one in flight. An individual key is eligible again after one minute. The owner schedules probes independently of foreground DELETE. Monitor `rustfs_heal_mrf_held_absence_probe_total` for proof, retention, timeout, and unavailable outcomes. `rustfs_heal_mrf_unverified_legacy_due` and `rustfs_heal_mrf_unverified_legacy_oldest_due_seconds` show the probe backlog after each scheduling tick: a due count that stays above zero with a growing oldest-due age means the one-per-second probe is behind, while zero due with a growing oldest-held age means the probe is retaining records for a storage or delete-history reason. An operator can still target a matching responsibility with `recheck`.
+
+The owner also checks exact bucket retirement records in a separate background slot. One lookup may run at a time with a five-second deadline, and a generation becomes eligible again five seconds after a lookup starts. While the lookup waits, the consumer can accept and commit new durable responsibilities. Monitor `rustfs_heal_mrf_bucket_retirement_probe_total` for the lookup outcomes.
+
+Active durable replay shares one live incarnation lookup per bucket within a dispatch pass. After one second the pass stops starting lookups for new buckets. A lookup in progress uses the storage timeout, and unexamined work stays due for a later pass. Storage checks the expected incarnation again when executing the repair.
+
+## Blocked delete generation
+
+The status `blocked_delete_generation_conflict` means repeated inspection found a live object generation that the committed delete cannot remove. The responsibility lists the bucket, object, and `deleteTransactionId`. RustFS retains the receipts, the live generation, and the partial-write responsibility. Automatic dispatch pauses on the owning node. After resolving the generation conflict, use `recheck` with the responsibility ID and bucket incarnation. On restart, the owner reads the retained receipts again before deciding whether to resume or block.
+
+The status `blocked_delete_legacy_ambiguous` means delete recovery found ambiguous legacy residue (such as a separate unjournaled `xl.meta.bkp` coexisting with a finished delete transaction) whose outcome cannot be proven automatically. RustFS preserves the ambiguous backup, all transaction receipts, and the partial-write responsibility, pauses automatic MRF dispatch on the owning node, and exposes the exact bucket, object, version, pool/set scope, and bucket incarnation through the responsibility listing. Risk acceptance is rejected for this state. Preserve the backup and receipts, recover data from an authoritative backup or snapshot if needed, resolve the residue according to [delete-transaction-recovery.md](delete-transaction-recovery.md), and then use `recheck` with the responsibility ID and bucket incarnation. On restart, the owner re-inspects the retained on-disk evidence before deciding whether to resume or block.
+
+## Relating MRF to integrity audit
+
+Use [bounded integrity audit](shard-integrity-audit.md) when independent expected SHA256 evidence exists for supported object versions. Preserve the audit job ID and per-item result alongside the node/responsibility ID and bucket incarnation. A stored checksum supports consistency with that metadata; it does not establish external historical provenance. An audit does not remove MRF responsibility or authorize risk acceptance automatically.
+
+If no eligible expected digest exists, report the content as unverified and retain the responsibility. Protected migration and protected new writes are separate operator decisions with separate compatibility gates. A successful protected copy does not rewrite the historical source, transfer its responsibility, or enable protection for the fleet.
+
+## Unknown bucket identity
+
+`GET /rustfs/admin/v4/heal/mrf/responsibilities` lists retained responsibilities on the receiving node. Follow `nextCursor` until it is absent; the maximum page size is 256. Compare responsibility IDs and original pool/set scopes, rather than matching only bucket and object names.
+
+`legacy_generation_unobserved` means the original source identity is unknown and no current identity has been observed. Both incarnation fields remain null. A missing bucket is not evidence that this responsibility can be acknowledged or removed.
+
+These entries stay outside object-heal dispatch. After an initial 60-second delay, the consumer rotates through a bounded probe queue, attempts at most one identity lookup per dispatch round, and limits each lookup to one second. Failed or unresolved attempts use the existing bounded backoff, with a five-second minimum and a 60-second ceiling. The queue examination budget is `RUSTFS_HEAL_MRF_REPLAY_BATCH`.
+
+The listing exposes `lastIdentityProbeResult` (`unresolved`, `unavailable`, or `known`), `lastIdentityProbeAtMs`, and `nextIdentityProbeAtMs` when available. The result and last-probe timestamp are process-local observations. For lifecycle V1, restart resets the probe delay; these timestamps do not establish when a responsibility was first retained.
+
+A lifecycle V2 checkpoint can contain `source_and_current_generation_unknown`. It retains the first-held timestamp, next-probe timestamp, and attempt count. Both incarnation fields remain null, and the listing exposes the first-held timestamp as `heldSinceMs`. Restart restores the remaining delay within five to 60 seconds, including after clock changes or an expired deadline. Identity probes retain their schedule after unsuccessful lookups. Risk acceptance and targeted recheck require a known current incarnation; a guessed identity cannot bypass refresh.
+
+When a same-name bucket becomes visible, its identity is recorded as the observed current incarnation in `legacy_generation_unknown`. The source stays null. This transition does not enqueue object repair or create a repair proof. Targeted recheck remains rejected because the original generation cannot be established.
+
+An explicit refresh distinguishes a successful lookup with no identity from a lookup failure. The former returns an unresolved-identity error; permission, quorum, transport, and invalid-identity failures return service unavailable without exposing internal storage details. Neither case is reported as a proven incarnation change.
+
+## Unreadable checkpoint
+
+A committed lifecycle companion with an unknown state, unsupported version, invalid contents, mismatched owner/sequence, conflicting replicas, or no readable replica must not be treated as an absent legacy companion. A genuinely absent companion remains compatible with older snapshots.
+
+If replay cannot read the committed owner, the consumer retains the original payloads, manifests, lifecycle companions, and compatibility mirrors. It rejects durable admission, responsibility listing/lookup/actions, snapshot publication, and cleanup. It also stops object dispatch. A cluster summary can expose `checkpointReadable: false`; it does not turn retained or unavailable counts into a healthy page. The read failure is sticky for that process: restore a compatible reader or repair the storage fault, then restart and inspect the retained files again.
+
+Do not delete a companion, journal, or commit manifest to clear this condition. An empty API response would be misleading; the API returns service unavailable while the owner is unreadable.
+
+## Format and rollout boundary
+
+The writer is disabled by default. With `RUSTFS_MRF_LIFECYCLE_V2_ENABLE=false`, owners that have not read a V2 checkpoint continue to emit lifecycle format version 1. A source-less `Active` record still means a parked legacy responsibility, and observing a current incarnation uses the existing `LegacyGenerationUnknown` state.
+
+The reader accepts lifecycle formats 1 and 2. Replaying a V2 owner preserves that format in successor checkpoints, even after the current bucket becomes visible; it never writes the new state inside a V1 envelope. A valid V2 unknown-generation state cannot contain a source incarnation. Unknown fields, missing retry fields, unsupported versions, and mismatched envelope/payload versions remain unreadable.
+
+Peers can query a dedicated MRF lifecycle reader capability through the authenticated heal-control RPC. Its response binds the maximum readable lifecycle format, topology member and process epoch to the requested topology and fresh challenge. Old peers that cannot answer this probe return an error; the general heal-control and cross-pool capabilities are not substitutes.
+
+Set `RUSTFS_MRF_LIFECYCLE_V2_ENABLE=true` only after deploying compatible readers to every member and qualifying the rollback binary. For each new unresolved-generation state, the writer requires a fresh authenticated observation of every configured remote member and its own decoder. Missing, unreachable, duplicate, unknown, or older members prevent promotion. Each observation has a five-second deadline. One observation establishes the publication permit; a second, shared by all replicas, rechecks the fleet before the first manifest commit. The permit has a fixed 30-second deadline that later probe refreshes cannot extend. Every manifest commit checks the current permit locally. Local disk workers retain the publication permit through native I/O, including after an async timeout or cancellation, and recheck it before the publishing rename.
+
+The capability probe does not persist a cluster version floor. The minimum rollback reader must support lifecycle format 2 and preserve unknown-generation records on restart and subsequent flush. The initial qualified rollback candidate is [d8fe88ad4cb57c74f5061fccf6ffc1b4932368aa](https://github.com/rustfs/rustfs/commit/d8fe88ad4cb57c74f5061fccf6ffc1b4932368aa), which includes the V2 reader and the dedicated capability response. Pin and verify the deployed binary or image digest; this commit is not a released-version guarantee. Disabling the writer prevents new promotions but does not downgrade an existing V2 owner. Keep a compatible reader on every member and never convert the retained state to `Active` or remove its companion to force a rollback.
+
+## Interrupted writer publication
+
+The consumer keeps the original visible responsibility until a matching payload, lifecycle companion, and manifest have committed. It preserves the responsibility ID, intent digest, scope, and unknown source identity. The first successful unresolved lookup in the current process establishes the first-held timestamp; denied writer admission does not reset it. V1 data cannot establish observations made before a previous restart. A compatibility-mirror failure after that commit leaves the owner in V2 and retries the mirror; it cannot undo the committed state.
+
+An uncertain publication freezes that owner's checkpoint body. Listing remains available, while new durable admissions and lifecycle actions return a persistence error. The consumer retries the same proposal within the existing five-to-60-second backoff. An exact owner/sequence/body readback can confirm a lost successful result without requesting new writer authority. Conflicting or unreadable evidence remains retained. Restore reader connectivity or the storage fault and let this retry path proceed; do not delete journals, companions, or manifests.

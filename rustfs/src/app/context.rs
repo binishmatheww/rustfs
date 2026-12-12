@@ -16,6 +16,7 @@
 //! This module introduces explicit dependency injection entry points
 //! for storage, IAM, and KMS handles.
 
+mod envelope;
 mod global;
 mod handles;
 mod interfaces;
@@ -23,10 +24,13 @@ mod runtime_sources;
 mod server_slot;
 mod startup;
 
+pub(crate) use envelope::{DirectEnvelopeParts, EarlyHandoffEnvelopeParts, RequestHead};
+pub use envelope::{RequestCredentials, RequestEnvelope};
+pub(crate) use envelope::{authorize_owned_internal_object_request, authorize_owned_request};
 pub use global::*;
 pub use handles::*;
 pub use interfaces::*;
-pub use server_slot::ServerContextSlot;
+pub use server_slot::{HealTopologyFingerprintCache, ServerContextSlot};
 
 use super::storage_api::context::bucket::metadata_sys::BucketMetadataSys;
 use super::storage_api::context::runtime::{
@@ -45,9 +49,9 @@ use rustfs_iam::{
 use rustfs_io_metrics::{PerformanceMetrics, internode_metrics::InternodeMetrics};
 use rustfs_kms::{KmsServiceManager, ObjectEncryptionService};
 use rustfs_lock::LockClient;
+use rustfs_s3select_api::request::SelectObjectContentInput;
 use rustfs_s3select_api::{QueryResult, server::dbms::DatabaseManagerSystem};
 use rustfs_tls_runtime::{GlobalPublishedOutboundTlsState, TlsGeneration};
-use s3s::dto::SelectObjectContentInput;
 use std::{collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::sync::RwLock;
 
@@ -227,7 +231,11 @@ pub fn resolve_lock_client() -> Option<Arc<dyn LockClient>> {
 
 /// Resolve lock clients using AppContext-first precedence.
 pub fn resolve_lock_clients_handle() -> Option<HashMap<String, Arc<dyn LockClient>>> {
-    resolve_lock_clients_handle_with_startup_fallback(get_global_app_context(), runtime_sources::lock_clients)
+    resolve_lock_clients_snapshot().map(Arc::unwrap_or_clone)
+}
+
+pub(crate) fn resolve_lock_clients_snapshot() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    resolve_lock_clients_snapshot_with_startup_fallback(get_global_app_context(), runtime_sources::lock_clients)
 }
 
 /// Resolve performance metrics using AppContext-first precedence.
@@ -262,8 +270,13 @@ pub fn resolve_action_credentials() -> Option<Credentials> {
     get_global_app_context().and_then(resolve_action_credentials_with)
 }
 
+/// Resolve shared action credentials using AppContext-first precedence without cloning.
+pub fn resolve_action_credentials_shared() -> Option<Arc<Credentials>> {
+    get_global_app_context().and_then(|context| context.action_credentials_ref().get_shared())
+}
+
 /// Resolve region using AppContext-first precedence.
-pub fn resolve_region() -> Option<s3s::region::Region> {
+pub fn resolve_region() -> Option<rustfs_s3_types::Region> {
     resolve_region_with(get_global_app_context())
 }
 
@@ -438,18 +451,18 @@ where
     resolve_lock_client_with(context).or_else(fallback)
 }
 
-fn resolve_lock_clients_handle_with(context: Option<Arc<AppContext>>) -> Option<HashMap<String, Arc<dyn LockClient>>> {
-    context.and_then(|context| context.lock_clients().handle())
+fn resolve_lock_clients_snapshot_with(context: Option<Arc<AppContext>>) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    context.and_then(|context| context.lock_clients().snapshot())
 }
 
-fn resolve_lock_clients_handle_with_startup_fallback<F>(
+fn resolve_lock_clients_snapshot_with_startup_fallback<F>(
     context: Option<Arc<AppContext>>,
     fallback: F,
-) -> Option<HashMap<String, Arc<dyn LockClient>>>
+) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>>
 where
-    F: FnOnce() -> Option<HashMap<String, Arc<dyn LockClient>>>,
+    F: FnOnce() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>>,
 {
-    resolve_lock_clients_handle_with(context).or_else(fallback)
+    resolve_lock_clients_snapshot_with(context).or_else(fallback)
 }
 
 fn resolve_performance_metrics_with(context: Option<Arc<AppContext>>) -> Option<Arc<PerformanceMetrics>> {
@@ -480,7 +493,7 @@ fn resolve_action_credentials_with(context: Arc<AppContext>) -> Option<Credentia
     context.action_credentials().get()
 }
 
-fn resolve_region_with(context: Option<Arc<AppContext>>) -> Option<s3s::region::Region> {
+fn resolve_region_with(context: Option<Arc<AppContext>>) -> Option<rustfs_s3_types::Region> {
     context.and_then(|context| context.region().get())
 }
 
@@ -843,11 +856,11 @@ mod tests {
     }
 
     struct TestRegionInterface {
-        region: Option<s3s::region::Region>,
+        region: Option<rustfs_s3_types::Region>,
     }
 
     impl RegionInterface for TestRegionInterface {
-        fn get(&self) -> Option<s3s::region::Region> {
+        fn get(&self) -> Option<rustfs_s3_types::Region> {
             self.region.clone()
         }
     }
@@ -971,11 +984,11 @@ mod tests {
             sse_customer_algorithm: None,
             sse_customer_key: None,
             sse_customer_key_md5: None,
-            request: s3s::dto::SelectObjectContentRequest {
+            request: rustfs_s3select_api::request::SelectObjectContentRequest {
                 expression: "SELECT * FROM S3Object".to_string(),
-                expression_type: s3s::dto::ExpressionType::from_static("SQL"),
-                input_serialization: s3s::dto::InputSerialization::default(),
-                output_serialization: s3s::dto::OutputSerialization::default(),
+                expression_type: rustfs_s3select_api::request::ExpressionType::SQL,
+                input_serialization: rustfs_s3select_api::request::InputSerialization::default(),
+                output_serialization: rustfs_s3select_api::request::OutputSerialization::default(),
                 request_progress: None,
                 scan_range: None,
             },
@@ -995,12 +1008,11 @@ mod tests {
     #[test]
     fn lock_clients_resolver_uses_startup_fallback_before_app_context() {
         let fallback_lock_client: Arc<dyn LockClient> = Arc::new(LocalClient::new());
-        let mut fallback_lock_clients = HashMap::new();
-        fallback_lock_clients.insert("startup-node:9000".to_string(), fallback_lock_client.clone());
-
-        let resolved = resolve_lock_clients_handle_with_startup_fallback(None, || Some(fallback_lock_clients.clone()))
+        let fallback_lock_clients = Arc::new(HashMap::from([("startup-node:9000".to_owned(), fallback_lock_client.clone())]));
+        let resolved = resolve_lock_clients_snapshot_with_startup_fallback(None, || Some(Arc::clone(&fallback_lock_clients)))
             .expect("startup fallback lock clients");
 
+        assert!(Arc::ptr_eq(&resolved, &fallback_lock_clients));
         assert!(Arc::ptr_eq(
             resolved.get("startup-node:9000").expect("startup fallback lock client entry"),
             &fallback_lock_client
@@ -1045,7 +1057,7 @@ mod tests {
             access_key: "context-access-key".to_string(),
             ..Default::default()
         };
-        let context_region: s3s::region::Region = "context-region".parse().expect("test region");
+        let context_region: rustfs_s3_types::Region = "context-region".parse().expect("test region");
         let context_oidc_sys = match OidcSys::empty() {
             Ok(sys) => sys,
             Err(err) => unreachable!("test OIDC sys should initialize: {err}"),
@@ -1241,7 +1253,7 @@ mod tests {
             &context_lock_client
         ));
         assert!(Arc::ptr_eq(
-            resolve_lock_clients_handle_with(Some(context.clone()))
+            resolve_lock_clients_snapshot_with(Some(context.clone()))
                 .expect("context lock clients")
                 .get("context-node:9000")
                 .expect("context lock client entry"),
@@ -1326,7 +1338,7 @@ mod tests {
         assert!(resolve_deployment_id_with(None).is_none());
         assert!(resolve_runtime_port_with(None).is_none());
         assert!(resolve_lock_client_with(None).is_none());
-        assert!(resolve_lock_clients_handle_with(None).is_none());
+        assert!(resolve_lock_clients_snapshot_with(None).is_none());
         assert!(resolve_performance_metrics_with(None).is_none());
         assert!(resolve_internode_metrics_with(None).is_none());
         assert!(resolve_local_node_name_with(None).await.is_none());

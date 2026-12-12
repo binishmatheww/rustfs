@@ -12,6 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod event_name;
+//! RustFS-owned S3 contract types: event names, the S3 error carrier, and the
+//! plain HTTP body.
+//!
+//! Responsible for: `EventName`, the error surface (`S3Error`, `S3ErrorCode`,
+//! `S3Result`, the `s3_error` macro) that every RustFS crate raises S3 errors with,
+//! and `Body`, the type-erased body the outbound client crates send.
+//! The `http-response` feature renders owned errors as HTTP responses. Transport I/O, shared state, trailers,
+//! checksums, and body framing belong to the callers.
+//! Upstream: `http`, `bytes`, `http-body`, `http-body-util`. Downstream: every
+//! crate that raises or inspects S3 errors, and the crates that build HTTP bodies.
 
-pub use event_name::{EventName, ParseEventNameError, event_schema_version};
+mod body;
+mod compat_s3s;
+mod error;
+mod event_name;
+mod region;
+
+pub use body::{Body, BodyTooLarge};
+pub use error::{S3Error, S3ErrorCode, S3ErrorParts, S3Result, StdError, error_source_ref, shared_error_source};
+pub use event_name::{EventName, ParseEventNameError, deserialize_persisted_event_name, event_schema_version};
+pub use region::{InvalidRegion, Region};

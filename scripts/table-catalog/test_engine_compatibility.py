@@ -519,7 +519,7 @@ class EngineCompatibilityTest(unittest.TestCase):
             scenario="create-append-reload-scan-direct-rest-probes",
             rustfs_build="rustfs-test",
             git_sha="abc123",
-            catalog_backing="durable-strong",
+            catalog_backing="object",
             endpoint="http://127.0.0.1:9000",
             warehouse="rustfs-s3table-smoke",
             rest_path="/iceberg",
@@ -544,6 +544,53 @@ class EngineCompatibilityTest(unittest.TestCase):
         self.assertEqual(validation["claim"], "automated-smoke")
         self.assertEqual(validation["client_name"], "PyIceberg")
 
+        for legacy in ("create-append-reload-scan", "create-append-reload-scan-backing-contracts"):
+            with self.subTest(scenario=legacy):
+                historical = dict(record, scenario=legacy)
+                validated = engine_compatibility.validate_live_conformance_evidence(historical)
+                self.assertEqual(validated["scenario"], legacy)
+                self.assertNotIn("catalog_probes", historical)
+
+    def test_backing_probe_evidence_rejects_missing_or_overstated_results(self) -> None:
+        for backing in ("object",):
+            for skipped in (False, True):
+                for vended in (False, True):
+                    with self.subTest(backing=backing, skipped=skipped, vended=vended):
+                        scenario = (engine_compatibility.PYICEBERG_CORE_SCENARIO if skipped
+                                    else engine_compatibility.PYICEBERG_BACKING_SCENARIO)
+                        record = engine_compatibility.live_conformance_evidence_record(
+                            client_name="PyIceberg", client_version="0.11.1", scenario=scenario,
+                            rustfs_build="test", git_sha="abc123", catalog_backing=backing,
+                            endpoint="http://127.0.0.1:9000", warehouse="lake", rest_path="/iceberg",
+                            namespace="sales", table="orders", metadata_location="s3://lake/metadata/v2.json",
+                            run_timestamp_utc="2026-10-14T00:00:00Z", operator="test",
+                            expected_status="pass", observed_status="pass", row_count=2,
+                            cleanup_result="not-requested", claim="automated-smoke", command="smoke",
+                        )
+                        probes = engine_compatibility.pyiceberg_catalog_probe_results(
+                            backing, skipped=skipped, vended=vended
+                        )
+                        record.update(catalog_probes=probes, rest_signing_name="s3",
+                                      credential_vending_required=vended)
+                        validate = engine_compatibility.validate_live_conformance_evidence
+                        self.assertEqual(validate(record)["status"], "accepted")
+                        for changes in (
+                            {"catalog_probes": {}},
+                            {"catalog_probes": {**probes, "automatic-worker": "pass"}},
+                            {"rest_signing_name": "unknown"},
+                            {"credential_vending_required": "false"},
+                        ):
+                            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                                validate({**record, **changes})
+                        if skipped:
+                            with self.assertRaises(ValueError):
+                                validate({**record, "scenario": engine_compatibility.PYICEBERG_BACKING_SCENARIO})
+                        else:
+                            for name in ("metadata-maintenance", "maintenance-worker-dry-run", "diagnostics", "export"):
+                                broken = {**probes, name: "skipped"}
+                                with self.subTest(probe=name), self.assertRaises(ValueError):
+                                    validate({**record, "catalog_probes": broken})
+
     def test_live_conformance_evidence_rejects_missing_or_mismatched_results(self) -> None:
         record = engine_compatibility.live_conformance_evidence_record(
             client_name="Spark Iceberg REST catalog",
@@ -551,7 +598,7 @@ class EngineCompatibilityTest(unittest.TestCase):
             scenario="create-namespace-staged-ctas-refresh-count-cleanup",
             rustfs_build="rustfs-test",
             git_sha="abc123",
-            catalog_backing="durable-strong",
+            catalog_backing="object",
             endpoint="http://127.0.0.1:9000",
             warehouse="rustfs-s3table-smoke",
             rest_path="/iceberg",
@@ -615,15 +662,15 @@ class EngineCompatibilityTest(unittest.TestCase):
         section_by_name = {section["name"]: section for section in guide["sections"]}
 
         self.assertIn("live-client-conformance", section_by_name)
-        self.assertIn("catalog-backing-cutover", section_by_name)
+        self.assertIn("catalog-backup-restore", section_by_name)
         self.assertIn("maintenance-operations", section_by_name)
         self.assertIn("recovery-and-disaster-rehearsal", section_by_name)
         self.assertIn("permissions-and-credentials", section_by_name)
         self.assertIn("unsupported-claim-governance", section_by_name)
 
-        cutover = section_by_name["catalog-backing-cutover"]
-        self.assertIn("GET /iceberg/v1/rustfs-s3table-smoke/catalog/migration", cutover["commands"])
-        self.assertIn("blockers is empty", " ".join(cutover["pass_criteria"]))
+        backup_restore = section_by_name["catalog-backup-restore"]
+        self.assertIn("POST /iceberg/v1/rustfs-s3table-smoke/catalog/backup", backup_restore["commands"])
+        self.assertIn("idempotent", " ".join(backup_restore["pass_criteria"]))
 
         maintenance = section_by_name["maintenance-operations"]
         self.assertIn("quarantine", " ".join(maintenance["fail_closed_signals"]))
@@ -663,12 +710,12 @@ class EngineCompatibilityTest(unittest.TestCase):
         )
 
         section_by_name = {section["name"]: section for section in guide["sections"]}
-        cutover = section_by_name["catalog-backing-cutover"]
+        backup_restore = section_by_name["catalog-backup-restore"]
         maintenance = section_by_name["maintenance-operations"]
         recovery = section_by_name["recovery-and-disaster-rehearsal"]
         credentials = section_by_name["permissions-and-credentials"]
 
-        self.assertIn("GET /_iceberg/v1/lake%20bucket/catalog/migration", cutover["commands"])
+        self.assertIn("POST /_iceberg/v1/lake%20bucket/catalog/backup", backup_restore["commands"])
         encoded_table_path = "/_iceberg/v1/lake%20bucket/namespaces/sales%2Fprod/tables/orders%20table"
         for commands in [maintenance["commands"], recovery["commands"], credentials["commands"]]:
             rendered = "\n".join(commands)

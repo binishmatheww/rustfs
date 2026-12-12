@@ -23,21 +23,24 @@
 //! legacy (rmp_serde) format. `try_from` falls back to rmp_serde when hand-written decode fails.
 
 use super::msgp_decode::{
-    PrependByteReader, prealloc_hint, read_exact_vec, read_nil_or_array_len, read_nil_or_map_len, skip_msgp_value,
+    prealloc_hint, read_bin_slice, read_exact_vec, read_nil_or_array_len, read_nil_or_map_len, read_nil_or_submap_len,
+    read_slice, read_small_str, read_str_bytes_slice, read_str_slice, skip_msgp_value,
 };
 use super::*;
 use crate::{ChecksumInfo, TransitionVersionState};
 use rustfs_utils::HashAlgorithm;
 use rustfs_utils::http::{
-    RUSTFS_INTERNAL_PREFIX, SUFFIX_CRC, SUFFIX_FREE_VERSION, SUFFIX_INLINE_DATA, SUFFIX_PART_CHECKSUMS, SUFFIX_PURGESTATUS,
-    SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX, SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_RESTORE_OPERATION_ID,
-    SUFFIX_RESTORE_WORKER_LOCK, SUFFIX_TIER_FV_ID, SUFFIX_TIER_FV_MARKER, SUFFIX_TRANSITION_STATUS, SUFFIX_TRANSITION_TIER,
+    RESTORE_COPYBACK_PROTOCOL_V1, RUSTFS_INTERNAL_PREFIX, SUFFIX_CRC, SUFFIX_FREE_VERSION, SUFFIX_INLINE_DATA,
+    SUFFIX_PART_CHECKSUMS, SUFFIX_PURGESTATUS, SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX,
+    SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_RESTORE_COPYBACK, SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK,
+    SUFFIX_TIER_FV_ID, SUFFIX_TIER_FV_MARKER, SUFFIX_TRANSITION_STATUS, SUFFIX_TRANSITION_TIER,
     SUFFIX_TRANSITION_TIER_DESTINATION_ID, SUFFIX_TRANSITIONED_OBJECTNAME, SUFFIX_TRANSITIONED_VERSION_ID,
     SUFFIX_TRANSITIONED_VERSION_STATE, contains_key_bytes, get_bytes, get_consistent_bytes, get_str, has_internal_suffix,
     insert_bytes, is_internal_key, remove_bytes, strip_internal_prefix, strip_internal_prefix_preserving_case,
     target_delete_marker_versions,
 };
 use sha2::{Digest as _, Sha256};
+use smallvec::SmallVec;
 
 const MSGPACK_EXT8: u8 = 0xc7;
 const MSGPACK_EXT16: u8 = 0xc8;
@@ -48,6 +51,7 @@ const MSGPACK_TIME_EXT_LEGACY: i8 = 5;
 const MSGPACK_TIME_EXT_OFFICIAL: i8 = -1;
 const MSGPACK_TIME_LEN: u8 = 12;
 const MAX_TRANSITION_VERSION_LEN: usize = 1024;
+const INLINE_METADATA_SORT_ENTRIES: usize = 8;
 
 /// Sentinel signature returned when a version has no computable body (invalid /
 /// missing inner object). Mirrors MinIO's `signatureErr` so such versions never
@@ -83,6 +87,53 @@ fn hash_deterministic_bytes(m: &HashMap<String, Vec<u8>>) -> u64 {
 /// `binary.LittleEndian.PutUint32(tmp, uint32(crc ^ (crc>>32)))`.
 fn fold_signature(crc: u64) -> [u8; 4] {
     ((crc ^ (crc >> 32)) as u32).to_le_bytes()
+}
+
+struct Xxh64Writer {
+    buf: [u8; 256],
+    len: usize,
+    stream: Option<xxhash_rust::xxh64::Xxh64>,
+}
+
+impl Xxh64Writer {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 256],
+            len: 0,
+            stream: None,
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> u64 {
+        if let Some(mut stream) = self.stream {
+            stream.update(&self.buf[..self.len]);
+            stream.digest()
+        } else {
+            xxhash_rust::xxh64::xxh64(&self.buf[..self.len], XXHASH_SEED)
+        }
+    }
+}
+
+impl std::io::Write for Xxh64Writer {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.len + buf.len() <= self.buf.len() {
+            self.buf[self.len..self.len + buf.len()].copy_from_slice(buf);
+            self.len += buf.len();
+        } else {
+            let stream = self.stream.get_or_insert_with(|| xxhash_rust::xxh64::Xxh64::new(XXHASH_SEED));
+            stream.update(&self.buf[..std::mem::take(&mut self.len)]);
+            stream.update(buf);
+        }
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn read_msgp_string<R: std::io::Read>(rd: &mut R) -> Result<String> {
@@ -334,52 +385,67 @@ struct DerivedInternalMetadata<'a> {
 
 impl<'a> DerivedInternalMetadata<'a> {
     fn from_meta_sys(meta_sys: &'a HashMap<String, Vec<u8>>) -> Result<Self> {
+        Self::from_key_value_iter(meta_sys.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+    }
+
+    fn from_meta_sys_slices(meta_sys: &[(&'a str, &'a [u8])]) -> Result<Self> {
+        Self::from_key_value_iter(meta_sys.iter().copied())
+    }
+
+    fn from_key_value_iter<I>(iter: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (&'a str, &'a [u8])>,
+    {
+        const _: () = {
+            assert!(SUFFIX_CRC.len() == 3);
+            assert!(SUFFIX_PART_CHECKSUMS.len() == 14);
+            assert!(SUFFIX_TRANSITION_TIER.len() == 15);
+            assert!(SUFFIX_TRANSITION_STATUS.len() == 17);
+            assert!(SUFFIX_TRANSITIONED_OBJECTNAME.len() == 19);
+            assert!(SUFFIX_TRANSITIONED_VERSION_ID.len() == 22);
+            assert!(SUFFIX_TRANSITIONED_VERSION_STATE.len() == 26);
+        };
         let mut canonical = Self::default();
         let mut legacy = Self::default();
-        for (key, value) in meta_sys {
+        for (key, value) in iter {
             let Some(suffix) = rustfs_utils::http::strip_internal_prefix_preserving_case(key) else {
                 continue;
             };
-            let (canonical_slot, legacy_slot, expected_suffix) = if suffix.eq_ignore_ascii_case(SUFFIX_CRC) {
-                (&mut canonical.checksum, &mut legacy.checksum, SUFFIX_CRC)
-            } else if suffix.eq_ignore_ascii_case(SUFFIX_PART_CHECKSUMS) {
-                (&mut canonical.part_checksums, &mut legacy.part_checksums, SUFFIX_PART_CHECKSUMS)
-            } else if suffix.eq_ignore_ascii_case(SUFFIX_TRANSITION_STATUS) {
-                (&mut canonical.transition_status, &mut legacy.transition_status, SUFFIX_TRANSITION_STATUS)
-            } else if suffix.eq_ignore_ascii_case(SUFFIX_TRANSITIONED_OBJECTNAME) {
-                (
+            let (canonical_slot, legacy_slot, expected_suffix) = match suffix.len() {
+                3 => (&mut canonical.checksum, &mut legacy.checksum, SUFFIX_CRC),
+                14 => (&mut canonical.part_checksums, &mut legacy.part_checksums, SUFFIX_PART_CHECKSUMS),
+                15 => (&mut canonical.transition_tier, &mut legacy.transition_tier, SUFFIX_TRANSITION_TIER),
+                17 => (&mut canonical.transition_status, &mut legacy.transition_status, SUFFIX_TRANSITION_STATUS),
+                19 => (
                     &mut canonical.transitioned_object,
                     &mut legacy.transitioned_object,
                     SUFFIX_TRANSITIONED_OBJECTNAME,
-                )
-            } else if suffix.eq_ignore_ascii_case(SUFFIX_TRANSITIONED_VERSION_ID) {
-                (
+                ),
+                22 => (
                     &mut canonical.transitioned_version,
                     &mut legacy.transitioned_version,
                     SUFFIX_TRANSITIONED_VERSION_ID,
-                )
-            } else if suffix.eq_ignore_ascii_case(SUFFIX_TRANSITIONED_VERSION_STATE) {
-                (
+                ),
+                26 => (
                     &mut canonical.transitioned_version_state,
                     &mut legacy.transitioned_version_state,
                     SUFFIX_TRANSITIONED_VERSION_STATE,
-                )
-            } else if suffix.eq_ignore_ascii_case(SUFFIX_TRANSITION_TIER) {
-                (&mut canonical.transition_tier, &mut legacy.transition_tier, SUFFIX_TRANSITION_TIER)
-            } else {
-                continue;
+                ),
+                _ => continue,
             };
             let slot = if suffix == expected_suffix
                 && (key.starts_with(RUSTFS_INTERNAL_PREFIX) || key.starts_with(rustfs_utils::http::MINIO_INTERNAL_PREFIX))
             {
                 canonical_slot
-            } else {
+            } else if rustfs_utils::http::eq_slice_ignore_ascii_case(suffix.as_bytes(), expected_suffix.as_bytes()) {
                 legacy_slot
+            } else {
+                continue;
             };
-            if slot.is_some_and(|current| current != value.as_slice()) {
+            if slot.is_some_and(|current| current != value) {
                 return Err(Error::FileCorrupt);
             }
-            *slot = Some(value.as_slice());
+            *slot = Some(value);
         }
         fn merge_consistent<'a>(canonical: Option<&'a [u8]>, legacy: Option<&'a [u8]>) -> Result<Option<&'a [u8]>> {
             if let (Some(canonical), Some(legacy)) = (canonical, legacy)
@@ -465,25 +531,27 @@ impl FileInfo {
     }
 }
 
-fn set_transition_version_state(
-    meta_sys: &mut HashMap<String, Vec<u8>>,
-    state: TransitionVersionState,
-    source_metadata: &HashMap<String, String>,
-) {
-    if state == TransitionVersionState::Unknown
-        && !rustfs_utils::http::metadata_compat::contains_key_str(source_metadata, SUFFIX_TRANSITIONED_VERSION_STATE)
-    {
+fn apply_transition_version_state(meta_sys: &mut HashMap<String, Vec<u8>>, state: TransitionVersionState, has_state_key: bool) {
+    if state == TransitionVersionState::Unknown && !has_state_key {
         remove_bytes(meta_sys, SUFFIX_TRANSITIONED_VERSION_STATE);
     } else {
         insert_bytes(meta_sys, SUFFIX_TRANSITIONED_VERSION_STATE, state.as_str().as_bytes().to_vec());
     }
 }
 
-fn transitioned_version_bytes(fi: &FileInfo) -> Option<Vec<u8>> {
-    fi.transition_version
-        .as_ref()
-        .map(|version| version.as_bytes().to_vec())
-        .or_else(|| fi.transition_version_id.map(|version_id| version_id.as_bytes().to_vec()))
+fn set_transition_version_state(
+    meta_sys: &mut HashMap<String, Vec<u8>>,
+    state: TransitionVersionState,
+    source_metadata: &HashMap<String, String>,
+) {
+    let has_state_key = rustfs_utils::http::metadata_compat::contains_key_str(source_metadata, SUFFIX_TRANSITIONED_VERSION_STATE);
+    apply_transition_version_state(meta_sys, state, has_state_key);
+}
+
+fn transitioned_version_bytes(version: Option<impl Into<Vec<u8>>>, version_id: Option<Uuid>) -> Option<Vec<u8>> {
+    version
+        .map(Into::into)
+        .or_else(|| version_id.map(|id| id.as_bytes().to_vec()))
 }
 
 fn parse_legacy_erasure_algo(value: &str) -> ErasureAlgo {
@@ -556,18 +624,6 @@ pub struct FileMetaShallowVersion {
     pub meta: Vec<u8>, // FileMetaVersion.marshal_msg
 }
 
-fn write_quorum_from_erasure(data_blocks: usize, parity_blocks: usize) -> Option<usize> {
-    if data_blocks == 0 {
-        return None;
-    }
-
-    Some(if data_blocks == parity_blocks {
-        data_blocks.saturating_add(1)
-    } else {
-        data_blocks
-    })
-}
-
 impl FileMetaShallowVersion {
     /// Parse version meta with legacy format compatibility.
     /// Use this instead of `FileMetaVersion::default()` + `unmarshal_msg()` to handle old-version xl.meta.
@@ -575,31 +631,8 @@ impl FileMetaShallowVersion {
         FileMetaVersion::try_from(self.meta.as_slice())
     }
 
-    pub fn write_quorum(&self, fallback_quorum: usize) -> usize {
-        let header_quorum = self.header.write_quorum(fallback_quorum);
-        if self.header.has_ec() || !matches!(self.header.version_type, VersionType::Object | VersionType::Legacy) {
-            return header_quorum;
-        }
-
-        self.parse_version_meta()
-            .ok()
-            .and_then(|version| version.erasure_write_quorum())
-            .unwrap_or(header_quorum)
-    }
-
     pub fn into_fileinfo(&self, volume: &str, path: &str, all_parts: bool) -> Result<FileInfo> {
-        self.parse_version_meta()?.into_fileinfo(volume, path, all_parts)
-    }
-
-    pub(super) fn to_fileinfo_with_part_checksums(
-        &self,
-        volume: &str,
-        path: &str,
-        all_parts: bool,
-        include_part_checksums: bool,
-    ) -> Result<FileInfo> {
-        self.parse_version_meta()?
-            .to_fileinfo_with_part_checksums(volume, path, all_parts, include_part_checksums)
+        FileMetaVersion::decode_fileinfo_from_slice(self.meta.as_slice(), volume, path, all_parts, true)
     }
 }
 
@@ -630,91 +663,209 @@ pub struct FileMetaVersion {
     pub uses_legacy_checksum: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static V2_OBJECT_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct V2ObjectSliceSummary {
+    pub version_id: Option<Uuid>,
+    pub data_dir: Option<Uuid>,
+    pub physical_data_dir: Option<Uuid>,
+    pub transition_complete: bool,
+    pub has_reconciled_transition: bool,
+}
+
 impl FileMetaVersion {
-    fn erasure_write_quorum(&self) -> Option<usize> {
-        let (data_blocks, parity_blocks) = match self.version_type {
-            VersionType::Object | VersionType::Legacy => {
-                if let Some(object) = &self.object {
-                    (object.erasure_m, object.erasure_n)
-                } else if let Some(object) = &self.legacy_object {
-                    (object.erasure.data_blocks, object.erasure.parity_blocks)
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
+    /// Fast borrowed scanner for `V2Obj` slices. Returning `Ok` guarantees
+    /// `FileMetaVersion::try_from` would succeed with the identical summary fields;
+    /// any non-`V2Obj` or invalid input returns `Err` so callers fall back to `try_from`.
+    pub(super) fn inspect_v2_object_slice(buf: &[u8]) -> Result<V2ObjectSliceSummary> {
+        #[cfg(test)]
+        V2_OBJECT_SCAN_COUNT.with(|count| count.set(count.get() + 1));
+        #[derive(Default)]
+        struct RawV2Scan<'a> {
+            has_object: bool,
+            version_id: Option<Uuid>,
+            data_dir: Option<Uuid>,
+            erasure_algorithm: ErasureAlgo,
+            bitrot_checksum_algo: ChecksumAlgo,
+            has_mod_time: bool,
+            has_inline_data: bool,
+            has_transition_dest_id: bool,
+            has_transition_ver_state: bool,
+            rustfs_transition_status: Option<&'a [u8]>,
+            minio_transition_status: Option<&'a [u8]>,
+            // Mirrors get_consistent_bytes: every copyback alias must agree
+            // and be non-empty, otherwise the marker counts as absent.
+            restore_copyback: Option<&'a [u8]>,
+            restore_copyback_conflict: bool,
+            restore_hdr: Option<&'a str>,
+        }
 
-        write_quorum_from_erasure(data_blocks, parity_blocks)
-    }
-
-    fn decode_data_dir_from_v2_object(buf: &[u8]) -> Result<Option<Uuid>> {
         let mut cur = std::io::Cursor::new(buf);
         let mut fields = rmp::decode::read_map_len(&mut cur)?;
         let mut version_type = VersionType::Invalid;
+        let mut s = RawV2Scan::default();
 
         while fields > 0 {
             fields -= 1;
-
-            let key_len = rmp::decode::read_str_len(&mut cur)? as usize;
-            let key_buf = read_exact_vec(&mut cur, key_len)?;
-            let key = String::from_utf8(key_buf)?;
-
-            match key.as_str() {
-                "Type" => {
-                    let v: i64 = rmp::decode::read_int(&mut cur)?;
-                    version_type = VersionType::from_u8(v as u8);
-                }
-                "V2Obj" => {
-                    if version_type != VersionType::Object {
-                        skip_msgp_value(&mut cur)?;
+            match read_str_bytes_slice(&mut cur)? {
+                b"Type" => version_type = VersionType::from_u8(rmp::decode::read_int::<i64, _>(&mut cur)? as u8),
+                b"V2Obj" => {
+                    let Some(mut obj_fields) = read_nil_or_submap_len(&mut cur)? else {
+                        s.has_object = false;
                         continue;
-                    }
-
-                    let mut first = [0u8; 1];
-                    cur.read_exact(&mut first)?;
-                    if first[0] == 0xc0 {
-                        return Ok(None);
-                    }
-
-                    let mut prepend = PrependByteReader {
-                        byte: Some(first[0]),
-                        inner: &mut cur,
                     };
-                    let mut obj_fields = rmp::decode::read_map_len(&mut prepend)?;
-                    let mut data_dir: Option<Uuid> = None;
+                    s = RawV2Scan {
+                        has_object: true,
+                        ..Default::default()
+                    };
 
                     while obj_fields > 0 {
                         obj_fields -= 1;
-
-                        let obj_key_len = rmp::decode::read_str_len(&mut prepend)? as usize;
-                        let obj_key_buf = read_exact_vec(&mut prepend, obj_key_len)?;
-                        let obj_key = String::from_utf8(obj_key_buf)?;
-
-                        if obj_key == "DDir" {
-                            let bin_len = rmp::decode::read_bin_len(&mut prepend)? as usize;
-                            if bin_len != 16 {
-                                return Err(Error::other(format!("DDir must be 16 bytes, got {bin_len}")));
+                        match read_str_bytes_slice(&mut cur)? {
+                            b"ID" => s.version_id = read_opt_uuid_slice(&mut cur)?,
+                            b"DDir" => s.data_dir = read_opt_uuid_slice(&mut cur)?,
+                            b"EcAlgo" => {
+                                s.erasure_algorithm = ErasureAlgo::from_u8(rmp::decode::read_int::<i64, _>(&mut cur)? as u8)
                             }
-                            let mut raw = [0u8; 16];
-                            prepend.read_exact(&mut raw)?;
-                            let id = Uuid::from_bytes(raw);
-                            data_dir = if id.is_nil() { None } else { Some(id) };
-                            break;
+                            b"EcM" | b"EcN" | b"EcBSize" | b"EcIndex" | b"Size" => {
+                                let _: i64 = rmp::decode::read_int(&mut cur)?;
+                            }
+                            b"EcDist" | b"PartNums" | b"PartSizes" => {
+                                for _ in 0..rmp::decode::read_array_len(&mut cur)? {
+                                    let _: i64 = rmp::decode::read_int(&mut cur)?;
+                                }
+                            }
+                            b"CSumAlgo" => {
+                                s.bitrot_checksum_algo = ChecksumAlgo::from_u8(rmp::decode::read_int::<i64, _>(&mut cur)? as u8)
+                            }
+                            b"PartETags" => {
+                                for _ in 0..read_nil_or_array_len(&mut cur)?.unwrap_or(0) {
+                                    let _ = read_str_slice(&mut cur)?;
+                                }
+                            }
+                            b"PartASizes" => {
+                                for _ in 0..read_nil_or_array_len(&mut cur)?.unwrap_or(0) {
+                                    let _: i64 = rmp::decode::read_int(&mut cur)?;
+                                }
+                            }
+                            b"PartIdx" => {
+                                for _ in 0..rmp::decode::read_array_len(&mut cur)? {
+                                    let _ = read_bin_slice(&mut cur)?;
+                                }
+                            }
+                            b"MTime" => {
+                                let nanos: i64 = rmp::decode::read_int(&mut cur)?;
+                                s.has_mod_time =
+                                    OffsetDateTime::from_unix_timestamp_nanos(nanos as i128)? != OffsetDateTime::UNIX_EPOCH;
+                            }
+                            b"MetaSys" => {
+                                (
+                                    s.has_inline_data,
+                                    s.has_transition_dest_id,
+                                    s.has_transition_ver_state,
+                                    s.rustfs_transition_status,
+                                    s.minio_transition_status,
+                                    s.restore_copyback,
+                                    s.restore_copyback_conflict,
+                                ) = (false, false, false, None, None, None, false);
+                                for _ in 0..read_nil_or_map_len(&mut cur)?.unwrap_or(0) {
+                                    let k = read_str_bytes_slice(&mut cur)?;
+                                    let v = read_bin_slice(&mut cur)?;
+                                    match k {
+                                        b"x-rustfs-internal-inline-data" | b"x-minio-internal-inline-data" => {
+                                            s.has_inline_data = true;
+                                        }
+                                        b"x-rustfs-internal-transition-status" => s.rustfs_transition_status = Some(v),
+                                        b"x-minio-internal-transition-status" => s.minio_transition_status = Some(v),
+                                        b"x-rustfs-internal-transition-tier-destination-id"
+                                        | b"x-minio-internal-transition-tier-destination-id" => {
+                                            s.has_transition_dest_id = true;
+                                        }
+                                        b"x-rustfs-internal-transitioned-version-state"
+                                        | b"x-minio-internal-transitioned-version-state" => {
+                                            s.has_transition_ver_state = true;
+                                        }
+                                        other => {
+                                            let key = std::str::from_utf8(other).map_err(|e| Error::FromUtf8(e.to_string()))?;
+                                            if strip_internal_prefix_preserving_case(key)
+                                                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(SUFFIX_RESTORE_COPYBACK))
+                                            {
+                                                if v.is_empty() || s.restore_copyback.is_some_and(|seen| seen != v) {
+                                                    s.restore_copyback_conflict = true;
+                                                }
+                                                s.restore_copyback = Some(v);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            b"MetaUsr" => {
+                                s.restore_hdr = None;
+                                for _ in 0..read_nil_or_map_len(&mut cur)?.unwrap_or(0) {
+                                    let k = read_str_bytes_slice(&mut cur)?;
+                                    let v = read_str_slice(&mut cur)?;
+                                    if k == metadata_keys::RESTORE.as_bytes() {
+                                        s.restore_hdr = Some(v);
+                                    } else {
+                                        std::str::from_utf8(k).map_err(|e| Error::FromUtf8(e.to_string()))?;
+                                    }
+                                }
+                            }
+                            other => {
+                                std::str::from_utf8(other).map_err(|e| Error::FromUtf8(e.to_string()))?;
+                                skip_msgp_value(&mut cur)?;
+                            }
                         }
-
-                        skip_msgp_value(&mut prepend)?;
                     }
-
-                    return Ok(data_dir);
                 }
-                _ => {
+                b"V1Obj" | b"DelObj" => return Err(Error::other("non-V2Obj uses full decoder")),
+                b"v" => {
+                    if rmp::decode::read_int::<i64, _>(&mut cur)? < 0 {
+                        return Err(Error::other("negative write_version not supported"));
+                    }
+                }
+                other => {
+                    std::str::from_utf8(other).map_err(|e| Error::FromUtf8(e.to_string()))?;
                     skip_msgp_value(&mut cur)?;
                 }
             }
         }
 
-        Ok(None)
+        if version_type != VersionType::Object
+            || !s.has_object
+            || !s.erasure_algorithm.valid()
+            || !s.bitrot_checksum_algo.valid()
+            || !s.has_mod_time
+        {
+            return Err(Error::other("non-valid V2Obj uses full decoder"));
+        }
+
+        let transition_complete =
+            s.rustfs_transition_status.or(s.minio_transition_status) == Some(TRANSITION_COMPLETE.as_bytes());
+        let restore_copyback_pending =
+            !s.restore_copyback_conflict && s.restore_copyback == Some(RESTORE_COPYBACK_PROTOCOL_V1.as_bytes());
+        let physical_data_dir = if s.has_inline_data
+            || (transition_complete
+                && !restore_copyback_pending
+                && !s.restore_hdr.is_some_and(|hdr| {
+                    crate::parse_restore_obj_status(hdr).is_ok_and(|st| crate::fileinfo::RestoreStatusOps::on_disk(&st))
+                })) {
+            None
+        } else {
+            s.data_dir
+        };
+
+        Ok(V2ObjectSliceSummary {
+            version_id: s.version_id,
+            data_dir: s.data_dir,
+            physical_data_dir,
+            transition_complete,
+            has_reconciled_transition: s.has_transition_dest_id && s.has_transition_ver_state,
+        })
     }
 
     pub fn valid(&self) -> bool {
@@ -726,13 +877,24 @@ impl FileMetaVersion {
             VersionType::Object => self
                 .object
                 .as_ref()
-                .map(|v| v.erasure_algorithm.valid() && v.bitrot_checksum_algo.valid() && v.mod_time.is_some())
+                .map(|v| {
+                    v.erasure_algorithm.valid()
+                        && v.bitrot_checksum_algo.valid()
+                        && v.mod_time.is_some_and(|time| {
+                            let nanos = time.unix_timestamp_nanos();
+                            nanos != 0 && i64::try_from(nanos).is_ok()
+                        })
+                })
                 .unwrap_or_default(),
             VersionType::Legacy => self.legacy_object.as_ref().map(MetaObjectV1::valid).unwrap_or_default(),
             VersionType::Delete => self
                 .delete_marker
                 .as_ref()
-                .map(|v| v.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH) > OffsetDateTime::UNIX_EPOCH)
+                .map(|v| {
+                    v.mod_time.is_some_and(|time| {
+                        time > OffsetDateTime::UNIX_EPOCH && i64::try_from(time.unix_timestamp_nanos()).is_ok()
+                    })
+                })
                 .unwrap_or_default(),
             _ => false,
         }
@@ -770,6 +932,10 @@ impl FileMetaVersion {
         }
     }
 
+    fn decode_data_dir_from_v2_object(buf: &[u8]) -> Result<Option<Uuid>> {
+        Ok(Self::inspect_v2_object_slice(buf)?.data_dir)
+    }
+
     // decode_data_dir_from_meta reads data_dir from meta TODO: directly parse only data_dir from meta buf, msg.skip
     pub fn decode_data_dir_from_meta(buf: &[u8]) -> Result<Option<Uuid>> {
         if let Ok(data_dir) = Self::decode_data_dir_from_v2_object(buf) {
@@ -781,62 +947,44 @@ impl FileMetaVersion {
     pub fn decode_from<R: std::io::Read>(&mut self, rd: &mut R) -> Result<()> {
         let mut fields = rmp::decode::read_map_len(rd)?;
         *self = FileMetaVersion::default();
+        let mut inline_key = [0u8; MSGP_OBJECT_KEY_STACK_CAP];
+        let mut heap_key = Vec::new();
 
         while fields > 0 {
             fields -= 1;
 
-            let key_len = rmp::decode::read_str_len(rd)?;
-            let key_buf = read_exact_vec(rd, key_len as usize)?;
-            let key = String::from_utf8(key_buf)?;
+            let key = read_small_str(rd, &mut inline_key, &mut heap_key)?;
 
-            match key.as_str() {
+            match key {
                 "Type" => {
                     let v: i64 = rmp::decode::read_int(rd)?;
                     self.version_type = VersionType::from_u8(v as u8);
                 }
                 "V1Obj" => {
-                    let mut buf = [0u8; 1];
-                    rd.read_exact(&mut buf).map_err(Error::from)?;
-                    if buf[0] == 0xc0 {
-                        self.legacy_object = None;
-                    } else {
-                        let mut prepend = PrependByteReader {
-                            byte: Some(buf[0]),
-                            inner: rd,
-                        };
+                    if let Some(obj_fields) = read_nil_or_submap_len(rd)? {
                         let mut obj = MetaObjectV1::default();
-                        obj.decode_from(&mut prepend)?;
+                        obj.decode_fields(rd, obj_fields)?;
                         self.legacy_object = Some(obj);
+                    } else {
+                        self.legacy_object = None;
                     }
                 }
                 "V2Obj" => {
-                    let mut buf = [0u8; 1];
-                    rd.read_exact(&mut buf).map_err(Error::from)?;
-                    if buf[0] == 0xc0 {
-                        self.object = None;
-                    } else {
-                        let mut prepend = PrependByteReader {
-                            byte: Some(buf[0]),
-                            inner: rd,
-                        };
+                    if let Some(obj_fields) = read_nil_or_submap_len(rd)? {
                         let mut obj = MetaObject::default();
-                        obj.decode_from(&mut prepend)?;
+                        obj.decode_fields(rd, obj_fields)?;
                         self.object = Some(obj);
+                    } else {
+                        self.object = None;
                     }
                 }
                 "DelObj" => {
-                    let mut buf = [0u8; 1];
-                    rd.read_exact(&mut buf).map_err(Error::from)?;
-                    if buf[0] == 0xc0 {
-                        self.delete_marker = None;
-                    } else {
-                        let mut prepend = PrependByteReader {
-                            byte: Some(buf[0]),
-                            inner: rd,
-                        };
+                    if let Some(dm_fields) = read_nil_or_submap_len(rd)? {
                         let mut dm = MetaDeleteMarker::default();
-                        dm.decode_from(&mut prepend)?;
+                        dm.decode_fields(rd, dm_fields)?;
                         self.delete_marker = Some(dm);
+                    } else {
+                        self.delete_marker = None;
                     }
                 }
                 "v" => {
@@ -908,7 +1056,11 @@ impl FileMetaVersion {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let cap = match self.object.as_ref() {
+            Some(obj) => 16 + obj.estimated_encoded_len(),
+            None => 256,
+        };
+        let mut wr = Vec::with_capacity(cap);
         self.encode_to(&mut wr)?;
         Ok(wr)
     }
@@ -918,11 +1070,46 @@ impl FileMetaVersion {
     }
 
     pub fn header(&self) -> FileMetaVersionHeader {
-        FileMetaVersionHeader::from(self.clone())
+        FileMetaVersionHeader::from(self)
     }
 
     pub fn into_fileinfo(&self, volume: &str, path: &str, all_parts: bool) -> Result<FileInfo> {
         self.to_fileinfo_with_part_checksums(volume, path, all_parts, true)
+    }
+
+    pub(super) fn decode_fileinfo_from_slice(
+        value: &[u8],
+        volume: &str,
+        path: &str,
+        all_parts: bool,
+        include_part_checksums: bool,
+    ) -> Result<FileInfo> {
+        if all_parts && let Ok(mut borrowed) = BorrowedMetaObject::decode_version_slice(value) {
+            return borrowed.take_fileinfo_with_part_checksums(volume, path, include_part_checksums);
+        }
+
+        FileMetaVersion::try_from(value)
+            .and_then(|v| v.into_fileinfo_with_part_checksums(volume, path, all_parts, include_part_checksums))
+    }
+
+    pub(super) fn into_fileinfo_with_part_checksums(
+        self,
+        volume: &str,
+        path: &str,
+        all_parts: bool,
+        include_part_checksums: bool,
+    ) -> Result<FileInfo> {
+        if self.version_type == VersionType::Object {
+            let mut fi = self.object.unwrap_or_default().into_fileinfo_with_part_checksums(
+                volume,
+                path,
+                all_parts,
+                include_part_checksums,
+            )?;
+            fi.uses_legacy_checksum = self.uses_legacy_checksum;
+            return Ok(fi);
+        }
+        self.to_fileinfo_with_part_checksums(volume, path, all_parts, include_part_checksums)
     }
 
     pub(super) fn to_fileinfo_with_part_checksums(
@@ -1012,6 +1199,372 @@ impl FileMetaVersion {
             VersionType::Object => self.object.as_ref().map(|obj| obj.inlinedata()).unwrap_or(false),
             VersionType::Legacy => false,
             _ => false,
+        }
+    }
+}
+
+const BORROWED_META_SYS_INLINE_CAP: usize = 16;
+
+struct BorrowedMetaObject<'a> {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    erasure_algorithm: ErasureAlgo,
+    erasure_m: usize,
+    erasure_n: usize,
+    erasure_block_size: usize,
+    erasure_index: usize,
+    erasure_dist: Vec<usize>,
+    bitrot_checksum_algo: ChecksumAlgo,
+    parts: Vec<ObjectPartInfo>,
+    part_mask: u8,
+    size: i64,
+    mod_time: Option<OffsetDateTime>,
+    meta_sys_inline: [(&'a str, &'a [u8]); BORROWED_META_SYS_INLINE_CAP],
+    meta_sys_len: usize,
+    meta_sys_overflow: Vec<(&'a str, &'a [u8])>,
+    meta_user: HashMap<String, String>,
+    user_has_internal: bool,
+}
+
+impl Default for BorrowedMetaObject<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            version_id: None,
+            data_dir: None,
+            erasure_algorithm: ErasureAlgo::default(),
+            erasure_m: 0,
+            erasure_n: 0,
+            erasure_block_size: 0,
+            erasure_index: 0,
+            erasure_dist: Vec::new(),
+            bitrot_checksum_algo: ChecksumAlgo::default(),
+            parts: Vec::new(),
+            part_mask: 0,
+            size: 0,
+            mod_time: None,
+            meta_sys_inline: [("", &[]); BORROWED_META_SYS_INLINE_CAP],
+            meta_sys_len: 0,
+            meta_sys_overflow: Vec::new(),
+            meta_user: HashMap::new(),
+            user_has_internal: false,
+        }
+    }
+}
+
+fn read_opt_uuid_slice(cur: &mut std::io::Cursor<&[u8]>) -> Result<Option<Uuid>> {
+    let bin_len = rmp::decode::read_bin_len(cur)? as usize;
+    if bin_len != 16 {
+        return Err(Error::other(format!("DDir must be 16 bytes, got {bin_len}")));
+    }
+    let id = Uuid::from_slice(read_slice(cur, 16)?).map_err(Error::from)?;
+    Ok((!id.is_nil()).then_some(id))
+}
+
+impl<'a> BorrowedMetaObject<'a> {
+    const PART_NUMS: u8 = 1 << 0;
+    const PART_ETAGS: u8 = 1 << 1;
+    const PART_SIZES: u8 = 1 << 2;
+    const PART_ASIZES: u8 = 1 << 3;
+    const PART_IDX: u8 = 1 << 4;
+
+    #[inline]
+    fn meta_sys_slice(&self) -> &[(&'a str, &'a [u8])] {
+        if self.meta_sys_overflow.is_empty() {
+            &self.meta_sys_inline[..self.meta_sys_len]
+        } else {
+            &self.meta_sys_overflow
+        }
+    }
+
+    fn mark_part_field(&mut self, bit: u8) -> Result<()> {
+        if self.part_mask & bit != 0 || (bit != Self::PART_NUMS && self.part_mask & Self::PART_NUMS == 0) {
+            return Err(Error::other("out-of-order or duplicate part field"));
+        }
+        self.part_mask |= bit;
+        Ok(())
+    }
+
+    fn decode_version_slice(buf: &'a [u8]) -> Result<Self> {
+        let mut cur = std::io::Cursor::new(buf);
+        let mut fields = rmp::decode::read_map_len(&mut cur)?;
+        let mut version_type = VersionType::Invalid;
+        let mut out: Option<Self> = None;
+
+        while fields > 0 {
+            fields -= 1;
+            match read_str_bytes_slice(&mut cur)? {
+                b"Type" => version_type = VersionType::from_u8(rmp::decode::read_int::<i64, _>(&mut cur)? as u8),
+                b"V2Obj" => {
+                    if let Some(obj_fields) = read_nil_or_submap_len(&mut cur)? {
+                        let obj = out.insert(Self::default());
+                        obj.decode_fields(&mut cur, obj_fields)?;
+                    } else {
+                        out = None;
+                    }
+                }
+                b"V1Obj" | b"DelObj" => return Err(Error::other("non-V2Obj uses full decoder")),
+                b"v" => {
+                    if rmp::decode::read_int::<i64, _>(&mut cur)? < 0 {
+                        return Err(Error::other("negative write_version not supported"));
+                    }
+                }
+                other => {
+                    std::str::from_utf8(other).map_err(|e| Error::FromUtf8(e.to_string()))?;
+                    skip_msgp_value(&mut cur)?;
+                }
+            }
+        }
+
+        let Some(out) = out else {
+            return Err(Error::other("non-valid V2Obj uses full decoder"));
+        };
+        let parts_valid = out.parts.is_empty()
+            || (out.part_mask & (Self::PART_SIZES | Self::PART_ASIZES)) == (Self::PART_SIZES | Self::PART_ASIZES);
+        if version_type == VersionType::Object
+            && parts_valid
+            && out.erasure_algorithm.valid()
+            && out.bitrot_checksum_algo.valid()
+            && out.mod_time.is_some()
+        {
+            Ok(out)
+        } else {
+            Err(Error::other("non-valid V2Obj uses full decoder"))
+        }
+    }
+
+    fn decode_fields(&mut self, cur: &mut std::io::Cursor<&'a [u8]>, mut fields: usize) -> Result<()> {
+        while fields > 0 {
+            fields -= 1;
+            match read_str_bytes_slice(cur)? {
+                b"ID" => self.version_id = read_opt_uuid_slice(cur)?,
+                b"DDir" => self.data_dir = read_opt_uuid_slice(cur)?,
+                b"EcAlgo" => self.erasure_algorithm = ErasureAlgo::from_u8(rmp::decode::read_int::<i64, _>(cur)? as u8),
+                b"EcM" => self.erasure_m = rmp::decode::read_int::<i64, _>(cur)? as usize,
+                b"EcN" => self.erasure_n = rmp::decode::read_int::<i64, _>(cur)? as usize,
+                b"EcBSize" => self.erasure_block_size = rmp::decode::read_int::<i64, _>(cur)? as usize,
+                b"EcIndex" => self.erasure_index = rmp::decode::read_int::<i64, _>(cur)? as usize,
+                b"EcDist" => {
+                    let len = rmp::decode::read_array_len(cur)? as usize;
+                    self.erasure_dist.clear();
+                    self.erasure_dist.reserve(prealloc_hint(len));
+                    for _ in 0..len {
+                        self.erasure_dist
+                            .push(usize::from(rmp::decode::read_int::<i64, _>(cur)? as u8));
+                    }
+                }
+                b"CSumAlgo" => self.bitrot_checksum_algo = ChecksumAlgo::from_u8(rmp::decode::read_int::<i64, _>(cur)? as u8),
+                b"PartNums" => {
+                    self.mark_part_field(Self::PART_NUMS)?;
+                    let len = rmp::decode::read_array_len(cur)? as usize;
+                    self.parts.reserve(prealloc_hint(len));
+                    for _ in 0..len {
+                        self.parts.push(ObjectPartInfo {
+                            etag: String::new(),
+                            number: rmp::decode::read_int::<i64, _>(cur)? as usize,
+                            size: 0,
+                            actual_size: 0,
+                            mod_time: None,
+                            index: None,
+                            checksums: None,
+                            error: None,
+                            integrity: None,
+                            encrypted_etag: false,
+                        });
+                    }
+                }
+                b"PartETags" => {
+                    self.mark_part_field(Self::PART_ETAGS)?;
+                    if let Some(len) = read_nil_or_array_len(cur)?
+                        && len != 0
+                    {
+                        if len != self.parts.len() {
+                            return Err(Error::other("PartETags length mismatch"));
+                        }
+                        for part in &mut self.parts {
+                            part.etag = read_str_slice(cur)?.to_owned();
+                        }
+                    }
+                }
+                b"PartSizes" => {
+                    self.mark_part_field(Self::PART_SIZES)?;
+                    if rmp::decode::read_array_len(cur)? as usize != self.parts.len() {
+                        return Err(Error::other("PartSizes length mismatch"));
+                    }
+                    for part in &mut self.parts {
+                        part.size = rmp::decode::read_int::<i64, _>(cur)? as usize;
+                    }
+                }
+                b"PartASizes" => {
+                    self.mark_part_field(Self::PART_ASIZES)?;
+                    if read_nil_or_array_len(cur)?.unwrap_or(0) != self.parts.len() {
+                        return Err(Error::other("PartASizes length mismatch"));
+                    }
+                    for part in &mut self.parts {
+                        part.actual_size = rmp::decode::read_int(cur)?;
+                    }
+                }
+                b"PartIdx" => {
+                    self.mark_part_field(Self::PART_IDX)?;
+                    let len = rmp::decode::read_array_len(cur)? as usize;
+                    if len != 0 {
+                        if len != self.parts.len() {
+                            return Err(Error::other("PartIdx length mismatch"));
+                        }
+                        for part in &mut self.parts {
+                            let b = read_bin_slice(cur)?;
+                            if !b.is_empty() {
+                                part.index = Some(Bytes::copy_from_slice(b));
+                            }
+                        }
+                    }
+                }
+                b"Size" => self.size = rmp::decode::read_int(cur)?,
+                b"MTime" => {
+                    let nanos: i64 = rmp::decode::read_int(cur)?;
+                    let time = OffsetDateTime::from_unix_timestamp_nanos(nanos as i128)?;
+                    self.mod_time = (time != OffsetDateTime::UNIX_EPOCH).then_some(time);
+                }
+                b"MetaSys" => {
+                    self.meta_sys_len = 0;
+                    self.meta_sys_overflow.clear();
+                    let Some(len) = read_nil_or_map_len(cur)? else {
+                        continue;
+                    };
+                    if len > 64 {
+                        return Err(Error::other("large MetaSys uses HashMap decoder"));
+                    }
+                    let use_overflow = len > BORROWED_META_SYS_INLINE_CAP;
+                    if use_overflow {
+                        self.meta_sys_overflow.reserve(len);
+                    }
+                    for _ in 0..len {
+                        let k = read_str_slice(cur)?;
+                        let v = read_bin_slice(cur)?;
+                        let active = if use_overflow {
+                            self.meta_sys_overflow.as_mut_slice()
+                        } else {
+                            &mut self.meta_sys_inline[..self.meta_sys_len]
+                        };
+                        if let Some((_, existing_v)) = active.iter_mut().find(|(ek, _)| *ek == k) {
+                            *existing_v = v;
+                        } else if use_overflow {
+                            self.meta_sys_overflow.push((k, v));
+                        } else {
+                            self.meta_sys_inline[self.meta_sys_len] = (k, v);
+                            self.meta_sys_len += 1;
+                        }
+                    }
+                }
+                b"MetaUsr" => {
+                    let Some(len) = read_nil_or_map_len(cur)? else {
+                        self.meta_user.clear();
+                        self.user_has_internal = false;
+                        continue;
+                    };
+                    self.meta_user.clear();
+                    self.user_has_internal = false;
+                    let mut saw_non_standard_storage_class = false;
+                    self.meta_user
+                        .reserve(prealloc_hint(len.saturating_add(self.meta_sys_slice().len())));
+                    for _ in 0..len {
+                        let k = read_str_slice(cur)?;
+                        let v = read_str_slice(cur)?;
+                        if k == AMZ_META_UNENCRYPTED_CONTENT_LENGTH || k == AMZ_META_UNENCRYPTED_CONTENT_MD5 {
+                            continue;
+                        }
+                        if k == metadata_keys::STORAGE_CLASS {
+                            if v == "STANDARD" {
+                                if saw_non_standard_storage_class {
+                                    self.meta_user.remove(metadata_keys::STORAGE_CLASS);
+                                    saw_non_standard_storage_class = false;
+                                }
+                                continue;
+                            }
+                            saw_non_standard_storage_class = true;
+                        }
+                        if !self.user_has_internal && is_internal_key(k) {
+                            self.user_has_internal = true;
+                        }
+                        self.meta_user.insert(k.to_owned(), v.to_owned());
+                    }
+                }
+                other => {
+                    std::str::from_utf8(other).map_err(|e| Error::FromUtf8(e.to_string()))?;
+                    skip_msgp_value(cur)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take_fileinfo_with_part_checksums(&mut self, volume: &str, path: &str, include_part_checksums: bool) -> Result<FileInfo> {
+        let erasure = ErasureInfo {
+            algorithm: self.erasure_algorithm.as_str().to_owned(),
+            data_blocks: self.erasure_m,
+            parity_blocks: self.erasure_n,
+            block_size: self.erasure_block_size,
+            index: self.erasure_index,
+            distribution: std::mem::take(&mut self.erasure_dist),
+            checksums: Vec::new(),
+        };
+        let parts_len = self.parts.len();
+        let parts = std::mem::take(&mut self.parts);
+        let meta_user = std::mem::take(&mut self.meta_user);
+        let meta_sys = self.meta_sys_slice();
+        MetaObject::finish_fileinfo_from_meta_sys(
+            volume,
+            path,
+            self.version_id.filter(|&vid| !vid.is_nil()),
+            self.data_dir,
+            self.mod_time,
+            self.size,
+            erasure,
+            parts,
+            parts_len,
+            parts_len,
+            |i, parts| (parts[i].number, parts[i].size),
+            meta_user,
+            self.user_has_internal,
+            MetaSysSource::Borrowed(meta_sys),
+            true,
+            include_part_checksums,
+        )
+    }
+}
+
+enum MetaSysSource<'a> {
+    Borrowed(&'a [(&'a str, &'a [u8])]),
+    Owned(HashMap<String, Vec<u8>>),
+}
+
+enum MetaSysPair<'a> {
+    Borrowed(&'a str, &'a [u8]),
+    Owned(String, Vec<u8>),
+}
+
+impl MetaSysPair<'_> {
+    #[inline]
+    fn as_parts(&self) -> (&str, &[u8]) {
+        match self {
+            Self::Borrowed(k, v) => (k, v),
+            Self::Owned(k, v) => (k.as_str(), v.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn into_key(self) -> String {
+        match self {
+            Self::Borrowed(k, _) => k.to_owned(),
+            Self::Owned(k, _) => k,
+        }
+    }
+
+    #[inline]
+    fn into_string_pair(self) -> (String, String) {
+        match self {
+            Self::Borrowed(k, v) => (k.to_owned(), std::str::from_utf8(v).map(str::to_owned).unwrap_or_default()),
+            Self::Owned(k, v) => (k, String::from_utf8(v).unwrap_or_default()),
         }
     }
 }
@@ -1120,6 +1673,47 @@ pub struct FileMetaVersionHeader {
     pub ec_m: u8,
 }
 
+pub(crate) struct CanonicalV3HeaderFields {
+    pub(crate) uuid_bytes: [u8; 16],
+    pub(crate) unix_nanos: i64,
+    pub(crate) signature: [u8; 4],
+    pub(crate) version_type: VersionType,
+    pub(crate) flags: u8,
+    pub(crate) ec_n: u8,
+    pub(crate) ec_m: u8,
+}
+
+#[inline]
+pub(crate) fn ec_fields_match_strict(s_ec_m: u8, s_ec_n: u8, o_ec_m: u8, o_ec_n: u8) -> bool {
+    let s_has_ec = s_ec_m > 0 && s_ec_n > 0;
+    let o_has_ec = o_ec_m > 0 && o_ec_n > 0;
+    s_has_ec != o_has_ec || (s_ec_n == o_ec_n && s_ec_m == o_ec_m)
+}
+
+#[inline]
+pub(crate) fn parse_canonical_v3_header_fields(buf: &[u8]) -> Option<CanonicalV3HeaderFields> {
+    let chunk = buf.first_chunk::<38>()?;
+    if chunk[0] != 0x97 || chunk[1] != 0xc4 || chunk[2] != 0x10 || chunk[19] != 0xd3 || chunk[28] != 0xc4 || chunk[29] != 0x04 {
+        return None;
+    }
+    let [vt, flags, ec_n, ec_m] = [chunk[34], chunk[35], chunk[36], chunk[37]];
+    if (vt | flags | ec_n | ec_m) >= 0x80 {
+        return None;
+    }
+    let uuid_bytes: [u8; 16] = chunk[3..19].try_into().ok()?;
+    let unix_nanos = i64::from_be_bytes(chunk[20..28].try_into().ok()?);
+    let signature: [u8; 4] = chunk[30..34].try_into().ok()?;
+    Some(CanonicalV3HeaderFields {
+        uuid_bytes,
+        unix_nanos,
+        signature,
+        version_type: VersionType::from_u8(vt),
+        flags,
+        ec_n,
+        ec_m,
+    })
+}
+
 impl FileMetaVersionHeader {
     fn reset_for_unmarshal(&mut self) {
         self.version_id = None;
@@ -1133,14 +1727,6 @@ impl FileMetaVersionHeader {
 
     pub fn has_ec(&self) -> bool {
         self.ec_m > 0 && self.ec_n > 0
-    }
-
-    pub fn write_quorum(&self, fallback_quorum: usize) -> usize {
-        if self.version_type != VersionType::Object || !self.has_ec() {
-            return fallback_quorum;
-        }
-
-        write_quorum_from_erasure(usize::from(self.ec_m), usize::from(self.ec_n)).unwrap_or(fallback_quorum)
     }
 
     pub fn matches_not_strict(&self, o: &FileMetaVersionHeader) -> bool {
@@ -1215,27 +1801,31 @@ impl FileMetaVersionHeader {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let mut wr = Vec::with_capacity(42);
+        self.encode_to(&mut wr)?;
+        Ok(wr)
+    }
 
+    pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
         // array len 7
-        rmp::encode::write_array_len(&mut wr, 7)?;
+        rmp::encode::write_array_len(wr, 7)?;
 
         // version_id
-        rmp::encode::write_bin(&mut wr, self.version_id.unwrap_or_default().as_bytes())?;
+        rmp::encode::write_bin(wr, self.version_id.unwrap_or_default().as_bytes())?;
         // mod_time
-        rmp::encode::write_i64(&mut wr, self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos() as i64)?;
+        rmp::encode::write_i64(wr, self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos() as i64)?;
         // signature
-        rmp::encode::write_bin(&mut wr, self.signature.as_slice())?;
+        rmp::encode::write_bin(wr, self.signature.as_slice())?;
         // version_type
-        rmp::encode::write_uint8(&mut wr, self.version_type.to_u8())?;
+        rmp::encode::write_uint8(wr, self.version_type.to_u8())?;
         // flags
-        rmp::encode::write_uint8(&mut wr, self.flags)?;
+        rmp::encode::write_uint8(wr, self.flags)?;
         // ec_n
-        rmp::encode::write_uint8(&mut wr, self.ec_n)?;
+        rmp::encode::write_uint8(wr, self.ec_n)?;
         // ec_m
-        rmp::encode::write_uint8(&mut wr, self.ec_m)?;
+        rmp::encode::write_uint8(wr, self.ec_m)?;
 
-        Ok(wr)
+        Ok(())
     }
 
     pub fn unmarshal_v(&mut self, version: u8, buf: &[u8]) -> Result<u64> {
@@ -1305,6 +1895,24 @@ impl FileMetaVersionHeader {
     }
 
     pub fn unmarshal_msg(&mut self, buf: &[u8]) -> Result<u64> {
+        if let Some(fields) = parse_canonical_v3_header_fields(buf) {
+            let mod_time = if fields.unix_nanos == 0 {
+                None
+            } else {
+                let secs = fields.unix_nanos.div_euclid(1_000_000_000);
+                let subsec_nanos = u32::try_from(fields.unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
+                Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?)
+            };
+            self.version_id = Some(Uuid::from_bytes(fields.uuid_bytes));
+            self.mod_time = mod_time;
+            self.signature = fields.signature;
+            self.version_type = fields.version_type;
+            self.flags = fields.flags;
+            self.ec_n = fields.ec_n;
+            self.ec_m = fields.ec_m;
+            return Ok(38);
+        }
+
         self.reset_for_unmarshal();
 
         let mut cur = Cursor::new(buf);
@@ -1396,8 +2004,8 @@ impl Ord for FileMetaVersionHeader {
     }
 }
 
-impl From<FileMetaVersion> for FileMetaVersionHeader {
-    fn from(value: FileMetaVersion) -> Self {
+impl From<&FileMetaVersion> for FileMetaVersionHeader {
+    fn from(value: &FileMetaVersion) -> Self {
         let flags = {
             let mut f: u8 = 0;
             if value.free_version() {
@@ -1424,11 +2032,17 @@ impl From<FileMetaVersion> for FileMetaVersionHeader {
             version_id: value.get_version_id(),
             mod_time: value.get_mod_time(),
             signature: value.get_signature(),
-            version_type: value.version_type,
+            version_type: value.version_type.clone(),
             flags,
             ec_n,
             ec_m,
         }
+    }
+}
+
+impl From<FileMetaVersion> for FileMetaVersionHeader {
+    fn from(value: FileMetaVersion) -> Self {
+        Self::from(&value)
     }
 }
 
@@ -1605,8 +2219,7 @@ impl MetaObjectV1 {
             && crate::fileinfo::is_valid_distribution(&self.erasure.distribution, data_blocks + parity_blocks)
     }
 
-    fn decode_from<R: std::io::Read>(&mut self, rd: &mut R) -> Result<()> {
-        let mut fields = rmp::decode::read_map_len(rd)?;
+    fn decode_fields<R: std::io::Read>(&mut self, rd: &mut R, mut fields: usize) -> Result<()> {
         *self = Self::default();
 
         while fields > 0 {
@@ -1663,7 +2276,9 @@ impl MetaObjectV1 {
 
         rmp::encode::write_str(wr, "Meta")?;
         rmp::encode::write_map_len(wr, self.meta.len() as u32)?;
-        for (k, v) in &self.meta {
+        let mut sorted_meta: Vec<(&String, &String)> = self.meta.iter().collect();
+        sorted_meta.sort_unstable_by_key(|(a, _)| *a);
+        for (k, v) in sorted_meta {
             rmp::encode::write_str(wr, k)?;
             rmp::encode::write_str(wr, v)?;
         }
@@ -1978,7 +2593,9 @@ impl MetaObjectV1Part {
         if let Some(ref checksums) = self.checksums {
             rmp::encode::write_str(wr, "crc")?;
             rmp::encode::write_map_len(wr, checksums.len() as u32)?;
-            for (k, v) in checksums {
+            let mut sorted_checksums: Vec<(&String, &String)> = checksums.iter().collect();
+            sorted_checksums.sort_unstable_by_key(|(a, _)| *a);
+            for (k, v) in sorted_checksums {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_str(wr, v)?;
             }
@@ -2036,6 +2653,7 @@ impl From<MetaObjectV1Part> for ObjectPartInfo {
             checksums: value.checksums,
             error: value.error,
             integrity: None,
+            encrypted_etag: false,
         }
     }
 }
@@ -2049,41 +2667,46 @@ impl MetaObject {
 
     // marshal_msg custom messagepack naming consistent with go
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let mut wr = Vec::with_capacity(self.estimated_encoded_len());
         self.encode_to(&mut wr)?;
         Ok(wr)
+    }
+
+    fn estimated_encoded_len(&self) -> usize {
+        256 + self.part_etags.len().saturating_mul(48)
+            + self.part_indices.iter().map(Bytes::len).sum::<usize>()
+            + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
+            + self.meta_user.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
     }
 
     /// Compute this object version's header signature, mirroring MinIO's
     /// `xlMetaV2Object.Signature`. See [`FileMetaVersion::get_signature`] for
     /// why divergence detection requires covering every body field.
     pub fn get_signature(&self) -> [u8; 4] {
-        let mut c = self.clone();
-
-        // Zero fields that legitimately vary per disk within an erasure set.
-        c.erasure_index = 0;
-
-        // Treat an all-empty PartETags vector the same as an absent one, so two
-        // disks that encode `[]` vs `["", ""]` do not falsely diverge.
-        if c.part_etags.iter().all(String::is_empty) {
-            c.part_etags.clear();
-        }
-
         // Fold maps in with an order-independent hash: msgpack map order is not
         // stable across disks, so they must not be part of the marshaled body.
-        let mut crc = hash_deterministic_string(&c.meta_user);
-        crc ^= hash_deterministic_bytes(&c.meta_sys);
-        c.meta_sys.clear();
-        c.meta_user.clear();
+        let mut crc = hash_deterministic_string(&self.meta_user);
+        crc ^= hash_deterministic_bytes(&self.meta_sys);
 
-        if let Ok(bytes) = c.marshal_msg() {
-            crc ^= xxhash_rust::xxh64::xxh64(&bytes, XXHASH_SEED);
+        // Zero fields that legitimately vary per disk within an erasure set, and
+        // treat an all-empty PartETags vector the same as an absent one so two
+        // disks that encode `[]` vs `["", ""]` do not falsely diverge.
+        let mut hasher = Xxh64Writer::new();
+        let include_part_etags = !self.part_etags.iter().all(String::is_empty);
+        if self.encode_to_with_options(&mut hasher, 0, include_part_etags, false).is_ok() {
+            crc ^= hasher.finish();
         }
 
         fold_signature(crc)
     }
 
-    pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
+    fn encode_to_with_options<W: std::io::Write>(
+        &self,
+        wr: &mut W,
+        erasure_index: usize,
+        include_part_etags: bool,
+        include_maps: bool,
+    ) -> Result<()> {
         // Variable map size: omit PartIdx when empty
         let mut map_len = 18u32;
         if self.part_indices.is_empty() {
@@ -2117,7 +2740,7 @@ impl MetaObject {
 
         // EcIndex
         rmp::encode::write_str(wr, "EcIndex")?;
-        rmp::encode::write_sint(wr, self.erasure_index as i64)?;
+        rmp::encode::write_sint(wr, erasure_index as i64)?;
 
         // EcDist
         rmp::encode::write_str(wr, "EcDist")?;
@@ -2139,7 +2762,7 @@ impl MetaObject {
 
         // PartETags (write nil when empty)
         rmp::encode::write_str(wr, "PartETags")?;
-        if self.part_etags.is_empty() {
+        if !include_part_etags || self.part_etags.is_empty() {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_array_len(wr, self.part_etags.len() as u32)?;
@@ -2184,25 +2807,31 @@ impl MetaObject {
         let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos();
         rmp::encode::write_sint(wr, nanos as i64)?;
 
-        // MetaSys (write nil when empty)
+        // MetaSys (write nil when empty; sort keys for deterministic xl.meta bytes across heals/restarts)
         rmp::encode::write_str(wr, "MetaSys")?;
-        if self.meta_sys.is_empty() {
+        if !include_maps || self.meta_sys.is_empty() {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            for (k, v) in &self.meta_sys {
+            let mut sorted_meta_sys: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_sys.len());
+            sorted_meta_sys.extend(self.meta_sys.iter());
+            sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
+            for &(k, v) in &sorted_meta_sys {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_bin(wr, v)?;
             }
         }
 
-        // MetaUsr (write nil when empty)
+        // MetaUsr (write nil when empty; sort keys for deterministic xl.meta bytes across heals/restarts)
         rmp::encode::write_str(wr, "MetaUsr")?;
-        if self.meta_user.is_empty() {
+        if !include_maps || self.meta_user.is_empty() {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_user.len() as u32)?;
-            for (k, v) in &self.meta_user {
+            let mut sorted_meta_user: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_user.len());
+            sorted_meta_user.extend(self.meta_user.iter());
+            sorted_meta_user.sort_unstable_by_key(|(a, _)| *a);
+            for &(k, v) in &sorted_meta_user {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_str(wr, v)?;
             }
@@ -2211,44 +2840,28 @@ impl MetaObject {
         Ok(())
     }
 
+    pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
+        self.encode_to_with_options(wr, self.erasure_index, !self.part_etags.is_empty(), true)
+    }
+
     pub fn decode_from<R: std::io::Read>(&mut self, rd: &mut R) -> Result<()> {
-        let mut fields = rmp::decode::read_map_len(rd).map_err(|e| {
+        let fields = rmp::decode::read_map_len(rd).map_err(|e| {
             tracing::error!(error = %e, "decode_from: read_map_len failed");
             e
-        })?;
+        })? as usize;
+        self.decode_fields(rd, fields)
+    }
+
+    fn decode_fields<R: std::io::Read>(&mut self, rd: &mut R, mut fields: usize) -> Result<()> {
         *self = MetaObject::default();
+        let mut inline_key = [0u8; MSGP_OBJECT_KEY_STACK_CAP];
+        let mut heap_key = Vec::new();
 
         while fields > 0 {
             fields -= 1;
 
-            let key_len = rmp::decode::read_str_len(rd).map_err(|e| {
-                tracing::error!(error = %e, "decode_from: read_str_len key failed");
-                e
-            })?;
-            let key_len = usize::try_from(key_len).map_err(|e| {
-                tracing::error!(error = %e, "decode_from: key length conversion failed");
-                Error::other(e)
-            })?;
-
-            let mut inline_key = [0u8; MSGP_OBJECT_KEY_STACK_CAP];
-            let heap_key;
-            let key_buf = if key_len <= MSGP_OBJECT_KEY_STACK_CAP {
-                rd.read_exact(&mut inline_key[..key_len]).map_err(|e| {
-                    tracing::error!(error = %e, "decode_from: read key_buf failed");
-                    Error::from(e)
-                })?;
-                &inline_key[..key_len]
-            } else {
-                heap_key = read_exact_vec(rd, key_len).map_err(|e| {
-                    tracing::error!(error = %e, "decode_from: read key_buf failed");
-                    e
-                })?;
-                heap_key.as_slice()
-            };
-
-            let key = std::str::from_utf8(key_buf).map_err(|e| {
-                tracing::error!(error = %e, "decode_from: from_utf8 key failed");
-                Error::FromUtf8(e.to_string())
+            let key = read_small_str(rd, &mut inline_key, &mut heap_key).inspect_err(|e| {
+                tracing::error!(error = %e, "decode_from: read key failed");
             })?;
 
             match key {
@@ -2506,7 +3119,7 @@ impl MetaObject {
                         Some(n) => n,
                     };
                     self.meta_user.clear();
-                    self.meta_user.reserve(prealloc_hint(len));
+                    self.meta_user.reserve(prealloc_hint(len.saturating_add(self.meta_sys.len())));
                     for _ in 0..len {
                         let k_len = rmp::decode::read_str_len(rd).map_err(|e| {
                             tracing::error!(error = %e, "decode_from: read_str_len MetaUsr key failed");
@@ -2562,8 +3175,38 @@ impl MetaObject {
         all_parts: bool,
         include_part_checksums: bool,
     ) -> Result<FileInfo> {
+        Self {
+            version_id: self.version_id,
+            data_dir: self.data_dir,
+            erasure_algorithm: self.erasure_algorithm.clone(),
+            erasure_m: self.erasure_m,
+            erasure_n: self.erasure_n,
+            erasure_block_size: self.erasure_block_size,
+            erasure_index: self.erasure_index,
+            erasure_dist: self.erasure_dist.clone(),
+            bitrot_checksum_algo: self.bitrot_checksum_algo.clone(),
+            part_numbers: self.part_numbers.clone(),
+            part_etags: if all_parts { self.part_etags.clone() } else { Vec::new() },
+            part_sizes: self.part_sizes.clone(),
+            part_actual_sizes: self.part_actual_sizes.clone(),
+            part_indices: if all_parts { self.part_indices.clone() } else { Vec::new() },
+            size: self.size,
+            mod_time: self.mod_time,
+            meta_sys: self.meta_sys.clone(),
+            meta_user: self.meta_user.clone(),
+        }
+        .into_fileinfo_with_part_checksums(volume, path, all_parts, include_part_checksums)
+    }
+
+    fn into_fileinfo_with_part_checksums(
+        mut self,
+        volume: &str,
+        path: &str,
+        all_parts: bool,
+        include_part_checksums: bool,
+    ) -> Result<FileInfo> {
         let version_id = self.version_id.filter(|&vid| !vid.is_nil());
-        let derived_metadata = DerivedInternalMetadata::from_meta_sys(&self.meta_sys)?;
+        let meta_sys = std::mem::take(&mut self.meta_sys);
 
         let parts = if all_parts {
             let n = self.part_numbers.len();
@@ -2578,89 +3221,98 @@ impl MetaObject {
             if n != 0 && (self.part_sizes.len() != n || self.part_actual_sizes.len() != n) {
                 return Err(Error::FileCorrupt);
             }
-            let mut parts = vec![ObjectPartInfo::default(); n];
+            let mut etags = (self.part_etags.len() == n).then(|| self.part_etags.into_iter());
+            let mut indices = (self.part_indices.len() == n).then(|| self.part_indices.into_iter());
+            let mut parts = Vec::with_capacity(n);
 
-            for (i, part) in parts.iter_mut().enumerate() {
-                part.number = self.part_numbers[i];
-                part.size = self.part_sizes[i];
-                part.actual_size = self.part_actual_sizes[i];
-
+            for i in 0..n {
                 // etag/index stay soft-guarded: they are recomputable / optional, an empty
                 // PartETags is legitimate MinIO interop, and a length mismatch there does
                 // not corrupt returned data.
-                if self.part_etags.len() == n {
-                    part.etag = self.part_etags[i].clone();
-                }
-
-                if self.part_indices.len() == n {
-                    part.index = if self.part_indices[i].is_empty() {
-                        None
-                    } else {
-                        Some(self.part_indices[i].clone())
-                    };
-                }
+                parts.push(ObjectPartInfo {
+                    number: self.part_numbers[i],
+                    size: self.part_sizes[i],
+                    actual_size: self.part_actual_sizes[i],
+                    etag: etags.as_mut().and_then(Iterator::next).unwrap_or_default(),
+                    index: indices.as_mut().and_then(Iterator::next).filter(|idx| !idx.is_empty()),
+                    ..Default::default()
+                });
             }
             parts
         } else {
             Vec::new()
         };
 
-        let mut metadata = HashMap::with_capacity(self.meta_user.len() + self.meta_sys.len());
-        for (k, v) in &self.meta_user {
-            if k == AMZ_META_UNENCRYPTED_CONTENT_LENGTH || k == AMZ_META_UNENCRYPTED_CONTENT_MD5 {
-                continue;
-            }
-
-            if k == metadata_keys::STORAGE_CLASS && v == "STANDARD" {
-                continue;
-            }
-
-            metadata.insert(k.to_owned(), v.to_owned());
+        let mut metadata = self.meta_user;
+        metadata.remove(AMZ_META_UNENCRYPTED_CONTENT_LENGTH);
+        metadata.remove(AMZ_META_UNENCRYPTED_CONTENT_MD5);
+        if metadata.get(metadata_keys::STORAGE_CLASS).is_some_and(|v| v == "STANDARD") {
+            metadata.remove(metadata_keys::STORAGE_CLASS);
         }
+        let user_has_internal = metadata.keys().any(|k| is_internal_key(k));
+        let erasure = ErasureInfo {
+            algorithm: self.erasure_algorithm.as_str().to_owned(),
+            data_blocks: self.erasure_m,
+            parity_blocks: self.erasure_n,
+            block_size: self.erasure_block_size,
+            index: self.erasure_index,
+            distribution: self.erasure_dist.into_iter().map(usize::from).collect(),
+            ..Default::default()
+        };
+        let part_numbers = self.part_numbers;
+        let part_sizes = self.part_sizes;
+        Self::finish_fileinfo_from_meta_sys(
+            volume,
+            path,
+            version_id,
+            self.data_dir,
+            self.mod_time,
+            self.size,
+            erasure,
+            parts,
+            part_numbers.len(),
+            part_sizes.len(),
+            |i, _| (part_numbers[i], part_sizes[i]),
+            metadata,
+            user_has_internal,
+            MetaSysSource::Owned(meta_sys),
+            all_parts,
+            include_part_checksums,
+        )
+    }
 
-        for (k, v) in &self.meta_sys {
-            if has_internal_suffix(k, SUFFIX_TIER_FV_ID) || has_internal_suffix(k, SUFFIX_TIER_FV_MARKER) {
-                continue;
-            }
-
-            if k.eq_ignore_ascii_case(metadata_keys::STORAGE_CLASS) && v == b"STANDARD" {
-                continue;
-            }
-
-            if is_internal_key(k) {
-                metadata.insert(k.to_owned(), String::from_utf8(v.to_owned()).unwrap_or_default());
-            }
-        }
-
-        let replication_state_internal = get_internal_replication_state(&metadata);
-
-        let mut deleted = false;
-
-        if let Some(v) = replication_state_internal.as_ref() {
-            if !v.composite_version_purge_status().is_empty() {
-                deleted = true;
-            }
-
-            let st = v.composite_replication_status();
-            if !st.is_empty() {
-                metadata.insert(metadata_keys::REPLICATION_STATUS.to_string(), st.to_string());
-            }
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn finish_fileinfo_from_meta_sys(
+        volume: &str,
+        path: &str,
+        version_id: Option<Uuid>,
+        data_dir: Option<Uuid>,
+        mod_time: Option<OffsetDateTime>,
+        size: i64,
+        erasure: ErasureInfo,
+        parts: Vec<ObjectPartInfo>,
+        part_nums_len: usize,
+        part_sizes_len: usize,
+        part_num_and_size: impl Fn(usize, &[ObjectPartInfo]) -> (usize, usize),
+        mut metadata: HashMap<String, String>,
+        user_has_internal: bool,
+        meta_sys: MetaSysSource<'_>,
+        all_parts: bool,
+        include_part_checksums: bool,
+    ) -> Result<FileInfo> {
+        let derived_metadata = match &meta_sys {
+            MetaSysSource::Borrowed(s) => DerivedInternalMetadata::from_meta_sys_slices(s)?,
+            MetaSysSource::Owned(m) => DerivedInternalMetadata::from_meta_sys(m)?,
+        };
+        let mut has_replication_candidate = user_has_internal;
+        let mut has_part_checksums = user_has_internal || derived_metadata.part_checksums.is_some();
+        let mut has_upload_integrity = user_has_internal;
+        let mut has_shard_or_inline_integrity = user_has_internal;
 
         let checksum = derived_metadata
             .checksum
             .filter(|checksum| !checksum.is_empty())
             .map(Bytes::copy_from_slice);
-
-        let erasure = ErasureInfo {
-            algorithm: self.erasure_algorithm.to_string(),
-            data_blocks: self.erasure_m,
-            parity_blocks: self.erasure_n,
-            block_size: self.erasure_block_size,
-            index: self.erasure_index,
-            distribution: self.erasure_dist.iter().map(|&v| v as usize).collect(),
-            ..Default::default()
-        };
 
         let transition_status = derived_metadata
             .transition_status
@@ -2677,11 +3329,6 @@ impl MetaObject {
         if derived_metadata.transitioned_version_state.is_some() {
             validate_transition_version_state(transition_version_state, transition_version.as_deref())?;
         }
-        for (key, value) in &self.meta_sys {
-            if is_transition_version_metadata_key(key) {
-                metadata.insert(key.to_owned(), transition_version_metadata_value(value, transition_version.as_deref()));
-            }
-        }
         let transition_version_id = transition_version.as_deref().and_then(|value| Uuid::parse_str(value).ok());
         let transition_tier = derived_metadata
             .transition_tier
@@ -2689,15 +3336,117 @@ impl MetaObject {
             .map(|v| String::from_utf8_lossy(v).to_string())
             .unwrap_or_default();
 
+        metadata.reserve(match &meta_sys {
+            MetaSysSource::Borrowed(s) => s.len(),
+            MetaSysSource::Owned(m) => m.len(),
+        });
+        let mut fold_entry = |pair: MetaSysPair<'_>| {
+            let (k, v) = pair.as_parts();
+            let Some(suffix) = strip_internal_prefix_preserving_case(k) else {
+                return;
+            };
+            if !suffix.is_ascii() {
+                if has_internal_suffix(k, SUFFIX_TIER_FV_ID) || has_internal_suffix(k, SUFFIX_TIER_FV_MARKER) {
+                    return;
+                }
+                if rustfs_utils::http::eq_slice_ignore_ascii_case(suffix.as_bytes(), SUFFIX_TRANSITIONED_VERSION_ID.as_bytes()) {
+                    let val = transition_version_metadata_value(v, transition_version.as_deref());
+                    metadata.insert(pair.into_key(), val);
+                    return;
+                }
+                has_replication_candidate = true;
+                has_part_checksums = true;
+                has_upload_integrity = true;
+                has_shard_or_inline_integrity = true;
+            } else {
+                match suffix.as_bytes().first().map(u8::to_ascii_lowercase) {
+                    Some(b't') => {
+                        if rustfs_utils::http::eq_slice_ignore_ascii_case(suffix.as_bytes(), SUFFIX_TIER_FV_MARKER.as_bytes()) {
+                            return;
+                        }
+                        if rustfs_utils::http::eq_slice_ignore_ascii_case(
+                            suffix.as_bytes(),
+                            SUFFIX_TRANSITIONED_VERSION_ID.as_bytes(),
+                        ) {
+                            let val = transition_version_metadata_value(v, transition_version.as_deref());
+                            metadata.insert(pair.into_key(), val);
+                            return;
+                        }
+                    }
+                    Some(b'p') => {
+                        if rustfs_utils::http::eq_slice_ignore_ascii_case(suffix.as_bytes(), SUFFIX_PURGESTATUS.as_bytes()) {
+                            has_replication_candidate = true;
+                        } else if rustfs_utils::http::eq_slice_ignore_ascii_case(
+                            suffix.as_bytes(),
+                            SUFFIX_PART_CHECKSUMS.as_bytes(),
+                        ) {
+                            has_part_checksums = true;
+                        }
+                    }
+                    Some(b'r') => has_replication_candidate = true,
+                    Some(b's') => {
+                        if rustfs_utils::http::eq_slice_ignore_ascii_case(
+                            suffix.as_bytes(),
+                            crate::shard_integrity::SUFFIX_UPLOAD_INTEGRITY.as_bytes(),
+                        ) {
+                            has_upload_integrity = true;
+                        } else if rustfs_utils::http::eq_slice_ignore_ascii_case(
+                            suffix.as_bytes(),
+                            crate::shard_integrity::SUFFIX_SHARD_INTEGRITY.as_bytes(),
+                        ) || rustfs_utils::http::eq_slice_ignore_ascii_case(
+                            suffix.as_bytes(),
+                            crate::shard_integrity::SUFFIX_INLINE_INTEGRITY.as_bytes(),
+                        ) {
+                            has_shard_or_inline_integrity = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (k_str, v_str) = pair.into_string_pair();
+            metadata.insert(k_str, v_str);
+        };
+        match meta_sys {
+            MetaSysSource::Borrowed(s) => {
+                for &(k, v) in s {
+                    fold_entry(MetaSysPair::Borrowed(k, v));
+                }
+            }
+            MetaSysSource::Owned(m) => {
+                for (k, v) in m {
+                    fold_entry(MetaSysPair::Owned(k, v));
+                }
+            }
+        }
+
+        let replication_state_internal = if has_replication_candidate {
+            get_internal_replication_state(&metadata)
+        } else {
+            None
+        };
+
+        let mut deleted = false;
+
+        if let Some(v) = replication_state_internal.as_ref() {
+            if !v.composite_version_purge_status().is_empty() {
+                deleted = true;
+            }
+
+            let st = v.composite_replication_status();
+            if !st.is_empty() {
+                metadata.insert(metadata_keys::REPLICATION_STATUS.to_string(), st.to_string());
+            }
+        }
+
         let mut file_info = FileInfo {
             version_id,
             erasure,
-            data_dir: self.data_dir,
-            mod_time: self.mod_time,
-            size: self.size,
+            data_dir,
+            mod_time,
+            size,
             name: path.to_string(),
             volume: volume.to_string(),
-            parts,
+            parts: if all_parts { parts } else { Vec::new() },
             metadata,
             replication_state_internal,
             deleted,
@@ -2710,28 +3459,32 @@ impl MetaObject {
             transition_tier,
             ..Default::default()
         };
-        if all_parts && include_part_checksums {
+        if all_parts && include_part_checksums && has_part_checksums {
             file_info.hydrate_data_movement_part_checksums()?;
         }
-        if !self.part_numbers.is_empty()
+        if part_nums_len != 0
+            && has_upload_integrity
             && rustfs_utils::http::contains_key_str(&file_info.metadata, crate::shard_integrity::SUFFIX_UPLOAD_INTEGRITY)
         {
             return Err(Error::FileCorrupt);
         }
-        if let Some(commitments) = crate::shard_integrity::descriptor_from_metadata(&file_info.metadata)? {
+        if has_shard_or_inline_integrity
+            && let Some(commitments) = crate::shard_integrity::descriptor_from_metadata(&file_info.metadata)?
+        {
             let layout = crate::shard_integrity::IntegrityLayout::new(
-                self.erasure_m,
-                self.erasure_n,
-                self.erasure_block_size,
+                file_info.erasure.data_blocks,
+                file_info.erasure.parity_blocks,
+                file_info.erasure.block_size,
                 file_info.uses_legacy_checksum,
             )?;
-            if commitments.len() != self.part_numbers.len() || commitments.len() != self.part_sizes.len() {
+            if commitments.len() != part_nums_len || commitments.len() != part_sizes_len {
                 return Err(Error::FileCorrupt);
             }
             for (i, commitment) in commitments.into_iter().enumerate() {
+                let (part_number, part_size) = part_num_and_size(i, &file_info.parts);
                 if commitment.layout != layout
-                    || usize::try_from(commitment.number).map_err(|_| Error::FileCorrupt)? != self.part_numbers[i]
-                    || usize::try_from(commitment.size).map_err(|_| Error::FileCorrupt)? != self.part_sizes[i]
+                    || usize::try_from(commitment.number).map_err(|_| Error::FileCorrupt)? != part_number
+                    || usize::try_from(commitment.size).map_err(|_| Error::FileCorrupt)? != part_size
                 {
                     return Err(Error::FileCorrupt);
                 }
@@ -2750,7 +3503,7 @@ impl MetaObject {
             SUFFIX_TRANSITIONED_OBJECTNAME,
             fi.transitioned_objname.as_bytes().to_vec(),
         );
-        if let Some(transition_version) = transitioned_version_bytes(fi) {
+        if let Some(transition_version) = transitioned_version_bytes(fi.transition_version.as_deref(), fi.transition_version_id) {
             insert_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         } else {
             remove_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID);
@@ -2766,13 +3519,19 @@ impl MetaObject {
         self.meta_user.remove(metadata_keys::RESTORE);
         self.meta_user.remove(metadata_keys::RESTORE_EXPIRY_DAYS);
         self.meta_user.remove(metadata_keys::RESTORE_REQUEST_DATE);
+        remove_bytes(&mut self.meta_sys, SUFFIX_RESTORE_COPYBACK);
         remove_bytes(&mut self.meta_sys, SUFFIX_RESTORE_OPERATION_ID);
         remove_bytes(&mut self.meta_sys, SUFFIX_RESTORE_WORKER_LOCK);
     }
 
     pub fn uses_data_dir(&self) -> bool {
-        if let Some(status) = get_bytes(&self.meta_sys, SUFFIX_TRANSITION_STATUS)
-            && status == TRANSITION_COMPLETE.as_bytes().to_vec()
+        if !self.meta_sys.is_empty()
+            && self
+                .meta_sys
+                .get("x-rustfs-internal-transition-status")
+                .or_else(|| self.meta_sys.get("x-minio-internal-transition-status"))
+                .is_some_and(|status| status.as_slice() == TRANSITION_COMPLETE.as_bytes())
+            && get_consistent_bytes(&self.meta_sys, SUFFIX_RESTORE_COPYBACK) != Some(RESTORE_COPYBACK_PROTOCOL_V1.as_bytes())
         {
             return false;
         }
@@ -2781,7 +3540,7 @@ impl MetaObject {
     }
 
     pub fn inlinedata(&self) -> bool {
-        contains_key_bytes(&self.meta_sys, SUFFIX_INLINE_DATA)
+        !self.meta_sys.is_empty() && contains_key_bytes(&self.meta_sys, SUFFIX_INLINE_DATA)
     }
 
     pub fn reset_inline_data(&mut self) {
@@ -2808,7 +3567,7 @@ impl MetaObject {
             return Ok((FileMetaVersion::default(), false));
         }
         if let Some(status) = get_bytes(&self.meta_sys, SUFFIX_TRANSITION_STATUS)
-            && status == TRANSITION_COMPLETE.as_bytes().to_vec()
+            && status.as_slice() == TRANSITION_COMPLETE.as_bytes()
         {
             let vid = Uuid::parse_str(&fi.tier_free_version_id())?;
             let mut free_entry = FileMetaVersion {
@@ -2854,57 +3613,74 @@ impl MetaObject {
 
 impl From<FileInfo> for MetaObject {
     fn from(value: FileInfo) -> Self {
-        let part_etags = if !value.parts.is_empty() {
-            value.parts.iter().map(|v| v.etag.clone()).collect()
-        } else {
-            vec![]
-        };
+        let transition_version = transitioned_version_bytes(value.transition_version, value.transition_version_id);
+        let has_transition_status = !value.transition_status.is_empty();
+        let has_transition_version_state_key = has_transition_status
+            && rustfs_utils::http::metadata_compat::contains_key_str(&value.metadata, SUFFIX_TRANSITIONED_VERSION_STATE);
 
-        let part_indices = if !value.parts.is_empty() {
-            value.parts.iter().map(|v| v.index.clone().unwrap_or_default()).collect()
-        } else {
-            vec![]
-        };
-
-        let mut meta_sys = HashMap::new();
-        let mut meta_user = HashMap::new();
-        for (k, v) in value.metadata.iter() {
-            if is_internal_key(k) {
-                if is_skip_meta_key(k) {
-                    continue;
-                }
-
-                meta_sys.insert(k.to_owned(), v.as_bytes().to_vec());
-            } else {
-                meta_user.insert(k.to_owned(), v.to_owned());
-            }
+        let parts_len = value.parts.len();
+        let mut part_numbers = Vec::with_capacity(parts_len);
+        let mut part_etags = Vec::with_capacity(parts_len);
+        let mut part_sizes = Vec::with_capacity(parts_len);
+        let mut part_actual_sizes = Vec::with_capacity(parts_len);
+        let mut part_indices = Vec::with_capacity(parts_len);
+        for part in value.parts {
+            part_numbers.push(part.number);
+            part_etags.push(part.etag);
+            part_sizes.push(part.size);
+            part_actual_sizes.push(part.actual_size);
+            part_indices.push(part.index.unwrap_or_default());
         }
 
-        if !value.transition_status.is_empty() {
-            insert_bytes(&mut meta_sys, SUFFIX_TRANSITION_STATUS, value.transition_status.as_bytes().to_vec());
+        let extra_sys = usize::from(has_transition_status) * 4
+            + usize::from(!value.transitioned_objname.is_empty()) * 2
+            + usize::from(transition_version.is_some()) * 2
+            + usize::from(!value.transition_tier.is_empty()) * 2
+            + usize::from(value.checksum.is_some()) * 2;
+        // Up to three entries fit in the first table allocation. Avoid a
+        // counting pass when extraction is the only source of entries.
+        let internal_count = if extra_sys == 0 && value.metadata.len() <= 3 {
+            0
+        } else {
+            value
+                .metadata
+                .keys()
+                .filter(|key| is_internal_key(key) && !is_skip_meta_key(key))
+                .count()
+        };
+        let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
+        let mut meta_user = value.metadata;
+        for (k, v) in meta_user.extract_if(|key, _| is_internal_key(key)) {
+            if !is_skip_meta_key(&k) {
+                meta_sys.insert(k, v.into_bytes());
+            }
+        }
+        // Avoid retaining a large sparse table after removing internal metadata.
+        if meta_user.len() < meta_user.capacity() / 2 {
+            meta_user.shrink_to_fit();
+        }
+
+        if has_transition_status {
+            insert_bytes(&mut meta_sys, SUFFIX_TRANSITION_STATUS, value.transition_status.into_bytes());
         }
 
         if !value.transitioned_objname.is_empty() {
-            insert_bytes(
-                &mut meta_sys,
-                SUFFIX_TRANSITIONED_OBJECTNAME,
-                value.transitioned_objname.as_bytes().to_vec(),
-            );
+            insert_bytes(&mut meta_sys, SUFFIX_TRANSITIONED_OBJECTNAME, value.transitioned_objname.into_bytes());
         }
 
-        if let Some(transition_version) = transitioned_version_bytes(&value) {
+        if let Some(transition_version) = transition_version {
             insert_bytes(&mut meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         }
-        if !value.transition_status.is_empty() {
-            set_transition_version_state(&mut meta_sys, value.transition_version_state, &value.metadata);
+        if has_transition_status {
+            apply_transition_version_state(&mut meta_sys, value.transition_version_state, has_transition_version_state_key);
         }
 
         if !value.transition_tier.is_empty() {
-            insert_bytes(&mut meta_sys, SUFFIX_TRANSITION_TIER, value.transition_tier.as_bytes().to_vec());
+            insert_bytes(&mut meta_sys, SUFFIX_TRANSITION_TIER, value.transition_tier.into_bytes());
         }
 
         if let Some(content_hash) = value.checksum {
-            insert_bytes(&mut meta_sys, SUFFIX_CRC, content_hash.to_vec());
+            insert_bytes(&mut meta_sys, SUFFIX_CRC, Vec::from(content_hash));
         }
 
         Self {
@@ -2919,10 +3695,10 @@ impl From<FileInfo> for MetaObject {
             erasure_index: value.erasure.index,
             erasure_dist: value.erasure.distribution.iter().map(|x| *x as u8).collect(),
             bitrot_checksum_algo: ChecksumAlgo::HighwayHash,
-            part_numbers: value.parts.iter().map(|v| v.number).collect(),
+            part_numbers,
             part_etags,
-            part_sizes: value.parts.iter().map(|v| v.size).collect(),
-            part_actual_sizes: value.parts.iter().map(|v| v.actual_size).collect(),
+            part_sizes,
+            part_actual_sizes,
             part_indices,
             meta_sys,
             meta_user,
@@ -2938,6 +3714,7 @@ impl From<FileInfo> for MetaObject {
 pub fn get_internal_replication_state(metadata: &HashMap<String, String>) -> Option<ReplicationState> {
     let mut rs = ReplicationState::default();
     let mut has = false;
+    let mut has_delete_marker_version_keys = false;
 
     for (k, v) in metadata.iter() {
         if has_internal_suffix(k, SUFFIX_PURGESTATUS) {
@@ -2961,6 +3738,11 @@ pub fn get_internal_replication_state(metadata: &HashMap<String, String>) -> Opt
                 has = true;
                 rs.replication_status_internal = Some(v.clone());
                 rs.targets = replication_statuses_map(v.as_str());
+            } else if sub_key
+                .get(..SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX))
+            {
+                has_delete_marker_version_keys = true;
             } else if let Some(arn) = rustfs_utils::http::internal_key_strip_suffix_prefix(k, SUFFIX_REPLICATION_RESET_ARN_PREFIX)
             {
                 has = true;
@@ -2981,9 +3763,12 @@ pub fn get_internal_replication_state(metadata: &HashMap<String, String>) -> Opt
     // authority. `corrupt` means the dual internal prefixes disagreed: surface it
     // rather than guessing, so callers fail closed instead of purging the wrong
     // target version.
-    (rs.target_delete_marker_version_ids, rs.target_delete_marker_version_ids_corrupt) = target_delete_marker_versions(metadata);
-    has |= !rs.target_delete_marker_version_ids.is_empty();
-    has |= rs.target_delete_marker_version_ids_corrupt;
+    if has_delete_marker_version_keys {
+        (rs.target_delete_marker_version_ids, rs.target_delete_marker_version_ids_corrupt) =
+            target_delete_marker_versions(metadata);
+        has |= !rs.target_delete_marker_version_ids.is_empty();
+        has |= rs.target_delete_marker_version_ids_corrupt;
+    }
 
     if has { Some(rs) } else { None }
 }
@@ -3101,6 +3886,10 @@ impl MetaDeleteMarker {
     }
 
     pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
+        self.encode_to_with_meta(wr, true)
+    }
+
+    fn encode_to_with_meta<W: std::io::Write>(&self, wr: &mut W, include_meta_sys: bool) -> Result<()> {
         rmp::encode::write_map_len(wr, 3)?;
 
         // ID
@@ -3112,29 +3901,39 @@ impl MetaDeleteMarker {
         let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos();
         rmp::encode::write_sint(wr, nanos as i64)?;
 
-        // MetaSys
+        // MetaSys (sort keys for deterministic xl.meta bytes across heals/restarts)
         rmp::encode::write_str(wr, "MetaSys")?;
-        rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-        for (k, v) in &self.meta_sys {
-            rmp::encode::write_str(wr, k)?;
-            rmp::encode::write_bin(wr, v)?;
+        if !include_meta_sys || self.meta_sys.is_empty() {
+            rmp::encode::write_map_len(wr, 0)?;
+        } else {
+            rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
+            let mut sorted_meta_sys: Vec<(&String, &Vec<u8>)> = self.meta_sys.iter().collect();
+            sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
+            for (k, v) in sorted_meta_sys {
+                rmp::encode::write_str(wr, k)?;
+                rmp::encode::write_bin(wr, v)?;
+            }
         }
 
         Ok(())
     }
 
     pub fn decode_from<R: std::io::Read>(&mut self, rd: &mut R) -> Result<()> {
-        let mut fields = rmp::decode::read_map_len(rd)?;
+        let fields = rmp::decode::read_map_len(rd)? as usize;
+        self.decode_fields(rd, fields)
+    }
+
+    fn decode_fields<R: std::io::Read>(&mut self, rd: &mut R, mut fields: usize) -> Result<()> {
         *self = MetaDeleteMarker::default();
+        let mut inline_key = [0u8; MSGP_OBJECT_KEY_STACK_CAP];
+        let mut heap_key = Vec::new();
 
         while fields > 0 {
             fields -= 1;
 
-            let key_len = rmp::decode::read_str_len(rd)?;
-            let key_buf = read_exact_vec(rd, key_len as usize)?;
-            let key = String::from_utf8(key_buf)?;
+            let key = read_small_str(rd, &mut inline_key, &mut heap_key)?;
 
-            match key.as_str() {
+            match key {
                 "ID" => {
                     let _ = rmp::decode::read_bin_len(rd)?;
                     let mut buf = [0u8; 16];
@@ -3185,7 +3984,8 @@ impl MetaDeleteMarker {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let cap = 64 + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>();
+        let mut wr = Vec::with_capacity(cap);
         self.encode_to(&mut wr)?;
         Ok(wr)
     }
@@ -3193,14 +3993,11 @@ impl MetaDeleteMarker {
     /// Compute this delete marker's header signature, mirroring MinIO's
     /// `xlMetaV2DeleteMarker.Signature`. See [`FileMetaVersion::get_signature`].
     pub fn get_signature(&self) -> [u8; 4] {
-        let mut c = self.clone();
-
         // MetaSys is order-unstable across disks; fold it in separately.
-        let mut crc = hash_deterministic_bytes(&c.meta_sys);
-        c.meta_sys.clear();
-
-        if let Ok(bytes) = c.marshal_msg() {
-            crc ^= xxhash_rust::xxh64::xxh64(&bytes, XXHASH_SEED);
+        let mut crc = hash_deterministic_bytes(&self.meta_sys);
+        let mut hasher = Xxh64Writer::new();
+        if self.encode_to_with_meta(&mut hasher, false).is_ok() {
+            crc ^= hasher.finish();
         }
 
         fold_signature(crc)
@@ -3254,7 +4051,9 @@ impl From<FileInfo> for MetaDeleteMarker {
                 value.transitioned_objname.as_bytes().to_vec(),
             );
         }
-        if let Some(transition_version) = transitioned_version_bytes(&value) {
+        if let Some(transition_version) =
+            transitioned_version_bytes(value.transition_version.as_deref(), value.transition_version_id)
+        {
             insert_bytes(&mut meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         }
         if !value.transition_status.is_empty() || value.tier_free_version() {
@@ -3349,83 +4148,97 @@ pub fn merge_file_meta_versions(
     requested_versions: usize,
     versions: &[Vec<FileMetaShallowVersion>],
 ) -> Vec<FileMetaShallowVersion> {
-    merge_file_meta_versions_inner(quorum, strict, requested_versions, false, 0, versions)
+    let streams: Vec<Vec<(&FileMetaVersionHeader, &[u8])>> = versions
+        .iter()
+        .map(|v| v.iter().map(|ver| (&ver.header, ver.meta.as_slice())).collect())
+        .collect();
+    merge_file_meta_borrowed_streams(quorum, strict, requested_versions, streams)
 }
 
-pub(crate) fn merge_file_meta_versions_with_write_quorum(
-    quorum: usize,
+/// Picks the most common header among the tops that share `latest`'s version
+/// id; a tie keeps the header that sorts first (the newest).
+fn most_common_header_for_version_id<'a>(
+    tops: &[(&'a FileMetaVersionHeader, &'a [u8])],
+    mut latest: (&'a FileMetaVersionHeader, &'a [u8]),
     strict: bool,
-    requested_versions: usize,
-    write_quorum_slack: usize,
-    versions: &[Vec<FileMetaShallowVersion>],
-) -> Vec<FileMetaShallowVersion> {
-    merge_file_meta_versions_inner(quorum, strict, requested_versions, true, write_quorum_slack, versions)
+) -> ((&'a FileMetaVersionHeader, &'a [u8]), usize) {
+    let version_id = latest.0.version_id;
+    let comparable = |header: &FileMetaVersionHeader| {
+        let mut header = header.clone();
+        if !strict {
+            header.signature = [0; 4];
+        }
+        header
+    };
+    let mut counts: HashMap<FileMetaVersionHeader, usize> = HashMap::new();
+    for &top in tops {
+        if top.0.version_id == version_id {
+            *counts.entry(comparable(top.0)).or_insert(0) += 1;
+        }
+    }
+    let mut latest_count = 0;
+    for (header, count) in &counts {
+        if *count < latest_count || (*count == latest_count && latest.0.sorts_before(header)) {
+            continue;
+        }
+        for &top in tops {
+            if comparable(top.0) == *header {
+                latest = top;
+            }
+        }
+        latest_count = *count;
+    }
+    (latest, latest_count)
 }
 
-fn merge_file_meta_versions_inner(
+pub(crate) fn merge_file_meta_borrowed_streams(
     mut quorum: usize,
     mut strict: bool,
     requested_versions: usize,
-    enforce_write_quorum: bool,
-    write_quorum_slack: usize,
-    versions: &[Vec<FileMetaShallowVersion>],
+    mut streams: Vec<Vec<(&FileMetaVersionHeader, &[u8])>>,
 ) -> Vec<FileMetaShallowVersion> {
+    let to_shallow = |(header, meta): (&FileMetaVersionHeader, &[u8])| FileMetaShallowVersion {
+        header: header.clone(),
+        meta: meta.to_vec(),
+    };
+
     if quorum == 0 {
         quorum = 1;
     }
 
-    if versions.len() < quorum || versions.is_empty() {
+    if streams.len() < quorum || streams.is_empty() {
         return Vec::new();
     }
 
-    if versions.len() == 1 {
-        if !enforce_write_quorum {
-            return versions[0].clone();
-        }
-
-        let required_quorum = versions[0]
-            .first()
-            .map(|version| version.write_quorum(quorum).saturating_sub(write_quorum_slack).max(quorum))
-            .unwrap_or(quorum);
-        if versions.len() >= required_quorum {
-            return versions[0].clone();
-        }
-        return Vec::new();
+    if streams.len() == 1 {
+        return streams[0].iter().copied().map(to_shallow).collect();
     }
 
     if quorum == 1 {
         strict = true;
     }
 
-    let required_quorum = |version: &FileMetaShallowVersion| {
-        if enforce_write_quorum {
-            version.write_quorum(quorum).saturating_sub(write_quorum_slack).max(quorum)
-        } else {
-            quorum
-        }
-    };
-
-    let mut versions = versions.to_owned();
+    let mut tops: Vec<(&FileMetaVersionHeader, &[u8])> = Vec::with_capacity(streams.len());
 
     let mut n_versions = 0;
 
     let mut merged = Vec::new();
     loop {
-        let mut tops = Vec::new();
-        let mut top_sig = FileMetaVersionHeader::default();
+        tops.clear();
+        let mut top_sig: Option<&FileMetaVersionHeader> = None;
         let mut consistent = true;
-        for vers in versions.iter() {
-            if vers.is_empty() {
+        for vers in &streams {
+            let Some(&first) = vers.first() else {
                 consistent = false;
                 continue;
-            }
-            if tops.is_empty() {
-                consistent = true;
-                top_sig = vers[0].header.clone();
+            };
+            if let Some(sig) = top_sig {
+                consistent = consistent && first.0 == sig;
             } else {
-                consistent = consistent && vers[0].header == top_sig;
+                consistent = true;
+                top_sig = Some(first.0);
             }
-            tops.push(vers[0].clone());
+            tops.push(first);
         }
 
         // check if done...
@@ -3433,115 +4246,84 @@ fn merge_file_meta_versions_inner(
             break;
         }
 
-        let mut latest = FileMetaShallowVersion::default();
+        let latest: (&FileMetaVersionHeader, &[u8]);
         if consistent {
-            latest = tops[0].clone();
-            if tops.len() >= required_quorum(&latest) {
-                merged.push(latest.clone());
-                if !latest.header.free_version() {
+            latest = tops[0];
+            if tops.len() >= quorum {
+                merged.push(to_shallow(latest));
+                if !latest.0.free_version() {
                     n_versions += 1;
                 }
             }
         } else {
-            let mut latest_count = 0;
-            for (i, ver) in tops.iter().enumerate() {
-                if ver.header == latest.header {
+            let mut latest_ref = tops[0];
+            let mut latest_count = 1;
+            let mut settled_by_version_id = false;
+            for &ver in &tops[1..] {
+                if ver.0 == latest_ref.0 {
                     latest_count += 1;
                     continue;
                 }
 
-                if i == 0 || ver.header.sorts_before(&latest.header) {
-                    if i == 0 || latest_count == 0 {
-                        latest_count = 1;
-                    } else if !strict && ver.header.matches_not_strict(&latest.header) {
+                if ver.0.sorts_before(latest_ref.0) {
+                    if !strict && ver.0.matches_not_strict(latest_ref.0) {
                         latest_count += 1;
                     } else {
                         latest_count = 1;
                     }
-                    latest = ver.clone();
+                    latest_ref = ver;
                     continue;
                 }
 
                 // Mismatch, but older.
-                if latest_count > 0 && !strict && ver.header.matches_not_strict(&latest.header) {
+                if !strict && ver.0.matches_not_strict(latest_ref.0) {
                     latest_count += 1;
                     continue;
                 }
 
-                if latest_count > 0 && ver.header.version_id == latest.header.version_id {
-                    let mut x: HashMap<FileMetaVersionHeader, usize> = HashMap::new();
-                    for a in tops.iter() {
-                        if a.header.version_id != ver.header.version_id {
-                            continue;
-                        }
-                        let mut a_clone = a.clone();
-                        if !strict {
-                            a_clone.header.signature = [0; 4];
-                        }
-                        *x.entry(a_clone.header).or_insert(0) += 1;
-                    }
-                    latest_count = 0;
-                    for (k, v) in x.iter() {
-                        if *v < latest_count {
-                            continue;
-                        }
-                        if *v == latest_count && latest.header.sorts_before(k) {
-                            continue;
-                        }
-                        tops.iter().for_each(|a| {
-                            let mut hdr = a.header.clone();
-                            if !strict {
-                                hdr.signature = [0; 4];
-                            }
-                            if hdr == *k {
-                                latest = a.clone();
-                            }
-                        });
-
-                        latest_count = *v;
-                    }
+                if ver.0.version_id == latest_ref.0.version_id {
+                    (latest_ref, latest_count) = most_common_header_for_version_id(&tops, latest_ref, strict);
+                    settled_by_version_id = true;
                     break;
                 }
             }
-            if latest_count >= required_quorum(&latest) {
-                if !latest.header.free_version() {
+            // Readers return their heads in any order. When every older header
+            // sharing the newest header's version id (an interrupted null-version
+            // overwrite) came first, the scan above never compared them, and the
+            // stream trim below would then drop that older committed generation.
+            if !settled_by_version_id
+                && tops.iter().any(|ver| {
+                    ver.0 != latest_ref.0
+                        && ver.0.version_id == latest_ref.0.version_id
+                        && (strict || !ver.0.matches_not_strict(latest_ref.0))
+                })
+            {
+                (latest_ref, latest_count) = most_common_header_for_version_id(&tops, latest_ref, strict);
+            }
+            latest = latest_ref;
+            if latest_count >= quorum {
+                if !latest.0.free_version() {
                     n_versions += 1;
                 }
-                merged.push(latest.clone());
+                merged.push(to_shallow(latest));
             }
         }
 
         // Remove from all streams up until latest modtime or if selected.
-        versions.iter_mut().for_each(|vers| {
-            // // Keep top entry (and remaining)...
-            let mut bre = false;
-            vers.retain(|ver| {
-                if bre {
-                    return true;
-                }
-                if let Ordering::Greater = ver.header.mod_time.cmp(&latest.header.mod_time) {
-                    bre = true;
-                    return false;
-                }
-                if ver.header == latest.header {
-                    bre = true;
-                    return false;
-                }
-                if let Ordering::Equal = latest.header.version_id.cmp(&ver.header.version_id) {
-                    bre = true;
-                    return false;
-                }
-                for merged_v in merged.iter() {
-                    if let Ordering::Equal = ver.header.version_id.cmp(&merged_v.header.version_id) {
-                        bre = true;
-                        return false;
-                    }
-                }
-                true
-            });
-        });
+        for vers in &mut streams {
+            if let Some(pos) = vers.iter().position(|ver| {
+                ver.0.mod_time > latest.0.mod_time
+                    || ver.0 == latest.0
+                    || latest.0.version_id == ver.0.version_id
+                    || merged
+                        .iter()
+                        .any(|merged_v: &FileMetaShallowVersion| ver.0.version_id == merged_v.header.version_id)
+            }) {
+                vers.remove(pos);
+            }
+        }
         if requested_versions > 0 && requested_versions == n_versions {
-            merged.append(&mut versions[0]);
+            merged.extend(streams[0].iter().copied().map(to_shallow));
             break;
         }
     }
@@ -3578,33 +4360,18 @@ pub struct FileInfoOpts {
 }
 
 pub fn get_file_info(buf: &[u8], volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
-    let vid = {
-        if version_id.is_empty() {
-            None
-        } else {
-            Some(Uuid::parse_str(version_id)?)
-        }
-    };
-
-    let meta = FileMeta::load(buf)?;
-    if meta.versions.is_empty() {
-        return Ok(FileInfo {
-            volume: volume.to_owned(),
-            name: path.to_owned(),
-            version_id: vid,
-            is_latest: true,
-            deleted: true,
-            mod_time: Some(OffsetDateTime::from_unix_timestamp(1)?),
-            ..Default::default()
-        });
-    }
-
-    let fi = if opts.include_part_checksums {
-        meta.into_fileinfo(volume, path, version_id, opts.data, opts.include_free_versions, true)?
-    } else {
-        meta.into_fileinfo_without_part_checksums(volume, path, version_id, opts.data, opts.include_free_versions)?
-    };
-    Ok(fi)
+    FileMeta::decode_fileinfo_from_buf(
+        buf,
+        volume,
+        path,
+        version_id,
+        FileInfoDecodeOptions {
+            read_data: opts.data,
+            include_free_versions: opts.include_free_versions,
+            all_parts: true,
+            include_part_checksums: opts.include_part_checksums,
+        },
+    )
 }
 
 async fn read_more<R: AsyncRead + Unpin>(
@@ -3726,14 +4493,14 @@ fn read_more_sync<R: std::io::Read>(
     }
 
     let extra = read_size - has;
-    if buf.capacity() >= read_size {
-        // Extend the buffer if we have enough space.
-        buf.resize(read_size, 0);
-    } else {
-        buf.extend(vec![0u8; extra]);
+    buf.try_reserve(extra.saturating_add(1)).map_err(Error::other)?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(reader, extra as u64), buf)?;
+    if buf.len() < read_size {
+        return Err(Error::from(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        )));
     }
-
-    reader.read_exact(&mut buf[has..])?;
     Ok(())
 }
 
@@ -3755,8 +4522,8 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
         has_full = false;
     }
 
-    let mut buf = vec![0u8; initial];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    read_more_sync(reader, &mut buf, size, initial, false)?;
 
     let (tmp_buf, major, minor) = FileMeta::check_xl2_v1(&buf)?;
 
@@ -3811,6 +4578,67 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
 mod tests {
     use super::*;
     use serde::Serialize;
+
+    #[test]
+    fn object_metadata_reserves_space_for_part_index_payloads() {
+        let object = MetaObject {
+            part_indices: vec![Bytes::from(vec![0x5a; 4096]), Bytes::from_static(b"second index")],
+            ..Default::default()
+        };
+        let encoded = object.marshal_msg().expect("encode object with part indices");
+        assert!(encoded.len() <= object.estimated_encoded_len());
+        let mut decoded = MetaObject::default();
+        decoded.unmarshal_msg(&encoded).expect("decode object with part indices");
+        assert_eq!(decoded.part_indices, object.part_indices);
+    }
+
+    #[test]
+    fn object_conversion_keeps_user_and_durable_internal_metadata_separate() {
+        let mut info = FileInfo::new("key", 2, 1);
+        info.set_inline_data();
+        info.metadata.insert("Content-Type".to_owned(), "text/plain".to_owned());
+        info.metadata.insert("x-amz-meta-user".to_owned(), "value".to_owned());
+        info.metadata.insert("X-Minio-Internal-healing".to_owned(), "true".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-healing".to_owned(), "true".to_owned());
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            object.meta_user,
+            HashMap::from([
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("x-amz-meta-user".to_owned(), "value".to_owned()),
+            ])
+        );
+        assert_eq!(object.meta_sys.len(), 2);
+        assert_eq!(get_consistent_bytes(&object.meta_sys, SUFFIX_INLINE_DATA), Some(b"true".as_slice()));
+    }
+
+    #[test]
+    fn object_metadata_sort_is_stable_for_inline_and_heap_scratch() {
+        let object_for = |keys: Vec<usize>| MetaObject {
+            meta_sys: keys
+                .iter()
+                .map(|key| (format!("x-rustfs-internal-fixture-{key:02}"), key.to_string().into_bytes()))
+                .collect(),
+            meta_user: keys
+                .into_iter()
+                .map(|key| (format!("x-amz-meta-fixture-{key:02}"), key.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        for len in [0, 1, INLINE_METADATA_SORT_ENTRIES, INLINE_METADATA_SORT_ENTRIES + 1, 24] {
+            let forward = object_for((0..len).collect());
+            let reverse = object_for((0..len).rev().collect());
+            let encoded = forward.marshal_msg().expect("encode object metadata");
+            assert_eq!(encoded, reverse.marshal_msg().expect("encode in reverse insertion order"));
+
+            let mut decoded = MetaObject::default();
+            assert_eq!(decoded.unmarshal_msg(&encoded).expect("decode object metadata"), encoded.len() as u64);
+            assert_eq!(decoded.meta_sys, forward.meta_sys);
+            assert_eq!(decoded.meta_user, forward.meta_user);
+        }
+    }
 
     #[test]
     fn delete_marker_conversion_preserves_only_durable_internal_metadata() {
@@ -4323,39 +5151,6 @@ mod tests {
         wr
     }
 
-    fn encode_legacy_v2_object_body(data_blocks: usize, parity_blocks: usize) -> Vec<u8> {
-        let drive_count = data_blocks + parity_blocks;
-        let payload = LegacyObjectVersionFixture {
-            version_type: LegacyObjectVersionTypeFixture::Object,
-            object: Some(LegacyObjectFixture {
-                version_id: Some(sample_version_id().as_bytes().to_vec()),
-                data_dir: Some(Uuid::from_u128(42).as_bytes().to_vec()),
-                erasure_algorithm: "ReedSolomon".to_string(),
-                erasure_m: data_blocks,
-                erasure_n: parity_blocks,
-                erasure_block_size: 1_048_576,
-                erasure_index: 1,
-                erasure_dist: (1..=drive_count)
-                    .map(|idx| u8::try_from(idx).expect("test drive index should fit u8"))
-                    .collect(),
-                bitrot_checksum_algo: "HighwayHash".to_string(),
-                part_numbers: vec![1],
-                part_etags: vec!["etag-1".to_string()],
-                part_sizes: vec![11],
-                part_actual_sizes: vec![11],
-                part_indices: vec![Vec::new()],
-                size: 11,
-                mod_time: Some(sample_mod_time()),
-                meta_sys: HashMap::new(),
-                meta_user: HashMap::from([("content-type".to_string(), "text/plain".to_string())]),
-            }),
-            delete_marker: None,
-            write_version: 3,
-        };
-
-        rmp_serde::to_vec_named(&payload).expect("legacy object payload should marshal")
-    }
-
     #[test]
     fn version_header_unmarshal_v1_uses_legacy_layout_defaults() {
         let expected = sample_header();
@@ -4388,38 +5183,6 @@ mod tests {
         assert_eq!(decoded.flags, expected.flags);
         assert_eq!(decoded.ec_n, 0);
         assert_eq!(decoded.ec_m, 0);
-    }
-
-    #[test]
-    fn shallow_version_write_quorum_uses_legacy_object_payload_when_header_lacks_ec() {
-        let expected = sample_header();
-        let encoded = encode_v2_header(&expected);
-        let mut header = FileMetaVersionHeader::default();
-        header.unmarshal_v(2, &encoded).expect("legacy v2 header should decode");
-
-        let version = FileMetaShallowVersion {
-            header,
-            meta: encode_legacy_v2_object_body(7, 1),
-        };
-
-        assert_eq!(version.header.write_quorum(5), 5);
-        assert_eq!(version.write_quorum(5), 7);
-    }
-
-    #[test]
-    fn shallow_version_write_quorum_uses_zero_parity_object_payload() {
-        let expected = sample_header();
-        let encoded = encode_v2_header(&expected);
-        let mut header = FileMetaVersionHeader::default();
-        header.unmarshal_v(2, &encoded).expect("legacy v2 header should decode");
-
-        let version = FileMetaShallowVersion {
-            header,
-            meta: encode_legacy_v2_object_body(4, 0),
-        };
-
-        assert_eq!(version.header.write_quorum(2), 2);
-        assert_eq!(version.write_quorum(2), 4);
     }
 
     #[test]
@@ -4777,6 +5540,24 @@ mod tests {
             rustfs_utils::http::metadata_compat::get_consistent_str(&decoded.metadata, SUFFIX_TRANSITIONED_VERSION_STATE,),
             Some("unknown")
         );
+    }
+
+    #[test]
+    fn object_conversion_reuses_owned_transition_version_bytes() {
+        let version = "opaque-remote-generation".to_owned();
+        let storage = version.as_ptr();
+        let info = FileInfo {
+            transition_version: Some(version),
+            transition_version_id: Some(Uuid::from_u128(7)),
+            ..Default::default()
+        };
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            get_consistent_bytes(&object.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID),
+            Some(b"opaque-remote-generation".as_slice()),
+        );
+        assert!(object.meta_sys.values().any(|value| value.as_ptr() == storage));
     }
 
     #[test]
@@ -5466,6 +6247,135 @@ mod tests {
     }
 
     #[test]
+    fn into_fileinfo_preserves_upload_integrity_and_non_ascii_checksum_guards() {
+        for key in [
+            format!("{RUSTFS_INTERNAL_PREFIX}{}", crate::shard_integrity::SUFFIX_UPLOAD_INTEGRITY),
+            format!(
+                "{}{}",
+                rustfs_utils::http::MINIO_INTERNAL_PREFIX,
+                crate::shard_integrity::SUFFIX_UPLOAD_INTEGRITY.to_ascii_uppercase()
+            ),
+        ] {
+            for all_parts in [false, true] {
+                let mut obj = MetaObject {
+                    part_numbers: vec![1],
+                    part_sizes: vec![1024],
+                    part_actual_sizes: vec![1024],
+                    ..Default::default()
+                };
+                obj.meta_sys.insert(key.clone(), b"1".to_vec());
+                assert!(
+                    matches!(obj.into_fileinfo("bucket", "object", all_parts), Err(Error::FileCorrupt)),
+                    "upload-integrity marker {key} with parts must fail closed (all_parts={all_parts})"
+                );
+            }
+        }
+
+        for prefix in [RUSTFS_INTERNAL_PREFIX, rustfs_utils::http::MINIO_INTERNAL_PREFIX] {
+            let mut obj = MetaObject {
+                part_numbers: vec![1],
+                part_sizes: vec![1024],
+                part_actual_sizes: vec![1024],
+                ..Default::default()
+            };
+            let non_ascii_suffix = SUFFIX_PART_CHECKSUMS.replacen('k', "\u{212A}", 1);
+            obj.meta_sys
+                .insert(format!("{prefix}{non_ascii_suffix}"), br#"[[1,[["CRC32","AAAAAA=="]]]]"#.to_vec());
+            assert!(
+                matches!(obj.into_fileinfo("bucket", "object", true), Err(Error::FileCorrupt)),
+                "non-ASCII part-checksums alias under {prefix} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn get_file_info_zero_copy_matches_loaded_filemeta_and_rejects_trailing_corruption() {
+        for raw in [
+            crate::test_data::create_real_xlmeta().expect("real xl.meta"),
+            crate::test_data::create_complex_xlmeta().expect("complex xl.meta"),
+            crate::test_data::create_realistic_object_xlmeta().expect("realistic xl.meta"),
+        ] {
+            let loaded = FileMeta::load(&raw).expect("load fixture");
+            for include_part_checksums in [false, true] {
+                let direct = get_file_info(
+                    &raw,
+                    "bucket",
+                    "object",
+                    "",
+                    FileInfoOpts {
+                        data: true,
+                        include_free_versions: false,
+                        include_part_checksums,
+                    },
+                )
+                .expect("direct get_file_info");
+                let via_loaded = if include_part_checksums {
+                    loaded
+                        .into_fileinfo("bucket", "object", "", true, false, true)
+                        .expect("loaded into_fileinfo")
+                } else {
+                    loaded
+                        .into_fileinfo_without_part_checksums("bucket", "object", "", true, false)
+                        .expect("loaded into_fileinfo_without_part_checksums")
+                };
+                assert_eq!(direct, via_loaded);
+            }
+        }
+
+        let mut fm = FileMeta::load(&crate::test_data::create_complex_xlmeta().expect("complex xl.meta")).expect("load");
+        // Make version[0]'s body decode to FileCorrupt (mismatched part_sizes) while
+        // truncating the trailing version entry: the trailing framing error must still
+        // take precedence over version[0]'s body error, matching FileMeta::load.
+        let mut v0 = fm.versions[0].parse_version_meta().expect("parse v0");
+        v0.object.as_mut().expect("v0 object").part_sizes.clear();
+        fm.versions[0].meta = v0.marshal_msg().expect("marshal v0");
+        fm.versions[1].header = FileMetaVersionHeader::default();
+        let mut bad_buf = fm.marshal_msg().expect("marshal");
+        let (_, remaining) = FileMeta::read_bytes_header(&bad_buf[8..]).expect("read bytes header");
+        let meta_len = remaining.len() - 5;
+        let mut truncated_meta = remaining[..meta_len - 10].to_vec();
+        let new_crc = xxhash_rust::xxh64::xxh64(&truncated_meta, XXHASH_SEED) as u32;
+        bad_buf.truncate(8);
+        bad_buf.push(0xc6);
+        bad_buf.extend_from_slice(&(truncated_meta.len() as u32).to_be_bytes());
+        bad_buf.append(&mut truncated_meta);
+        bad_buf.push(0xce);
+        bad_buf.extend_from_slice(&new_crc.to_be_bytes());
+
+        let direct_err = get_file_info(
+            &bad_buf,
+            "bucket",
+            "object",
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: false,
+            },
+        )
+        .expect_err("truncated trailing version entry must fail even when version[0] matches");
+        let load_err = FileMeta::load(&bad_buf).expect_err("FileMeta::load must fail on truncated trailing version");
+        assert_eq!(direct_err, load_err, "get_file_info must match FileMeta::load error precedence");
+
+        // Submap non-nil error variants (`{"V2Obj": 0}` and truncated map16 `{"V2Obj": 0xde}`)
+        // must remain RmpDecodeValueRead.
+        for bad_ver in [&b"\x81\xa5V2Obj\x00"[..], &b"\x81\xa5V2Obj\xde"[..]] {
+            let mut ver = FileMetaVersion::default();
+            assert!(
+                matches!(ver.unmarshal_msg(bad_ver), Err(Error::RmpDecodeValueRead(_))),
+                "invalid V2Obj marker must return RmpDecodeValueRead"
+            );
+        }
+
+        // InlineData validation must reject an empty key before reading a missing value.
+        let err = InlineData::validate_slice(&[0x01, 0x81, 0xa0]).expect_err("empty inline key must fail");
+        assert!(
+            matches!(&err, Error::Io(io_err) if io_err.to_string().contains("InlineData key empty")),
+            "expected InlineData key empty error, got {err:?}"
+        );
+    }
+
+    #[test]
     fn get_internal_replication_state_accepts_rfc3339_and_rustfs_display_timestamps() {
         let replica_timestamp = OffsetDateTime::UNIX_EPOCH + time::Duration::SECOND;
         let replication_timestamp = replica_timestamp + time::Duration::SECOND;
@@ -5799,6 +6709,259 @@ mod tests {
         assert_eq!(decoded, stat);
         assert!(decoded.mod_time.is_none(), "absent mod_time must not become Some(UNIX_EPOCH)");
     }
+
+    #[test]
+    fn inspect_v2_object_slice_matches_full_decoder_for_historical_and_mutated_records() {
+        fn assert_summary(bytes: &[u8]) {
+            let Ok(summary) = FileMetaVersion::inspect_v2_object_slice(bytes) else {
+                return;
+            };
+            let decoded = FileMetaVersion::try_from(bytes).expect("an accepted scan must fully decode");
+            let object = decoded.object.as_ref().expect("an accepted scan must be an object");
+            let transition_complete = get_bytes(&object.meta_sys, SUFFIX_TRANSITION_STATUS)
+                .is_some_and(|status| status == TRANSITION_COMPLETE.as_bytes());
+            let physical_dir =
+                if object.inlinedata() || (transition_complete && !crate::is_restored_object_on_disk(&object.meta_user)) {
+                    None
+                } else {
+                    object.data_dir
+                };
+            assert_eq!(summary.version_id, decoded.get_version_id());
+            assert_eq!(summary.data_dir, decoded.get_data_dir());
+            assert_eq!(summary.physical_data_dir, physical_dir);
+            assert_eq!(summary.transition_complete, transition_complete);
+            assert_eq!(
+                summary.has_reconciled_transition,
+                contains_key_bytes(&object.meta_sys, SUFFIX_TRANSITION_TIER_DESTINATION_ID)
+                    && contains_key_bytes(&object.meta_sys, SUFFIX_TRANSITIONED_VERSION_STATE)
+            );
+        }
+
+        let fixtures = [
+            crate::test_data::create_minio_small_object_xlmeta().expect("MinIO inline fixture"),
+            crate::test_data::create_minio_large_object_xlmeta().expect("MinIO physical fixture"),
+            crate::test_data::create_minio_versioned_object_xlmeta().expect("MinIO versioned fixture"),
+            crate::test_data::create_legacy_v1_object_xlmeta().expect("legacy V1 fixture"),
+            crate::test_data::create_issue_2288_legacy_xlmeta().expect("legacy xl.meta fixture"),
+            crate::test_data::create_issue_2265_legacy_meta_v2_object_xlmeta().expect("legacy V2 fixture"),
+        ];
+        let mut fast_objects = 0;
+        for raw in fixtures {
+            let metadata = FileMeta::load(&raw).expect("load historical fixture");
+            for version in metadata.versions {
+                let decoded = version.parse_version_meta().expect("decode historical version");
+                assert_eq!(
+                    FileMetaVersion::decode_data_dir_from_meta(&version.meta).expect("historical data directory"),
+                    decoded.get_data_dir()
+                );
+                if FileMetaVersion::inspect_v2_object_slice(&version.meta).is_ok() {
+                    fast_objects += 1;
+                }
+                assert_summary(&version.meta);
+            }
+        }
+        assert!(fast_objects > 0, "foreign fixtures must exercise the fast scanner");
+
+        let mut object = signed_object();
+        insert_bytes(&mut object.meta_sys, SUFFIX_TRANSITION_STATUS, TRANSITION_COMPLETE.as_bytes().to_vec());
+        insert_bytes(&mut object.meta_sys, SUFFIX_TRANSITION_TIER_DESTINATION_ID, vec![b'a'; 64]);
+        insert_bytes(&mut object.meta_sys, SUFFIX_TRANSITIONED_VERSION_STATE, b"exact".to_vec());
+        object.meta_user.insert(
+            metadata_keys::RESTORE.to_string(),
+            "ongoing-request=\"false\", expiry-date=\"9999-01-01T00:00:00Z\"".to_string(),
+        );
+        let bytes = FileMetaVersion {
+            version_type: VersionType::Object,
+            object: Some(object),
+            ..Default::default()
+        }
+        .marshal_msg()
+        .expect("encode mutation seed");
+        for end in 0..bytes.len() {
+            assert!(FileMetaVersion::inspect_v2_object_slice(&bytes[..end]).is_err(), "truncated at {end}");
+        }
+        for index in 0..bytes.len() {
+            for replacement in [0, 0x7f, 0xc0, 0xc1, 0xc2, 0xff] {
+                let mut mutated = bytes.clone();
+                mutated[index] = replacement;
+                assert_summary(&mutated);
+            }
+        }
+    }
+
+    #[test]
+    fn xxh64_writer_and_inspect_v2_object_slice_cover_boundaries_and_aliases() {
+        for total_len in [0_usize, 1, 63, 255, 256, 257, 600, 1024] {
+            let payload: Vec<u8> = (0..total_len).map(|i| (i * 31 + 7) as u8).collect();
+            let expected = xxhash_rust::xxh64::xxh64(&payload, XXHASH_SEED);
+            for chunk_size in [1_usize, 7, 64, 256, 512] {
+                let mut writer = Xxh64Writer::new();
+                for chunk in payload.chunks(chunk_size) {
+                    writer.write_all(chunk).expect("write chunk");
+                }
+                assert_eq!(writer.finish(), expected, "len={total_len}, chunk={chunk_size}");
+            }
+        }
+
+        let inspect = |obj: MetaObject| {
+            let bytes = FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(obj),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("marshal V2Obj");
+            FileMetaVersion::inspect_v2_object_slice(&bytes)
+        };
+
+        let (vid, ddir) = (sample_version_id(), Uuid::new_v4());
+        let mut plain = signed_object();
+        plain.version_id = Some(vid);
+        plain.data_dir = Some(ddir);
+        let s = inspect(plain.clone()).expect("inspect plain");
+        assert_eq!((s.version_id, s.data_dir, s.physical_data_dir), (Some(vid), Some(ddir), Some(ddir)));
+        assert!(!s.transition_complete && !s.has_reconciled_transition);
+
+        for prefix in [RUSTFS_INTERNAL_PREFIX, rustfs_utils::http::MINIO_INTERNAL_PREFIX] {
+            let mut inlined = plain.clone();
+            inlined
+                .meta_sys
+                .insert(format!("{prefix}{SUFFIX_INLINE_DATA}"), b"true".to_vec());
+            assert_eq!(inspect(inlined).expect("inspect single inline alias").physical_data_dir, None);
+
+            let mut aliased = plain.clone();
+            aliased
+                .meta_sys
+                .insert(format!("{prefix}{SUFFIX_TRANSITION_STATUS}"), TRANSITION_COMPLETE.as_bytes().to_vec());
+            aliased
+                .meta_sys
+                .insert(format!("{prefix}{SUFFIX_TRANSITION_TIER_DESTINATION_ID}"), vec![b'a'; 64]);
+            aliased
+                .meta_sys
+                .insert(format!("{prefix}{SUFFIX_TRANSITIONED_VERSION_STATE}"), b"exact".to_vec());
+            let s = inspect(aliased.clone()).expect("inspect single alias");
+            assert!(s.physical_data_dir.is_none() && s.transition_complete && s.has_reconciled_transition);
+
+            aliased.meta_user.insert(
+                metadata_keys::RESTORE.to_string(),
+                "ongoing-request=\"false\", expiry-date=\"9999-01-01T00:00:00Z\"".to_string(),
+            );
+            assert_eq!(inspect(aliased).expect("inspect restored").physical_data_dir, Some(ddir));
+        }
+
+        let mut precedence = plain.clone();
+        precedence
+            .meta_sys
+            .insert(format!("{RUSTFS_INTERNAL_PREFIX}{SUFFIX_TRANSITION_STATUS}"), b"pending".to_vec());
+        precedence.meta_sys.insert(
+            format!("{}{SUFFIX_TRANSITION_STATUS}", rustfs_utils::http::MINIO_INTERNAL_PREFIX),
+            TRANSITION_COMPLETE.as_bytes().to_vec(),
+        );
+        let s = inspect(precedence).expect("inspect precedence");
+        assert!(!s.transition_complete && s.physical_data_dir == Some(ddir));
+
+        let mut neg_v = FileMetaVersion {
+            version_type: VersionType::Object,
+            object: Some(plain.clone()),
+            ..Default::default()
+        }
+        .marshal_msg()
+        .expect("marshal neg_v");
+        *neg_v.last_mut().expect("last byte") = 0xff;
+        assert!(FileMetaVersion::inspect_v2_object_slice(&neg_v).is_err());
+
+        let mut no_mtime = plain;
+        no_mtime.mod_time = None;
+        assert!(inspect(no_mtime).is_err());
+    }
+
+    #[test]
+    fn borrowed_meta_object_covers_inline_cap_overflow_and_duplicate_keys() {
+        for count in [
+            BORROWED_META_SYS_INLINE_CAP - 1,
+            BORROWED_META_SYS_INLINE_CAP,
+            BORROWED_META_SYS_INLINE_CAP + 1,
+            20,
+        ] {
+            let mut obj = signed_object();
+            obj.version_id = Some(sample_version_id());
+            obj.data_dir = Some(Uuid::new_v4());
+            for idx in 0..count {
+                obj.meta_sys
+                    .insert(format!("{RUSTFS_INTERNAL_PREFIX}custom-key-{idx}"), format!("val-{idx}").into_bytes());
+            }
+            let bytes = FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(obj),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("marshal version");
+
+            assert!(
+                BorrowedMetaObject::decode_version_slice(&bytes).is_ok(),
+                "borrowed decode must succeed at count={count}"
+            );
+            let fast = FileMetaVersion::decode_fileinfo_from_slice(&bytes, "bucket", "object", true, true).expect("fast decode");
+            let full = FileMetaVersion::try_from(bytes.as_slice())
+                .expect("full decode")
+                .into_fileinfo_with_part_checksums("bucket", "object", true, true)
+                .expect("full into_fileinfo");
+            assert_eq!(fast.metadata, full.metadata, "mismatch at MetaSys count={count}");
+        }
+
+        let mut raw = Vec::new();
+        rmp::encode::write_map_len(&mut raw, 2).expect("outer map");
+        rmp::encode::write_str(&mut raw, "Type").expect("Type key");
+        rmp::encode::write_uint(&mut raw, 1).expect("Type=Object");
+        rmp::encode::write_str(&mut raw, "V2Obj").expect("V2Obj key");
+        rmp::encode::write_map_len(&mut raw, 4).expect("V2Obj map");
+        rmp::encode::write_str(&mut raw, "EcAlgo").expect("EcAlgo");
+        rmp::encode::write_uint(&mut raw, 1).expect("ReedSolomon");
+        rmp::encode::write_str(&mut raw, "CSumAlgo").expect("CSumAlgo");
+        rmp::encode::write_uint(&mut raw, 1).expect("HighwayHash");
+        rmp::encode::write_str(&mut raw, "MTime").expect("MTime");
+        rmp::encode::write_sint(&mut raw, 1_700_000_000_000_000_000).expect("mtime nanos");
+        rmp::encode::write_str(&mut raw, "MetaSys").expect("MetaSys");
+        rmp::encode::write_map_len(&mut raw, 17).expect("17 encoded MetaSys entries");
+        for idx in 0..16 {
+            let k = format!("{RUSTFS_INTERNAL_PREFIX}dup-key-{idx}");
+            let v = format!("first-{idx}");
+            rmp::encode::write_str(&mut raw, &k).expect("key");
+            rmp::encode::write_bin(&mut raw, v.as_bytes()).expect("val");
+        }
+        let dup_k = format!("{RUSTFS_INTERNAL_PREFIX}dup-key-0");
+        rmp::encode::write_str(&mut raw, &dup_k).expect("dup key");
+        rmp::encode::write_bin(&mut raw, b"overwritten-0").expect("dup val");
+
+        assert!(BorrowedMetaObject::decode_version_slice(&raw).is_ok());
+        let fast = FileMetaVersion::decode_fileinfo_from_slice(&raw, "bucket", "object", true, true).expect("fast dup decode");
+        let full = FileMetaVersion::try_from(raw.as_slice())
+            .expect("full dup decode")
+            .into_fileinfo_with_part_checksums("bucket", "object", true, true)
+            .expect("full dup into_fileinfo");
+        assert_eq!(fast.metadata, full.metadata);
+        assert_eq!(fast.metadata.get(&dup_k).map(String::as_str), Some("overwritten-0"));
+
+        let mut stale = Vec::new();
+        rmp::encode::write_map_len(&mut stale, 4).expect("outer map");
+        rmp::encode::write_str(&mut stale, "Type").expect("Type");
+        rmp::encode::write_uint(&mut stale, 1).expect("Type=Object");
+        rmp::encode::write_str(&mut stale, "V2Obj").expect("V2Obj 1");
+        rmp::encode::write_map_len(&mut stale, 3).expect("valid V2Obj");
+        rmp::encode::write_str(&mut stale, "EcAlgo").expect("EcAlgo");
+        rmp::encode::write_uint(&mut stale, 1).expect("EcAlgo=1");
+        rmp::encode::write_str(&mut stale, "CSumAlgo").expect("CSumAlgo");
+        rmp::encode::write_uint(&mut stale, 1).expect("CSumAlgo=1");
+        rmp::encode::write_str(&mut stale, "MTime").expect("MTime");
+        rmp::encode::write_sint(&mut stale, 1_700_000_000_000_000_000).expect("MTime=valid");
+        rmp::encode::write_str(&mut stale, "V2Obj").expect("V2Obj 2");
+        rmp::encode::write_nil(&mut stale).expect("nil V2Obj");
+        rmp::encode::write_str(&mut stale, "V2Obj").expect("V2Obj 3");
+        rmp::encode::write_map_len(&mut stale, 0).expect("empty V2Obj");
+        assert!(BorrowedMetaObject::decode_version_slice(&stale).is_err());
+        assert!(FileMetaVersion::try_from(stale.as_slice()).is_err());
+    }
 }
 
 /// Equivalence tests proving `read_xl_meta_no_data_sync` returns byte-for-byte
@@ -5977,6 +7140,82 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(buf.len(), 4100);
             let e = assert_equivalent("read_more-eof", &buf, 5018).await.unwrap_err();
             assert_eq!(e, Error::Unexpected, "short read surfaces as Unexpected");
+        }
+    }
+
+    #[test]
+    fn xl_meta_encoding_is_deterministic_across_hash_map_orders() {
+        let version_id = Some(Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00));
+        let mod_time = Some(OffsetDateTime::from_unix_timestamp(1_735_000_000).unwrap());
+
+        let build_obj = |reverse: bool| {
+            let mut meta_sys = HashMap::new();
+            let mut meta_user = HashMap::new();
+            let sys_entries = [
+                ("x-rustfs-internal-a", b"alpha".to_vec()),
+                ("x-rustfs-internal-z", b"omega".to_vec()),
+                ("x-rustfs-internal-m", b"middle".to_vec()),
+                ("x-rustfs-internal-c", b"charlie".to_vec()),
+            ];
+            let usr_entries = [
+                ("content-type", "application/octet-stream"),
+                ("etag", "0123456789abcdef0123456789abcdef"),
+                ("x-amz-meta-z", "last"),
+                ("x-amz-meta-a", "first"),
+            ];
+            if reverse {
+                for (k, v) in sys_entries.iter().rev() {
+                    meta_sys.insert((*k).to_string(), v.clone());
+                }
+                for (k, v) in usr_entries.iter().rev() {
+                    meta_user.insert((*k).to_string(), (*v).to_string());
+                }
+            } else {
+                for (k, v) in sys_entries {
+                    meta_sys.insert(k.to_string(), v);
+                }
+                for (k, v) in usr_entries {
+                    meta_user.insert(k.to_string(), v.to_string());
+                }
+            }
+            MetaObject {
+                version_id,
+                mod_time,
+                size: 262_144,
+                meta_sys,
+                meta_user,
+                ..Default::default()
+            }
+        };
+
+        let first = build_obj(false).marshal_msg().expect("marshal first");
+        for i in 0..32 {
+            let candidate = build_obj(i % 2 == 1).marshal_msg().expect("marshal candidate");
+            assert_eq!(first, candidate, "xl.meta object bytes must be deterministic on iteration {i}");
+        }
+
+        let build_dm = |reverse: bool| {
+            let mut meta_sys = HashMap::new();
+            let entries = [("k3", b"3".to_vec()), ("k1", b"1".to_vec()), ("k2", b"2".to_vec())];
+            if reverse {
+                for (k, v) in entries.iter().rev() {
+                    meta_sys.insert((*k).to_string(), v.clone());
+                }
+            } else {
+                for (k, v) in entries {
+                    meta_sys.insert(k.to_string(), v);
+                }
+            }
+            MetaDeleteMarker {
+                version_id,
+                mod_time,
+                meta_sys,
+            }
+        };
+        let dm_first = build_dm(false).marshal_msg().expect("marshal dm first");
+        for i in 0..32 {
+            let dm_candidate = build_dm(i % 2 == 1).marshal_msg().expect("marshal dm candidate");
+            assert_eq!(dm_first, dm_candidate, "xl.meta delete marker bytes must be deterministic");
         }
     }
 }

@@ -31,6 +31,9 @@ workspace = true
 
 [features]
 default = []
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults", "rustfs-ecstore/dst"]
+diagnostic-prefix-attribution = []
+e2e-test-hooks = []
 diagnostic-read-version-caller = ["rustfs-ecstore/diagnostic-read-version-caller"]
 hotpath = [
     "hotpath/hotpath",
@@ -71,6 +74,7 @@ hotpath-cpu = [
 ]
 
 [dependencies]
+tempfile.workspace = true
 hotpath.workspace = true
 rustfs-config = { workspace = true, features = ["server-config-model"] }
 rustfs-common = { workspace = true }
@@ -88,7 +92,7 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 time = { workspace = true, features = ["parsing", "formatting", "macros", "serde"] }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 rmp-serde = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
@@ -96,31 +100,43 @@ rustfs-filemeta = { workspace = true }
 rustfs-lock.workspace = true
 tokio-util = { workspace = true, features = ["io", "compat", "rt"] }
 rustfs-ecstore = { workspace = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 rustfs-storage-api = { workspace = true }
 http = { workspace = true }
 rand = { workspace = true, features = ["serde"] }
-s3s = { workspace = true, features = ["minio"] }
+rustfs-gateway-types.workspace = true
 metrics = { workspace = true }
 rustfs-data-usage = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde", "fast-rng"] }
 bytes.workspace = true
 hex-simd.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+same-file.workspace = true
+winapi-util.workspace = true
+
 [dev-dependencies]
+opentelemetry-proto.workspace = true
+opentelemetry_sdk.workspace = true
+prost.workspace = true
 rustfs-heal.workspace = true
+rustfs-obs.workspace = true
 rustfs-test-utils.workspace = true
 tracing-subscriber = { workspace = true, features = ["json", "env-filter", "time"] }
 serial_test = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
-tempfile = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde", "fast-rng", "macro-diagnostics"] }
-tokio = { workspace = true, features = ["test-util", "fs", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["test-util", "fs", "process", "rt-multi-thread"] }
 # Test-only: pins the emitted scanner alert wire names against the canonical
 # EventName string forms subscribers configure (rustfs/backlog#1868).
 rustfs-s3-types.workspace = true
 # Enables the shared MockWarmBackend / xl.meta assertion helpers exposed via
 # the ecstore `api::tier::test_util` facade module (rustfs/backlog#1148 ilm-6).
-rustfs-ecstore = { workspace = true, features = ["test-util"] }
+rustfs-ecstore = { workspace = true, features = ["test-util", "internode-transport"] }
 
 [lib]
 doctest = false

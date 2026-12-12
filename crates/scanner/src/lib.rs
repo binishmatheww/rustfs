@@ -40,25 +40,32 @@ use storage_api::owner::{
     EcstoreReplicationScannerBridge, EcstoreResultType, EcstoreScanGuard, EcstoreSetDisks, EcstoreStorageError, EcstoreStore,
     EcstoreVersioningApi, HTTPPreconditions, HTTPRangeSpec, ObjectIO, ObjectOperations, ObjectToDelete,
     ScannerPublicationCommitScope, ScannerReplicationHealObject, ScannerReplicationHealResult, ScannerReplicationQueueAdmission,
-    ecstore_apply_expiry_rule, ecstore_apply_transition_rule, ecstore_expiry_state_handle, ecstore_get_global_tier_config_mgr,
-    ecstore_get_lifecycle_config, ecstore_get_object_lock_config, ecstore_get_replication_config,
-    ecstore_invalidate_admin_data_usage_snapshot_cache, ecstore_invalidate_data_usage_snapshot_cache, ecstore_is_erasure,
-    ecstore_is_reserved_or_invalid_bucket, ecstore_lifecycle_version_delete_target, ecstore_list_path_raw,
-    ecstore_object_opts_from_object_info, ecstore_path2_bucket_object, ecstore_path2_bucket_object_with_base_path,
-    ecstore_read_config, ecstore_replace_bucket_usage_memory_from_info, ecstore_resolve_object_store_handle, ecstore_save_config,
+    ecstore_apply_expiry_rule, ecstore_apply_transition_rule_with_incarnation, ecstore_expiry_state_handle,
+    ecstore_get_global_tier_config_mgr, ecstore_get_lifecycle_config, ecstore_get_object_lock_config,
+    ecstore_get_replication_config, ecstore_invalidate_admin_data_usage_snapshot_cache,
+    ecstore_invalidate_data_usage_snapshot_cache, ecstore_is_erasure, ecstore_is_reserved_or_invalid_bucket,
+    ecstore_lifecycle_version_delete_target, ecstore_list_path_raw, ecstore_object_opts_from_object_info,
+    ecstore_path2_bucket_object, ecstore_path2_bucket_object_with_base_path, ecstore_read_config,
+    ecstore_replace_bucket_usage_memory_from_info, ecstore_resolve_object_store_handle, ecstore_save_config,
     scanner_replication_config_for_lifecycle_eval,
 };
 #[cfg(test)]
 use storage_api::owner::{
-    EcstoreDiskOption, EcstoreDiskStore, EcstoreEndpoint, EcstoreEndpointServerPools, EcstoreEndpoints, EcstoreInstanceContext,
-    EcstorePoolEndpoints, ecstore_config_init, ecstore_init_bucket_metadata_sys, ecstore_init_local_disks_with_instance_ctx,
-    ecstore_new_disk,
+    EcstoreDiskOption, EcstoreDiskStore, EcstoreEndpoint, EcstoreEndpointServerPools, EcstoreEndpoints, EcstoreExpiryState,
+    EcstoreInstanceContext, EcstorePoolEndpoints, ecstore_config_init, ecstore_init_bucket_metadata_sys,
+    ecstore_init_local_disks_with_instance_ctx, ecstore_new_disk,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub mod data_usage_define;
+#[cfg(feature = "e2e-test-hooks")]
+#[doc(hidden)]
+pub mod e2e_barrier;
 pub mod error;
+mod heal_completion;
+mod lifecycle_cache;
+mod object_lock_cache;
 pub mod prefix_usage;
 pub mod raw_page_index;
 mod remote_scanner;
@@ -73,50 +80,60 @@ pub mod scanner_io;
 pub mod segment_invalidation;
 pub mod sleeper;
 pub(crate) mod storage_api;
+pub mod sys;
 mod workload_admission;
 
 pub use data_usage_define::*;
 pub use error::ScannerError;
+pub use heal_completion::{
+    ScannerHealObservationStatus, ScannerHealTerminalObservation, ScannerHealUnknownObservation, scanner_heal_observation_status,
+};
 pub use prefix_usage::{BucketPrefixUsageResponse, bucket_prefix_usage, invalidate_prefix_usage_cache};
 pub use remote_scanner::{
     NS_SCANNER_MAX_REQUEST_BODY_SIZE, RemoteScannerAdmission, RemoteScannerRequest, admit_remote_scanner_request,
     claim_remote_scanner_request, decode_remote_scanner_request, preflight_remote_scanner_request,
-    remote_scanner_request_matches_envelope, serve_remote_scanner_request, validate_remote_scanner_request_fence,
+    remote_scanner_request_matches_envelope, serve_remote_scanner_request, serve_remote_scanner_request_with_memory,
+    validate_remote_scanner_request_fence,
 };
 pub use runtime_config::{apply_scanner_runtime_config, scanner_runtime_config_status, validate_scanner_runtime_config};
 pub use rustfs_scanner_metrics::last_minute;
 pub use scanner::{
-    SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerCycleRecoveryMarker, ScannerCycleRecoveryStatus,
-    ScannerCycleScheduleStatus, ScannerPauseBacklogAlertReason, ScannerPauseBacklogPhase, ScannerPauseBacklogReplicaId,
-    ScannerPauseBacklogReplicaStatus, ScannerPauseBacklogReplicaStatusState, ScannerPauseBacklogStatus,
-    ScannerPauseBacklogThresholds, ScannerRecoveryIntentAcceptResult, ScannerRecoveryIntentConflict, ScannerRecoveryIntentRecord,
-    ScannerRecoveryIntentRequest, ScannerUsageStateResetResult, accept_scanner_usage_recovery_intent,
-    get_scanner_usage_recovery_intent, init_data_scanner, init_scanner_with_recovery, register_scanner_pause_backlog_retirement,
-    reset_scanner_cycle_recovery, reset_scanner_usage_state_for_full_rebuild, run_scanner_usage_recovery_intent,
-    scanner_cycle_recovery_status, scanner_cycle_schedule_status, scanner_pause_backlog_status, scanner_recovery_actor_sha256,
-    scanner_topology_digest,
+    SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerBitrotStartSource, ScannerBitrotStatus, ScannerCycleRecoveryMarker,
+    ScannerCycleRecoveryStatus, ScannerCycleScheduleStatus, ScannerPauseBacklogAlertReason, ScannerPauseBacklogPhase,
+    ScannerPauseBacklogReplicaId, ScannerPauseBacklogReplicaStatus, ScannerPauseBacklogReplicaStatusState,
+    ScannerPauseBacklogStatus, ScannerPauseBacklogThresholds, ScannerRecoveryIntentAcceptResult, ScannerRecoveryIntentConflict,
+    ScannerRecoveryIntentRecord, ScannerRecoveryIntentRequest, ScannerUsageStateResetResult,
+    accept_scanner_usage_recovery_intent, get_scanner_usage_recovery_intent, init_data_scanner, init_scanner_with_recovery,
+    register_scanner_pause_backlog_retirement, reset_scanner_cycle_recovery, reset_scanner_usage_state_for_full_rebuild,
+    run_scanner_usage_recovery_intent, scanner_bitrot_status, scanner_cycle_recovery_status, scanner_cycle_schedule_status,
+    scanner_pause_backlog_status, scanner_recovery_actor_sha256, scanner_topology_digest,
 };
 pub use scanner_io::{
     ScannerDirtyUsageAckError, ScannerDirtyUsageBucket, ScannerDirtyUsageClearObserver, ScannerDirtyUsageMutationObserver,
     ScannerDirtyUsageSnapshot, ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayEntry, ScannerDurableDirtyUsageReplayError,
     ScannerDurableDirtyUsageReplayRecord, ScannerDurableDirtyUsageReplayScope, acknowledge_dirty_usage_generation,
     acknowledge_scoped_dirty_usage, clear_dirty_usage_bucket, encode_durable_dirty_usage_producer_replay_record,
-    record_dirty_usage_bucket, record_dirty_usage_bucket_from_producer, record_dirty_usage_bucket_from_producers,
-    record_dirty_usage_object, record_dirty_usage_object_from_producer, record_scanner_maintenance_change,
-    record_status_class_mutation, replay_durable_dirty_usage_producer_record, scanner_activity_epoch,
+    probe_scoped_dirty_usage, record_dirty_usage_bucket, record_dirty_usage_bucket_from_producer,
+    record_dirty_usage_bucket_from_producers, record_dirty_usage_object, record_dirty_usage_object_from_producer,
+    record_scanner_maintenance_change, record_status_class_mutation, replay_durable_dirty_usage_producer_record,
+    restore_scanner_checkpoint_instance_id, scanner_activity_epoch, scanner_checkpoint_instance_id,
     scanner_dirty_usage_bucket_generation, scanner_dirty_usage_snapshot, scanner_dirty_usage_state,
-    scanner_maintenance_generation, set_scanner_dirty_usage_clear_observer, set_scanner_dirty_usage_mutation_observer,
+    scanner_maintenance_generation, scanner_process_was_read_only, set_scanner_dirty_usage_clear_observer,
+    set_scanner_dirty_usage_mutation_observer,
 };
 pub use segment_invalidation::SegmentInvalidationProducerIdentity;
-pub use sleeper::{DynamicSleeper, SCANNER_IDLE_MODE, SCANNER_SLEEPER};
+pub use sleeper::{
+    DynamicSleeper, SCANNER_DISK_IO_BUDGET_MAX_WAIT, SCANNER_IDLE_MODE, SCANNER_SLEEPER, ScannerDiskIoBudgetStatus,
+    ScannerDiskMedia, scanner_disk_io_budget_status,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub use storage_api::ScannerReplicationConfig as ReplicationConfig;
 pub use storage_api::scan::{
-    SCANNER_ACTIVITY_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_DIRTY_USAGE_SNAPSHOT_MAX_ENTRIES,
-    SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION, SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE,
-    SCANNER_SCOPED_DIRTY_USAGE_ACK_MAX_ENTRIES,
+    SCANNER_ACTIVITY_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION,
+    SCANNER_DIRTY_USAGE_SNAPSHOT_MAX_ENTRIES, SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION,
+    SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE, SCANNER_SCOPED_DIRTY_USAGE_ACK_MAX_ENTRIES,
 };
-pub use workload_admission::set_scanner_workload_admission_snapshot_provider;
+pub use workload_admission::{set_scanner_node_admission, set_scanner_workload_admission_snapshot_provider};
 
 static SCANNER_ACTIVE_WORK_UNITS: AtomicU64 = AtomicU64::new(0);
 static SCANNER_RUNTIME_INSTANCES: AtomicU64 = AtomicU64::new(0);
@@ -172,7 +189,10 @@ pub fn scanner_runtime_initialized() -> bool {
 
 pub fn set_foreground_read_activity(active: usize) {
     let active = u64::try_from(active).unwrap_or(u64::MAX);
-    SCANNER_FOREGROUND_READ_ACTIVITY.store(active, Ordering::Relaxed);
+    let previous = SCANNER_FOREGROUND_READ_ACTIVITY.swap(active, Ordering::Relaxed);
+    if active > 0 || previous > 0 {
+        crate::workload_admission::record_foreground_activity_observed();
+    }
 }
 
 pub fn current_foreground_read_activity() -> u64 {
@@ -187,6 +207,7 @@ pub struct ForegroundReadGuard;
 impl ForegroundReadGuard {
     pub fn new() -> Self {
         SCANNER_FOREGROUND_STREAM_READS.fetch_add(1, Ordering::Relaxed);
+        crate::workload_admission::record_foreground_activity_observed();
         Self
     }
 }
@@ -199,8 +220,12 @@ impl Default for ForegroundReadGuard {
 
 impl Drop for ForegroundReadGuard {
     fn drop(&mut self) {
-        let _ =
-            SCANNER_FOREGROUND_STREAM_READS.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1));
+        if SCANNER_FOREGROUND_STREAM_READS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1))
+            .is_ok()
+        {
+            crate::workload_admission::record_foreground_activity_observed();
+        }
     }
 }
 
@@ -208,6 +233,7 @@ impl Drop for ForegroundReadGuard {
 pub(crate) fn reset_foreground_read_activity_for_test() {
     SCANNER_FOREGROUND_READ_ACTIVITY.store(0, Ordering::Relaxed);
     SCANNER_FOREGROUND_STREAM_READS.store(0, Ordering::Relaxed);
+    crate::workload_admission::reset_recent_foreground_activity_for_test();
 }
 
 pub(crate) struct ScannerActivityGuard;
@@ -219,18 +245,39 @@ impl ScannerActivityGuard {
     }
 }
 
-pub(crate) struct ScannerRuntimeGuard;
+pub(crate) struct ScannerRuntimeGuard {
+    startup: rustfs_scanner_metrics::startup::ScannerStartupToken,
+    initialized: bool,
+}
 
 impl ScannerRuntimeGuard {
     pub(crate) fn new() -> Self {
-        SCANNER_RUNTIME_INSTANCES.fetch_add(1, Ordering::Relaxed);
-        Self
+        Self {
+            startup: rustfs_scanner_metrics::metrics::global_metrics().startup().begin(),
+            initialized: false,
+        }
+    }
+
+    pub(crate) fn mark_initialized(&mut self) {
+        if !self.initialized {
+            SCANNER_RUNTIME_INSTANCES.fetch_add(1, Ordering::Relaxed);
+            self.initialized = true;
+        }
+    }
+
+    pub(crate) fn startup_token(&self) -> rustfs_scanner_metrics::startup::ScannerStartupToken {
+        self.startup
     }
 }
 
 impl Drop for ScannerRuntimeGuard {
     fn drop(&mut self) {
-        let _ = SCANNER_RUNTIME_INSTANCES.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1));
+        rustfs_scanner_metrics::metrics::global_metrics()
+            .startup()
+            .finish(self.startup);
+        if self.initialized {
+            let _ = SCANNER_RUNTIME_INSTANCES.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1));
+        }
     }
 }
 
@@ -330,19 +377,19 @@ pub(crate) async fn new_disk(ep: &Endpoint, opt: &DiskOption) -> DiskResult<Disk
 
 pub(crate) async fn get_lifecycle_config(
     bucket: &str,
-) -> EcstoreResult<(s3s::dto::BucketLifecycleConfiguration, time::OffsetDateTime)> {
+) -> EcstoreResult<(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration, time::OffsetDateTime)> {
     ecstore_get_lifecycle_config(bucket).await
 }
 
 pub(crate) async fn get_object_lock_config(
     bucket: &str,
-) -> EcstoreResult<(s3s::dto::ObjectLockConfiguration, time::OffsetDateTime)> {
+) -> EcstoreResult<(rustfs_gateway_types::persistence::PersistedObjectLockConfiguration, time::OffsetDateTime)> {
     ecstore_get_object_lock_config(bucket).await
 }
 
 pub(crate) async fn get_replication_config(
     bucket: &str,
-) -> EcstoreResult<(s3s::dto::ReplicationConfiguration, time::OffsetDateTime)> {
+) -> EcstoreResult<(rustfs_gateway_types::persistence::PersistedReplicationConfiguration, time::OffsetDateTime)> {
     ecstore_get_replication_config(bucket).await
 }
 
@@ -350,9 +397,9 @@ pub(crate) trait ScannerLifecycleConfigExt {
     fn has_active_rules(&self, prefix: &str) -> bool;
 }
 
-impl ScannerLifecycleConfigExt for s3s::dto::BucketLifecycleConfiguration {
+impl ScannerLifecycleConfigExt for rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
     fn has_active_rules(&self, prefix: &str) -> bool {
-        <s3s::dto::BucketLifecycleConfiguration as EcstoreLifecycle>::has_active_rules(self, prefix)
+        <rustfs_gateway_types::persistence::PersistedLifecycleConfiguration as EcstoreLifecycle>::has_active_rules(self, prefix)
     }
 }
 
@@ -360,9 +407,9 @@ pub(crate) trait ScannerReplicationConfigExt {
     fn has_active_rules(&self, prefix: &str, recursive: bool) -> bool;
 }
 
-impl ScannerReplicationConfigExt for s3s::dto::ReplicationConfiguration {
+impl ScannerReplicationConfigExt for rustfs_gateway_types::persistence::PersistedReplicationConfiguration {
     fn has_active_rules(&self, prefix: &str, recursive: bool) -> bool {
-        <s3s::dto::ReplicationConfiguration as EcstoreReplicationConfigurationExt>::has_active_rules(self, prefix, recursive)
+        <rustfs_gateway_types::persistence::PersistedReplicationConfiguration as EcstoreReplicationConfigurationExt>::has_active_rules(self, prefix, recursive)
     }
 }
 
@@ -371,19 +418,23 @@ pub(crate) trait ScannerVersioningConfigExt {
     fn versioned(&self, prefix: &str) -> bool;
 }
 
-impl ScannerVersioningConfigExt for s3s::dto::VersioningConfiguration {
+impl ScannerVersioningConfigExt for rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
     fn prefix_enabled(&self, prefix: &str) -> bool {
-        <s3s::dto::VersioningConfiguration as EcstoreVersioningApi>::prefix_enabled(self, prefix)
+        <rustfs_gateway_types::persistence::PersistedVersioningConfiguration as EcstoreVersioningApi>::prefix_enabled(
+            self, prefix,
+        )
     }
 
     fn versioned(&self, prefix: &str) -> bool {
-        <s3s::dto::VersioningConfiguration as EcstoreVersioningApi>::versioned(self, prefix)
+        <rustfs_gateway_types::persistence::PersistedVersioningConfiguration as EcstoreVersioningApi>::versioned(self, prefix)
     }
 }
 
 pub(crate) trait ScannerDiskExt {
     async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo>;
     async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<DiskBytes>;
+    async fn list_dir(&self, orig_volume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>>;
+    async fn list_volume_names(&self) -> DiskResult<Vec<String>>;
     fn is_local(&self) -> bool;
     fn host_name(&self) -> String;
     fn path(&self) -> PathBuf;
@@ -401,6 +452,16 @@ where
 
     async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<DiskBytes> {
         EcstoreDiskAPI::read_metadata(self, volume, path).await
+    }
+
+    async fn list_dir(&self, orig_volume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>> {
+        EcstoreDiskAPI::list_dir(self, orig_volume, volume, dir_path, count).await
+    }
+
+    async fn list_volume_names(&self) -> DiskResult<Vec<String>> {
+        EcstoreDiskAPI::list_volumes(self)
+            .await
+            .map(|volumes| volumes.into_iter().map(|volume| volume.name).collect())
     }
 
     fn is_local(&self) -> bool {
@@ -424,8 +485,21 @@ where
     }
 }
 
-pub(crate) async fn apply_transition_rule(event: &Event, src: &LcEventSrc, oi: &ScannerObjectInfo) -> bool {
-    ecstore_apply_transition_rule(event, src, oi).await
+/// Returns `true` when `disk` is not a host-local filesystem disk (for example
+/// a remote disk or a DST virtual `Disk::Sim` drive) and must enumerate via
+/// `DiskAPI` instead of direct `std::fs` calls on host paths.
+#[inline(always)]
+pub(crate) fn is_virtual_or_non_local_disk(disk: &Disk) -> bool {
+    !matches!(disk, Disk::Local(_))
+}
+
+pub(crate) async fn apply_transition_rule(
+    event: &Event,
+    src: &LcEventSrc,
+    oi: &ScannerObjectInfo,
+    notification_bucket_incarnation: Option<uuid::Uuid>,
+) -> bool {
+    ecstore_apply_transition_rule_with_incarnation(event, src, oi, notification_bucket_incarnation).await
 }
 
 pub(crate) async fn apply_expiry_rule(event: &Event, src: &LcEventSrc, oi: &ScannerObjectInfo) -> bool {
@@ -439,7 +513,6 @@ pub(crate) fn resolve_scanner_server_config() -> Option<ServerConfig> {
 /// How long the scanner caches the runtime tier-name list before re-reading
 /// the tier configuration manager.
 const TIER_NAME_CACHE_TTL: Duration = Duration::from_secs(30);
-const MAX_TIER_REGISTRY_NAME_BYTES: usize = 256;
 
 /// Process-wide TTL cache of runtime tier names.
 ///
@@ -528,16 +601,10 @@ fn next_tier_registry_generation() -> u64 {
 }
 
 fn validate_tier_registry_names(mut names: Vec<String>) -> Result<Arc<[String]>, ()> {
-    if names.iter().any(|name| {
-        name.is_empty()
-            || name.len() > MAX_TIER_REGISTRY_NAME_BYTES
-            || name.bytes().any(|byte| byte.is_ascii_control())
-            || name == UNKNOWN_TIER
-            || name == storageclass::STANDARD
-            || name == storageclass::RRS
-    }) {
-        return Err(());
-    }
+    // Quarantine individual invalid names from older persisted configurations.
+    names.retain(|name| {
+        rustfs_data_usage::is_scannable_tier_name(name) && name != storageclass::STANDARD && name != storageclass::RRS
+    });
     names.sort_unstable();
     if names.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(());
@@ -650,8 +717,37 @@ fn reset_tier_name_cache_for_test() {
     TIER_REGISTRY_GENERATION.store(0, Ordering::Relaxed);
 }
 
-pub(crate) async fn enqueue_runtime_free_version(oi: ScannerObjectInfo) {
-    ecstore_expiry_state_handle().write().await.enqueue_free_version(oi);
+// Only a task running an isolated unit test can override these handles.
+#[cfg(test)]
+struct ExpiryLockTestContext {
+    state: Arc<tokio::sync::RwLock<EcstoreExpiryState>>,
+    store: Option<Arc<ECStore>>,
+    completed_incarnation_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static EXPIRY_LOCK_TEST_CONTEXT: ExpiryLockTestContext;
+}
+
+pub(crate) async fn enqueue_runtime_free_version(oi: ScannerObjectInfo, cancellation: Option<&CancellationToken>) {
+    #[cfg(test)]
+    let state = EXPIRY_LOCK_TEST_CONTEXT
+        .try_with(|context| context.state.clone())
+        .unwrap_or_else(|_| ecstore_expiry_state_handle());
+    #[cfg(not(test))]
+    let state = ecstore_expiry_state_handle();
+    let state = match cancellation {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            state = state.write() => state,
+        },
+        None => state.write().await,
+    };
+    if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+        state.enqueue_free_version(oi);
+    }
 }
 
 pub(crate) async fn enqueue_runtime_newer_noncurrent(
@@ -659,20 +755,50 @@ pub(crate) async fn enqueue_runtime_newer_noncurrent(
     to_delete_objs: Vec<ObjectToDelete>,
     event: Event,
     src: &LcEventSrc,
+    cancellation: Option<&CancellationToken>,
 ) -> bool {
-    let Some(store) = ecstore_resolve_object_store_handle() else {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return false;
+    }
+    #[cfg(test)]
+    let store = EXPIRY_LOCK_TEST_CONTEXT
+        .try_with(|context| context.store.clone())
+        .unwrap_or_else(|_| ecstore_resolve_object_store_handle());
+    #[cfg(not(test))]
+    let store = ecstore_resolve_object_store_handle();
+    let Some(store) = store else {
         return false;
     };
     let Ok(bucket_incarnation_id) = store.bucket_incarnation_id(bucket).await else {
         return false;
     };
-    ecstore_expiry_state_handle().write().await.enqueue_by_newer_noncurrent(
-        bucket,
-        to_delete_objs,
-        event,
-        src,
-        bucket_incarnation_id,
-    )
+    #[cfg(test)]
+    let _ = EXPIRY_LOCK_TEST_CONTEXT.try_with(|context| {
+        context
+            .completed_incarnation_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return false;
+    }
+    #[cfg(test)]
+    let state = EXPIRY_LOCK_TEST_CONTEXT
+        .try_with(|context| context.state.clone())
+        .unwrap_or_else(|_| ecstore_expiry_state_handle());
+    #[cfg(not(test))]
+    let state = ecstore_expiry_state_handle();
+    let mut state = match cancellation {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            state = state.write() => state,
+        },
+        None => state.write().await,
+    };
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return false;
+    }
+    state.enqueue_by_newer_noncurrent(bucket, to_delete_objs, event, src, bucket_incarnation_id)
 }
 
 pub(crate) async fn queue_replication_heal(
@@ -930,6 +1056,12 @@ impl<T> ScannerObjectIO for T where
 
 #[async_trait::async_trait]
 pub trait ScannerConfigObjectDelete: Send + Sync + std::fmt::Debug + 'static {
+    /// Shared movement scope for diagnostic samples; absence disables progress
+    /// publication without affecting checkpoint recovery.
+    async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
+        None
+    }
+
     async fn delete_config_object(
         &self,
         bucket: &str,
@@ -974,8 +1106,13 @@ pub struct ScannerDataUsagePublicationAdmission {
 impl ScannerDataUsagePublicationAdmission {
     #[cfg(test)]
     pub(crate) fn unfenced() -> Self {
+        Self::unfenced_at_epoch(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unfenced_at_epoch(epoch: u64) -> Self {
         Self {
-            epoch: 0,
+            epoch,
             _read_guard: None,
         }
     }
@@ -994,6 +1131,9 @@ impl ScannerDataUsagePublicationAdmission {
 
 #[async_trait::async_trait]
 impl ScannerConfigObjectDelete for ECStore {
+    async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
+        ECStore::scanner_durable_data_movement_generation(self).await
+    }
     async fn delete_config_object(
         &self,
         bucket: &str,
@@ -1038,6 +1178,9 @@ impl ScannerConfigObjectDelete for ECStore {
 
 #[async_trait::async_trait]
 impl ScannerConfigObjectDelete for SetDisks {
+    async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
+        SetDisks::scanner_durable_data_movement_generation(self).await
+    }
     async fn delete_config_object(
         &self,
         bucket: &str,
@@ -1149,9 +1292,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_tier_registry_names_fail_closed_for_refresh() {
-        assert!(validate_tier_registry_names(vec!["COLD\n".to_string()]).is_err());
-        assert!(validate_tier_registry_names(vec![UNKNOWN_TIER.to_string()]).is_err());
+    fn tier_registry_keeps_usable_names_on_refresh() {
+        assert_eq!(
+            validate_tier_registry_names(vec!["COLD\n".into(), UNKNOWN_TIER.into(), "WARM".into()])
+                .expect("valid subset")
+                .as_ref(),
+            &["WARM"]
+        );
         assert!(validate_tier_registry_names(vec!["COLD".to_string(), "COLD".to_string()]).is_err());
         assert_eq!(
             validate_tier_registry_names(vec!["WARM".to_string(), "COLD".to_string()])
@@ -1195,7 +1342,13 @@ mod tests {
         assert!(!scanner_runtime_initialized());
 
         {
-            let _guard = ScannerRuntimeGuard::new();
+            let mut guard = ScannerRuntimeGuard::new();
+            assert!(
+                !scanner_runtime_initialized(),
+                "observation must not change admission before initialization"
+            );
+            guard.mark_initialized();
+            guard.mark_initialized();
             assert!(scanner_runtime_initialized());
         }
 

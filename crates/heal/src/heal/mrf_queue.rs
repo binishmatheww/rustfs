@@ -27,6 +27,12 @@
 
 use super::{DiskStore, HealDiskExt as _, local_disk_map_read};
 use crate::heal::manager::{HealManager, MrfRepairNoticeTarget};
+use crate::heal::storage_api::{
+    EcstoreMrfLifecycleWriterFleetProofToken, ecstore_acquire_mrf_lifecycle_writer_fleet_proof, ecstore_is_meta_bucketname,
+    ecstore_mrf_lifecycle_writer_fleet_proof_current, ecstore_mrf_lifecycle_writer_fleet_proof_matches,
+    ecstore_with_mrf_lifecycle_writer_fleet_proof,
+};
+use futures::stream::{FuturesUnordered, StreamExt};
 use metrics::{counter, gauge};
 use rustfs_common::mrf_channel::{
     MRF_MAX_ATTEMPTS, MRF_MAX_DELETE_MARKER_BYTES, MrfDeleteMarkerPurge, MrfDeleteMarkerPurgeIdentity, MrfDurableAdmissionError,
@@ -36,32 +42,76 @@ use rustfs_heal_contracts::heal_channel::{HealAdmissionDropReason, HealAdmission
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::heal::task::{HealOptions, HealPriority, HealRequest, HealType};
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 
+pub mod management;
 mod partial_write;
 pub use partial_write::{MrfLegacyResponsibility, MrfOperatorAcceptance};
 use partial_write::{PartialWrites, ResponsibilityCheckpoint};
 
 const MRF_LIFECYCLE_CONTROL_CAPACITY: usize = 128;
+const MRF_JOURNAL_DISK_CONCURRENCY: usize = 4;
+const MRF_JOURNAL_POST_QUORUM_GRACE: Duration = Duration::from_millis(250);
+const MRF_JOURNAL_STRAGGLER_COOLDOWN: Duration = Duration::from_secs(5);
+pub(super) const MRF_JOURNAL_RECOVERY_DISK_TIMEOUT: Duration = Duration::from_secs(5);
+const MRF_HELD_ABSENCE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const MRF_HELD_ABSENCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MRF_LIFECYCLE_LIST_MAX_LIMIT: usize = 256;
 
 static GLOBAL_MRF_LIFECYCLE_SENDER: std::sync::OnceLock<mpsc::Sender<MrfLifecycleCommand>> = std::sync::OnceLock::new();
+static MRF_DURABLE_DISCHARGE_WAKER: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>> = std::sync::Mutex::new(None);
+
+/// Wake the live MRF consumer immediately after recording a durable repair proof
+/// or unverified-legacy park notice so discharge does not wait for the next flush tick.
+pub(crate) fn notify_mrf_durable_discharge() {
+    let waker = MRF_DURABLE_DISCHARGE_WAKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(notify) = waker {
+        notify.notify_one();
+    }
+}
+
+struct ClearDurableDischargeWaker(Arc<tokio::sync::Notify>);
+
+impl Drop for ClearDurableDischargeWaker {
+    fn drop(&mut self) {
+        let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &self.0)) {
+            *slot = None;
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MrfLifecycleControlError {
     #[error("MRF lifecycle controller is unavailable")]
     Unavailable,
+    #[error("MRF read query budget is exhausted; retry later")]
+    Busy,
+    #[error("the MRF checkpoint is unreadable; retain its files and restore a compatible reader")]
+    CheckpointUnreadable,
     #[error("the requested responsibility changed or does not exist")]
     StaleGeneration,
     #[error("the responsibility is not held as unverified legacy")]
     NotHeld,
     #[error("the bucket incarnation changed")]
     IncarnationChanged,
+    #[error("the current bucket identity is unresolved; the responsibility remains held")]
+    BucketIdentityUnresolved,
+    #[error("the current bucket identity is unavailable; retry after storage recovers")]
+    BucketIdentityUnavailable(#[source] Box<crate::Error>),
     #[error("operator action is invalid: {0}")]
     InvalidAction(String),
     #[error("the lifecycle checkpoint could not be persisted")]
@@ -80,7 +130,7 @@ pub struct MrfLegacyRiskAcceptanceRequest {
     pub request_id: Uuid,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MrfLegacyResponsibilitySnapshot {
     pub contract_version: u32,
@@ -105,15 +155,20 @@ pub async fn list_legacy_responsibilities(
             "cursor must be non-nil and limit must be between 1 and 256".to_string(),
         ));
     }
+    let permit = management::read_permit()?;
     let sender = GLOBAL_MRF_LIFECYCLE_SENDER
         .get()
         .ok_or(MrfLifecycleControlError::Unavailable)?;
     let (response, receiver) = tokio::sync::oneshot::channel();
     sender
-        .send(MrfLifecycleCommand::List { after, limit, response })
-        .await
-        .map_err(|_| MrfLifecycleControlError::Unavailable)?;
-    receiver.await.map_err(|_| MrfLifecycleControlError::Unavailable)
+        .try_send(MrfLifecycleCommand::List {
+            after,
+            limit,
+            response,
+            _permit: permit,
+        })
+        .map_err(management::queue_error)?;
+    receiver.await.map_err(|_| MrfLifecycleControlError::Unavailable)?
 }
 
 pub async fn recheck_legacy_responsibility(
@@ -137,7 +192,7 @@ pub async fn recheck_legacy_responsibility(
 
 pub async fn refresh_legacy_responsibility(
     responsibility_id: Uuid,
-    expected_bucket_incarnation_id: Uuid,
+    expected_bucket_incarnation_id: Option<Uuid>,
 ) -> Result<(), MrfLifecycleControlError> {
     let sender = GLOBAL_MRF_LIFECYCLE_SENDER
         .get()
@@ -167,10 +222,23 @@ pub async fn accept_unverified_legacy_risk(request: MrfLegacyRiskAcceptanceReque
 }
 
 enum MrfLifecycleCommand {
+    BlockDeleteGenerationConflict {
+        anchor: MrfDurableRepairAnchor,
+        transaction: Uuid,
+    },
+    BlockDeleteLegacyAmbiguous {
+        anchor: MrfDurableRepairAnchor,
+    },
+    Get {
+        id: Uuid,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+        response: tokio::sync::oneshot::Sender<Result<management::MrfResponsibilityObservation, MrfLifecycleControlError>>,
+    },
     List {
+        _permit: tokio::sync::OwnedSemaphorePermit,
         after: Option<Uuid>,
         limit: usize,
-        response: tokio::sync::oneshot::Sender<MrfLegacyResponsibilitySnapshot>,
+        response: tokio::sync::oneshot::Sender<Result<MrfLegacyResponsibilitySnapshot, MrfLifecycleControlError>>,
     },
     Recheck {
         responsibility_id: Uuid,
@@ -179,13 +247,30 @@ enum MrfLifecycleCommand {
     },
     Refresh {
         responsibility_id: Uuid,
-        expected_bucket_incarnation_id: Uuid,
+        expected_bucket_incarnation_id: Option<Uuid>,
         response: tokio::sync::oneshot::Sender<Result<(), MrfLifecycleControlError>>,
     },
     AcceptUnverifiedRisk {
         request: MrfLegacyRiskAcceptanceRequest,
         response: tokio::sync::oneshot::Sender<Result<(), MrfLifecycleControlError>>,
     },
+}
+
+pub(super) fn note_delete_generation_conflict(anchor: &MrfDurableRepairAnchor, transaction: Uuid) {
+    if let Some(sender) = GLOBAL_MRF_LIFECYCLE_SENDER.get() {
+        // A busy controller still owns the active responsibility and will retry it.
+        let _ = sender.try_send(MrfLifecycleCommand::BlockDeleteGenerationConflict {
+            anchor: anchor.clone(),
+            transaction,
+        });
+    }
+}
+
+pub(super) fn note_delete_legacy_ambiguous(anchor: &MrfDurableRepairAnchor) {
+    if let Some(sender) = GLOBAL_MRF_LIFECYCLE_SENDER.get() {
+        // A busy controller still owns the active responsibility and will retry it.
+        let _ = sender.try_send(MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { anchor: anchor.clone() });
+    }
 }
 
 /// Committed checkpoint publication, inspection and owner-scoped cleanup.
@@ -203,7 +288,12 @@ pub(crate) const MRF_SCOPED_JOURNAL_PATH: &str = "buckets/.heal/mrf/journal-scop
 // RUSTFS_COMPAT_TODO(backlog-2682): pre-lifecycle MRF readers ignore source-incarnation records and may replay a compatibility intent against a recreated bucket. Keep rollback unsupported while durable responsibilities remain. Remove after supported rollback readers enforce the source fence and old-format responsibilities have been retired.
 const MRF_LIFECYCLE_PATHS: [&str; 2] = [".heal-mrf-lifecycle.0.bin", ".heal-mrf-lifecycle.1.bin"];
 const MRF_LIFECYCLE_MAGIC: &[u8; 8] = b"RFMFLC01";
+const MRF_LIFECYCLE_HEADER_LEN: usize = MRF_LIFECYCLE_MAGIC.len() + 1 + 8 + 32;
 const MRF_LIFECYCLE_FORMAT_VERSION: u8 = 1;
+const MRF_LIFECYCLE_FORMAT_VERSION_V2: u8 = 2;
+
+/// Highest supported lifecycle format; every format from 1 through this value is readable.
+pub const MRF_LIFECYCLE_READER_MAX_FORMAT_VERSION: u8 = MRF_LIFECYCLE_FORMAT_VERSION_V2;
 
 /// Record format tag.
 const MRF_JOURNAL_FORMAT: u8 = 1;
@@ -216,6 +306,8 @@ const MRF_JOURNAL_VERSION_DELETE_MARKER_PURGE: u8 = 3;
 /// has_version flag.
 const MRF_RECORD_FIXED_HEAD: usize = 1 + 1 + 1 + 1 + 8 + 1;
 const MRF_MAX_IDENTITY_COMPONENT: usize = 1024;
+// Binary lifecycle envelope plus its fixed JSON fields and closing delimiters.
+const MRF_LIFECYCLE_ENVELOPE: usize = 192;
 
 fn metric_f64(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
@@ -233,8 +325,9 @@ fn init_mrf_lifecycle_channel() -> Result<mpsc::Receiver<MrfLifecycleCommand>, &
 pub(crate) struct MrfConsumerConfig {
     /// In-memory queue capacity in intents.
     pub queue_capacity: usize,
-    /// Journal byte budget; a pending snapshot above this bound is rejected
-    /// oldest-first so the journal can never grow unbounded.
+    /// Resident byte budget for ordinary intents and durable responsibilities.
+    pub queue_max_bytes: usize,
+    /// Journal payload ceiling. The lifecycle companion is capped at four times this.
     pub journal_max_bytes: usize,
     /// How many journal intents to re-arm per replay round.
     pub replay_batch: usize,
@@ -244,6 +337,8 @@ pub(crate) struct MrfConsumerConfig {
     pub flush_threshold: usize,
     /// Backoff after the heal manager reports a full admission.
     pub admission_backoff: Duration,
+    /// Permit new V2 states only after an authenticated reader-fleet observation.
+    pub lifecycle_v2_writer_enabled: bool,
 }
 
 impl Default for MrfConsumerConfig {
@@ -252,6 +347,10 @@ impl Default for MrfConsumerConfig {
             queue_capacity: rustfs_utils::get_env_usize(
                 rustfs_config::ENV_HEAL_MRF_QUEUE_SIZE,
                 rustfs_config::DEFAULT_HEAL_MRF_QUEUE_SIZE,
+            ),
+            queue_max_bytes: rustfs_utils::get_env_usize(
+                rustfs_config::ENV_HEAL_MRF_QUEUE_MAX_BYTES,
+                rustfs_config::DEFAULT_HEAL_MRF_QUEUE_MAX_BYTES,
             ),
             journal_max_bytes: rustfs_utils::get_env_usize(
                 rustfs_config::ENV_HEAL_MRF_JOURNAL_MAX_BYTES,
@@ -264,6 +363,10 @@ impl Default for MrfConsumerConfig {
             flush_interval: Duration::from_millis(500),
             flush_threshold: 1000,
             admission_backoff: Duration::from_secs(5),
+            lifecycle_v2_writer_enabled: rustfs_utils::get_env_bool(
+                rustfs_config::ENV_MRF_LIFECYCLE_V2_ENABLE,
+                rustfs_config::DEFAULT_MRF_LIFECYCLE_V2_ENABLE,
+            ),
         }
     }
 }
@@ -274,6 +377,7 @@ pub(crate) struct MrfQueue {
     pending: VecDeque<MrfIntent>,
     pending_keys: HashSet<MrfQueueKey>,
     bytes: usize,
+    journal_bytes: usize,
     capacity: usize,
     byte_budget: usize,
 }
@@ -288,11 +392,29 @@ struct MrfQueueKey {
     delete_marker_purge: Option<MrfDeleteMarkerPurgeIdentity>,
 }
 
-fn queue_key(intent: &MrfIntent) -> MrfQueueKey {
+fn journal_record_identity(intent: &MrfIntent) -> (Option<[u8; 16]>, Option<rustfs_common::mrf_channel::MrfScope>) {
     let version_id = intent.version_id.filter(|bytes| *bytes != [0; 16]);
     let scope = (!matches!(intent.kind, rustfs_common::mrf_channel::MrfKind::MetadataCorruption))
         .then_some(intent.scope)
         .flatten();
+    (version_id, scope)
+}
+
+fn journal_record_len(intent: &MrfIntent) -> usize {
+    let (version_id, scope) = journal_record_identity(intent);
+    MRF_RECORD_FIXED_HEAD
+        + 3 * std::mem::size_of::<u32>() // Bucket length, object length, and CRC.
+        + usize::from(version_id.is_some()) * 16
+        + usize::from(scope.is_some()) * 2 * std::mem::size_of::<u32>()
+        + intent.bucket.len()
+        + intent.object.len()
+        + intent.delete_marker_purge.as_ref().map_or(0, |purge| {
+            2 * 16 + 32 + std::mem::size_of::<u32>() + purge.marker.len()
+        })
+}
+
+fn queue_key(intent: &MrfIntent) -> MrfQueueKey {
+    let (version_id, scope) = journal_record_identity(intent);
     MrfQueueKey {
         kind: intent.kind,
         bucket: intent.bucket.clone(),
@@ -316,30 +438,51 @@ impl MrfQueue {
             pending: VecDeque::new(),
             pending_keys: HashSet::new(),
             bytes: 0,
+            journal_bytes: 0,
             capacity,
             byte_budget,
         }
     }
 
-    pub(crate) fn try_push_typed(&mut self, intent: MrfIntent) -> MrfQueuePushResult {
+    fn try_push_typed(&mut self, intent: MrfIntent) -> MrfQueuePushResult {
+        self.try_push_with_limits(intent, self.capacity, self.byte_budget, usize::MAX)
+    }
+
+    // Own the ingress lease until either the queue accepts it or it can be released.
+    fn try_push_with_limits(
+        &mut self,
+        intent: MrfIntent,
+        capacity: usize,
+        byte_budget: usize,
+        journal_budget: usize,
+    ) -> MrfQueuePushResult {
         if intent.bucket.len() > MRF_MAX_IDENTITY_COMPONENT || intent.object.len() > MRF_MAX_IDENTITY_COMPONENT {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
             counter!("rustfs_heal_mrf_dropped_total", "reason" => "identity_oversized").increment(1);
             return MrfQueuePushResult::Rejected;
         }
+
         let key = queue_key(&intent);
-        if self.pending_keys.contains(&key) {
-            counter!("rustfs_heal_mrf_coalesced_total", "layer" => "queue").increment(1);
-            return MrfQueuePushResult::Coalesced;
-        }
         let cost = intent.estimated_bytes();
-        if self.pending.len() >= self.capacity || self.bytes + cost > self.byte_budget {
-            counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
-            return MrfQueuePushResult::Rejected;
+        let journal_cost = journal_record_len(&intent);
+        if self.pending.len() >= capacity || self.bytes + cost > byte_budget || self.journal_bytes + journal_cost > journal_budget
+        {
+            // Existing work remains coalescible even when a new record would not fit.
+            if !self.pending_keys.contains(&key) {
+                rustfs_common::mrf_channel::release_mrf_intent(&intent);
+                counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
+                return MrfQueuePushResult::Rejected;
+            }
+        } else if self.pending_keys.insert(key) {
+            self.bytes += cost;
+            self.journal_bytes += journal_cost;
+            self.pending.push_back(intent);
+            return MrfQueuePushResult::Enqueued;
         }
-        self.bytes += cost;
-        self.pending_keys.insert(key);
-        self.pending.push_back(intent);
-        MrfQueuePushResult::Enqueued
+
+        rustfs_common::mrf_channel::release_mrf_intent(&intent);
+        counter!("rustfs_heal_mrf_coalesced_total", "layer" => "queue").increment(1);
+        MrfQueuePushResult::Coalesced
     }
 
     fn raise_limits_for_replay(&mut self, intents: usize, bytes: usize) {
@@ -358,12 +501,14 @@ impl MrfQueue {
         let intent = self.pending.pop_front()?;
         self.pending_keys.remove(&queue_key(&intent));
         self.bytes = self.bytes.saturating_sub(intent.estimated_bytes());
+        self.journal_bytes -= journal_record_len(&intent);
         Some(intent)
     }
 
     pub(crate) fn push_back(&mut self, intent: MrfIntent) {
         self.pending_keys.insert(queue_key(&intent));
         self.bytes += intent.estimated_bytes();
+        self.journal_bytes += journal_record_len(&intent);
         self.pending.push_back(intent);
     }
 
@@ -386,78 +531,123 @@ impl MrfQueue {
 
 /// Append one encoded record to `out`.
 pub(crate) fn encode_intent(intent: &MrfIntent, out: &mut Vec<u8>) -> bool {
+    let start = out.len();
+    match encode_intent_to_writer(intent, out) {
+        Ok(true) => true,
+        _ => {
+            out.truncate(start);
+            false
+        }
+    }
+}
+
+// A caller supplying a fallible writer must discard its output after an
+// error; only the Vec adapter above can roll back its own partial record.
+fn encode_intent_to_writer(intent: &MrfIntent, out: &mut impl Write) -> io::Result<bool> {
     let Ok(bucket_len) = u32::try_from(intent.bucket.len()) else {
-        return false;
+        return Ok(false);
     };
     let Ok(object_len) = u32::try_from(intent.object.len()) else {
-        return false;
+        return Ok(false);
     };
-    let scope = (!matches!(intent.kind, rustfs_common::mrf_channel::MrfKind::MetadataCorruption))
-        .then_some(intent.scope)
-        .flatten();
-    let version_id = intent.version_id.filter(|bytes| *bytes != [0; 16]);
+    let (version_id, scope) = journal_record_identity(intent);
     let purge = match intent.kind {
         MrfKind::DeleteMarkerPurge => match intent.delete_marker_purge.as_ref().filter(|payload| payload.is_valid()) {
             Some(payload) if version_id.is_some() && scope.is_some() => Some(payload),
-            _ => return false,
+            _ => return Ok(false),
         },
         _ if intent.delete_marker_purge.is_none() => None,
-        _ => return false,
+        _ => return Ok(false),
     };
-    let start = out.len();
-    out.push(MRF_JOURNAL_FORMAT);
-    out.push(if purge.is_some() {
-        MRF_JOURNAL_VERSION_DELETE_MARKER_PURGE
-    } else if scope.is_some() {
-        MRF_JOURNAL_VERSION_SCOPED
-    } else {
-        MRF_JOURNAL_VERSION
-    });
-    out.push(match intent.kind {
-        rustfs_common::mrf_channel::MrfKind::DecodeFailure => 1,
-        rustfs_common::mrf_channel::MrfKind::MetadataCorruption => 2,
-        rustfs_common::mrf_channel::MrfKind::PartialWrite => 3,
-        rustfs_common::mrf_channel::MrfKind::DeleteMarkerPurge => 4,
-    });
-    out.push(intent.attempts);
-    out.extend_from_slice(&intent.enqueued_at_ms.to_le_bytes());
-    match version_id {
-        Some(bytes) => {
-            out.push(1);
-            out.extend_from_slice(&bytes);
-        }
-        None => out.push(0),
-    }
-    if let Some(scope) = scope {
-        out.extend_from_slice(&scope.pool_index.to_le_bytes());
-        out.extend_from_slice(&scope.set_index.to_le_bytes());
-    }
-    out.extend_from_slice(&bucket_len.to_le_bytes());
-    out.extend_from_slice(&object_len.to_le_bytes());
-    out.extend_from_slice(intent.bucket.as_bytes());
-    out.extend_from_slice(intent.object.as_bytes());
-    if let Some(purge) = purge {
-        let Ok(marker_len) = u32::try_from(purge.marker.len()) else {
-            out.truncate(start);
-            return false;
+    let marker_len = match purge {
+        Some(payload) => match u32::try_from(payload.marker.len()) {
+            Ok(length) => Some(length),
+            Err(_) => return Ok(false),
+        },
+        None => None,
+    };
+    let mut crc = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
+    {
+        let mut write_record = |bytes: &[u8]| -> io::Result<()> {
+            out.write_all(bytes)?;
+            crc.update(bytes);
+            Ok(())
         };
-        out.extend_from_slice(purge.bucket_incarnation_id.as_bytes());
-        out.extend_from_slice(purge.marker_incarnation_id.as_bytes());
-        out.extend_from_slice(&purge.marker_identity);
-        out.extend_from_slice(&marker_len.to_le_bytes());
-        out.extend_from_slice(&purge.marker);
+        write_record(&[MRF_JOURNAL_FORMAT])?;
+        write_record(&[if purge.is_some() {
+            MRF_JOURNAL_VERSION_DELETE_MARKER_PURGE
+        } else if scope.is_some() {
+            MRF_JOURNAL_VERSION_SCOPED
+        } else {
+            MRF_JOURNAL_VERSION
+        }])?;
+        write_record(&[match intent.kind {
+            rustfs_common::mrf_channel::MrfKind::DecodeFailure => 1,
+            rustfs_common::mrf_channel::MrfKind::MetadataCorruption => 2,
+            rustfs_common::mrf_channel::MrfKind::PartialWrite => 3,
+            rustfs_common::mrf_channel::MrfKind::DeleteMarkerPurge => 4,
+        }])?;
+        write_record(&[intent.attempts])?;
+        write_record(&intent.enqueued_at_ms.to_le_bytes())?;
+        match version_id {
+            Some(bytes) => {
+                write_record(&[1])?;
+                write_record(&bytes)?;
+            }
+            None => write_record(&[0])?,
+        }
+        if let Some(scope) = scope {
+            write_record(&scope.pool_index.to_le_bytes())?;
+            write_record(&scope.set_index.to_le_bytes())?;
+        }
+        write_record(&bucket_len.to_le_bytes())?;
+        write_record(&object_len.to_le_bytes())?;
+        write_record(intent.bucket.as_bytes())?;
+        write_record(intent.object.as_bytes())?;
+        if let Some(purge) = purge {
+            let Some(marker_len) = marker_len else {
+                return Ok(false);
+            };
+            write_record(purge.bucket_incarnation_id.as_bytes())?;
+            write_record(purge.marker_incarnation_id.as_bytes())?;
+            write_record(&purge.marker_identity)?;
+            write_record(&marker_len.to_le_bytes())?;
+            write_record(&purge.marker)?;
+        }
     }
-    let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
-    hasher.update(&out[start..]);
-    let Ok(checksum) = u32::try_from(hasher.finalize()) else {
-        out.truncate(start);
-        return false;
-    };
-    out.extend_from_slice(&checksum.to_le_bytes());
-    true
+    let checksum = u32::try_from(crc.finalize()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid MRF CRC"))?;
+    out.write_all(&checksum.to_le_bytes())?;
+    Ok(true)
 }
 
-fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
+struct JournalRecord<'a> {
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<[u8; 16]>,
+    kind: MrfKind,
+    delete_marker_purge: Option<MrfDeleteMarkerPurge>,
+    scope: Option<rustfs_common::mrf_channel::MrfScope>,
+    enqueued_at_ms: u64,
+    attempts: u8,
+}
+
+impl From<JournalRecord<'_>> for MrfIntent {
+    fn from(record: JournalRecord<'_>) -> Self {
+        Self {
+            bucket: record.bucket.into(),
+            object: record.object.into(),
+            version_id: record.version_id,
+            kind: record.kind,
+            delete_marker_purge: record.delete_marker_purge,
+            scope: record.scope,
+            lease: None,
+            enqueued_at_ms: record.enqueued_at_ms,
+            attempts: record.attempts,
+        }
+    }
+}
+
+fn decode_one(data: &[u8]) -> Option<(JournalRecord<'_>, usize)> {
     if data.len() < MRF_RECORD_FIXED_HEAD + 8 {
         return None;
     }
@@ -524,8 +714,8 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
     if data.len() < identity_end {
         return None;
     }
-    let bucket = std::sync::Arc::from(std::str::from_utf8(&data[cursor..cursor + bucket_len]).ok()?);
-    let object = std::sync::Arc::from(std::str::from_utf8(&data[cursor + bucket_len..identity_end]).ok()?);
+    let bucket = std::str::from_utf8(&data[cursor..cursor + bucket_len]).ok()?;
+    let object = std::str::from_utf8(&data[cursor + bucket_len..identity_end]).ok()?;
     let (delete_marker_purge, body_end) = if kind == MrfKind::DeleteMarkerPurge {
         const PURGE_FIXED: usize = 16 + 16 + 32 + 4;
         if data.len() < identity_end.checked_add(PURGE_FIXED)? {
@@ -567,7 +757,7 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
         return None;
     }
     Some((
-        MrfIntent {
+        JournalRecord {
             bucket,
             object,
             version_id,
@@ -578,7 +768,6 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
             } else {
                 scope
             },
-            lease: None,
             enqueued_at_ms,
             attempts,
         },
@@ -586,21 +775,29 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
     ))
 }
 
-/// Decode a whole journal, stopping at the first torn or corrupt record.
-/// Returns the decoded intents and the number of trailing bytes discarded.
-pub(crate) fn decode_journal(data: &[u8]) -> (Vec<MrfIntent>, usize) {
-    let mut intents = Vec::new();
+fn scan_journal(data: &[u8], mut visit: impl FnMut(JournalRecord<'_>)) -> usize {
     let mut cursor = 0usize;
     while cursor < data.len() {
         match decode_one(&data[cursor..]) {
-            Some((intent, consumed)) => {
-                intents.push(intent);
+            Some((record, consumed)) => {
+                visit(record);
                 cursor += consumed;
             }
             None => break,
         }
     }
-    let truncated = data.len() - cursor;
+    data.len() - cursor
+}
+
+fn journal_is_complete(data: &[u8]) -> bool {
+    scan_journal(data, |_| {}) == 0
+}
+
+/// Decode a whole journal, stopping at the first torn or corrupt record.
+/// Returns the decoded intents and the number of trailing bytes discarded.
+pub(crate) fn decode_journal(data: &[u8]) -> (Vec<MrfIntent>, usize) {
+    let mut intents = Vec::new();
+    let truncated = scan_journal(data, |record| intents.push(record.into()));
     (intents, truncated)
 }
 
@@ -613,97 +810,108 @@ struct MrfLifecyclePayload {
     records: Vec<ResponsibilityCheckpoint>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum MrfReplayError {
+    #[error(transparent)]
+    Snapshot(#[from] snapshot::SnapshotError),
+    #[error("MRF lifecycle checkpoint is invalid")]
+    InvalidLifecycle,
+    #[error("MRF lifecycle checkpoint could not be decoded")]
+    Lifecycle(#[source] serde_json::Error),
+}
+
+fn lifecycle_checkpoint_is_valid(payload: &MrfLifecyclePayload) -> bool {
+    if !matches!(payload.format_version, MRF_LIFECYCLE_FORMAT_VERSION | MRF_LIFECYCLE_FORMAT_VERSION_V2)
+        || payload.checkpoint_owner.is_nil()
+        || payload.checkpoint_sequence == 0
+        || payload.checkpoint_sequence == u64::MAX
+    {
+        return false;
+    }
+    let mut responsibility_ids = HashSet::with_capacity(payload.records.len());
+    let mut intent_ids = HashSet::with_capacity(payload.records.len());
+    payload.records.iter().all(|record| {
+        record.is_valid()
+            && !(payload.format_version == MRF_LIFECYCLE_FORMAT_VERSION
+                && matches!(record.state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. }))
+            && responsibility_ids.insert(record.responsibility_id)
+            && intent_ids.insert((record.intent_digest, record.source_bucket_incarnation_id))
+    })
+}
+
 fn encode_mrf_lifecycle_checkpoint(
+    format_version: u8,
     owner: Uuid,
     sequence: u64,
     records: Vec<ResponsibilityCheckpoint>,
     byte_limit: usize,
 ) -> Option<Vec<u8>> {
-    if owner.is_nil()
-        || sequence == 0
-        || sequence == u64::MAX
-        || records.iter().any(|record| !record.is_valid())
-        || records
-            .iter()
-            .map(|record| record.responsibility_id)
-            .collect::<HashSet<_>>()
-            .len()
-            != records.len()
-        || records
-            .iter()
-            .map(|record| (record.intent_digest, record.source_bucket_incarnation_id))
-            .collect::<HashSet<_>>()
-            .len()
-            != records.len()
-    {
-        return None;
-    }
     let payload = MrfLifecyclePayload {
-        format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+        format_version,
         checkpoint_owner: owner,
         checkpoint_sequence: sequence,
         records,
     };
-    let payload = serde_json::to_vec(&payload).ok()?;
-    if payload.len().saturating_add(8 + 1 + 8 + 32) > byte_limit {
+    if byte_limit < MRF_LIFECYCLE_HEADER_LEN || !lifecycle_checkpoint_is_valid(&payload) {
         return None;
     }
-    let digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
-    let mut encoded = Vec::with_capacity(8 + 1 + 8 + 32 + payload.len());
-    encoded.extend_from_slice(MRF_LIFECYCLE_MAGIC);
-    encoded.push(MRF_LIFECYCLE_FORMAT_VERSION);
-    encoded.extend_from_slice(&u64::try_from(payload.len()).ok()?.to_le_bytes());
-    encoded.extend_from_slice(&digest);
-    encoded.extend_from_slice(&payload);
+    let mut encoded = vec![0; MRF_LIFECYCLE_HEADER_LEN];
+    serde_json::to_writer(&mut encoded, &payload).ok()?;
+    if encoded.len() > byte_limit {
+        return None;
+    }
+    let json = &encoded[MRF_LIFECYCLE_HEADER_LEN..];
+    let payload_len = u64::try_from(json.len()).ok()?;
+    let digest: [u8; 32] = sha2::Sha256::digest(json).into();
+    encoded[..8].copy_from_slice(MRF_LIFECYCLE_MAGIC);
+    encoded[8] = format_version;
+    encoded[9..17].copy_from_slice(&payload_len.to_le_bytes());
+    encoded[17..MRF_LIFECYCLE_HEADER_LEN].copy_from_slice(&digest);
     Some(encoded)
 }
 
-fn decode_mrf_lifecycle_checkpoint(data: &[u8], byte_limit: usize) -> Option<MrfLifecyclePayload> {
-    const HEADER_LEN: usize = 8 + 1 + 8 + 32;
-    if data.len() < HEADER_LEN || data.len() > byte_limit || &data[..8] != MRF_LIFECYCLE_MAGIC {
-        return None;
+fn decode_mrf_lifecycle_checkpoint(data: &[u8], byte_limit: usize) -> Result<MrfLifecyclePayload, MrfReplayError> {
+    if data.len() < MRF_LIFECYCLE_HEADER_LEN || data.len() > byte_limit || &data[..8] != MRF_LIFECYCLE_MAGIC {
+        return Err(MrfReplayError::InvalidLifecycle);
     }
-    if data[8] != MRF_LIFECYCLE_FORMAT_VERSION {
-        return None;
+    if !matches!(data[8], MRF_LIFECYCLE_FORMAT_VERSION | MRF_LIFECYCLE_FORMAT_VERSION_V2) {
+        return Err(snapshot::SnapshotError::Unsupported.into());
     }
-    let payload_len = usize::try_from(u64::from_le_bytes(data[9..17].try_into().ok()?)).ok()?;
-    if payload_len != data.len().saturating_sub(HEADER_LEN) {
-        return None;
+    let payload_len = usize::try_from(u64::from_le_bytes(data[9..17].try_into().map_err(|_| MrfReplayError::InvalidLifecycle)?))
+        .map_err(|_| MrfReplayError::InvalidLifecycle)?;
+    if payload_len != data.len().saturating_sub(MRF_LIFECYCLE_HEADER_LEN) {
+        return Err(MrfReplayError::InvalidLifecycle);
     }
-    let payload = &data[HEADER_LEN..];
+    let payload = &data[MRF_LIFECYCLE_HEADER_LEN..];
     let digest: [u8; 32] = sha2::Sha256::digest(payload).into();
-    if digest != data[17..49] {
-        return None;
+    if digest != data[17..MRF_LIFECYCLE_HEADER_LEN] {
+        return Err(MrfReplayError::InvalidLifecycle);
     }
-    let decoded: MrfLifecyclePayload = serde_json::from_slice(payload).ok()?;
-    if decoded.format_version != MRF_LIFECYCLE_FORMAT_VERSION
-        || decoded.checkpoint_owner.is_nil()
-        || decoded.checkpoint_sequence == 0
-        || decoded.checkpoint_sequence == u64::MAX
-        || decoded.records.iter().any(|record| !record.is_valid())
-        || decoded
-            .records
-            .iter()
-            .map(|record| record.responsibility_id)
-            .collect::<HashSet<_>>()
-            .len()
-            != decoded.records.len()
-        || decoded
-            .records
-            .iter()
-            .map(|record| (record.intent_digest, record.source_bucket_incarnation_id))
-            .collect::<HashSet<_>>()
-            .len()
-            != decoded.records.len()
-    {
-        return None;
+    let decoded: MrfLifecyclePayload = serde_json::from_slice(payload).map_err(MrfReplayError::Lifecycle)?;
+    if decoded.format_version != data[8] || !lifecycle_checkpoint_is_valid(&decoded) {
+        return Err(MrfReplayError::InvalidLifecycle);
     }
-    Some(decoded)
+    Ok(decoded)
+}
+
+struct IntentDigestWriter(sha2::Sha256);
+
+impl Write for IntentDigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn intent_digest(intent: &MrfIntent) -> Option<[u8; 32]> {
-    let mut encoded = Vec::new();
-    encode_intent(intent, &mut encoded).then(|| sha2::Sha256::digest(encoded).into())
+    let mut encoded = IntentDigestWriter(sha2::Sha256::new());
+    encode_intent_to_writer(intent, &mut encoded)
+        .ok()?
+        .then(|| encoded.0.finalize().into())
 }
 
 // ---------------------------------------------------------------------------
@@ -712,17 +920,314 @@ fn intent_digest(intent: &MrfIntent) -> Option<[u8; 32]> {
 
 async fn journal_disks() -> Vec<DiskStore> {
     let map = local_disk_map_read().await;
-    map.values().flatten().cloned().collect()
+    distinct_journal_disks(map.values().flatten())
+}
+
+fn distinct_journal_disks<'a>(disks: impl IntoIterator<Item = &'a DiskStore>) -> Vec<DiskStore> {
+    let mut roots = HashSet::new();
+    disks
+        .into_iter()
+        .filter(|disk| {
+            !crate::heal::storage_api::owner::EcstoreDiskAPI::is_local(disk.as_ref())
+                || roots.insert(crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()))
+        })
+        .cloned()
+        .collect()
+}
+
+// Bound disk fan-out and return every result in input order. Publication
+// callers keep each replica's commit steps in one future.
+#[cfg(test)]
+fn journal_disk_io<I, F>(operations: I) -> impl std::future::Future<Output = Vec<F::Output>>
+where
+    I: IntoIterator<Item = F>,
+    F: std::future::Future,
+{
+    futures::stream::iter(operations)
+        .buffered(MRF_JOURNAL_DISK_CONCURRENCY)
+        .collect()
+}
+
+static MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+type StragglerCooldownKey = (Option<tokio::runtime::Id>, std::path::PathBuf);
+
+fn current_straggler_cooldown_runtime() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().ok().map(|handle| handle.id())
+}
+
+fn mrf_journal_straggler_cooldowns() -> &'static std::sync::Mutex<HashMap<StragglerCooldownKey, tokio::time::Instant>> {
+    static COOLDOWNS: std::sync::OnceLock<std::sync::Mutex<HashMap<StragglerCooldownKey, tokio::time::Instant>>> =
+        std::sync::OnceLock::new();
+    COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn is_straggler_cooldown_active(now: tokio::time::Instant, expiry: tokio::time::Instant) -> bool {
+    expiry > now && expiry.saturating_duration_since(now) <= MRF_JOURNAL_STRAGGLER_COOLDOWN
+}
+
+fn disk_straggler_cooldown_key(disk: &DiskStore) -> Option<std::path::PathBuf> {
+    crate::heal::storage_api::owner::EcstoreDiskAPI::is_local(disk.as_ref())
+        .then(|| crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()))
+}
+
+type IndexedDisks = Vec<(usize, DiskStore)>;
+
+fn partition_disks_by_straggler_cooldown(disks: &[DiskStore], majority: usize) -> (IndexedDisks, IndexedDisks) {
+    let total = disks.len();
+    let max_skippable = total.saturating_sub(majority);
+    if max_skippable == 0 || MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return (disks.iter().cloned().enumerate().collect(), Vec::new());
+    }
+    let runtime_id = current_straggler_cooldown_runtime();
+    let now = tokio::time::Instant::now();
+    let mut cooled: Vec<(usize, tokio::time::Instant)> = Vec::new();
+    {
+        let mut map = mrf_journal_straggler_cooldowns()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|(entry_rt, _), expiry| *entry_rt != runtime_id || is_straggler_cooldown_active(now, *expiry));
+        MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+        for (idx, disk) in disks.iter().enumerate() {
+            if let Some(path) = disk_straggler_cooldown_key(disk)
+                && let Some(&expiry) = map.get(&(runtime_id, path))
+                && is_straggler_cooldown_active(now, expiry)
+            {
+                cooled.push((idx, expiry));
+            }
+        }
+    }
+    if cooled.is_empty() {
+        return (disks.iter().cloned().enumerate().collect(), Vec::new());
+    }
+    // Skip disks with the latest cooldown expiry first so the oldest-cooled
+    // disk is probed first if multiple disks cooled down simultaneously.
+    cooled.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let skipped_indices: HashSet<usize> = cooled.into_iter().take(max_skippable).map(|(idx, _)| idx).collect();
+    let mut active = Vec::with_capacity(total - skipped_indices.len());
+    let mut skipped = Vec::with_capacity(skipped_indices.len());
+    for (idx, disk) in disks.iter().cloned().enumerate() {
+        if skipped_indices.contains(&idx) {
+            skipped.push((idx, disk));
+        } else {
+            active.push((idx, disk));
+        }
+    }
+    (active, skipped)
+}
+
+fn update_straggler_cooldowns(healthy_completed: &[DiskStore], stragglers: &[DiskStore]) {
+    let has_stragglers = !stragglers.is_empty();
+    let has_existing = MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0;
+    if !has_stragglers && !has_existing {
+        return;
+    }
+    let runtime_id = current_straggler_cooldown_runtime();
+    let now = tokio::time::Instant::now();
+    let expiry = now + MRF_JOURNAL_STRAGGLER_COOLDOWN;
+    let mut map = mrf_journal_straggler_cooldowns()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|(entry_rt, _), existing| *entry_rt != runtime_id || is_straggler_cooldown_active(now, *existing));
+    for disk in healthy_completed {
+        if let Some(path) = disk_straggler_cooldown_key(disk) {
+            map.remove(&(runtime_id, path));
+        }
+    }
+    for disk in stragglers {
+        if let Some(path) = disk_straggler_cooldown_key(disk) {
+            map.insert((runtime_id, path), expiry);
+        }
+    }
+    MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+}
+
+async fn run_journal_disk_io_batch<T, F, Fut, P>(
+    selected: Vec<(usize, DiskStore)>,
+    majority: usize,
+    grace: Duration,
+    record_cooldowns: bool,
+    make_op: &F,
+    is_quorum_success: &P,
+) -> (Vec<(usize, T)>, usize)
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: Fn(&T) -> bool,
+{
+    let mut remaining = selected.into_iter();
+    let mut pending = FuturesUnordered::new();
+    let mut in_flight: HashMap<usize, DiskStore> = HashMap::new();
+    let mut completed: Vec<(usize, T)> = Vec::new();
+    let mut healthy_completed: Vec<DiskStore> = Vec::new();
+    let mut succeeded = 0usize;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        while pending.len() < MRF_JOURNAL_DISK_CONCURRENCY {
+            let Some((idx, disk)) = remaining.next() else {
+                break;
+            };
+            in_flight.insert(idx, disk.clone());
+            let fut = make_op(disk);
+            pending.push(async move { (idx, fut.await) });
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let next = if let Some(deadline) = grace_deadline {
+            tokio::select! {
+                biased;
+                item = pending.next() => item,
+                _ = tokio::time::sleep_until(deadline) => None,
+            }
+        } else {
+            pending.next().await
+        };
+        let Some((idx, output)) = next else {
+            break;
+        };
+        let completed_disk = in_flight.remove(&idx);
+        if is_quorum_success(&output) {
+            succeeded += 1;
+            if let Some(disk) = completed_disk {
+                healthy_completed.push(disk);
+            }
+            if grace_deadline.is_none() && succeeded >= majority && (!pending.is_empty() || remaining.len() > 0) {
+                grace_deadline = Some(tokio::time::Instant::now() + grace);
+            }
+        }
+        completed.push((idx, output));
+    }
+
+    // Drop unfinished straggler futures before returning so no replica future
+    // outlives caller-scoped authority guards (e.g., fleet-proof task-locals).
+    drop(pending);
+
+    if record_cooldowns {
+        let stragglers: Vec<DiskStore> = if succeeded >= majority {
+            in_flight.into_values().collect()
+        } else {
+            Vec::new()
+        };
+        update_straggler_cooldowns(&healthy_completed, &stragglers);
+    }
+
+    (completed, succeeded)
+}
+
+/// Execute local MRF multi-disk operations concurrently with bounded post-quorum
+/// straggler grace and short per-disk cooldown on slow drives.
+///
+/// Once a strict majority (`disks.len() / 2 + 1`) of disks have returned a
+/// quorum-contributing outcome, any remaining stragglers get at most
+/// `MRF_JOURNAL_POST_QUORUM_GRACE` before their futures are dropped in place.
+/// Stragglers that miss grace are cooled down for `MRF_JOURNAL_STRAGGLER_COOLDOWN`
+/// and skipped on subsequent calls while at least `majority` peer disks remain
+/// active.
+pub(super) async fn journal_disk_io_bounded<T, F, Fut, P>(disks: &[DiskStore], make_op: F, is_quorum_success: P) -> Vec<T>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: Fn(&T) -> bool,
+{
+    if disks.is_empty() {
+        return Vec::new();
+    }
+    let majority = disks.len() / 2 + 1;
+    let record_cooldowns = disks.len() >= 3;
+    let (active, skipped) = partition_disks_by_straggler_cooldown(disks, majority);
+    let (mut completed, succeeded) = run_journal_disk_io_batch(
+        active,
+        majority,
+        MRF_JOURNAL_POST_QUORUM_GRACE,
+        record_cooldowns,
+        &make_op,
+        &is_quorum_success,
+    )
+    .await;
+    // If all non-skipped disks failed to make any quorum progress, fall back to
+    // cooled-down disks so skipping a slow drive can never mask the last healthy replica.
+    if succeeded == 0 && !skipped.is_empty() {
+        let fallback_majority = skipped.len();
+        let (fallback_completed, _) = run_journal_disk_io_batch(
+            skipped,
+            fallback_majority,
+            MRF_JOURNAL_POST_QUORUM_GRACE,
+            record_cooldowns,
+            &make_op,
+            &is_quorum_success,
+        )
+        .await;
+        completed.extend(fallback_completed);
+    }
+    completed.sort_by_key(|(idx, _)| *idx);
+    completed.into_iter().map(|(_, output)| output).collect()
+}
+
+/// Execute local MRF recovery/inspection operations across every distinct disk
+/// without straggler-cooldown skipping or post-quorum early-drop.
+///
+/// Single-replica checkpoints (both newly published and legacy) can live on
+/// any individual disk, so recovery readers must give every disk the full
+/// `MRF_JOURNAL_RECOVERY_DISK_TIMEOUT` per-disk I/O budget rather than cutting
+/// off slower replicas after a majority responds. Truly hung disks remain
+/// bounded by the per-disk timeout and return `Err(Elapsed)`.
+pub(super) async fn journal_disk_io_all_bounded<T, F, Fut>(
+    disks: &[DiskStore],
+    make_op: F,
+) -> Vec<(DiskStore, Result<T, tokio::time::error::Elapsed>)>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    journal_disk_io_all_bounded_with_timeout(disks, MRF_JOURNAL_RECOVERY_DISK_TIMEOUT, make_op).await
+}
+
+async fn journal_disk_io_all_bounded_with_timeout<T, F, Fut>(
+    disks: &[DiskStore],
+    per_disk_timeout: Duration,
+    make_op: F,
+) -> Vec<(DiskStore, Result<T, tokio::time::error::Elapsed>)>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    if disks.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining = disks.iter().cloned().enumerate();
+    let mut pending = FuturesUnordered::new();
+    let mut completed = Vec::with_capacity(disks.len());
+
+    loop {
+        while pending.len() < MRF_JOURNAL_DISK_CONCURRENCY {
+            let Some((idx, disk)) = remaining.next() else {
+                break;
+            };
+            let fut = make_op(disk.clone());
+            pending.push(async move {
+                let outcome = tokio::time::timeout(per_disk_timeout, fut).await;
+                (idx, disk, outcome)
+            });
+        }
+        let Some(item) = pending.next().await else {
+            break;
+        };
+        completed.push(item);
+    }
+
+    completed.sort_by_key(|(idx, _, _)| *idx);
+    completed.into_iter().map(|(_, disk, outcome)| (disk, outcome)).collect()
 }
 
 async fn read_journal(path: &str) -> Option<Vec<u8>> {
-    for disk in journal_disks().await {
-        match disk.read_all(super::RUSTFS_META_BUCKET, path).await {
-            Ok(bytes) => return Some(bytes.to_vec()),
-            Err(_) => continue,
-        }
-    }
-    None
+    let disks = journal_disks().await;
+    let results =
+        journal_disk_io_all_bounded(&disks, |disk| async move { disk.read_all(super::RUSTFS_META_BUCKET, path).await }).await;
+    results
+        .into_iter()
+        .find_map(|(_, res)| res.ok().and_then(Result::ok).map(|bytes| bytes.to_vec()))
 }
 
 async fn read_mrf_lifecycle_checkpoint(
@@ -730,8 +1235,8 @@ async fn read_mrf_lifecycle_checkpoint(
     sequence: u64,
     checkpoint_max_bytes: usize,
     byte_limit: usize,
-) -> Option<Vec<ResponsibilityCheckpoint>> {
-    let bytes = snapshot::read_committed_companion(
+) -> Result<Option<MrfLifecyclePayload>, MrfReplayError> {
+    let Some(bytes) = snapshot::read_committed_companion(
         &journal_disks().await,
         owner,
         sequence,
@@ -739,20 +1244,34 @@ async fn read_mrf_lifecycle_checkpoint(
         checkpoint_max_bytes,
         byte_limit,
     )
-    .await
-    .ok()??;
+    .await?
+    else {
+        return Ok(None);
+    };
     let decoded = decode_mrf_lifecycle_checkpoint(&bytes, byte_limit)?;
-    (decoded.checkpoint_owner == owner && decoded.checkpoint_sequence == sequence).then_some(decoded.records)
+    if decoded.checkpoint_owner != owner || decoded.checkpoint_sequence != sequence {
+        return Err(MrfReplayError::InvalidLifecycle);
+    }
+    Ok(Some(decoded))
 }
 
-/// Write the snapshot to every local disk; returns true when at least one
+/// Write the snapshot to local disks; returns true when at least one
 /// disk accepted it, so a total write failure keeps the runtime dirty and
 /// the next tick retries the persist.
-async fn write_journal(path: &str, data: &[u8]) -> bool {
-    let payload = bytes::Bytes::copy_from_slice(data);
+async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
+    let disks = journal_disks().await;
+    let results = journal_disk_io_bounded(
+        &disks,
+        |disk| {
+            let payload = data.clone();
+            async move { disk.write_all(super::RUSTFS_META_BUCKET, path, payload).await }
+        },
+        Result::is_ok,
+    )
+    .await;
     let mut any_persisted = false;
-    for disk in journal_disks().await {
-        match disk.write_all(super::RUSTFS_META_BUCKET, path, payload.clone()).await {
+    for result in results {
+        match result {
             Ok(()) => any_persisted = true,
             Err(err) => warn_mrf_journal_write(&err),
         }
@@ -766,15 +1285,21 @@ async fn delete_journal(path: &str) -> bool {
         counter!("rustfs_heal_mrf_journal_delete_failures_total").increment(1);
         return false;
     }
-    let mut all_deleted = true;
-    for disk in disks {
-        let result = disk
-            .delete(
+    let results = journal_disk_io_bounded(
+        &disks,
+        |disk| async move {
+            disk.delete(
                 super::RUSTFS_META_BUCKET,
                 path,
                 crate::heal::storage_api::owner::EcstoreDeleteOptions::default(),
             )
-            .await;
+            .await
+        },
+        |res| matches!(res, Ok(()) | Err(super::DiskError::FileNotFound | super::DiskError::VolumeNotFound)),
+    )
+    .await;
+    let mut all_deleted = results.len() == disks.len();
+    for result in results {
         if let Err(err) = result {
             // Delete is idempotent: a compatibility mirror that was never
             // written (or was already removed) is clean, not a retry state.
@@ -814,7 +1339,16 @@ fn warn_mrf_journal_write(err: &super::DiskError) {
 /// Translate an intent into the prioritized heal request the issue specifies:
 /// decode failures go Urgent ECDecode, metadata corruption goes High
 /// Metadata, partial writes go Normal-priority object heal with Deep verification.
+#[cfg(test)]
 pub(crate) fn build_heal_request(intent: &MrfIntent, durable_anchor: Option<&MrfDurableRepairAnchor>) -> HealRequest {
+    build_heal_request_with_runtime(intent, durable_anchor, &HealRuntime::prod())
+}
+
+pub(crate) fn build_heal_request_with_runtime(
+    intent: &MrfIntent,
+    durable_anchor: Option<&MrfDurableRepairAnchor>,
+    runtime: &HealRuntime,
+) -> HealRequest {
     let bucket = intent.bucket.to_string();
     let object = intent.object.to_string();
     let version_id = intent
@@ -864,7 +1398,7 @@ pub(crate) fn build_heal_request(intent: &MrfIntent, durable_anchor: Option<&Mrf
         options.pool_index = usize::try_from(scope.pool_index).ok();
         options.set_index = usize::try_from(scope.set_index).ok();
     }
-    let mut request = HealRequest::new(heal_type, options, priority);
+    let mut request = HealRequest::new_with_runtime(heal_type, options, priority, runtime);
     request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
     request.expected_mrf_bucket_incarnation_id = durable_anchor.map(|anchor| anchor.bucket_incarnation_id);
     request
@@ -877,7 +1411,7 @@ async fn submit_mrf_heal_request(
 ) -> crate::Result<HealAdmissionResult> {
     let receipt = manager
         .submit_mrf_heal_request_with_receipt_and_identity(
-            build_heal_request(intent, durable_anchor.as_ref()),
+            build_heal_request_with_runtime(intent, durable_anchor.as_ref(), manager.runtime()),
             MrfRepairNoticeTarget {
                 bucket: intent.bucket.clone(),
                 object: intent.object.clone(),
@@ -893,12 +1427,60 @@ async fn submit_mrf_heal_request(
     Ok(receipt.result)
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct MrfCheckpointRecords {
+    authoritative: bytes::Bytes,
+    legacy: bytes::Bytes,
+    lifecycle: Vec<ResponsibilityCheckpoint>,
+}
+
+fn append_checkpoint_intent<'a>(
+    authoritative: &'a mut Vec<u8>,
+    legacy_prefix_len: &mut usize,
+    legacy: &mut Option<Vec<u8>>,
+    intent: &MrfIntent,
+) -> Option<&'a [u8]> {
+    let start = authoritative.len();
+    if !encode_intent(intent, authoritative) {
+        counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
+        return None;
+    }
+    let encoded = &authoritative[start..];
+    if intent.kind == MrfKind::MetadataCorruption || intent.scope.is_none() {
+        if start == *legacy_prefix_len {
+            *legacy_prefix_len = authoritative.len();
+        } else {
+            // A compatible record after an excluded one makes the legacy
+            // mirror discontiguous. Materialize it only at that point.
+            let legacy = legacy.get_or_insert_with(|| authoritative[..*legacy_prefix_len].to_vec());
+            legacy.extend_from_slice(encoded);
+        }
+    }
+    Some(encoded)
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct MrfCheckpointBytes {
+    journal: usize,
+    lifecycle: usize,
+}
+
+impl MrfCheckpointBytes {
+    const UNLIMITED: Self = Self {
+        journal: usize::MAX,
+        lifecycle: usize::MAX,
+    };
+}
+
 struct MrfRuntime {
     queue: MrfQueue,
     partial_writes: PartialWrites,
     config: MrfConsumerConfig,
     checkpoint_owner: Uuid,
     next_checkpoint_sequence: u64,
+    // Preserve an observed format across checkpoint ownership changes.
+    // Without a V2 checkpoint, keep writing V1 until writer rollout is qualified.
+    lifecycle_format_version: u8,
     new_since_flush: usize,
     /// True while the in-memory pending set has changed since the last
     /// journal flush (push, pop, or an attempts bump that alters the encoded
@@ -912,6 +1494,7 @@ struct MrfRuntime {
     /// True when replay observed a responsibility that cannot be discharged by
     /// a complete verified repair proof in this process.
     retain_replay_journal: bool,
+    replay_readable: bool,
     /// Durable responsibilities accepted from replay and waiting for an
     /// exact storage-owned proof before the startup journal can be deleted.
     durable_replay_anchors: Vec<MrfDurableRepairAnchor>,
@@ -922,10 +1505,42 @@ struct MrfRuntime {
     /// Last committed checkpoint published by this runtime flush path.
     runtime_checkpoint: Option<(Uuid, u64)>,
     /// Earliest instant a full-admission retry may proceed.
-    backoff_until: Option<tokio::time::Instant>,
+    backoff_until: Option<HealInstant>,
 }
 
 impl MrfRuntime {
+    #[inline(always)]
+    fn clock(&self) -> &HealRuntime {
+        &self.partial_writes.runtime
+    }
+    fn admit_best_effort(&mut self, intent: MrfIntent) {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            return;
+        }
+        if intent.kind.is_durable() {
+            if self.admit_partial_write(intent.clone(), None).is_err() {
+                rustfs_common::mrf_channel::release_mrf_intent(&intent);
+                counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
+            }
+            return;
+        }
+        let available_entries = self.queue.capacity.saturating_sub(self.partial_writes.depth());
+        let available_bytes = self.queue.byte_budget.saturating_sub(self.partial_writes.bytes());
+        let available_journal = self
+            .config
+            .journal_max_bytes
+            .saturating_sub(self.partial_writes.checkpoint_bytes().journal);
+        if self
+            .queue
+            .try_push_with_limits(intent, available_entries, available_bytes, available_journal)
+            == MrfQueuePushResult::Enqueued
+        {
+            self.new_since_flush += 1;
+            self.dirty = true;
+        }
+    }
+
     fn adopt_replayed_partial_writes(&mut self, intents: Vec<(MrfIntent, Option<ResponsibilityCheckpoint>)>) {
         // The decoded checkpoint bounds replay; live admission subsequently
         // shares these limits with the ordinary pending queue.
@@ -944,7 +1559,10 @@ impl MrfRuntime {
         for (intent, record) in intents {
             let restored_intent = intent.clone();
             let source_bucket_incarnation_id = record.as_ref().and_then(|record| record.source_bucket_incarnation_id);
-            if self.admit_partial_write(intent, source_bucket_incarnation_id).is_err() {
+            if self
+                .admit_partial_write_with_checkpoint_budget(intent, source_bucket_incarnation_id, MrfCheckpointBytes::UNLIMITED)
+                .is_err()
+            {
                 self.retain_replay_journal = true;
                 continue;
             }
@@ -967,30 +1585,65 @@ impl MrfRuntime {
         intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(), MrfDurableAdmissionError> {
-        self.partial_writes.admit_with_source_incarnation(
+        let available_checkpoint_bytes = MrfCheckpointBytes {
+            journal: self.config.journal_max_bytes.saturating_sub(self.queue.journal_bytes),
+            lifecycle: self
+                .config
+                .journal_max_bytes
+                .saturating_mul(4)
+                .saturating_sub(MRF_LIFECYCLE_ENVELOPE),
+        };
+        self.admit_partial_write_with_checkpoint_budget(intent, source_bucket_incarnation_id, available_checkpoint_bytes)
+    }
+
+    fn admit_partial_write_with_checkpoint_budget(
+        &mut self,
+        intent: MrfIntent,
+        source_bucket_incarnation_id: Option<Uuid>,
+        available_checkpoint_bytes: MrfCheckpointBytes,
+    ) -> Result<(), MrfDurableAdmissionError> {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            return Err(MrfDurableAdmissionError::InvalidIdentity);
+        }
+        if !self.replay_readable || self.partial_writes.pending_lifecycle_transition.is_some() {
+            return Err(MrfDurableAdmissionError::Persistence);
+        }
+        self.partial_writes.admit_with_limits(
             intent,
             source_bucket_incarnation_id,
             self.queue.capacity.saturating_sub(self.queue.depth()),
             self.queue.byte_budget.saturating_sub(self.queue.bytes()),
+            available_checkpoint_bytes,
         )?;
         self.dirty = true;
         Ok(())
     }
 
-    fn list_unverified_legacy(&self, after: Option<Uuid>, limit: usize) -> MrfLegacyResponsibilitySnapshot {
+    fn list_unverified_legacy(
+        &self,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<MrfLegacyResponsibilitySnapshot, MrfLifecycleControlError> {
+        if !self.replay_readable {
+            return Err(MrfLifecycleControlError::CheckpointUnreadable);
+        }
         let (responsibilities, next_cursor) = self.partial_writes.list_unverified_legacy(after, limit);
-        MrfLegacyResponsibilitySnapshot {
-            contract_version: 1,
+        let lifecycle = self.partial_writes.lifecycle_summary();
+        Ok(MrfLegacyResponsibilitySnapshot {
+            contract_version: 2,
             node_local: true,
             checkpoint_owner: self.runtime_checkpoint.map(|(owner, _)| owner),
             checkpoint_sequence: self.runtime_checkpoint.map(|(_, sequence)| sequence),
-            held_count: self.partial_writes.unverified_legacy_count(),
-            legacy_generation_unknown_count: self.partial_writes.legacy_generation_unknown_count(),
-            bucket_incarnation_changed_count: self.partial_writes.bucket_incarnation_changed_count(),
-            operator_accepted_count: self.partial_writes.operator_accepted_unverified_count(),
+            held_count: lifecycle.held_count
+                + lifecycle.blocked_delete_generation_count
+                + lifecycle.blocked_delete_legacy_ambiguous_count,
+            legacy_generation_unknown_count: lifecycle.legacy_generation_unknown_count,
+            bucket_incarnation_changed_count: lifecycle.bucket_incarnation_changed_count,
+            operator_accepted_count: lifecycle.operator_accepted_count,
             responsibilities,
             next_cursor,
-        }
+        })
     }
 
     async fn verify_legacy_generation_incarnation(
@@ -999,10 +1652,16 @@ impl MrfRuntime {
         responsibility_id: Uuid,
         expected_bucket_incarnation_id: Uuid,
     ) -> Result<MrfIntent, MrfLifecycleControlError> {
+        if !self.replay_readable {
+            return Err(MrfLifecycleControlError::CheckpointUnreadable);
+        }
         let (intent, state, source_bucket_incarnation_id) = self
             .partial_writes
             .intent_for_responsibility(responsibility_id)
             .ok_or(MrfLifecycleControlError::StaleGeneration)?;
+        if matches!(state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. }) {
+            return Err(MrfLifecycleControlError::BucketIdentityUnresolved);
+        }
         if state.bucket_incarnation_id() != Some(expected_bucket_incarnation_id) {
             return Err(MrfLifecycleControlError::IncarnationChanged);
         }
@@ -1014,7 +1673,8 @@ impl MrfRuntime {
         let anchor = manager
             .durable_mrf_repair_anchor(&intent)
             .await
-            .ok_or(MrfLifecycleControlError::IncarnationChanged)?;
+            .map_err(|error| MrfLifecycleControlError::BucketIdentityUnavailable(Box::new(error)))?
+            .ok_or(MrfLifecycleControlError::BucketIdentityUnresolved)?;
         if anchor.bucket_incarnation_id != expected_bucket_incarnation_id {
             return Err(MrfLifecycleControlError::IncarnationChanged);
         }
@@ -1027,6 +1687,12 @@ impl MrfRuntime {
         responsibility_id: Uuid,
         expected_bucket_incarnation_id: Uuid,
     ) -> Result<(), MrfLifecycleControlError> {
+        if !self.replay_readable {
+            return Err(MrfLifecycleControlError::CheckpointUnreadable);
+        }
+        if self.partial_writes.pending_lifecycle_transition.is_some() {
+            return Err(MrfLifecycleControlError::Persistence);
+        }
         if self.partial_writes.is_active_responsibility(responsibility_id) {
             return Ok(());
         }
@@ -1053,20 +1719,37 @@ impl MrfRuntime {
         &mut self,
         manager: &HealManager,
         responsibility_id: Uuid,
-        expected_bucket_incarnation_id: Uuid,
+        expected_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(), MrfLifecycleControlError> {
+        if !self.replay_readable {
+            return Err(MrfLifecycleControlError::CheckpointUnreadable);
+        }
+        if self.partial_writes.pending_lifecycle_transition.is_some() {
+            return Err(MrfLifecycleControlError::Persistence);
+        }
         let (intent, state, source_incarnation) = self
             .partial_writes
             .intent_for_responsibility(responsibility_id)
             .ok_or(MrfLifecycleControlError::StaleGeneration)?;
-        if state.bucket_incarnation_id() != Some(expected_bucket_incarnation_id) {
+        if state.bucket_incarnation_id() != expected_bucket_incarnation_id {
+            return Err(MrfLifecycleControlError::StaleGeneration);
+        }
+        if expected_bucket_incarnation_id.is_none()
+            && (source_incarnation.is_some()
+                || !matches!(
+                    state,
+                    partial_write::ResponsibilityState::Active {}
+                        | partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. }
+                ))
+        {
             return Err(MrfLifecycleControlError::StaleGeneration);
         }
         let anchor = manager
             .durable_mrf_repair_anchor(&intent)
             .await
-            .ok_or(MrfLifecycleControlError::IncarnationChanged)?;
-        if anchor.bucket_incarnation_id == expected_bucket_incarnation_id {
+            .map_err(|error| MrfLifecycleControlError::BucketIdentityUnavailable(Box::new(error)))?
+            .ok_or(MrfLifecycleControlError::BucketIdentityUnresolved)?;
+        if Some(anchor.bucket_incarnation_id) == expected_bucket_incarnation_id {
             return Ok(());
         }
         let previous_acceptance = self.partial_writes.last_operator_acceptance(responsibility_id);
@@ -1095,6 +1778,12 @@ impl MrfRuntime {
         manager: &HealManager,
         request: MrfLegacyRiskAcceptanceRequest,
     ) -> Result<(), MrfLifecycleControlError> {
+        if !self.replay_readable {
+            return Err(MrfLifecycleControlError::CheckpointUnreadable);
+        }
+        if self.partial_writes.pending_lifecycle_transition.is_some() {
+            return Err(MrfLifecycleControlError::Persistence);
+        }
         let responsibility_id = request.responsibility_id;
         if self
             .partial_writes
@@ -1131,55 +1820,139 @@ impl MrfRuntime {
         Ok(())
     }
 
-    fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
-        let mut authoritative = Vec::new();
-        let mut legacy = Vec::new();
-        for intent in self.queue.intents().chain(self.partial_writes.intents()) {
-            let scoped_identity =
-                !matches!(intent.kind, rustfs_common::mrf_channel::MrfKind::MetadataCorruption) && intent.scope.is_some();
-            if !encode_intent(intent, &mut authoritative) {
-                counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
+    async fn handle_lifecycle_command(&mut self, manager: &HealManager, command: MrfLifecycleCommand) {
+        match command {
+            MrfLifecycleCommand::BlockDeleteGenerationConflict { anchor, transaction } => {
+                self.partial_writes.park_delete_generation_conflict(&anchor, transaction);
             }
-            if !scoped_identity && !encode_intent(intent, &mut legacy) {
-                counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
+            MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { anchor } => {
+                self.partial_writes.park_delete_legacy_ambiguous(&anchor);
+            }
+            MrfLifecycleCommand::List {
+                after,
+                limit,
+                response,
+                _permit,
+            } => {
+                if !response.is_closed() {
+                    let _ = response.send(self.list_unverified_legacy(after, limit));
+                }
+                return;
+            }
+            MrfLifecycleCommand::Get { id, response, _permit } => {
+                if !response.is_closed() {
+                    let result = if self.replay_readable {
+                        Ok(management::MrfResponsibilityObservation {
+                            contract_version: 1,
+                            observed_at_ms: management::now_ms(),
+                            responsibility: self.partial_writes.responsibility(id),
+                        })
+                    } else {
+                        Err(MrfLifecycleControlError::CheckpointUnreadable)
+                    };
+                    let _ = response.send(result);
+                }
+                return;
+            }
+            MrfLifecycleCommand::Recheck {
+                responsibility_id,
+                expected_bucket_incarnation_id,
+                response,
+            } => {
+                let result = self
+                    .recheck_legacy_generation(manager, responsibility_id, expected_bucket_incarnation_id)
+                    .await;
+                let _ = response.send(result);
+            }
+            MrfLifecycleCommand::Refresh {
+                responsibility_id,
+                expected_bucket_incarnation_id,
+                response,
+            } => {
+                let result = self
+                    .refresh_legacy_generation(manager, responsibility_id, expected_bucket_incarnation_id)
+                    .await;
+                let _ = response.send(result);
+            }
+            MrfLifecycleCommand::AcceptUnverifiedRisk { request, response } => {
+                let result = self.accept_legacy_risk(manager, request).await;
+                let _ = response.send(result);
             }
         }
-        (authoritative, legacy)
+        self.publish_metrics();
+    }
+
+    fn snapshot(&self) -> MrfCheckpointRecords {
+        let journal_bytes = self
+            .queue
+            .journal_bytes
+            .saturating_add(self.partial_writes.checkpoint_bytes().journal);
+        let mut authoritative = Vec::with_capacity(journal_bytes.min(self.config.journal_max_bytes));
+        let mut legacy_prefix_len = 0;
+        let mut legacy = None;
+        for intent in self.queue.intents() {
+            let _ = append_checkpoint_intent(&mut authoritative, &mut legacy_prefix_len, &mut legacy, intent);
+        }
+        // Bind the lifecycle record to the exact published bytes, including
+        // the record CRC, without running the codec a second time.
+        let lifecycle = self.partial_writes.checkpoint_records(|intent| {
+            append_checkpoint_intent(&mut authoritative, &mut legacy_prefix_len, &mut legacy, intent)
+                .map(|bytes| sha2::Sha256::digest(bytes).into())
+        });
+        let authoritative = bytes::Bytes::from(authoritative);
+        let legacy = legacy.map_or_else(|| authoritative.slice(..legacy_prefix_len), bytes::Bytes::from);
+        MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle,
+        }
     }
 
     async fn flush(&mut self) -> bool {
-        let (authoritative, legacy) = self.snapshot();
+        // A new snapshot or compatibility mirror must never replace an owner
+        // whose lifecycle records this process could not read completely.
+        if !self.replay_readable {
+            return false;
+        }
+        if self.partial_writes.pending_lifecycle_transition.is_some() {
+            return self.flush_pending_lifecycle(None).await;
+        }
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle,
+        } = self.snapshot();
+        if lifecycle.len() != self.partial_writes.depth() {
+            return false;
+        }
         let lifecycle_byte_limit = self.config.journal_max_bytes.saturating_mul(4);
-        let lifecycle_checkpoint = if self.partial_writes.depth() == 0 {
+        let lifecycle_checkpoint = if lifecycle.is_empty() {
             None
         } else {
-            let records = self.partial_writes.checkpoint_records(intent_digest);
-            (records.len() == self.partial_writes.depth())
-                .then(|| {
-                    encode_mrf_lifecycle_checkpoint(
-                        self.checkpoint_owner,
-                        self.next_checkpoint_sequence,
-                        records,
-                        lifecycle_byte_limit,
-                    )
-                })
-                .flatten()
+            let Some(checkpoint) = encode_mrf_lifecycle_checkpoint(
+                self.lifecycle_format_version,
+                self.checkpoint_owner,
+                self.next_checkpoint_sequence,
+                lifecycle,
+                lifecycle_byte_limit,
+            ) else {
+                return false;
+            };
+            Some(bytes::Bytes::from(checkpoint))
         };
-        let lifecycle_ready = self.partial_writes.depth() == 0 || lifecycle_checkpoint.is_some();
         let (committed_persisted, committed_on_disk) = if authoritative.is_empty() {
             (true, false)
-        } else if !lifecycle_ready {
-            (false, false)
         } else {
-            match snapshot::publish_committed_snapshot_with_companion(
+            match snapshot::publish_committed_snapshot_with_companion_guarded(
                 &journal_disks().await,
                 self.checkpoint_owner,
                 self.next_checkpoint_sequence,
-                &authoritative,
+                snapshot::SnapshotPayload::Shared(&authoritative),
                 self.config.journal_max_bytes,
                 lifecycle_checkpoint
-                    .as_deref()
-                    .map(|bytes| (&MRF_LIFECYCLE_PATHS, bytes, lifecycle_byte_limit)),
+                    .as_ref()
+                    .map(|bytes| (&MRF_LIFECYCLE_PATHS, snapshot::SnapshotPayload::Shared(bytes), lifecycle_byte_limit)),
+                |_| std::future::ready(true),
             )
             .await
             {
@@ -1199,7 +1972,178 @@ impl MrfRuntime {
                 }
             }
         };
-        let authoritative_persisted = write_journal(MRF_SCOPED_JOURNAL_PATH, &authoritative).await;
+        self.finish_flush(&authoritative, &legacy, committed_persisted, committed_on_disk)
+            .await
+    }
+
+    async fn pending_lifecycle_commit_matches(
+        &self,
+        authoritative: &[u8],
+        lifecycle: &[u8],
+    ) -> Result<bool, snapshot::SnapshotError> {
+        let Some(checkpoint) = snapshot::inspect_local_committed_snapshot(self.config.journal_max_bytes).await? else {
+            return Ok(false);
+        };
+        if checkpoint.owner() != self.checkpoint_owner
+            || checkpoint.sequence() != self.next_checkpoint_sequence
+            || checkpoint.payload() != authoritative
+        {
+            return Ok(false);
+        }
+        let companion = snapshot::read_committed_companion(
+            &journal_disks().await,
+            self.checkpoint_owner,
+            self.next_checkpoint_sequence,
+            &MRF_LIFECYCLE_PATHS,
+            self.config.journal_max_bytes,
+            self.config.journal_max_bytes.saturating_mul(4),
+        )
+        .await?;
+        Ok(companion.as_deref() == Some(lifecycle))
+    }
+
+    async fn flush_pending_lifecycle(&mut self, proof: Option<EcstoreMrfLifecycleWriterFleetProofToken>) -> bool {
+        if !self.replay_readable {
+            return false;
+        }
+        let now = self.clock().now_instant();
+        let Some(pending) = self.partial_writes.pending_lifecycle_transition.as_mut() else {
+            return false;
+        };
+        if now < pending.next_attempt {
+            return false;
+        }
+        pending.next_attempt = now
+            + self
+                .config
+                .admission_backoff
+                .clamp(Duration::from_secs(5), Duration::from_secs(60));
+        let intent = pending.intent.clone();
+        let record = pending.record.clone();
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle: mut records,
+        } = self.snapshot();
+        if records.len() != self.partial_writes.depth() {
+            return false;
+        }
+        let Some(current) = records.iter_mut().find(|current| {
+            current.responsibility_id == record.responsibility_id && current.intent_digest == record.intent_digest
+        }) else {
+            return false;
+        };
+        if !matches!(current.state, partial_write::ResponsibilityState::Active {})
+            || current.source_bucket_incarnation_id.is_some()
+        {
+            return false;
+        }
+        *current = record.clone();
+        let lifecycle_limit = self.config.journal_max_bytes.saturating_mul(4);
+        let Some(lifecycle) = encode_mrf_lifecycle_checkpoint(
+            MRF_LIFECYCLE_FORMAT_VERSION_V2,
+            self.checkpoint_owner,
+            self.next_checkpoint_sequence,
+            records,
+            lifecycle_limit,
+        ) else {
+            return false;
+        };
+        let lifecycle = bytes::Bytes::from(lifecycle);
+        // A lost publication result must not regenerate the body or downgrade
+        // the owner. An exact committed readback resolves it without new writes.
+        let already_committed = match self.pending_lifecycle_commit_matches(&authoritative, &lifecycle).await {
+            Ok(committed) => committed,
+            Err(_) => return false,
+        };
+        let authoritative = if already_committed {
+            authoritative
+        } else {
+            let proof = match proof {
+                Some(proof) => proof,
+                None => {
+                    let Some(proof) =
+                        ecstore_acquire_mrf_lifecycle_writer_fleet_proof(MRF_LIFECYCLE_READER_MAX_FORMAT_VERSION).await
+                    else {
+                        counter!("rustfs_heal_mrf_lifecycle_writer_blocked_total", "reason" => "reader_fleet").increment(1);
+                        return false;
+                    };
+                    proof
+                }
+            };
+            let disks = journal_disks().await;
+            let owner = self.checkpoint_owner;
+            let sequence = self.next_checkpoint_sequence;
+            let limit = self.config.journal_max_bytes;
+            // The task and native CAS workers share one permit. A dropped
+            // waiter or disk timeout cannot release a still-running worker.
+            let published = tokio::spawn(async move {
+                let proof = Arc::new(proof);
+                // All replicas share one fresh pre-commit observation; native
+                // workers still check expiry and revocation independently.
+                let observed = tokio::sync::OnceCell::new();
+                let result = ecstore_with_mrf_lifecycle_writer_fleet_proof(
+                    Arc::clone(&proof),
+                    snapshot::publish_committed_snapshot_with_companion_guarded(
+                        &disks,
+                        owner,
+                        sequence,
+                        snapshot::SnapshotPayload::Shared(&authoritative),
+                        limit,
+                        Some((&MRF_LIFECYCLE_PATHS, snapshot::SnapshotPayload::Shared(&lifecycle), lifecycle_limit)),
+                        |stage| {
+                            let proof = &proof;
+                            let observed = &observed;
+                            async move {
+                                if matches!(stage, snapshot::SnapshotPublicationStage::Manifest)
+                                    && !*observed
+                                        .get_or_init(|| ecstore_mrf_lifecycle_writer_fleet_proof_matches(proof))
+                                        .await
+                                {
+                                    return false;
+                                }
+                                ecstore_mrf_lifecycle_writer_fleet_proof_current(proof)
+                            }
+                        },
+                    ),
+                )
+                .await;
+                (result, authoritative, lifecycle)
+            })
+            .await;
+            let Ok((result, authoritative, lifecycle)) = published else {
+                return false;
+            };
+            if result.is_err()
+                && !self
+                    .pending_lifecycle_commit_matches(&authoritative, &lifecycle)
+                    .await
+                    .unwrap_or(false)
+            {
+                return false;
+            }
+            authoritative
+        };
+        if !self.partial_writes.restore_state(&intent, &record) {
+            return false;
+        }
+        self.partial_writes.pending_lifecycle_transition = None;
+        self.lifecycle_format_version = MRF_LIFECYCLE_FORMAT_VERSION_V2;
+        self.runtime_checkpoint = Some((self.checkpoint_owner, self.next_checkpoint_sequence));
+        self.next_checkpoint_sequence = self.next_checkpoint_sequence.saturating_add(1);
+        self.journal_on_disk = true;
+        self.dirty = true;
+        self.finish_flush(&authoritative, &legacy, true, true).await
+    }
+
+    async fn finish_flush(
+        &mut self,
+        authoritative: &bytes::Bytes,
+        legacy: &bytes::Bytes,
+        committed_persisted: bool,
+        committed_on_disk: bool,
+    ) -> bool {
+        let authoritative_persisted = write_journal(MRF_SCOPED_JOURNAL_PATH, authoritative).await;
         if !authoritative.is_empty() {
             counter!("rustfs_heal_mrf_journal_fsync_total").increment(1);
         }
@@ -1208,7 +2152,7 @@ impl MrfRuntime {
         // snapshot has reached at least one disk. This ordering prevents an
         // old reader from observing a newer epoch that a new reader cannot
         // see when the canonical write is unavailable.
-        let legacy_persisted = authoritative_persisted && write_journal(MRF_JOURNAL_PATH, &legacy).await;
+        let legacy_persisted = authoritative_persisted && write_journal(MRF_JOURNAL_PATH, legacy).await;
         let lifecycle_persisted = if self.partial_writes.depth() == 0 {
             let mut all_deleted = true;
             for path in MRF_LIFECYCLE_PATHS {
@@ -1216,7 +2160,7 @@ impl MrfRuntime {
             }
             all_deleted
         } else {
-            lifecycle_checkpoint.is_some() && committed_persisted
+            committed_persisted
         };
         // Keep dirty until the committed checkpoint, authoritative snapshot,
         // and compatibility mirror have all been accepted; otherwise a
@@ -1237,20 +2181,45 @@ impl MrfRuntime {
     /// Drain pending intents into the heal manager until it is full, the
     /// queue empties, or attempts are exhausted.
     async fn dispatch_partial_writes(&mut self, manager: &HealManager) {
-        if self
+        if self.partial_writes.pending_lifecycle_transition.is_some() {
+            return;
+        }
+        let changed = self
             .partial_writes
             .dispatch_collecting_lifecycle_change(manager, &self.config)
-            .await
+            .await;
+        if self.config.lifecycle_v2_writer_enabled
+            && let Some(candidate) = self.partial_writes.take_unresolved_generation_candidate()
         {
+            if let Some(proof) = ecstore_acquire_mrf_lifecycle_writer_fleet_proof(MRF_LIFECYCLE_READER_MAX_FORMAT_VERSION).await {
+                self.partial_writes.pending_lifecycle_transition = Some(candidate);
+                self.dirty = true;
+                self.flush_pending_lifecycle(Some(proof)).await;
+                return;
+            }
+            counter!("rustfs_heal_mrf_lifecycle_writer_blocked_total", "reason" => "reader_fleet").increment(1);
+        }
+        if changed {
+            // Leave the transition for the next flush: the admission batch's
+            // own flush already persisted the responsibility, and the flush
+            // tick bounds the in-memory window. Flushing here rewrote the
+            // full snapshot and lifecycle a second time per admission batch
+            // (rustfs/rustfs#10211).
             self.dirty = true;
-            self.flush().await;
         }
     }
 
     async fn dispatch(&mut self, manager: &HealManager) {
+        if !self.replay_readable || self.partial_writes.pending_lifecycle_transition.is_some() {
+            return;
+        }
+        self.discharge_durable_replay_anchors();
         self.dispatch_partial_writes(manager).await;
+        if self.partial_writes.pending_lifecycle_transition.is_some() {
+            return;
+        }
         if let Some(until) = self.backoff_until {
-            if tokio::time::Instant::now() < until {
+            if self.clock().now_instant() < until {
                 return;
             }
             self.backoff_until = None;
@@ -1263,6 +2232,9 @@ impl MrfRuntime {
                 }
                 if self.flush().await {
                     self.dispatch_partial_writes(manager).await;
+                }
+                if self.partial_writes.pending_lifecycle_transition.is_some() {
+                    return;
                 }
                 continue;
             }
@@ -1283,7 +2255,7 @@ impl MrfRuntime {
                         continue;
                     }
                     self.queue.push_back(intent);
-                    self.backoff_until = Some(tokio::time::Instant::now() + self.config.admission_backoff);
+                    self.backoff_until = Some(self.clock().now_instant() + self.config.admission_backoff);
                     break;
                 }
                 Ok(HealAdmissionResult::Dropped(_)) => {
@@ -1298,7 +2270,7 @@ impl MrfRuntime {
                         continue;
                     }
                     self.queue.push_back(intent);
-                    self.backoff_until = Some(tokio::time::Instant::now() + self.config.admission_backoff);
+                    self.backoff_until = Some(self.clock().now_instant() + self.config.admission_backoff);
                     break;
                 }
             }
@@ -1319,6 +2291,9 @@ impl MrfRuntime {
     }
 
     async fn delete_idle_recovery_anchors(&mut self) -> bool {
+        if !self.replay_readable {
+            return false;
+        }
         let runtime_deleted = match self.runtime_checkpoint {
             Some((owner, sequence)) => {
                 match snapshot::delete_committed_snapshots_through(owner, sequence, self.config.journal_max_bytes).await {
@@ -1350,31 +2325,35 @@ impl MrfRuntime {
     }
 
     fn discharge_durable_replay_anchors(&mut self) {
+        if self.durable_replay_anchors.is_empty() && self.partial_writes.anchors().next().is_none() {
+            return;
+        }
+        if !rustfs_common::mrf_channel::mrf_durable_repair_events_may_be_pending() {
+            // Keep the nonempty-anchor publication. An empty observation
+            // acknowledges nothing; concurrent events can wait or be evicted.
+            self.publish_metrics();
+            return;
+        }
         let mut anchors: Vec<_> = self
             .durable_replay_anchors
             .iter()
             .chain(self.partial_writes.anchors())
             .cloned()
             .collect();
-        if anchors.is_empty() {
-            return;
+        let buckets = anchors.iter().map(|anchor| anchor.bucket.as_ref()).collect();
+        let legacy = rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for_buckets(&buckets);
+        if rustfs_common::mrf_channel::consume_recorded_verified_mrf_repair_events(&mut anchors) != 0 {
+            let remaining: HashSet<_> = anchors.into_iter().collect();
+            let previous_replay_anchor_count = self.durable_replay_anchors.len();
+            self.durable_replay_anchors.retain(|anchor| remaining.contains(anchor));
+            let replay_anchors_changed = self.durable_replay_anchors.len() != previous_replay_anchor_count;
+            let partial_writes_changed = self.partial_writes.retain_unproven(&remaining);
+            self.dirty |= replay_anchors_changed || partial_writes_changed;
         }
-        let mut buckets: Vec<Arc<str>> = anchors.iter().map(|anchor| anchor.bucket.clone()).collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        for bucket in &buckets {
-            rustfs_common::mrf_channel::consume_recorded_verified_mrf_repair_events_for(bucket.as_ref(), &mut anchors);
-        }
-        let remaining: HashSet<_> = anchors.into_iter().collect();
-        let previous_replay_anchor_count = self.durable_replay_anchors.len();
-        self.durable_replay_anchors.retain(|anchor| remaining.contains(anchor));
-        let replay_anchors_changed = self.durable_replay_anchors.len() != previous_replay_anchor_count;
-        self.dirty |= replay_anchors_changed || self.partial_writes.retain_unproven(&remaining);
-        for bucket in buckets {
-            for event in rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(bucket.as_ref()) {
-                if self.partial_writes.park_unverified_legacy(&event.anchor) {
-                    self.dirty = true;
-                }
+        // Exact discharge takes precedence over held notices from this batch.
+        for event in legacy {
+            if self.partial_writes.park_unverified_legacy(&event.anchor) {
+                self.dirty = true;
             }
         }
         self.publish_metrics();
@@ -1383,28 +2362,21 @@ impl MrfRuntime {
     fn publish_metrics(&self) {
         gauge!("rustfs_heal_mrf_queue_depth").set(metric_f64(self.queue.depth() + self.partial_writes.depth()));
         gauge!("rustfs_heal_mrf_queue_bytes").set(metric_f64(self.queue.bytes() + self.partial_writes.bytes()));
-        let held = self.partial_writes.unverified_legacy_count();
-        gauge!("rustfs_heal_mrf_unverified_legacy").set(metric_f64(held));
-        gauge!("rustfs_heal_mrf_legacy_generation_unknown")
-            .set(metric_f64(self.partial_writes.legacy_generation_unknown_count()));
-        gauge!("rustfs_heal_mrf_bucket_incarnation_changed")
-            .set(metric_f64(self.partial_writes.bucket_incarnation_changed_count()));
-        gauge!("rustfs_heal_mrf_operator_accepted_unverified")
-            .set(metric_f64(self.partial_writes.operator_accepted_unverified_count()));
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or_default();
-        let oldest_age_seconds = self
-            .partial_writes
-            .oldest_unverified_legacy_enqueued_at_ms()
+        let lifecycle = self.partial_writes.lifecycle_summary();
+        gauge!("rustfs_heal_mrf_unverified_legacy").set(metric_f64(lifecycle.held_count));
+        gauge!("rustfs_heal_mrf_legacy_generation_unknown").set(metric_f64(lifecycle.legacy_generation_unknown_count));
+        gauge!("rustfs_heal_mrf_bucket_incarnation_changed").set(metric_f64(lifecycle.bucket_incarnation_changed_count));
+        gauge!("rustfs_heal_mrf_operator_accepted_unverified").set(metric_f64(lifecycle.operator_accepted_count));
+        management::publish_summary(self, &lifecycle);
+        let now_ms = self.clock().now_unix_millis();
+        let oldest_age_seconds = lifecycle
+            .oldest_unverified_legacy_enqueued_at_ms
             .map(|held_since_ms| now_ms.saturating_sub(held_since_ms) / 1_000)
             .unwrap_or_default();
         gauge!("rustfs_heal_mrf_unverified_legacy_oldest_age_seconds")
             .set(metric_f64(usize::try_from(oldest_age_seconds).unwrap_or(usize::MAX)));
-        let oldest_operator_accepted_age_seconds = self
-            .partial_writes
-            .oldest_operator_accepted_at_ms()
+        let oldest_operator_accepted_age_seconds = lifecycle
+            .oldest_operator_accepted_at_ms
             .map(|accepted_at_ms| now_ms.saturating_sub(accepted_at_ms) / 1_000)
             .unwrap_or_default();
         gauge!("rustfs_heal_mrf_operator_accepted_unverified_oldest_age_seconds")
@@ -1430,6 +2402,20 @@ fn map_mrf_lifecycle_state_error(error: &'static str) -> MrfLifecycleControlErro
 /// ordinary MRF kill-switch.
 /// Public for integration tests that drive the real consumer loop.
 pub fn spawn_mrf_consumer(manager: Arc<HealManager>) {
+    let _ = spawn_mrf_consumer_with_stop(manager, None);
+}
+
+pub(crate) fn spawn_owned_mrf_consumer(
+    manager: Arc<HealManager>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    spawn_mrf_consumer_with_stop(manager, Some(stop))
+}
+
+fn spawn_mrf_consumer_with_stop(
+    manager: Arc<HealManager>,
+    stop: Option<tokio_util::sync::CancellationToken>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let enabled = rustfs_utils::get_env_bool(rustfs_config::ENV_HEAL_MRF_ENABLE, rustfs_config::DEFAULT_HEAL_MRF_ENABLE);
     rustfs_common::mrf_channel::set_mrf_delivery_enabled(enabled);
     if !enabled {
@@ -1451,13 +2437,21 @@ pub fn spawn_mrf_consumer(manager: Arc<HealManager>) {
                     error = err,
                     "MRF channel initialization failed; intents will be dropped at producers"
                 );
-                return;
+                return None;
             }
         };
-    tokio::spawn(async move {
-        run_mrf_consumer(manager, receiver, durable_receiver, lifecycle_receiver).await;
-    });
+    let task = match stop {
+        Some(stop) => tokio::spawn(run_mrf_consumer_with_stop(
+            manager,
+            receiver,
+            durable_receiver,
+            lifecycle_receiver,
+            Some(stop),
+        )),
+        None => tokio::spawn(run_mrf_consumer(manager, receiver, durable_receiver, lifecycle_receiver)),
+    };
     tracing::info!(target: "rustfs::heal::mrf", "MRF intent consumer started");
+    Some(task)
 }
 
 /// Replay the journal once for integration tests, publishing a durable
@@ -1467,22 +2461,24 @@ pub fn spawn_mrf_consumer(manager: Arc<HealManager>) {
 /// The live consumer invokes [`replay_into`] directly at startup.
 pub async fn replay_journal_once(manager: &Arc<HealManager>) -> usize {
     let config = MrfConsumerConfig::default();
-    let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let mut backoff_until: Option<tokio::time::Instant> = None;
-    let replay = replay_into(manager, &mut queue, &mut backoff_until).await;
+    let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+    let mut backoff_until: Option<HealInstant> = None;
+    let replay = replay_into(manager, &mut queue, &mut backoff_until, config.journal_max_bytes).await;
     if replay.partial_writes.is_empty() {
         return replay.replayed;
     }
     let mut runtime = MrfRuntime {
-        partial_writes: PartialWrites::default(),
+        partial_writes: PartialWrites::with_runtime(manager.runtime().clone()),
         queue,
         config,
-        checkpoint_owner: Uuid::new_v4(),
+        checkpoint_owner: manager.runtime().gen_uuid_v4(),
         next_checkpoint_sequence: replay.next_checkpoint_sequence,
+        lifecycle_format_version: replay.lifecycle_format_version,
         new_since_flush: 0,
         dirty: false,
         journal_on_disk: replay.journal_on_disk,
         retain_replay_journal: replay.retain_journal_for_replay,
+        replay_readable: replay.source_readable,
         durable_replay_anchors: replay.durable_replay_anchors,
         replay_cleanup: replay.cleanup,
         runtime_checkpoint: None,
@@ -1498,10 +2494,12 @@ struct ReplayOutcome {
     replayed: usize,
     journal_on_disk: bool,
     retain_journal_for_replay: bool,
+    source_readable: bool,
     durable_replay_anchors: Vec<MrfDurableRepairAnchor>,
     partial_writes: Vec<(MrfIntent, Option<ResponsibilityCheckpoint>)>,
     cleanup: Option<ReplayCleanup>,
     next_checkpoint_sequence: u64,
+    lifecycle_format_version: u8,
 }
 
 fn replay_must_retain_journal(
@@ -1520,41 +2518,72 @@ enum ReplayCleanup {
 }
 
 struct ReplaySource {
-    data: Vec<u8>,
+    intents: Vec<MrfIntent>,
+    truncated_bytes: usize,
     cleanup: ReplayCleanup,
-    lifecycle: HashMap<[u8; 32], VecDeque<ResponsibilityCheckpoint>>,
+    lifecycle: VecDeque<ResponsibilityCheckpoint>,
+    lifecycle_format_version: u8,
 }
 
-fn take_lifecycle_record(
-    lifecycle: &mut HashMap<[u8; 32], VecDeque<ResponsibilityCheckpoint>>,
-    intent_digest: [u8; 32],
-) -> Option<ResponsibilityCheckpoint> {
-    let records = lifecycle.get_mut(&intent_digest)?;
-    let record = records.pop_front();
-    if records.is_empty() {
-        lifecycle.remove(&intent_digest);
+// Bind every durable intent to its companion before rearming any responsibility.
+// Current writers emit journal and companion records in the same relative order.
+fn bind_replay_lifecycle(
+    intents: &[MrfIntent],
+    records: Vec<ResponsibilityCheckpoint>,
+) -> Result<VecDeque<ResponsibilityCheckpoint>, MrfReplayError> {
+    let mut digests = intents.iter().filter(|intent| intent.kind.is_durable()).map(intent_digest);
+    let mut ordered = VecDeque::from(records);
+
+    for index in 0..ordered.len() {
+        let digest = digests.next().flatten().ok_or(MrfReplayError::InvalidLifecycle)?;
+        if ordered[index].intent_digest == digest {
+            continue;
+        }
+
+        // Older checkpoints can be out of order. Keep FIFO order among
+        // records sharing a digest, since they may name different generations.
+        let mut unmatched = HashMap::<_, VecDeque<_>>::new();
+        for record in ordered.drain(index..) {
+            unmatched.entry(record.intent_digest).or_default().push_back(record);
+        }
+        for digest in std::iter::once(Some(digest)).chain(digests) {
+            let digest = digest.ok_or(MrfReplayError::InvalidLifecycle)?;
+            let std::collections::hash_map::Entry::Occupied(mut entry) = unmatched.entry(digest) else {
+                return Err(MrfReplayError::InvalidLifecycle);
+            };
+            ordered.push_back(entry.get_mut().pop_front().ok_or(MrfReplayError::InvalidLifecycle)?);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        return if unmatched.is_empty() {
+            Ok(ordered)
+        } else {
+            Err(MrfReplayError::InvalidLifecycle)
+        };
     }
-    record
+    if digests.next().is_some() {
+        return Err(MrfReplayError::InvalidLifecycle);
+    }
+    Ok(ordered)
 }
 
-async fn read_replay_source(
-    max_bytes: usize,
-    lifecycle_max_bytes: usize,
-) -> Result<Option<ReplaySource>, snapshot::SnapshotError> {
+async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Result<Option<ReplaySource>, MrfReplayError> {
     if let Some(committed) = snapshot::inspect_local_committed_snapshot(max_bytes).await? {
         let owner = committed.owner();
         let sequence = committed.sequence();
-        let records = read_mrf_lifecycle_checkpoint(owner, sequence, max_bytes, lifecycle_max_bytes)
-            .await
-            .unwrap_or_default();
-        let mut lifecycle: HashMap<[u8; 32], VecDeque<ResponsibilityCheckpoint>> = HashMap::with_capacity(records.len());
-        for record in records {
-            lifecycle.entry(record.intent_digest).or_default().push_back(record);
-        }
+        let (intents, truncated_bytes) = decode_journal(committed.payload());
+        let checkpoint = read_mrf_lifecycle_checkpoint(owner, sequence, max_bytes, lifecycle_max_bytes).await?;
+        let (lifecycle_format_version, lifecycle) = match checkpoint {
+            Some(checkpoint) => (checkpoint.format_version, bind_replay_lifecycle(&intents, checkpoint.records)?),
+            None => (MRF_LIFECYCLE_FORMAT_VERSION, VecDeque::new()),
+        };
         return Ok(Some(ReplaySource {
-            data: committed.payload().to_vec(),
+            intents,
+            truncated_bytes,
             cleanup: ReplayCleanup::Committed { owner, sequence },
             lifecycle,
+            lifecycle_format_version,
         }));
     }
     // The scoped file is a complete authoritative legacy snapshot. Fall back
@@ -1567,10 +2596,13 @@ async fn read_replay_source(
             None => return Ok(None),
         },
     };
+    let (intents, truncated_bytes) = decode_journal(&data);
     Ok(Some(ReplaySource {
-        data,
+        intents,
+        truncated_bytes,
         cleanup: ReplayCleanup::Legacy,
-        lifecycle: HashMap::new(),
+        lifecycle: VecDeque::new(),
+        lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
     }))
 }
 
@@ -1601,19 +2633,22 @@ async fn delete_replay_source(cleanup: ReplayCleanup, max_bytes: usize) -> bool 
 async fn replay_into(
     manager: &Arc<HealManager>,
     queue: &mut MrfQueue,
-    backoff_until: &mut Option<tokio::time::Instant>,
+    backoff_until: &mut Option<HealInstant>,
+    journal_max_bytes: usize,
 ) -> ReplayOutcome {
-    let source = match read_replay_source(queue.byte_budget, queue.byte_budget.saturating_mul(4)).await {
+    let source = match read_replay_source(journal_max_bytes, journal_max_bytes.saturating_mul(4)).await {
         Ok(Some(source)) => source,
         Ok(None) => {
             return ReplayOutcome {
                 replayed: 0,
                 journal_on_disk: false,
                 retain_journal_for_replay: false,
+                source_readable: true,
                 durable_replay_anchors: Vec::new(),
                 partial_writes: Vec::new(),
                 cleanup: None,
                 next_checkpoint_sequence: 1,
+                lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             };
         }
         Err(err) => {
@@ -1626,10 +2661,12 @@ async fn replay_into(
                 replayed: 0,
                 journal_on_disk: true,
                 retain_journal_for_replay: true,
+                source_readable: false,
                 durable_replay_anchors: Vec::new(),
                 partial_writes: Vec::new(),
                 cleanup: None,
                 next_checkpoint_sequence: 1,
+                lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             };
         }
     };
@@ -1638,11 +2675,10 @@ async fn replay_into(
         ReplayCleanup::Legacy => 1,
         ReplayCleanup::Committed { sequence, .. } => sequence.saturating_add(1),
     };
-    let data = source.data;
     let mut lifecycle = source.lifecycle;
-    let (decoded, truncated) = decode_journal(&data);
-    let replayed = decoded.len();
-    let intents = decoded;
+    let intents = source.intents;
+    let truncated = source.truncated_bytes;
+    let replayed = intents.len();
     if truncated > 0 {
         tracing::warn!(
             target: "rustfs::heal::mrf",
@@ -1663,8 +2699,20 @@ async fn replay_into(
     let mut accepted_without_durable_anchor = false;
     let mut durable_replay_anchors = Vec::new();
     let mut partial_writes = Vec::new();
+    let mut retired_system_metadata = 0usize;
     for mut intent in intents {
-        if intent.kind.is_durable() {
+        let durable = intent.kind.is_durable();
+        let restored = if durable { lifecycle.pop_front() } else { None };
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            // System metadata buckets (`.rustfs.sys` / `.minio.sys`) have no
+            // user-bucket incarnation and cannot be discharged by user-bucket
+            // MRF proofs. Retire pre-existing replay entries cleanly so they do
+            // not persist forever as `legacy_generation_unknown`.
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            retired_system_metadata = retired_system_metadata.saturating_add(1);
+            continue;
+        }
+        if durable {
             if !matches!(
                 rustfs_common::mrf_channel::try_rearm_mrf_replay_intent(&mut intent),
                 MrfIngressResult::Enqueued
@@ -1673,25 +2721,24 @@ async fn replay_into(
                 rustfs_common::mrf_channel::release_mrf_intent(&intent);
                 continue;
             }
-            if let Some(anchor) = manager.durable_mrf_repair_anchor(&intent).await {
+            if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&intent).await {
                 durable_replay_anchors.push(anchor);
             }
-            let restored = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
             partial_writes.push((intent, restored));
             continue;
         }
-        let result = queue.try_push_typed(intent.clone());
-        match result {
-            MrfQueuePushResult::Enqueued => {}
-            MrfQueuePushResult::Coalesced => rustfs_common::mrf_channel::release_mrf_intent(&intent),
-            MrfQueuePushResult::Rejected => {
-                rearm_incomplete = true;
-                rustfs_common::mrf_channel::release_mrf_intent(&intent);
-            }
+        if queue.try_push_typed(intent) == MrfQueuePushResult::Rejected {
+            rearm_incomplete = true;
         }
     }
-    if lifecycle.values().any(|records| !records.is_empty()) {
-        rearm_incomplete = true;
+    if retired_system_metadata > 0 {
+        tracing::info!(
+            target: "rustfs::heal::mrf",
+            retired_system_metadata,
+            "Retired pre-existing system-metadata MRF responsibilities during startup replay"
+        );
+        counter!("rustfs_heal_mrf_retired_system_metadata_total")
+            .increment(u64::try_from(retired_system_metadata).unwrap_or(u64::MAX));
     }
 
     // Drain the replayed intents immediately; whatever the manager refuses
@@ -1704,23 +2751,23 @@ async fn replay_into(
             ) {
                 queue.push_back(intent);
                 rearm_incomplete = true;
-                *backoff_until = Some(tokio::time::Instant::now());
+                *backoff_until = Some(manager.runtime().now_instant());
                 break;
             }
             if intent.kind.is_durable() {
                 // Adopt durable replay into its single checkpointed owner. The
                 // runtime dispatches it after publishing the successor, avoiding
                 // a duplicate task in the startup-replay and steady-state paths.
-                if let Some(anchor) = manager.durable_mrf_repair_anchor(&intent).await {
-                    durable_replay_anchors.push(anchor.clone());
+                if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&intent).await {
+                    durable_replay_anchors.push(anchor);
                 }
-                let restored = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
-                partial_writes.push((intent, restored));
+                // Work already armed in the queue has no record in this replay's companion.
+                partial_writes.push((intent, None));
                 continue;
             }
             match submit_mrf_heal_request(manager, &intent, None).await {
                 Ok(HealAdmissionResult::Accepted) | Ok(HealAdmissionResult::Merged) => {
-                    if let Some(anchor) = manager.durable_mrf_repair_anchor(&intent).await {
+                    if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&intent).await {
                         durable_replay_anchors.push(anchor);
                     } else {
                         accepted_without_durable_anchor = true;
@@ -1730,7 +2777,7 @@ async fn replay_into(
                     intent.attempts = intent.attempts.saturating_add(1);
                     if intent.attempts < MRF_MAX_ATTEMPTS {
                         queue.push_back(intent);
-                        *backoff_until = Some(tokio::time::Instant::now());
+                        *backoff_until = Some(manager.runtime().now_instant());
                     } else {
                         rearm_incomplete = true;
                         counter!("rustfs_heal_mrf_dropped_total", "reason" => "attempts_exhausted").increment(1);
@@ -1745,7 +2792,7 @@ async fn replay_into(
                     intent.attempts = intent.attempts.saturating_add(1);
                     if intent.attempts < MRF_MAX_ATTEMPTS {
                         queue.push_back(intent);
-                        *backoff_until = Some(tokio::time::Instant::now());
+                        *backoff_until = Some(manager.runtime().now_instant());
                     } else {
                         rearm_incomplete = true;
                         counter!("rustfs_heal_mrf_dropped_total", "reason" => "attempts_exhausted").increment(1);
@@ -1766,16 +2813,18 @@ async fn replay_into(
     let journal_on_disk = if must_retain_journal {
         true
     } else {
-        !delete_replay_source(cleanup, queue.byte_budget).await
+        !delete_replay_source(cleanup, journal_max_bytes).await
     };
     ReplayOutcome {
         replayed,
         journal_on_disk,
         retain_journal_for_replay,
+        source_readable: true,
         durable_replay_anchors,
         partial_writes,
         cleanup: journal_on_disk.then_some(cleanup),
         next_checkpoint_sequence,
+        lifecycle_format_version: source.lifecycle_format_version,
     }
 }
 
@@ -1783,21 +2832,34 @@ async fn replay_into(
 /// while persisting the pending snapshot.
 async fn run_mrf_consumer(
     manager: Arc<HealManager>,
+    receiver: mpsc::Receiver<MrfIntent>,
+    durable_receiver: mpsc::Receiver<MrfDurableSubmission>,
+    lifecycle_receiver: mpsc::Receiver<MrfLifecycleCommand>,
+) {
+    run_mrf_consumer_with_stop(manager, receiver, durable_receiver, lifecycle_receiver, None).await;
+}
+
+async fn run_mrf_consumer_with_stop(
+    manager: Arc<HealManager>,
     mut receiver: mpsc::Receiver<MrfIntent>,
     mut durable_receiver: mpsc::Receiver<MrfDurableSubmission>,
     mut lifecycle_receiver: mpsc::Receiver<MrfLifecycleCommand>,
+    stop: Option<tokio_util::sync::CancellationToken>,
 ) {
     let config = MrfConsumerConfig::default();
+    let heal_runtime = manager.runtime().clone();
     let mut runtime = MrfRuntime {
-        partial_writes: PartialWrites::default(),
-        queue: MrfQueue::new(config.queue_capacity, config.journal_max_bytes),
+        partial_writes: PartialWrites::with_runtime(heal_runtime.clone()),
+        queue: MrfQueue::new(config.queue_capacity, config.queue_max_bytes),
         config: config.clone(),
-        checkpoint_owner: Uuid::new_v4(),
+        checkpoint_owner: heal_runtime.gen_uuid_v4(),
         next_checkpoint_sequence: 1,
+        lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
         new_since_flush: 0,
         dirty: false,
         journal_on_disk: false,
         retain_replay_journal: false,
+        replay_readable: true,
         durable_replay_anchors: Vec::new(),
         replay_cleanup: None,
         runtime_checkpoint: None,
@@ -1806,12 +2868,14 @@ async fn run_mrf_consumer(
 
     // Replay reads the journal and re-arms intents. The startup journal stays
     // on disk whenever any replayed intent still needs a successor snapshot.
-    let replay = replay_into(&manager, &mut runtime.queue, &mut runtime.backoff_until).await;
+    let replay = replay_into(&manager, &mut runtime.queue, &mut runtime.backoff_until, runtime.config.journal_max_bytes).await;
     runtime.journal_on_disk = replay.journal_on_disk;
     runtime.retain_replay_journal = replay.retain_journal_for_replay;
+    runtime.replay_readable = replay.source_readable;
     runtime.durable_replay_anchors = replay.durable_replay_anchors;
     runtime.replay_cleanup = replay.cleanup;
     runtime.next_checkpoint_sequence = replay.next_checkpoint_sequence;
+    runtime.lifecycle_format_version = replay.lifecycle_format_version;
     runtime.adopt_replayed_partial_writes(replay.partial_writes);
     // Anything still pending (e.g. the manager was full and backoff armed)
     // must be re-persisted by the next flush before replay can delete the
@@ -1827,15 +2891,91 @@ async fn run_mrf_consumer(
     }
     runtime.publish_metrics();
 
-    let mut flush_tick = tokio::time::interval(runtime.config.flush_interval);
-    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut flush_tick = heal_runtime.interval_delay(runtime.config.flush_interval);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
+    let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut held_probe = tokio::task::JoinSet::new();
+    let mut retirement_probe = tokio::task::JoinSet::new();
+    let mut next_held_probe = heal_runtime.now_instant();
+    let peer_recovery_notify = Arc::new(tokio::sync::Notify::new());
+    let durable_discharge_notify = Arc::new(tokio::sync::Notify::new());
+    let _clear_durable_discharge_waker = if !heal_runtime.is_dst() {
+        {
+            let notify = Arc::clone(&peer_recovery_notify);
+            rustfs_common::mrf_channel::register_mrf_peer_recovery_waker(Arc::new(move || {
+                notify.notify_one();
+            }));
+        }
+        {
+            let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(Arc::clone(&durable_discharge_notify));
+        }
+        Some(ClearDurableDischargeWaker(Arc::clone(&durable_discharge_notify)))
+    } else {
+        None
+    };
 
     loop {
+        if stop.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+            return;
+        }
+        if runtime.partial_writes.pending_lifecycle_transition.is_some() {
+            tokio::select! {
+                _ = async {
+                    match &stop {
+                        Some(stop) => stop.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                    return;
+                }
+                received = durable_receiver.recv_many(&mut durable_batch, runtime.config.replay_batch) => {
+                    if received == 0 {
+                        if stop.is_some() {
+                            finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                        }
+                        return;
+                    }
+                    for submission in durable_batch.drain(..) {
+                        let _ = submission.response.send(Err(MrfDurableAdmissionError::Persistence));
+                    }
+                }
+                command = lifecycle_receiver.recv() => {
+                    let Some(command) = command else {
+                        if stop.is_some() {
+                            finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                        }
+                        return;
+                    };
+                    runtime.handle_lifecycle_command(manager.as_ref(), command).await;
+                }
+                _ = flush_tick.tick() => {
+                    runtime.flush().await;
+                    runtime.publish_metrics();
+                }
+            }
+            continue;
+        }
         tokio::select! {
+            _ = async {
+                match &stop {
+                    Some(stop) => stop.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                return;
+            }
             received = durable_receiver.recv_many(&mut durable_batch, runtime.config.replay_batch) => {
                 if received == 0 {
+                    if stop.is_some() {
+                        finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                    }
                     return;
                 }
                 let mut responses = Vec::with_capacity(received);
@@ -1855,49 +2995,55 @@ async fn run_mrf_consumer(
             }
             command = lifecycle_receiver.recv() => {
                 let Some(command) = command else {
+                    if stop.is_some() {
+                        finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                    }
                     return;
                 };
-                match command {
-                    MrfLifecycleCommand::List { after, limit, response } => {
-                        let _ = response.send(runtime.list_unverified_legacy(after, limit));
+                runtime.handle_lifecycle_command(manager.as_ref(), command).await;
+            }
+            _ = peer_recovery_notify.notified() => {
+                runtime.backoff_until = None;
+                runtime.discharge_durable_replay_anchors();
+                let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
+                runtime.dispatch(manager.as_ref()).await;
+                if runtime.dirty {
+                    runtime.flush().await;
+                }
+                runtime.publish_metrics();
+            }
+            _ = durable_discharge_notify.notified() => {
+                runtime.discharge_durable_replay_anchors();
+                match tick_action(
+                    runtime.dirty,
+                    runtime.queue.depth() + runtime.partial_writes.depth(),
+                    runtime.journal_on_disk,
+                    runtime.retained_replay_journal(),
+                ) {
+                    TickAction::Flush => {
+                        runtime.flush().await;
+                        runtime.dispatch(manager.as_ref()).await;
                     }
-                    MrfLifecycleCommand::Recheck {
-                        responsibility_id,
-                        expected_bucket_incarnation_id,
-                        response,
-                    } => {
-                        let result = runtime
-                            .recheck_legacy_generation(
-                                manager.as_ref(),
-                                responsibility_id,
-                                expected_bucket_incarnation_id,
-                            )
-                            .await;
-                        let _ = response.send(result);
+                    TickAction::Retry => {
+                        runtime.dispatch(manager.as_ref()).await;
                     }
-                    MrfLifecycleCommand::Refresh {
-                        responsibility_id,
-                        expected_bucket_incarnation_id,
-                        response,
-                    } => {
-                        let result = runtime
-                            .refresh_legacy_generation(
-                                manager.as_ref(),
-                                responsibility_id,
-                                expected_bucket_incarnation_id,
-                            )
-                            .await;
-                        let _ = response.send(result);
+                    TickAction::DeleteJournal => {
+                        if runtime.delete_idle_recovery_anchors().await {
+                            runtime.journal_on_disk = false;
+                            gauge!("rustfs_heal_mrf_journal_bytes").set(0.0);
+                        }
                     }
-                    MrfLifecycleCommand::AcceptUnverifiedRisk { request, response } => {
-                        let result = runtime.accept_legacy_risk(manager.as_ref(), request).await;
-                        let _ = response.send(result);
-                    }
+                    TickAction::Idle => {}
                 }
                 runtime.publish_metrics();
             }
             received = receiver.recv_many(&mut batch, runtime.config.replay_batch) => {
                 if received == 0 {
+                    if stop.is_some() {
+                        finalize_mrf_consumer(&mut runtime, &mut receiver, &mut durable_receiver, &mut lifecycle_receiver).await;
+                        return;
+                    }
                     // Channel closed: flush once more unless the snapshot is
                     // provably current AND idle (a dirty or pending state
                     // gets one last persist attempt, matching the shutdown
@@ -1912,30 +3058,7 @@ async fn run_mrf_consumer(
                     return;
                 }
                 for intent in batch.drain(..) {
-                    if intent.kind.is_durable() {
-                        if runtime.admit_partial_write(intent.clone(), None).is_err() {
-                            rustfs_common::mrf_channel::release_mrf_intent(&intent);
-                            counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
-                        }
-                        continue;
-                    }
-                    if !runtime.queue.pending_keys.contains(&queue_key(&intent))
-                        && (runtime.queue.depth() + runtime.partial_writes.depth() >= runtime.queue.capacity
-                            || runtime.queue.bytes() + runtime.partial_writes.bytes() + intent.estimated_bytes() > runtime.queue.byte_budget)
-                    {
-                        rustfs_common::mrf_channel::release_mrf_intent(&intent);
-                        counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
-                        continue;
-                    }
-                    match runtime.queue.try_push_typed(intent.clone()) {
-                        MrfQueuePushResult::Enqueued => {
-                            runtime.new_since_flush += 1;
-                            runtime.dirty = true;
-                        }
-                        MrfQueuePushResult::Coalesced | MrfQueuePushResult::Rejected => {
-                            rustfs_common::mrf_channel::release_mrf_intent(&intent);
-                        }
-                    }
+                    runtime.admit_best_effort(intent);
                 }
                 if runtime.dirty && runtime.partial_writes.depth() > 0 {
                     runtime.flush().await;
@@ -1945,8 +3068,95 @@ async fn run_mrf_consumer(
                     runtime.flush().await;
                 }
             }
+            Some(result) = retirement_probe.join_next(), if !retirement_probe.is_empty() => {
+                let result = match result {
+                    Ok((generation, Ok(Ok(true)))) => {
+                        runtime.partial_writes.note_bucket_retired(&generation);
+                        "proved"
+                    }
+                    Ok((_, Ok(Ok(false)))) => "retained",
+                    Ok((_, Ok(Err(_)))) | Err(_) => "unavailable",
+                    Ok((_, Err(_))) => "timed_out",
+                };
+                counter!("rustfs_heal_mrf_bucket_retirement_probe_total", "result" => result).increment(1);
+            }
+            Some(result) = held_probe.join_next(), if !held_probe.is_empty() => {
+                let result = match result {
+                    Ok((anchor, Ok(Ok(true)))) => {
+                        if runtime.partial_writes.note_held_absence_proof(anchor) {
+                            "proved"
+                        } else {
+                            "superseded"
+                        }
+                    }
+                    Ok((_, Ok(Ok(false)))) => "retained",
+                    Ok((_, Ok(Err(_)))) | Err(_) => "unavailable",
+                    Ok((_, Err(_))) => "timed_out",
+                };
+                counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
+            }
             _ = flush_tick.tick() => {
-                runtime.partial_writes.note_retired_generation_proofs(manager.as_ref()).await;
+                runtime.discharge_durable_replay_anchors();
+                if runtime.partial_writes.depth() > 0 {
+                    let mut recovered_scopes = HashSet::new();
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        if let Some(previous) = observed_online_drives.insert(scope, online_count)
+                            && online_count > previous
+                        {
+                            recovered_scopes.insert(scope);
+                        }
+                    }
+                    if !recovered_scopes.is_empty() {
+                        let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                        runtime
+                            .partial_writes
+                            .wake_recovered_scopes(&recovered_scopes, in_flight.as_ref());
+                    }
+                } else if !observed_online_drives.is_empty() {
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        observed_online_drives.insert(scope, online_count);
+                    }
+                }
+                let now = heal_runtime.now_instant();
+                let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
+                let (retirement, held) = runtime.partial_writes.plan_maintenance(
+                    runtime.replay_readable && retirement_probe.is_empty(),
+                    can_probe,
+                );
+                let held_backlog = runtime.partial_writes.held_absence_backlog(now);
+                gauge!("rustfs_heal_mrf_unverified_legacy_due").set(metric_f64(held_backlog.due));
+                let oldest_due_seconds = held_backlog
+                    .oldest_due
+                    .map(|due| usize::try_from(now.saturating_duration_since(due).as_secs()).unwrap_or(usize::MAX))
+                    .unwrap_or_default();
+                gauge!("rustfs_heal_mrf_unverified_legacy_oldest_due_seconds").set(metric_f64(oldest_due_seconds));
+                if let Some(generation) = retirement {
+                    let manager = manager.clone();
+                    let probe_runtime = heal_runtime.clone();
+                    retirement_probe.spawn(async move {
+                        let outcome = probe_runtime
+                            .timeout(
+                                MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT,
+                                manager.mrf_bucket_incarnation_retired(&generation.0, generation.1),
+                            )
+                            .await;
+                        (generation, outcome)
+                    });
+                }
+                if let Some(anchor) = held {
+                    next_held_probe = heal_runtime.now_instant() + MRF_HELD_ABSENCE_PROBE_INTERVAL;
+                    let manager = manager.clone();
+                    let probe_runtime = heal_runtime.clone();
+                    held_probe.spawn(async move {
+                        let outcome = probe_runtime
+                            .timeout(
+                                MRF_HELD_ABSENCE_PROBE_TIMEOUT,
+                                manager.probe_mrf_unversioned_absence(&anchor),
+                            )
+                            .await;
+                        (anchor, outcome)
+                    });
+                }
                 runtime.discharge_durable_replay_anchors();
                 match tick_action(
                     runtime.dirty,
@@ -1978,6 +3188,184 @@ async fn run_mrf_consumer(
                 runtime.publish_metrics();
             }
         }
+    }
+}
+
+// Closing the receivers fences new ingress while preserving all messages that
+// were already accepted by these channels. Existing admission limits and replies
+// remain unchanged; a failed checkpoint keeps this runtime alive for retry.
+async fn finalize_mrf_consumer(
+    runtime: &mut MrfRuntime,
+    receiver: &mut mpsc::Receiver<MrfIntent>,
+    durable_receiver: &mut mpsc::Receiver<MrfDurableSubmission>,
+    lifecycle_receiver: &mut mpsc::Receiver<MrfLifecycleCommand>,
+) {
+    receiver.close();
+    durable_receiver.close();
+    lifecycle_receiver.close();
+    while let Some(command) = lifecycle_receiver.recv().await {
+        match command {
+            // Replay re-inspects the durable receipts after restart.
+            MrfLifecycleCommand::BlockDeleteGenerationConflict { .. }
+            | MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { .. } => {}
+            MrfLifecycleCommand::Get { response, .. } => {
+                let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
+            }
+            MrfLifecycleCommand::List { response, .. } => {
+                let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
+            }
+            MrfLifecycleCommand::Recheck { response, .. }
+            | MrfLifecycleCommand::Refresh { response, .. }
+            | MrfLifecycleCommand::AcceptUnverifiedRisk { response, .. } => {
+                let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
+            }
+        }
+    }
+    while let Some(intent) = receiver.recv().await {
+        runtime.admit_best_effort(intent);
+    }
+    let mut responses = Vec::new();
+    while let Some(submission) = durable_receiver.recv().await {
+        match runtime.admit_partial_write(submission.intent, submission.source_bucket_incarnation_id) {
+            Ok(()) => responses.push(submission.response),
+            Err(error) => {
+                let _ = submission.response.send(Err(error));
+            }
+        }
+    }
+    let needs_flush = runtime.dirty || runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
+    let persisted = !needs_flush || runtime.flush().await;
+    for response in responses {
+        let _ = response.send(if persisted {
+            Ok(())
+        } else {
+            Err(MrfDurableAdmissionError::Persistence)
+        });
+    }
+    if !persisted {
+        let mut retry = runtime.clock().interval(runtime.config.flush_interval);
+        retry.tick().await;
+        loop {
+            retry.tick().await;
+            if runtime.flush().await {
+                break;
+            }
+        }
+    }
+    runtime.publish_metrics();
+}
+
+/// Configuration for running an isolated in-memory MRF consumer loop under DST.
+#[cfg(feature = "dst")]
+#[derive(Debug, Clone)]
+pub struct DstMrfConsumerConfig {
+    /// Maximum intents buffered in the MRF queue.
+    pub queue_capacity: usize,
+    /// Maximum byte budget for buffered MRF intents.
+    pub journal_max_bytes: usize,
+    /// Batch size drained per channel receive.
+    pub replay_batch: usize,
+    /// Periodic dispatch tick interval in virtual time.
+    pub flush_interval: Duration,
+    /// Virtual-time backoff applied after `HealAdmissionResult::Full`.
+    pub admission_backoff: Duration,
+}
+
+#[cfg(feature = "dst")]
+impl Default for DstMrfConsumerConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 1024,
+            journal_max_bytes: 4 * 1024 * 1024,
+            replay_batch: 64,
+            flush_interval: Duration::from_millis(500),
+            admission_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Summary returned when an isolated DST MRF consumer stops.
+#[cfg(feature = "dst")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DstMrfConsumerReport {
+    /// Number of intents received from the channel.
+    pub intents_received: usize,
+    /// Pending intents still in the queue at shutdown.
+    pub pending_depth: usize,
+    /// Whether admission backoff was still armed at shutdown.
+    pub backoff_armed: bool,
+}
+
+/// Run an isolated MRF consumer backed strictly by `manager.runtime()` without
+/// touching process-global wakers or host disk journals.
+#[cfg(feature = "dst")]
+pub async fn run_dst_mrf_consumer(
+    manager: Arc<HealManager>,
+    mut receiver: mpsc::Receiver<MrfIntent>,
+    config: DstMrfConsumerConfig,
+    stop: tokio_util::sync::CancellationToken,
+) -> DstMrfConsumerReport {
+    let heal_runtime = manager.runtime().clone();
+    let consumer_config = MrfConsumerConfig {
+        queue_capacity: config.queue_capacity,
+        queue_max_bytes: config.journal_max_bytes,
+        journal_max_bytes: config.journal_max_bytes,
+        replay_batch: config.replay_batch,
+        flush_interval: config.flush_interval,
+        flush_threshold: usize::MAX,
+        admission_backoff: config.admission_backoff,
+        lifecycle_v2_writer_enabled: false,
+    };
+    let mut runtime = MrfRuntime {
+        partial_writes: PartialWrites::with_runtime(heal_runtime.clone()),
+        queue: MrfQueue::new(consumer_config.queue_capacity, consumer_config.queue_max_bytes),
+        config: consumer_config,
+        checkpoint_owner: heal_runtime.gen_uuid_v4(),
+        next_checkpoint_sequence: 1,
+        lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+        new_since_flush: 0,
+        dirty: false,
+        journal_on_disk: false,
+        retain_replay_journal: false,
+        replay_readable: true,
+        durable_replay_anchors: Vec::new(),
+        replay_cleanup: None,
+        runtime_checkpoint: None,
+        backoff_until: None,
+    };
+
+    let mut flush_tick = heal_runtime.interval_delay(runtime.config.flush_interval);
+    let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
+    let mut intents_received = 0usize;
+
+    loop {
+        if stop.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            received = receiver.recv_many(&mut batch, runtime.config.replay_batch) => {
+                if received == 0 {
+                    break;
+                }
+                intents_received = intents_received.saturating_add(received);
+                for intent in batch.drain(..) {
+                    runtime.admit_best_effort(intent);
+                }
+                runtime.dispatch(manager.as_ref()).await;
+            }
+            _ = flush_tick.tick() => {
+                if runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0 {
+                    runtime.dispatch(manager.as_ref()).await;
+                }
+            }
+        }
+    }
+
+    DstMrfConsumerReport {
+        intents_received,
+        pending_depth: runtime.queue.depth() + runtime.partial_writes.depth(),
+        backoff_armed: runtime.backoff_until.is_some(),
     }
 }
 
@@ -2014,15 +3402,356 @@ mod tests {
     use crate::heal::manager::HealConfig;
     use crate::heal::storage::{ECStoreHealStorage, HealStorageAPI};
     use crate::heal::{DiskError, RUSTFS_META_BUCKET};
-    use rustfs_common::mrf_channel::{MrfIntent, MrfKind, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent};
+    use rustfs_common::mrf_channel::{MrfIntent, MrfKind, MrfScope, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent};
     use serde_json::{Map, Value, json};
     use serial_test::serial;
     use std::env;
     use std::fs;
-    use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::sync::Arc as StdArc;
     use std::time::{Duration as StdDuration, Instant};
+
+    #[cfg(feature = "dst")]
+    mod dst_admission_tests;
+    mod empty_events_tests;
+    mod lifecycle_replay_tests;
+    mod lifecycle_v2_reader_tests;
+    mod owned_shutdown_tests;
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_disk_io_bounds_fanout_and_collects_every_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let results = journal_disk_io((0..9).map(|index| {
+            let (active, peak, completed) = (&active, &peak, &completed);
+            async move {
+                let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(running, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+                if index == 0 || index == 8 { Err(index) } else { Ok(index) }
+            }
+        }))
+        .await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), MRF_JOURNAL_DISK_CONCURRENCY);
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "nine one-second operations should finish in three batches"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(completed.load(Ordering::SeqCst), 9, "an early failure must not skip later replicas");
+        assert_eq!(results, vec![Err(0), Ok(1), Ok(2), Ok(3), Ok(4), Ok(5), Ok(6), Ok(7), Err(8)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_disk_io_cancellation_drops_inflight_operations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let started = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let work = journal_disk_io((0..9).map(|_| {
+            let (started, active) = (&started, &active);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                active.fetch_add(1, Ordering::SeqCst);
+                let _guard = InFlight(active);
+                std::future::pending::<()>().await;
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(1), work)
+            .await
+            .expect_err("the unfinished fan-out must remain cancellable");
+        assert_eq!(started.load(Ordering::SeqCst), MRF_JOURNAL_DISK_CONCURRENCY);
+        assert_eq!(active.load(Ordering::SeqCst), 0, "fan-out must not detach replica tasks");
+    }
+
+    async fn test_local_mrf_disks(root: &tempfile::TempDir, count: usize) -> Vec<DiskStore> {
+        let mut disks = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = root.path().join(format!("disk-{index}"));
+            fs::create_dir_all(&path).expect("create test disk directory");
+            let endpoint = crate::heal::Endpoint::try_from(path.to_string_lossy().as_ref()).expect("valid endpoint");
+            let disk = crate::heal::new_disk(
+                &endpoint,
+                &crate::heal::DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await
+            .expect("open test disk");
+            let result = crate::heal::storage_api::owner::EcstoreDiskAPI::make_volume(disk.as_ref(), RUSTFS_META_BUCKET).await;
+            assert!(
+                matches!(result, Ok(()) | Err(DiskError::VolumeExists)),
+                "initialize metadata volume on test disk {index}: {result:?}"
+            );
+            disks.push(disk);
+        }
+        disks
+    }
+
+    #[tokio::test]
+    async fn journal_disk_io_bounded_does_not_stall_on_fourth_local_disk_and_cools_down_straggler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[0].as_ref());
+        let payload = bytes::Bytes::from_static(b"mrf-bounded-straggler-payload");
+        let slow_attempts = AtomicUsize::new(0);
+        let slow_in_flight = AtomicUsize::new(0);
+
+        let started = Instant::now();
+        let first = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let payload = payload.clone();
+                let (slow_attempts, slow_in_flight) = (&slow_attempts, &slow_in_flight);
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        slow_in_flight.fetch_add(1, Ordering::SeqCst);
+                        let _guard = InFlight(slow_in_flight);
+                        tokio::time::sleep(StdDuration::from_secs(10)).await;
+                    }
+                    disk.write_all(RUSTFS_META_BUCKET, MRF_SCOPED_JOURNAL_PATH, payload).await
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        let first_elapsed = started.elapsed();
+
+        assert!(
+            first_elapsed < StdDuration::from_secs(1),
+            "stalled 4th local disk must not block MRF flush (took {first_elapsed:?})"
+        );
+        assert_eq!(first.len(), 3, "three healthy local disks should complete before grace expiry");
+        assert!(first.iter().all(Result::is_ok));
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            slow_in_flight.load(Ordering::SeqCst),
+            0,
+            "straggler future must be dropped in place when grace expires"
+        );
+
+        // Immediately following call should skip cooled-down disk 0 without touching it.
+        let second_started = Instant::now();
+        let second = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let payload = payload.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(StdDuration::from_secs(10)).await;
+                    }
+                    disk.write_all(RUSTFS_META_BUCKET, MRF_JOURNAL_PATH, payload).await
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        let second_elapsed = second_started.elapsed();
+
+        assert!(
+            second_elapsed < StdDuration::from_secs(1),
+            "cooled-down straggler must be skipped without stalling (took {second_elapsed:?})"
+        );
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().all(Result::is_ok));
+        assert_eq!(
+            slow_attempts.load(Ordering::SeqCst),
+            1,
+            "cooled-down disk 0 must not receive new ops while 3 healthy peers satisfy majority"
+        );
+
+        for healthy in &disks[1..] {
+            let stored = healthy
+                .read_all(RUSTFS_META_BUCKET, MRF_SCOPED_JOURNAL_PATH)
+                .await
+                .expect("healthy replica must persist journal");
+            assert_eq!(stored.as_ref(), payload.as_ref());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_disk_io_bounded_cooldown_expires_and_falls_back_when_peers_fail() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[0].as_ref());
+        let slow_attempts = AtomicUsize::new(0);
+
+        // Step 1: stall disk 0 so it misses the post-quorum grace and enters cooldown.
+        let first = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Ok::<usize, &'static str>(1)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(first.len(), 3);
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 1);
+
+        // Step 2: while disk 0 is cooled down, if all 3 peers fail, fallback still queries disk 0.
+        let fallback = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        Ok::<usize, &'static str>(42)
+                    } else {
+                        Err("peer failed")
+                    }
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(
+            slow_attempts.load(Ordering::SeqCst),
+            2,
+            "fallback must probe cooled-down disk when all peers fail"
+        );
+        assert_eq!(fallback.iter().filter(|res| matches!(res, Ok(42))).count(), 1);
+
+        // Step 3: re-trigger cooldown on disk 0, advance past 5s cooldown, verify disk 0 rejoins.
+        let _ = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Ok::<usize, &'static str>(1)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 3);
+
+        tokio::time::advance(MRF_JOURNAL_STRAGGLER_COOLDOWN + Duration::from_millis(10)).await;
+        let recovered = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok::<usize, &'static str>(7)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(recovered.len(), 4, "recovered disk should rejoin once cooldown expires");
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_disk_io_all_bounded_ignores_cooldown_waits_past_grace_and_bounds_hung_disk() {
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[3].as_ref());
+
+        // Put disk 3 into write-path straggler cooldown first.
+        let cooled = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Ok::<usize, &'static str>(1)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(cooled.len(), 3);
+
+        // Recovery scans must not skip cooled-down disks or cut off slow disks after post-quorum grace.
+        let slow_delay = MRF_JOURNAL_POST_QUORUM_GRACE + Duration::from_millis(50);
+        let all = journal_disk_io_all_bounded(&disks, |disk| {
+            let slow_path = slow_path.clone();
+            async move {
+                if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                    tokio::time::sleep(slow_delay).await;
+                    return 99usize;
+                }
+                1usize
+            }
+        })
+        .await;
+        assert_eq!(all.len(), 4);
+        assert!(matches!(all[3].1, Ok(99)), "slow cooled-down 4th disk must complete past grace");
+
+        // Truly hung disks remain bounded by MRF_JOURNAL_RECOVERY_DISK_TIMEOUT.
+        let started = tokio::time::Instant::now();
+        let bounded = journal_disk_io_all_bounded(&disks, |disk| {
+            let slow_path = slow_path.clone();
+            async move {
+                if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                    std::future::pending::<usize>().await
+                } else {
+                    1usize
+                }
+            }
+        })
+        .await;
+        assert_eq!(bounded.len(), 4);
+        assert!(bounded[..3].iter().all(|(_, res)| matches!(res, Ok(1))));
+        assert!(bounded[3].1.is_err(), "truly hung disk must time out instead of hanging recovery");
+        assert!(
+            started.elapsed() >= MRF_JOURNAL_RECOVERY_DISK_TIMEOUT
+                && started.elapsed() < MRF_JOURNAL_RECOVERY_DISK_TIMEOUT + Duration::from_secs(1),
+            "hung disk timeout should stay bounded near MRF_JOURNAL_RECOVERY_DISK_TIMEOUT (elapsed {:?})",
+            started.elapsed()
+        );
+    }
 
     const W13_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_W13_EVIDENCE_DIR";
     const W13_SOURCE_REVISION_ENV: &str = "RUSTFS_SCANNER_HEAL_W13_SOURCE_REVISION";
@@ -2075,6 +3804,7 @@ mod tests {
     }
 
     fn assert_journal_record_rejected(record: &[u8]) {
+        assert!(!journal_is_complete(record));
         let (decoded, truncated) = decode_journal(record);
         assert!(decoded.is_empty());
         assert_eq!(truncated, record.len());
@@ -2083,7 +3813,114 @@ mod tests {
     fn encoded_payload(intent: &MrfIntent) -> Vec<u8> {
         let mut payload = Vec::new();
         assert!(encode_intent(intent, &mut payload), "fixture intent must encode");
+        assert_eq!(payload.len(), journal_record_len(intent));
         payload
+    }
+
+    #[test]
+    fn streaming_intent_codec_preserves_existing_wire_bytes_and_digest() {
+        let mut plain = intent("b", "o", 0);
+        plain.version_id = None;
+        let mut scoped = plain.clone();
+        scoped.kind = MrfKind::PartialWrite;
+        scoped.version_id = Some([7; 16]);
+        scoped.scope = Some(MrfScope {
+            pool_index: 2,
+            set_index: 3,
+        });
+        let mut purge = scoped.clone();
+        purge.kind = MrfKind::DeleteMarkerPurge;
+        let incarnation = Uuid::from_u128(1);
+        purge.delete_marker_purge = MrfDeleteMarkerPurge::new(incarnation, incarnation, [9; 32], vec![1, 2]);
+        let cases = [
+            (plain, "010101000068e5cf8b010000000100000001000000626f883931f3"),
+            (
+                scoped,
+                "010203000068e5cf8b010000010707070707070707070707070707070702000000030000000100000001000000626f59661dd0",
+            ),
+            (
+                purge,
+                "010304000068e5cf8b010000010707070707070707070707070707070702000000030000000100000001000000626f00000000000000000000000000000001000000000000000000000000000000010909090909090909090909090909090909090909090909090909090909090909020000000102304b263e",
+            ),
+        ];
+        for (intent, expected_hex) in cases {
+            let encoded = encoded_payload(&intent);
+            let actual_hex: String = encoded.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(actual_hex, expected_hex);
+            let expected_digest: [u8; 32] = sha2::Sha256::digest(&encoded).into();
+            assert_eq!(intent_digest(&intent), Some(expected_digest));
+        }
+    }
+
+    #[test]
+    fn streaming_intent_codec_propagates_writer_failure_and_rejects_invalid_record() {
+        struct PartialFailure(Vec<u8>);
+        impl Write for PartialFailure {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                let remaining = 5usize.saturating_sub(self.0.len());
+                if remaining == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                let written = remaining.min(input.len());
+                self.0.extend_from_slice(&input[..written]);
+                Ok(written)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let valid = intent("b", "o", 0);
+        let mut partial = PartialFailure(Vec::new());
+        assert_eq!(
+            encode_intent_to_writer(&valid, &mut partial).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(partial.0.len(), 5, "the caller must discard a partially written fallible output");
+        let mut invalid = valid;
+        invalid.kind = MrfKind::DeleteMarkerPurge;
+        let mut bytes = b"prefix".to_vec();
+        assert!(!encode_intent(&invalid, &mut bytes));
+        assert_eq!(bytes, b"prefix");
+        assert_eq!(intent_digest(&invalid), None);
+    }
+
+    #[test]
+    fn replay_binds_ordered_and_legacy_shuffled_lifecycle_generations() {
+        let mut a = intent("bucket", "one", 0);
+        a.kind = MrfKind::PartialWrite;
+        let mut b = intent("bucket", "two", 0);
+        b.kind = MrfKind::PartialWrite;
+        let make_record = |intent: &MrfIntent, id| ResponsibilityCheckpoint {
+            intent_digest: intent_digest(intent).expect("valid durable intent"),
+            responsibility_id: Uuid::from_u128(id),
+            source_bucket_incarnation_id: Some(Uuid::from_u128(id + 10)),
+            last_operator_acceptance: None,
+            state: partial_write::ResponsibilityState::Active {},
+        };
+        let first = make_record(&a, 1);
+        let second = make_record(&b, 2);
+        let third = make_record(&a, 3);
+        let mut hint = intent("bucket", "hint", 0);
+        hint.kind = MrfKind::MetadataCorruption;
+        let intents = [a.clone(), hint, b, a];
+        let expected = VecDeque::from(vec![first.clone(), second.clone(), third.clone()]);
+
+        let current = expected.clone().into();
+        assert_eq!(bind_replay_lifecycle(&intents, current).expect("ordered checkpoint"), expected);
+        assert_eq!(
+            bind_replay_lifecycle(&intents, vec![first.clone(), third.clone(), second.clone()])
+                .expect("older shuffled companion"),
+            expected,
+            "same-digest generations must retain their relative order after an already-matched prefix",
+        );
+        assert!(matches!(
+            bind_replay_lifecycle(&intents, vec![second.clone(), first.clone()]),
+            Err(MrfReplayError::InvalidLifecycle)
+        ));
+        assert!(matches!(
+            bind_replay_lifecycle(&intents, vec![first.clone(), second, third, first]),
+            Err(MrfReplayError::InvalidLifecycle)
+        ));
     }
 
     #[test]
@@ -2128,8 +3965,24 @@ mod tests {
             },
         };
         let records = vec![record, accepted];
-        let encoded = encode_mrf_lifecycle_checkpoint(owner, 42, records.clone(), 8192)
+        let encoded = encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, owner, 42, records.clone(), 8192)
             .expect("lifecycle checkpoint should fit the configured bound");
+        let previous_payload = serde_json::to_vec(&MrfLifecyclePayload {
+            format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            checkpoint_owner: owner,
+            checkpoint_sequence: 42,
+            records: records.clone(),
+        })
+        .expect("serialize the lifecycle payload using the existing JSON layout");
+        assert_eq!(&encoded[MRF_LIFECYCLE_HEADER_LEN..], previous_payload);
+        assert_eq!(
+            encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, owner, 42, records.clone(), encoded.len()),
+            Some(encoded.clone())
+        );
+        assert!(
+            encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, owner, 42, records.clone(), encoded.len() - 1)
+                .is_none()
+        );
         let decoded = decode_mrf_lifecycle_checkpoint(&encoded, 8192).expect("valid lifecycle checkpoint");
         assert_eq!(decoded.checkpoint_owner, owner);
         assert_eq!(decoded.checkpoint_sequence, 42);
@@ -2137,13 +3990,13 @@ mod tests {
 
         let mut torn = encoded.clone();
         *torn.last_mut().expect("non-empty checkpoint") ^= 0xff;
-        assert!(decode_mrf_lifecycle_checkpoint(&torn, 8192).is_none());
-        assert!(decode_mrf_lifecycle_checkpoint(&encoded, encoded.len() - 1).is_none());
-        assert!(encode_mrf_lifecycle_checkpoint(Uuid::nil(), 42, Vec::new(), 8192).is_none());
+        assert!(decode_mrf_lifecycle_checkpoint(&torn, 8192).is_err());
+        assert!(decode_mrf_lifecycle_checkpoint(&encoded, encoded.len() - 1).is_err());
+        assert!(encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, Uuid::nil(), 42, Vec::new(), 8192).is_none());
     }
 
     fn w13_timestamp() -> String {
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
     }
 
     fn w13_selection_contains(selection: &str, lane: &str) -> bool {
@@ -2244,9 +4097,9 @@ mod tests {
                 .expect("publish W13 committed replay checkpoint");
         assert_eq!(publication.manifest_replicas, disks.len(), "all W13 checkpoint manifests should commit");
 
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
         let mut backoff_until = None;
-        let replay = replay_into(&manager, &mut queue, &mut backoff_until).await;
+        let replay = replay_into(&manager, &mut queue, &mut backoff_until, config.journal_max_bytes).await;
         assert_eq!(replay.replayed, 1, "W13 committed checkpoint must replay one record");
         assert_eq!(queue.depth(), 0, "W13 durable replay must leave the ordinary queue");
         assert_eq!(replay.partial_writes.len(), 1, "W13 replay must retain its executable durable record");
@@ -2263,10 +4116,12 @@ mod tests {
             config,
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: replay.next_checkpoint_sequence,
+            lifecycle_format_version: replay.lifecycle_format_version,
             new_since_flush: 0,
             dirty: false,
             journal_on_disk: replay.journal_on_disk,
             retain_replay_journal: replay.retain_journal_for_replay,
+            replay_readable: replay.source_readable,
             durable_replay_anchors: replay.durable_replay_anchors,
             replay_cleanup: replay.cleanup,
             runtime_checkpoint: None,
@@ -2402,17 +4257,23 @@ mod tests {
             config: MrfConsumerConfig::default(),
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             new_since_flush: 0,
             dirty: true,
             journal_on_disk: false,
             retain_replay_journal: false,
+            replay_readable: true,
             durable_replay_anchors: Vec::new(),
             replay_cleanup: None,
             runtime_checkpoint: None,
             backoff_until: None,
         };
         assert_eq!(runtime.queue.try_push_typed(scoped.clone()), MrfQueuePushResult::Enqueued);
-        let (authoritative, legacy_mirror) = runtime.snapshot();
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy: legacy_mirror,
+            ..
+        } = runtime.snapshot();
         let (authoritative_decoded, authoritative_truncated) = decode_journal(&authoritative);
         let (legacy_mirror_decoded, legacy_mirror_truncated) = decode_journal(&legacy_mirror);
         assert_eq!(authoritative_truncated, 0, "W13 authoritative scoped mirror must decode cleanly");
@@ -2438,7 +4299,9 @@ mod tests {
             match scale_queue.try_push_typed(duplicate.clone()) {
                 MrfQueuePushResult::Enqueued => enqueued += 1,
                 MrfQueuePushResult::Coalesced => coalesced += 1,
-                MrfQueuePushResult::Rejected => panic!("W13 scale duplicate probe should not reject"),
+                MrfQueuePushResult::Rejected => {
+                    panic!("W13 scale duplicate probe should not reject")
+                }
             }
         }
         assert_eq!(enqueued, 1, "W13 scale probe should admit one representative intent");
@@ -2548,7 +4411,9 @@ mod tests {
         )
         .await;
         let checkpoint_enospc_observed = match checkpoint {
-            Ok(publication) => panic!("W13 ENOSPC checkpoint publish unexpectedly succeeded: {publication:?}"),
+            Ok(publication) => {
+                panic!("W13 ENOSPC checkpoint publish unexpectedly succeeded: {publication:?}")
+            }
             Err(error) => w13_snapshot_error_is_capacity(&error),
         };
         assert!(
@@ -2994,10 +4859,12 @@ mod tests {
             config: MrfConsumerConfig::default(),
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             new_since_flush: 0,
             dirty: false,
             journal_on_disk: true,
             retain_replay_journal: false,
+            replay_readable: true,
             durable_replay_anchors: vec![anchor],
             replay_cleanup: Some(cleanup),
             runtime_checkpoint: None,
@@ -3045,10 +4912,12 @@ mod tests {
             config: MrfConsumerConfig::default(),
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             new_since_flush: 0,
             dirty: false,
             journal_on_disk: true,
             retain_replay_journal: false,
+            replay_readable: true,
             durable_replay_anchors: Vec::new(),
             replay_cleanup: None,
             runtime_checkpoint: None,
@@ -3084,6 +4953,7 @@ mod tests {
         snapshot::publish_committed_snapshot(&disks, runtime_owner, 8, &runtime_payload, journal_max_bytes)
             .await
             .expect("publish runtime checkpoint");
+        let runtime_payload = bytes::Bytes::from(runtime_payload);
         assert!(write_journal(MRF_SCOPED_JOURNAL_PATH, &runtime_payload).await);
         assert!(write_journal(MRF_JOURNAL_PATH, &runtime_payload).await);
 
@@ -3093,10 +4963,12 @@ mod tests {
             config,
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: 9,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             new_since_flush: 0,
             dirty: false,
             journal_on_disk: true,
             retain_replay_journal: false,
+            replay_readable: true,
             durable_replay_anchors: Vec::new(),
             replay_cleanup: Some(ReplayCleanup::Committed {
                 owner: replay_owner,
@@ -3148,8 +5020,8 @@ mod tests {
         )
         .await
         .expect("publish checkpoint before the bucket identity is available");
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-        let replay = replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+        let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
         assert!(
             replay.durable_replay_anchors.is_empty(),
             "unavailable identity cannot supply a proof anchor"
@@ -3204,6 +5076,7 @@ mod tests {
             .expect("the fixture bucket must have a persisted incarnation");
         let lifecycle_limit = config.journal_max_bytes.saturating_mul(4);
         let lifecycle = encode_mrf_lifecycle_checkpoint(
+            MRF_LIFECYCLE_FORMAT_VERSION,
             replay_owner,
             11,
             vec![ResponsibilityCheckpoint {
@@ -3211,7 +5084,7 @@ mod tests {
                 responsibility_id: Uuid::new_v4(),
                 source_bucket_incarnation_id: Some(source_bucket_incarnation_id),
                 last_operator_acceptance: None,
-                state: partial_write::ResponsibilityState::Active,
+                state: partial_write::ResponsibilityState::Active {},
             }],
             lifecycle_limit,
         )
@@ -3227,9 +5100,9 @@ mod tests {
         .await
         .expect("publish committed replay checkpoint with its producer identity");
 
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
         let mut backoff_until = None;
-        let replay = replay_into(&manager, &mut queue, &mut backoff_until).await;
+        let replay = replay_into(&manager, &mut queue, &mut backoff_until, config.journal_max_bytes).await;
         assert_eq!(replay.replayed, 1, "the committed replay checkpoint must decode one record");
         assert_eq!(queue.depth(), 0, "durable replay must leave the ordinary queue");
         assert_eq!(replay.partial_writes.len(), 1, "replay must retain its executable durable record");
@@ -3267,10 +5140,12 @@ mod tests {
             config,
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: replay.next_checkpoint_sequence,
+            lifecycle_format_version: replay.lifecycle_format_version,
             new_since_flush: 0,
             dirty: false,
             journal_on_disk: replay.journal_on_disk,
             retain_replay_journal: replay.retain_journal_for_replay,
+            replay_readable: replay.source_readable,
             durable_replay_anchors: replay.durable_replay_anchors,
             replay_cleanup: replay.cleanup,
             runtime_checkpoint: None,
@@ -3444,6 +5319,40 @@ mod tests {
     }
 
     #[test]
+    fn full_mrf_ingress_keeps_existing_work_coalescible_at_every_limit() {
+        let original = intent("bucket", "first", 0);
+        let duplicate = intent("bucket", "first", 1);
+        let distinct = intent("bucket", "other", 0);
+        let resident = original.estimated_bytes();
+        let journal = journal_record_len(&original);
+
+        for (max_entries, max_resident, max_journal) in [
+            (1, usize::MAX, usize::MAX),
+            (usize::MAX, resident, usize::MAX),
+            (usize::MAX, usize::MAX, journal),
+        ] {
+            let mut queue = MrfQueue::new(usize::MAX, usize::MAX);
+            assert_eq!(
+                queue.try_push_with_limits(original.clone(), max_entries, max_resident, max_journal),
+                MrfQueuePushResult::Enqueued,
+            );
+            assert_eq!(
+                queue.try_push_with_limits(duplicate.clone(), max_entries, max_resident, max_journal),
+                MrfQueuePushResult::Coalesced,
+            );
+            assert_eq!(
+                queue.try_push_with_limits(distinct.clone(), max_entries, max_resident, max_journal),
+                MrfQueuePushResult::Rejected,
+            );
+            assert_eq!(queue.depth(), 1);
+            assert_eq!(queue.bytes(), resident);
+            assert_eq!(queue.journal_bytes, journal);
+            let pending = queue.pop_front().expect("the original record remains executable");
+            assert_eq!(pending.attempts, original.attempts);
+        }
+    }
+
+    #[test]
     fn duplicate_mrf_intents_coalesce_to_one_execution() {
         let mut queue = MrfQueue::new(1000, usize::MAX);
         let mut enqueued = 0;
@@ -3499,6 +5408,35 @@ mod tests {
     }
 
     #[test]
+    fn rollback_mirror_keeps_compatible_records_across_scoped_gaps() {
+        let head = intent("bucket", "head", 0);
+        let mut scoped = intent("bucket", "scoped", 0);
+        scoped.scope = Some(MrfScope {
+            pool_index: 1,
+            set_index: 0,
+        });
+        let tail = intent("bucket", "tail", 0);
+        let mut authoritative = Vec::new();
+        let mut legacy_prefix_len = 0;
+        let mut legacy = None;
+
+        for record in [&head, &scoped, &tail] {
+            append_checkpoint_intent(&mut authoritative, &mut legacy_prefix_len, &mut legacy, record)
+                .expect("fixture must encode");
+        }
+
+        assert_eq!(legacy_prefix_len, encoded_payload(&head).len());
+        assert_eq!(
+            legacy.expect("discontiguous mirror"),
+            [encoded_payload(&head), encoded_payload(&tail)].concat()
+        );
+        assert_eq!(
+            authoritative,
+            [encoded_payload(&head), encoded_payload(&scoped), encoded_payload(&tail)].concat()
+        );
+    }
+
+    #[test]
     fn rollback_legacy_payload_omits_scoped_only_responsibilities() {
         let mut scoped = intent("rollback-bucket", "scoped-only-object", 0);
         scoped.kind = MrfKind::PartialWrite;
@@ -3514,19 +5452,41 @@ mod tests {
             config: MrfConsumerConfig::default(),
             checkpoint_owner: Uuid::new_v4(),
             next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
             new_since_flush: 0,
             dirty: true,
             journal_on_disk: false,
             retain_replay_journal: false,
+            replay_readable: true,
             durable_replay_anchors: Vec::new(),
             replay_cleanup: None,
             runtime_checkpoint: None,
             backoff_until: None,
         };
-        assert_eq!(runtime.queue.try_push_typed(scoped.clone()), MrfQueuePushResult::Enqueued);
         assert_eq!(runtime.queue.try_push_typed(compat.clone()), MrfQueuePushResult::Enqueued);
+        let compatible = runtime.snapshot();
+        assert!(!compatible.authoritative.is_empty());
+        assert_eq!(compatible.authoritative, compatible.legacy);
+        assert_eq!(compatible.authoritative.as_ptr(), compatible.legacy.as_ptr());
 
-        let (authoritative, legacy) = runtime.snapshot();
+        runtime
+            .admit_partial_write(scoped.clone(), Some(Uuid::new_v4()))
+            .expect("admit scoped responsibility");
+
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle,
+        } = runtime.snapshot();
+        let plain_bytes = encoded_payload(&compat);
+        let scoped_bytes = encoded_payload(&scoped);
+        assert_eq!(legacy, plain_bytes, "mirror reuses the exact unscoped bytes");
+        assert_eq!(legacy.as_ptr(), authoritative.as_ptr(), "the legacy prefix shares the checkpoint buffer");
+        assert_eq!(authoritative, [plain_bytes, scoped_bytes].concat());
+        let (_, consumed) = decode_one(&authoritative).expect("decode first record");
+        let durable_digest: [u8; 32] = sha2::Sha256::digest(&authoritative[consumed..]).into();
+        assert_eq!(lifecycle.len(), 1);
+        assert_eq!(lifecycle[0].intent_digest, durable_digest);
         let (authoritative_decoded, authoritative_truncated) = decode_journal(&authoritative);
         assert_eq!(authoritative_truncated, 0);
         assert_eq!(authoritative_decoded.len(), 2);
@@ -3605,6 +5565,16 @@ mod tests {
         for intent in &intents {
             encode_intent(intent, &mut buf);
         }
+        let mut borrowed_records = 0;
+        assert_eq!(
+            scan_journal(&buf, |record| {
+                assert!(buf.as_ptr_range().contains(&record.bucket.as_ptr()));
+                assert!(buf.as_ptr_range().contains(&record.object.as_ptr()));
+                borrowed_records += 1;
+            }),
+            0
+        );
+        assert_eq!(borrowed_records, intents.len());
         let (decoded, truncated) = decode_journal(&buf);
         assert_eq!(truncated, 0);
         assert_eq!(decoded.len(), intents.len());
@@ -3766,5 +5736,31 @@ mod tests {
         assert!(matches!(partial.heal_type, HealType::Object { .. }));
         assert_eq!(partial.priority, HealPriority::Normal);
         assert_eq!(partial.options.scan_mode, rustfs_heal_contracts::heal_channel::HealScanMode::Deep);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn notify_mrf_durable_discharge_wakes_registered_consumer_and_cleans_up() {
+        let notify = StdArc::new(tokio::sync::Notify::new());
+        {
+            let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(StdArc::clone(&notify));
+        }
+        let guard = ClearDurableDischargeWaker(StdArc::clone(&notify));
+        let notified = notify.notified();
+        notify_mrf_durable_discharge();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("durable discharge notification must wake the registered consumer");
+        drop(guard);
+        assert!(
+            MRF_DURABLE_DISCHARGE_WAKER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "dropping the active consumer guard should clear the discharge waker"
+        );
     }
 }

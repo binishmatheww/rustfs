@@ -19,6 +19,7 @@ use crate::{StoreError, TargetError, TargetLog};
 use async_trait::async_trait;
 use rustfs_s3_types::EventName;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::Formatter;
 use std::future::Future;
@@ -27,7 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread_local;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{debug, warn};
+
+const LOG_COMPONENT_TARGETS: &str = "targets";
+const LOG_SUBSYSTEM_REPLAY: &str = "replay";
+const EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED: &str = "target_replay_queue_entry_dropped";
 
 pub mod amqp;
 pub mod kafka;
@@ -140,7 +144,7 @@ impl TargetHealthReason {
             TargetError::Configuration(_) | TargetError::ParseError(_) => Self::ConfigurationInvalid,
             TargetError::Initialization(_) | TargetError::ServerNotInitialized(_) => Self::InitializationFailed,
             TargetError::Network(_) | TargetError::NotConnected => Self::Unreachable,
-            TargetError::Request(_) => Self::RequestFailed,
+            TargetError::Request(_) | TargetError::RetryableWebhookStatus(_) => Self::RequestFailed,
             TargetError::Timeout(_) => Self::TimedOut,
             TargetError::Storage(_)
             | TargetError::JetStreamPublish { .. }
@@ -256,42 +260,37 @@ where
     /// Sends an event from the store using the queued raw body and metadata.
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError>;
 
-    /// Sends an event from the store.
+    /// Allows the replay worker to load the queued envelope and call
+    /// [`Self::send_raw_from_store`] directly using the worker's store.
+    ///
+    /// Leave this disabled when replay requires a custom [`Self::send_from_store`]
+    /// implementation. The default preserves that override.
+    fn replays_queued_payload(&self) -> bool {
+        false
+    }
+
+    /// Sends an event from the store and removes it after successful delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if queue I/O fails and a dropped error if a
+    /// confirmed invalid entry was removed. Delivery errors leave the entry queued.
     async fn send_from_store(&self, key: Key) -> Result<(), TargetError> {
         let store = self
             .store()
             .ok_or_else(|| TargetError::Configuration("No store configured".to_string()))?;
 
-        let raw = match store.get_raw(&key) {
-            Ok(raw) => raw,
-            Err(StoreError::NotFound) => {
-                // The backing file is missing or empty (a zero-byte file reads as
-                // NotFound). Left in the index it would be "replayed" forever and
-                // permanently occupy a queue slot, eventually rejecting new events
-                // with LimitExceeded. Purge the stale index entry (and any residual
-                // file) before returning.
-                delete_stored_payload(store, &key)?;
-                return Ok(());
+        match deliver_queued_entry(self, store, &key).await? {
+            QueueReplay::Delivered => Ok(()),
+            // Preserve the direct caller's stale-entry cleanup contract.
+            QueueReplay::Missing => delete_stored_payload(store, &key),
+            QueueReplay::ReadError(crate::store::QueueReadError::Removed(_)) => {
+                Err(removed_queued_payload(self, &key, "invalid_encoding"))
             }
-            Err(err) => return Err(TargetError::Storage(format!("Failed to read queued payload from store: {err}"))),
-        };
-
-        let queued = match QueuedPayload::decode(&raw) {
-            Ok(queued) => queued,
-            Err(err) => {
-                delete_stored_payload(store, &key).map_err(|delete_err| {
-                    TargetError::Storage(format!(
-                        "Failed to delete invalid queued payload {key} after decode error '{err}': {delete_err}"
-                    ))
-                })?;
-                self.record_final_failure();
-                warn!("Dropped invalid queued payload {key}: {err}");
-                return Err(TargetError::Dropped(format!("Dropped invalid queued payload {key}: {err}")));
+            QueueReplay::ReadError(crate::store::QueueReadError::Retained(error)) => {
+                Err(TargetError::Storage(format!("Failed to read queued payload from store: {error}")))
             }
-        };
-
-        self.send_raw_from_store(key.clone(), queued.body, queued.meta).await?;
-        delete_stored_payload(store, &key)
+        }
     }
 
     /// Closes the target and releases resources
@@ -357,6 +356,7 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedPayloadMeta {
+    #[serde(deserialize_with = "rustfs_s3_types::deserialize_persisted_event_name")]
     pub event_name: EventName,
     pub bucket_name: String,
     pub object_name: String,
@@ -481,6 +481,21 @@ impl QueuedPayload {
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self, TargetError> {
+        let (meta, body_start) = Self::decode_header(raw)?;
+        Ok(Self {
+            meta,
+            body: raw[body_start..].to_vec(),
+        })
+    }
+
+    fn decode_owned(mut raw: Vec<u8>) -> Result<Self, TargetError> {
+        let (meta, body_start) = Self::decode_header(&raw)?;
+        raw.copy_within(body_start.., 0);
+        raw.truncate(meta.payload_len);
+        Ok(Self { meta, body: raw })
+    }
+
+    fn decode_header(raw: &[u8]) -> Result<(QueuedPayloadMeta, usize), TargetError> {
         if raw.len() < Self::MAGIC.len() + 4 {
             return Err(TargetError::Serialization("Queued payload is too short".to_string()));
         }
@@ -492,29 +507,27 @@ impl QueuedPayload {
         meta_len_bytes.copy_from_slice(&raw[Self::MAGIC.len()..Self::MAGIC.len() + 4]);
         let meta_len = u32::from_le_bytes(meta_len_bytes) as usize;
         let meta_start = Self::MAGIC.len() + 4;
-        let meta_end = meta_start + meta_len;
-
-        if meta_end > raw.len() {
-            return Err(TargetError::Serialization("Queued payload metadata length exceeds input".to_string()));
-        }
+        let meta_end = meta_start
+            .checked_add(meta_len)
+            .filter(|end| *end <= raw.len())
+            .ok_or_else(|| TargetError::Serialization("Queued payload metadata length exceeds input".to_string()))?;
 
         let meta: QueuedPayloadMeta = serde_json::from_slice(&raw[meta_start..meta_end])
             .map_err(|err| TargetError::Serialization(format!("Failed to deserialize queued payload metadata: {err}")))?;
-        let body = raw[meta_end..].to_vec();
+        let actual_len = raw.len() - meta_end;
 
         // Reject torn/truncated writes: the body length recorded at encode time
         // must match the bytes actually present. Without this, a partially
         // written file (e.g. a crash mid-write) would decode into a silently
         // truncated payload and be delivered as if complete.
-        if body.len() != meta.payload_len {
+        if actual_len != meta.payload_len {
             return Err(TargetError::Serialization(format!(
-                "Queued payload body length mismatch: header declares {} bytes but {} were present",
-                meta.payload_len,
-                body.len()
+                "Queued payload body length mismatch: header declares {} bytes but {actual_len} were present",
+                meta.payload_len
             )));
         }
 
-        Ok(Self { meta, body })
+        Ok((meta, meta_end))
     }
 }
 
@@ -672,8 +685,8 @@ pub(crate) fn queue_store_subdir_name(target_type: &str, target_id: &str) -> Str
 /// Decodes a form-urlencoded object name to its original form.
 ///
 /// This function properly handles form-urlencoded strings where spaces are
-/// represented as `+` symbols. It first replaces `+` with spaces, then
-/// performs standard percent-decoding.
+/// represented as `+` symbols. Percent-encoded plus signs (`%2B`) remain
+/// literal plus signs, and percent escapes are decoded once.
 ///
 /// # Arguments
 /// * `encoded` - The form-urlencoded string to decode
@@ -690,17 +703,37 @@ pub(crate) fn queue_store_subdir_name(target_type: &str, target_id: &str) -> Str
 /// assert_eq!(decoded, "greeting file (2).csv");
 /// ```
 pub fn decode_object_name(encoded: &str) -> Result<String, TargetError> {
-    let replaced = encoded.replace("+", " ");
-    urlencoding::decode(&replaced)
-        .map(|s| s.into_owned())
-        .map_err(|e| TargetError::Encoding(format!("Failed to decode object key: {e}")))
+    decode_object_name_cow(encoded).map(Cow::into_owned)
+}
+
+fn decode_object_name_cow(encoded: &str) -> Result<Cow<'_, str>, TargetError> {
+    let form = if encoded.contains('+') {
+        Cow::Owned(encoded.replace('+', " "))
+    } else {
+        Cow::Borrowed(encoded)
+    };
+    let decoded =
+        urlencoding::decode(&form).map_err(|err| TargetError::Encoding(format!("Failed to decode object key: {err}")))?;
+    Ok(match decoded {
+        Cow::Borrowed(_) => form,
+        Cow::Owned(name) => Cow::Owned(name),
+    })
+}
+
+pub(crate) fn build_event_key(bucket: &str, encoded_object: &str) -> Result<String, TargetError> {
+    let object = decode_object_name_cow(encoded_object)?;
+    let mut key = String::with_capacity(bucket.len() + 1 + object.len());
+    key.push_str(bucket);
+    key.push('/');
+    key.push_str(&object);
+    Ok(key)
 }
 
 pub(crate) fn build_queued_payload<E>(event: &EntityTarget<E>) -> Result<QueuedPayload, TargetError>
 where
     E: PluginEvent,
 {
-    build_queued_payload_with_records(event, vec![event.data.clone()])
+    build_queued_payload_with_records(event, vec![&event.data])
 }
 
 pub(crate) fn build_queued_payload_with_records<E, R>(
@@ -711,8 +744,7 @@ where
     E: PluginEvent,
     R: Serialize,
 {
-    let object_name = decode_object_name(&event.object_name)?;
-    let key = format!("{}/{}", event.bucket_name, object_name);
+    let key = build_event_key(&event.bucket_name, &event.object_name)?;
 
     let log = TargetLog {
         event_name: event.event_name,
@@ -844,6 +876,50 @@ pub(crate) fn mark_target_disconnected_on_connectivity_error(connected: &AtomicB
     }
 }
 
+pub(crate) enum QueueReplay {
+    Delivered,
+    Missing,
+    ReadError(crate::store::QueueReadError),
+}
+
+// Replay and direct sends share the envelope decoder and acknowledgement cleanup.
+pub(crate) async fn deliver_queued_entry<E: PluginEvent>(
+    target: &(impl Target<E> + ?Sized),
+    store: &(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send),
+    key: &Key,
+) -> Result<QueueReplay, TargetError> {
+    let raw = match crate::store::read_store_entry(store, key) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(QueueReplay::Missing),
+        Err(error) => return Ok(QueueReplay::ReadError(error)),
+    };
+    let queued = match QueuedPayload::decode_owned(raw) {
+        Ok(queued) => queued,
+        Err(_) => {
+            delete_stored_payload(store, key)?;
+            return Err(removed_queued_payload(target, key, "invalid_payload"));
+        }
+    };
+    target.send_raw_from_store(key.clone(), queued.body, queued.meta).await?;
+    delete_stored_payload(store, key)?;
+    Ok(QueueReplay::Delivered)
+}
+
+fn removed_queued_payload<E: PluginEvent>(target: &(impl Target<E> + ?Sized), key: &Key, reason: &'static str) -> TargetError {
+    target.record_final_failure();
+    tracing::error!(
+        event = EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED,
+        component = LOG_COMPONENT_TARGETS,
+        subsystem = LOG_SUBSYSTEM_REPLAY,
+        result = "dropped",
+        target_id = %target.id(),
+        replay_key = %key,
+        reason,
+        "Invalid queue entry discarded"
+    );
+    TargetError::Dropped(format!("Failed to decode queued entry {key}: {reason}"))
+}
+
 pub(crate) fn delete_stored_payload(
     store: &(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send),
     key: &Key,
@@ -885,6 +961,7 @@ pub(crate) fn build_failed_error_detail(error: &TargetError) -> String {
         // Only the variant category is recorded, with any embedded value redacted.
         TargetError::Network(value) => format!("network: {}", redacted_secret(value)),
         TargetError::Request(value) => format!("request: {}", redacted_secret(value)),
+        TargetError::RetryableWebhookStatus(status) => format!("webhook_http_status: {}", status.as_u16()),
         TargetError::Timeout(value) => format!("timeout: {}", redacted_secret(value)),
         TargetError::Storage(value) => format!("storage: {}", redacted_secret(value)),
         TargetError::Authentication(_) => "authentication".to_string(),
@@ -946,16 +1023,12 @@ pub(crate) fn encode_failed_entry(
 
 /// Ensures a rustls crypto provider is installed before any TLS operation.
 ///
-/// Multiple target modules (MySQL, Redis, Postgres, MQTT) need this because
-/// each may be the first to perform a TLS handshake. Idempotent: if a
-/// provider is already registered, returns immediately.
-pub(crate) fn ensure_rustls_provider_installed() {
-    if rustls::crypto::CryptoProvider::get_default().is_some() {
-        return;
-    }
-    if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
-        debug!("rustls provider already installed or unavailable: {err:?}");
-    }
+/// Target modules may be the first to construct a TLS client. In a FIPS build,
+/// an incompatible provider installed by the host is rejected.
+pub(crate) fn ensure_rustls_provider_installed() -> Result<(), TargetError> {
+    rustfs_tls_runtime::ensure_crypto_provider()
+        .map(|_| ())
+        .map_err(|err| TargetError::Configuration(err.to_string()))
 }
 
 #[cfg(test)]
@@ -1177,6 +1250,24 @@ mod tests {
         assert_eq!(decoded.dedup_id, "minted-id");
     }
 
+    /// Regression: the internal multipart events were dropped on replay because their
+    /// persisted name did not parse back.
+    #[test]
+    fn queued_payload_round_trips_internal_event_names() {
+        for event in [
+            EventName::ObjectCreatedCreateMultipartUpload,
+            EventName::ObjectRemovedAbortMultipartUpload,
+            EventName::ObjectRemovedDeleteObjects,
+            EventName::AuditS3Operation,
+        ] {
+            let body = br#"{"ok":true}"#.to_vec();
+            let meta = QueuedPayloadMeta::new(event, "bucket-a".to_string(), "obj".to_string(), "application/json", body.len());
+            let encoded = QueuedPayload::new(meta, body).encode().unwrap();
+            let decoded = QueuedPayload::decode(&encoded).unwrap_or_else(|err| panic!("{event:?} dropped on replay: {err}"));
+            assert_eq!(decoded.meta.event_name, event);
+        }
+    }
+
     #[test]
     fn queued_payload_round_trips_meta_and_body() {
         let body = br#"{"ok":true}"#.to_vec();
@@ -1197,6 +1288,80 @@ mod tests {
         assert_eq!(decoded.meta.object_name, meta.object_name);
         assert_eq!(decoded.meta.content_type, meta.content_type);
         assert_eq!(decoded.body, br#"{"ok":true}"#);
+    }
+
+    fn assert_object_name_matches_legacy_decoder(encoded: &str) {
+        let form = encoded.replace('+', " ");
+        match urlencoding::decode(&form) {
+            Ok(expected) => {
+                assert_eq!(decode_object_name(encoded).expect("object should decode"), expected, "input: {encoded:?}");
+                let key = build_event_key("bucket%2F+", encoded).expect("event key should build");
+                assert_eq!(key, format!("bucket%2F+/{expected}"), "input: {encoded:?}");
+            }
+            Err(_) => {
+                assert!(matches!(decode_object_name(encoded), Err(TargetError::Encoding(_))), "input: {encoded:?}");
+                assert!(
+                    matches!(build_event_key("bucket", encoded), Err(TargetError::Encoding(_))),
+                    "input: {encoded:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn object_name_decoder_preserves_legacy_escape_and_utf8_semantics() {
+        for first in 0u8..=127 {
+            for second in 0u8..=127 {
+                let encoded = format!("prefix+%{}{}%2B%252F/目录", char::from(first), char::from(second));
+                assert_object_name_matches_legacy_decoder(&encoded);
+            }
+        }
+        for byte in 0u8..=255 {
+            assert_object_name_matches_legacy_decoder(&format!("prefix/%{byte:02X}+suffix"));
+        }
+        for encoded in [
+            "",
+            "plain.txt",
+            "目录/文件.txt",
+            "a&b=c?#.txt",
+            "%",
+            "%2",
+            "%GG",
+            "%2B",
+            "%252B",
+            "%252F",
+            "%+1",
+            "%1+",
+            "%%32",
+            "%2%32",
+            "+++",
+            "%00",
+            "%C3%A9",
+            "%E7%9B%AE%E5%BD%95",
+            "%F0%9F%98%80",
+            "%C0%AF",
+            "%ED%A0%80",
+            "%F4%90%80%80",
+            "%C3",
+            "%C3+%A9",
+        ] {
+            assert_object_name_matches_legacy_decoder(encoded);
+        }
+    }
+
+    #[test]
+    fn object_name_decoder_borrows_plain_names() {
+        let plain = "directory/file.txt";
+        let decoded = decode_object_name_cow(plain).expect("plain name should decode");
+        assert!(matches!(decoded, Cow::Borrowed(_)));
+        assert_eq!(decoded.as_ptr(), plain.as_ptr());
+        for (encoded, expected) in [("red+flower.jpg", "red flower.jpg"), ("a%2Bb", "a+b"), ("a%2Bb+c", "a+b c")] {
+            let decoded = decode_object_name_cow(encoded).expect("encoded name should decode");
+            assert!(matches!(decoded, Cow::Owned(_)));
+            assert_eq!(decoded, expected);
+        }
+        let key = build_event_key("test-bucket", "directory%2Ffile.txt").expect("event key should build");
+        assert_eq!(key, "test-bucket/directory/file.txt");
     }
 
     #[test]
@@ -1468,6 +1633,34 @@ mod tests {
         assert_eq!(store.len(), 0, "stale entry must be removed from the index");
 
         let _ = store.delete();
+    }
+
+    #[tokio::test]
+    async fn send_from_store_drops_corrupt_compressed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 1, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid Snappy input").unwrap();
+        let path = dir.path().join(key.to_key_string());
+        std::fs::write(&path, [0xff]).unwrap();
+        let target: Box<dyn Target<String> + Send + Sync> =
+            Box::new(crate::testkit::MockTarget::new("primary", "webhook").with_store(Arc::new(store.clone())));
+
+        assert!(matches!(target.send_from_store(key).await, Err(TargetError::Dropped(_))));
+        assert!(!path.exists());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn queued_payload_owned_decode_reuses_the_input_allocation() {
+        let payload = sample_queued("reuse-allocation");
+        let encoded = payload.encode().unwrap();
+        let original_allocation = encoded.as_ptr();
+        let decoded = QueuedPayload::decode_owned(encoded).unwrap();
+
+        assert_eq!(decoded.body.as_ptr(), original_allocation);
+        assert_eq!(decoded.body, payload.body);
+        assert_eq!(decoded.meta.event_name, payload.meta.event_name);
     }
 
     #[test]

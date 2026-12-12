@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::erasure::codec::shard_emit::ShardEmitter;
 use crate::storage_api_contracts::{
     list::VersionMarker,
     object::{
@@ -20,10 +21,15 @@ use crate::storage_api_contracts::{
     },
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
 use tokio_util::sync::CancellationToken;
+
+/// Internal metadata suffix preserving an object's initial logical body revision
+/// across pool data movement (`rebalance` / `decommission`).
+pub const LOGICAL_BODY_REVISION_SUFFIX: &str = "logical-body-revision-v1";
 
 #[derive(Clone)]
 pub struct NamespaceLockFence {
@@ -144,6 +150,8 @@ pub(crate) fn namespace_lock_signal_test_fence_is_lost(signal: &Arc<rustfs_lock:
         .is_some_and(|(_, fence)| fence.is_lock_lost())
 }
 
+type FreshPutQuota = std::result::Result<(Option<crate::bucket::quota::BucketQuota>, Uuid, OffsetDateTime), String>;
+
 #[derive(Debug)]
 pub struct ObjectLockConfigSnapshot {
     store_id: Option<Uuid>,
@@ -154,6 +162,7 @@ pub struct ObjectLockConfigSnapshot {
     lifecycle_fence: NamespaceLockFence,
     _lifecycle_guard: Option<rustfs_lock::NamespaceLockGuard>,
     metadata_transaction_guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
+    fresh_put_quota: std::sync::Mutex<Option<FreshPutQuota>>,
 }
 
 impl ObjectLockConfigSnapshot {
@@ -167,6 +176,7 @@ impl ObjectLockConfigSnapshot {
             lifecycle_fence: NamespaceLockFence::new(),
             _lifecycle_guard: None,
             metadata_transaction_guard: None,
+            fresh_put_quota: std::sync::Mutex::new(None),
         }
     }
 
@@ -187,6 +197,7 @@ impl ObjectLockConfigSnapshot {
             lifecycle_fence: NamespaceLockFence::new(),
             _lifecycle_guard: None,
             metadata_transaction_guard: None,
+            fresh_put_quota: std::sync::Mutex::new(None),
         }
     }
 
@@ -212,6 +223,7 @@ impl ObjectLockConfigSnapshot {
             lifecycle_fence,
             _lifecycle_guard: Some(lifecycle_guard),
             metadata_transaction_guard: Some(Arc::new(metadata_transaction_guard)),
+            fresh_put_quota: std::sync::Mutex::new(None),
         }
     }
 
@@ -233,7 +245,21 @@ impl ObjectLockConfigSnapshot {
             lifecycle_fence,
             _lifecycle_guard: None,
             metadata_transaction_guard: Some(metadata_transaction_guard),
+            fresh_put_quota: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_fresh_put_quota(&self, quota: FreshPutQuota) {
+        if self._lifecycle_guard.is_some() && self.metadata_transaction_guard.is_some() {
+            *self.fresh_put_quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(quota);
+        }
+    }
+
+    pub(crate) fn take_fresh_put_quota(&self) -> Option<FreshPutQuota> {
+        self.fresh_put_quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     #[allow(dead_code, reason = "snapshot-scope predicate asserted by this file's tests (backlog#1823)")]
@@ -283,6 +309,22 @@ impl ObjectLockConfigSnapshot {
         self.metadata_transaction_guard.clone()
     }
 
+    /// Returns the snapshot's validated bucket incarnation ID only while both the
+    /// lifecycle read fence and the metadata-transaction guard remain active and
+    /// unreleased for `(store_id, bucket)`.
+    pub(crate) fn validated_bucket_incarnation_for(
+        &self,
+        store_id: Uuid,
+        bucket: &str,
+        expected_incarnation_id: Option<Uuid>,
+    ) -> Option<Uuid> {
+        let guard = self.metadata_transaction_guard_for(store_id, bucket, expected_incarnation_id)?;
+        if guard.is_released() {
+            return None;
+        }
+        self.bucket_incarnation_id
+    }
+
     pub(crate) fn add_lock_fences(&self, opts: &mut ObjectOptions) {
         opts.bucket_lifecycle_lock_fence
             .get_or_insert_with(NamespaceLockFence::new)
@@ -297,6 +339,49 @@ impl ObjectLockConfigSnapshot {
 pub struct QuotaAdmission {
     current_usage: u64,
     quota_limit: u64,
+}
+
+/// The object identity and filter inputs observed by a queued expiration rule.
+/// Never serialized or logged. The worker compares these under the write lock.
+#[doc(hidden)]
+pub struct HourlyExpiryTarget {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    mod_time: Option<OffsetDateTime>,
+    etag: Option<String>,
+    user_tags: Arc<String>,
+    logical_size: Option<i64>,
+    tier: TransitionedObject,
+}
+
+impl From<&ObjectInfo> for HourlyExpiryTarget {
+    fn from(object: &ObjectInfo) -> Self {
+        Self {
+            version_id: object.version_id.filter(|id| !id.is_nil()),
+            data_dir: object.data_dir,
+            mod_time: object.mod_time,
+            etag: object.etag.clone(),
+            user_tags: Arc::clone(&object.user_tags),
+            logical_size: object.get_actual_size().ok(),
+            tier: object.transitioned_object.clone(),
+        }
+    }
+}
+
+impl HourlyExpiryTarget {
+    pub(crate) fn matches(&self, current: &ObjectInfo) -> bool {
+        !current.delete_marker
+            && current.version_id.filter(|id| !id.is_nil()) == self.version_id
+            && current.data_dir == self.data_dir
+            && current.mod_time == self.mod_time
+            && current.etag == self.etag
+            && current.user_tags == self.user_tags
+            && current.get_actual_size().ok() == self.logical_size
+            && current.transitioned_object.status == self.tier.status
+            && current.transitioned_object.tier == self.tier.tier
+            && current.transitioned_object.name == self.tier.name
+            && current.transitioned_object.version_id == self.tier.version_id
+    }
 }
 
 #[doc(hidden)]
@@ -442,6 +527,7 @@ struct ScannerPublicationCommitScopeInner {
 #[derive(Clone)]
 pub struct ScannerPublicationCommitScope {
     inner: Arc<ScannerPublicationCommitScopeInner>,
+    owns_completion: bool,
 }
 
 /// RAII fallback for storage paths that return before their commit closure
@@ -533,6 +619,16 @@ impl ScannerPublicationCommitScope {
                 movement_permit: Mutex::new(Some(movement_permit)),
                 lease_release_safe,
             }),
+            owns_completion: true,
+        }
+    }
+
+    /// A pool may use the shared fence, but only the enclosing operation may
+    /// report completion and authorize release of its leases.
+    pub(crate) fn pool_delete_participant(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            owns_completion: false,
         }
     }
 
@@ -571,7 +667,9 @@ impl ScannerPublicationCommitScope {
     /// storage mutation owner. Once set, dropping a scanner waiter leaves the
     /// scope in-flight until that owner reports committed or indeterminate.
     pub fn attach_mutation_owner(&self) {
-        self.inner.owner_attached.store(true, Ordering::Release);
+        if self.owns_completion {
+            self.inner.owner_attached.store(true, Ordering::Release);
+        }
     }
 
     fn owner_attached(&self) -> bool {
@@ -618,16 +716,17 @@ impl ScannerPublicationCommitScope {
     }
 
     pub fn mark_aborted_before_commit(&self) -> bool {
-        if self
-            .inner
-            .state
-            .compare_exchange(
-                SCANNER_PUBLICATION_SCOPE_ADMITTED,
-                SCANNER_PUBLICATION_SCOPE_ABORTED_BEFORE_COMMIT,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        if self.owns_completion
+            && self
+                .inner
+                .state
+                .compare_exchange(
+                    SCANNER_PUBLICATION_SCOPE_ADMITTED,
+                    SCANNER_PUBLICATION_SCOPE_ABORTED_BEFORE_COMMIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
         {
             self.inner.lease_release_safe.store(true, Ordering::Release);
             self.inner.completed.notify_waiters();
@@ -641,6 +740,9 @@ impl ScannerPublicationCommitScope {
     }
 
     fn mark_terminal(&self, terminal: ScannerPublicationCommitState) -> bool {
+        if !self.owns_completion {
+            return false;
+        }
         self.inner
             .state
             .compare_exchange(SCANNER_PUBLICATION_SCOPE_IN_FLIGHT, terminal.as_u8(), Ordering::AcqRel, Ordering::Acquire)
@@ -673,7 +775,7 @@ impl ScannerPublicationCommitScope {
     /// Release the storage-owned movement permit only after a known-safe
     /// terminal result. Returns `false` for in-flight or indeterminate work.
     pub async fn release_movement_permit(&self) -> bool {
-        if !self.state().permits_lease_release() {
+        if !self.owns_completion || !self.state().permits_lease_release() {
             return false;
         }
         self.inner.movement_permit.lock().await.take().is_some()
@@ -913,19 +1015,349 @@ pub enum ShardIntegrityWriteMode {
     Protected,
 }
 
+/// Bulk-delete windows share the original per-set I/O limits. Independent
+/// erasure sets have separate disk queues and retain their own allowance.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BulkDeleteIoBudget {
+    sets: parking_lot::Mutex<HashMap<(usize, usize), Arc<BulkDeleteSetIo>>>,
+}
+
+impl BulkDeleteIoBudget {
+    pub(crate) fn for_set(&self, pool: usize, set: usize) -> Arc<BulkDeleteSetIo> {
+        Arc::clone(self.sets.lock().entry((pool, set)).or_default())
+    }
+}
+
+pub(crate) const BULK_DELETE_SOURCE_READS: usize = 16;
+pub(crate) const BULK_DELETE_JOURNAL_PUBLICATIONS: usize = 32;
+
+pub(crate) struct BulkDeleteSetIo {
+    pub(crate) source_reads: tokio::sync::Semaphore,
+    pub(crate) journal_publications: tokio::sync::Semaphore,
+}
+
+impl Default for BulkDeleteSetIo {
+    fn default() -> Self {
+        Self {
+            source_reads: tokio::sync::Semaphore::new(BULK_DELETE_SOURCE_READS),
+            journal_publications: tokio::sync::Semaphore::new(BULK_DELETE_JOURNAL_PUBLICATIONS),
+        }
+    }
+}
+
+/// Shared foreground recovery allowance. Clones of ObjectOptions retain one request budget.
+/// Credits cover directory entries (including a minimum charge for an empty probe) and
+/// transaction inspections. Each bounded call is admitted while credits remain and is
+/// charged for the entries it visited when it completes.
+#[derive(Debug)]
+pub struct DeleteRecoveryWorkBudget {
+    remaining: std::sync::atomic::AtomicU32,
+}
+
+/// Per-drive unit a request budget is sized by (a typical discovery plus one
+/// inspection). Admission charges what a call visited, not this unit, so it only
+/// scales the request total with the drives a request can reach; it is kept
+/// independent of the per-call caps, which may let one key's probe use more of
+/// the same total on a large folder.
+const DELETE_RECOVERY_RESERVATION_PER_DISK: u32 = 4096 + 65_536;
+
+impl Default for DeleteRecoveryWorkBudget {
+    /// Covers a full 16-drive set with headroom; `for_disks` scales it when a
+    /// request spans more drives than that.
+    fn default() -> Self {
+        Self::new(16 * 1024 * 1024)
+    }
+}
+
+impl DeleteRecoveryWorkBudget {
+    /// A per-request budget sized for `disks` concurrently admitted recovery steps.
+    pub(crate) fn for_disks(disks: usize) -> Self {
+        let per_disk = u64::from(DELETE_RECOVERY_RESERVATION_PER_DISK) * 2;
+        let scaled = u64::try_from(disks).unwrap_or(u64::MAX).saturating_mul(per_disk);
+        let default = u64::from(Self::default().remaining());
+        Self::new(u32::try_from(scaled.max(default)).unwrap_or(u32::MAX))
+    }
+
+    pub(crate) fn new(entries: u32) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicU32::new(entries),
+        }
+    }
+
+    pub(crate) fn reserve(&self, maximum: u32) -> crate::disk::error::Result<u32> {
+        use std::sync::atomic::Ordering;
+        self.remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                (remaining > 0).then(|| remaining.saturating_sub(maximum))
+            })
+            .map(|remaining| remaining.min(maximum))
+            .map_err(|_| crate::disk::error::DiskError::DeleteRecoveryWorkLimit)
+    }
+
+    pub(crate) fn remaining(&self) -> u32 {
+        self.remaining.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Admit one bounded disk call: refuse once the budget is spent, otherwise
+    /// cap the call at `maximum` or what remains. The work actually performed is
+    /// charged on completion with `charge`, so concurrent calls never exhaust
+    /// the budget by reservation alone (a bulk delete fans out dozens of
+    /// inspections per key); each call is still bounded by its own cap.
+    pub(crate) fn admit(&self, maximum: u32) -> crate::disk::error::Result<u32> {
+        match self.remaining() {
+            0 => Err(crate::disk::error::DiskError::DeleteRecoveryWorkLimit),
+            remaining => Ok(remaining.min(maximum)),
+        }
+    }
+
+    /// Record the entries a bounded call visited (at least one per call).
+    pub(crate) fn charge(&self, visited: u32) {
+        use std::sync::atomic::Ordering;
+        let _ = self.remaining.try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            Some(remaining.saturating_sub(visited.max(1)))
+        });
+    }
+}
+
+/// The byte-stream half of a sink writer.
+pub type GetObjectSinkStream = Box<dyn tokio::io::AsyncWrite + Send + Sync + Unpin + 'static>;
+
+/// The writer a [`GetObjectSink`] hands to the read pipeline: the byte stream
+/// the decoder writes into, plus an optional [`ShardEmitter`] that takes whole
+/// data shards out of registered arena memory instead (zero-copy emit). Both
+/// halves must share one byte position: bytes written through the stream and
+/// shards taken by the emitter arrive in request order.
+pub struct GetObjectSinkWriter {
+    stream: GetObjectSinkStream,
+    emitter: Option<Box<dyn ShardEmitter>>,
+}
+
+impl GetObjectSinkWriter {
+    pub fn new(stream: GetObjectSinkStream) -> Self {
+        Self { stream, emitter: None }
+    }
+
+    pub fn with_emitter(stream: GetObjectSinkStream, emitter: Box<dyn ShardEmitter>) -> Self {
+        Self {
+            stream,
+            emitter: Some(emitter),
+        }
+    }
+
+    /// Splits the writer into its stream and its emitter.
+    pub fn into_parts(self) -> (GetObjectSinkStream, Option<Box<dyn ShardEmitter>>) {
+        (self.stream, self.emitter)
+    }
+}
+
+impl std::fmt::Debug for GetObjectSinkWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetObjectSinkWriter")
+            .field("emitter", &self.emitter.is_some())
+            .finish()
+    }
+}
+
+impl tokio::io::AsyncWrite for GetObjectSinkWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Builds the writer for one segment of a fanned-out GET: `(offset, len)` are
+/// relative to the start of the requested range, in bytes.
+pub type GetObjectSinkSegmentFactory = Arc<dyn Fn(u64, u64) -> GetObjectSinkWriter + Send + Sync + 'static>;
+
+/// A sink that can take the body as several concurrently produced segments
+/// (each written at its own offset) instead of one sequential stream.
+#[derive(Clone)]
+pub struct GetObjectSinkSegments {
+    pub factory: GetObjectSinkSegmentFactory,
+    /// Upper bound on concurrent segments; below 2 the sink is sequential.
+    pub max_segments: usize,
+    /// Smallest segment worth its own producer (rounded up to whole erasure
+    /// blocks); shorter requests stay sequential.
+    pub min_segment_bytes: u64,
+}
+
+impl std::fmt::Debug for GetObjectSinkSegments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetObjectSinkSegments")
+            .field("max_segments", &self.max_segments)
+            .field("min_segment_bytes", &self.min_segment_bytes)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct GetObjectSinkInner {
+    writer: Option<GetObjectSinkWriter>,
+    segments: Option<GetObjectSinkSegments>,
+    max_bytes: Option<u64>,
+    taken: bool,
+}
+
+/// A one-shot destination handed to the GET read pipeline through
+/// [`ObjectOptions::get_object_sink`]; the pipeline takes it exactly once,
+/// either as the sequential writer or (when offered and worthwhile) as a set
+/// of segment writers.
+#[derive(Clone, Default)]
+pub struct GetObjectSink {
+    inner: Arc<std::sync::Mutex<GetObjectSinkInner>>,
+}
+
+impl GetObjectSink {
+    pub fn new(writer: GetObjectSinkWriter) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
+                writer: Some(writer),
+                segments: None,
+                max_bytes: None,
+                taken: false,
+            })),
+        }
+    }
+
+    /// A sink that also offers segmented delivery.
+    pub fn with_segments(writer: GetObjectSinkWriter, segments: GetObjectSinkSegments) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
+                writer: Some(writer),
+                segments: Some(segments),
+                max_bytes: None,
+                taken: false,
+            })),
+        }
+    }
+
+    /// Bounds the resolved response byte count accepted before the sink is taken.
+    #[must_use]
+    pub fn with_max_bytes(self, max_bytes: u64) -> Self {
+        self.lock().max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Maximum response byte count this sink can hold, when bounded.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.lock().max_bytes
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GetObjectSinkInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes the sequential writer; `None` once the sink has been taken in
+    /// either form (or was never set).
+    pub fn take(&self) -> Option<GetObjectSinkWriter> {
+        let mut inner = self.lock();
+        if inner.taken {
+            return None;
+        }
+        let writer = inner.writer.take()?;
+        inner.taken = true;
+        inner.segments = None;
+        Some(writer)
+    }
+
+    /// The segment offer, without taking the sink.
+    pub fn segments(&self) -> Option<GetObjectSinkSegments> {
+        let inner = self.lock();
+        if inner.taken { None } else { inner.segments.clone() }
+    }
+
+    /// Takes the sink in segmented form; `None` if no segments were offered
+    /// or the sink was already taken.
+    pub fn take_segments(&self) -> Option<GetObjectSinkSegments> {
+        let mut inner = self.lock();
+        if inner.taken {
+            return None;
+        }
+        let segments = inner.segments.take()?;
+        inner.taken = true;
+        inner.writer = None;
+        Some(segments)
+    }
+
+    /// Whether the pipeline took the sink (in either form).
+    pub fn is_taken(&self) -> bool {
+        self.lock().taken
+    }
+}
+
+impl std::fmt::Debug for GetObjectSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("GetObjectSink")
+            .field("taken", &inner.taken)
+            .field("segments", &inner.segments)
+            .finish()
+    }
+}
+
+/// In-process identity check for a tagged replica version. Never persisted or sent over RPC.
+#[derive(Clone)]
+pub struct ReplicaTagRepairCondition {
+    pub version_id: Uuid,
+    pub etag: String,
+}
+
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
+    /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
+    /// A present resolver failure never falls back to the store resolver.
+    #[doc(hidden)]
+    pub read_encryption_resolver: Option<Arc<dyn ObjectEncryptionResolver>>,
+    /// Part copies retain source locks and cannot queue for capped upload staging.
+    pub multipart_copy_source_locked: bool,
+    #[doc(hidden)]
+    pub delete_recovery_work_budget: Option<Arc<DeleteRecoveryWorkBudget>>,
+    /// Shared only by the windows of one bulk-delete request.
+    #[doc(hidden)]
+    pub bulk_delete_io_budget: Option<Arc<BulkDeleteIoBudget>>,
+    /// Caller-provided destination for a GET body: when set, the legacy
+    /// duplex read pipeline writes the decoded bytes straight into this sink
+    /// instead of a pipe the caller drains, and the returned reader only
+    /// carries the producer's completion. Paths that do not stream through the
+    /// pipeline (inline bodies, cache hits, the codec streaming reader) leave
+    /// the sink untaken, and the caller must then consume the reader as usual.
+    pub get_object_sink: Option<GetObjectSink>,
     // Use the maximum parity (N/2), used when saving server configuration files
     pub max_parity: bool,
     pub mod_time: Option<OffsetDateTime>,
     pub part_number: Option<usize>,
 
+    /// Exact logical versions authorized under the recursive delete bucket write lock.
+    /// An empty request plan must not dispatch any disk mutation. Never serialized.
+    pub recursive_delete_targets: Option<Arc<[(String, Uuid)]>>,
     pub delete_prefix: bool,
     pub delete_prefix_object: bool,
     pub version_id: Option<String>,
     /// Lifecycle-only staged purge request checked under the object write lock.
     #[doc(hidden)]
     pub lifecycle_delete_all: Option<LifecycleDeleteAllRequest>,
+    /// Policy observed by lifecycle evaluation, checked under the metadata
+    /// transaction lock before logical deletion. Not persisted or sent over RPC.
+    #[doc(hidden)]
+    pub lifecycle_expiry_policy: Option<rustfs_lifecycle::ExpiryPolicySnapshot>,
+    /// Object and matching attributes observed when current-version expiry was scheduled.
+    #[doc(hidden)]
+    pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
     #[doc(hidden)]
     pub lifecycle_delete_all_journal: Option<Arc<parking_lot::Mutex<LifecycleDeleteAllJournalState>>>,
     /// Whole-operation authorization created only by consuming a validated
@@ -938,7 +1370,16 @@ pub struct ObjectOptions {
     pub expected_current_version_id: Option<String>,
     /// Persisted bucket incarnation observed before authorization.
     pub expected_bucket_incarnation_id: Option<Uuid>,
+    /// Bucket incarnation that was admitted for an externally visible event.
+    /// This is kept separate from the storage fence because recovered work may
+    /// be allowed to commit while its notification provenance remains unknown.
+    #[doc(hidden)]
+    pub notification_bucket_incarnation_id: Option<Uuid>,
     pub no_lock: bool,
+    /// Require complete participant observations for internal multipart size decisions.
+    /// This transient flag is never derived from client input or stored on disk.
+    #[doc(hidden)]
+    pub strict_multipart_part_sizes: bool,
     /// A genuine target write guard; loss fences alone do not authorize a borrowed write.
     #[doc(hidden)]
     pub write_lock_context: Option<WriteLockContext>,
@@ -960,6 +1401,10 @@ pub struct ObjectOptions {
     /// True when an upper layer already holds the object read lock before
     /// forwarding a no_lock read to the set layer.
     pub metadata_cache_safe: bool,
+    /// Read-quorum proof captured from the live distributed namespace guard.
+    /// This transient value is never serialized or persisted.
+    #[doc(hidden)]
+    pub metadata_cache_fence_proof: Option<Arc<rustfs_lock::CacheFenceProof>>,
 
     pub versioned: bool,
     pub version_suspended: bool,
@@ -987,6 +1432,16 @@ pub struct ObjectOptions {
 
     pub data_movement: bool,
     pub raw_data_movement_read: bool,
+    /// Data-movement source cleanup only: transitioned source versions whose
+    /// committed target copy now references their remote object. Deleting one
+    /// of them appends no tier free version. Storage-owned; callers outside
+    /// `ecstore` must leave it unset.
+    #[doc(hidden)]
+    pub data_movement_transferred_tier_versions: Option<crate::data_movement::TransferredTierVersions>,
+    /// Marks the physical copy-back write of a RestoreObject operation. This
+    /// is in-memory request context and must not be copied into object metadata.
+    #[doc(hidden)]
+    pub restore_copyback: bool,
     /// Internal, in-memory protection context. Never populated from S3 metadata.
     /// None selects the rollout default only for a new write, not for a rewrite.
     #[doc(hidden)]
@@ -1016,8 +1471,9 @@ pub struct ObjectOptions {
     /// fence avoids recursively acquiring the read lock behind a queued writer.
     pub bucket_lifecycle_lock_fence: Option<NamespaceLockFence>,
     /// Retains the actual lifecycle guard for an owned multipart commit. A
-    /// lock-loss fence alone does not keep a cancelled caller's lock alive.
-    pub bucket_lifecycle_lock_owner: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
+    /// lock-loss fence alone does not keep a cancelled caller's lock alive. The
+    /// owner also retains the continuous incarnation-validation coverage.
+    pub bucket_lifecycle_lock_owner: Option<Arc<crate::store::BucketIncarnationFenceGuard>>,
     pub replication_request: bool,
     /// True when the inbound request carried the
     /// `{x-rustfs-,x-minio-}source-proxy-request` header family with the
@@ -1037,6 +1493,11 @@ pub struct ObjectOptions {
     /// request; None when the source never modified the category. Only the
     /// replication-authorized options builders may set these.
     pub replication_tagging_timestamp: Option<OffsetDateTime>,
+    /// Restricts the metadata-only repair operation to a confirmed replica.
+    /// Must come from the authorized replica tag repair handler.
+    pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
+    /// In-process only. A matching target payload and bucket incarnation are required before mutation.
+    pub audited_replica_repair: Option<Arc<crate::bucket::replication::LegacyReplicaRepairEvidence>>,
     pub replication_retention_timestamp: Option<OffsetDateTime>,
     pub replication_legalhold_timestamp: Option<OffsetDateTime>,
     /// Authorized SSE-C replication passthrough: the body is already
@@ -1045,12 +1506,32 @@ pub struct ObjectOptions {
     /// replication-authorized options builders may set this.
     pub preserve_ciphertext: bool,
     pub delete_marker: bool,
+    /// An authorized replication DELETE that names the delete marker to
+    /// create through the source-version headers and carries no `versionId`
+    /// query. Only a marker creation has this shape: a version purge
+    /// addresses the version in the query. A marker that is already present
+    /// is therefore kept, so a re-delivered creation stays a creation.
+    ///
+    /// A request that carries both the query and the delete-marker header is
+    /// not covered: that shape is also used to purge a marker version, so it
+    /// keeps removing a marker that is present.
+    pub replica_delete_marker_create: bool,
     pub synthetic_version_id: bool,
 
     pub transition: TransitionOptions,
     pub expiration: ExpirationOptions,
     pub lifecycle_audit_event: LcAuditEvent,
 
+    /// In-process request gate evaluated on authoritative completion metadata.
+    /// Not persisted or sent over RPC. The trait deliberately has no Debug bound:
+    /// implementations may own customer encryption keys.
+    #[doc(hidden)]
+    pub multipart_completion_authorization:
+        Option<Arc<dyn crate::storage_api_contracts::multipart::MultipartCompletionAuthorization<Error = Error>>>,
+    /// In-process authorization against the selected upload, while Abort holds its write lock.
+    #[doc(hidden)]
+    pub multipart_abort_authorization:
+        Option<Arc<dyn crate::storage_api_contracts::multipart::MultipartAbortAuthorization<Error = Error>>>,
     pub eval_metadata: Option<HashMap<String, String>>,
     /// Internal compare-and-set condition for replication workers publishing
     /// terminal status after remote I/O. Storage validates it while holding
@@ -1064,6 +1545,10 @@ pub struct ObjectOptions {
     /// Authoritative bucket Object Lock snapshot installed inside `ECStore`
     /// before a destructive commit reaches the set layer.
     pub object_lock_config_snapshot: Option<Arc<ObjectLockConfigSnapshot>>,
+    /// ECStore single PUTs acquire their destructive-write configuration guards
+    /// only after staging the client body. External lock owners supply a snapshot.
+    #[doc(hidden)]
+    pub defer_put_object_lock_snapshot: bool,
 
     pub want_checksum: Option<Checksum>,
     pub skip_verify_bitrot: bool,
@@ -1095,17 +1580,33 @@ pub enum ReplicationStatusWritebackMode {
 }
 
 impl ObjectOptions {
+    pub(crate) fn ensure_delete_recovery_work_budget(&mut self) {
+        self.delete_recovery_work_budget
+            .get_or_insert_with(|| Arc::new(DeleteRecoveryWorkBudget::default()));
+    }
+
     pub(crate) fn shard_integrity_write_enabled(&self) -> bool {
+        fn read_env() -> bool {
+            rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
+                && rustfs_utils::get_env_bool(
+                    rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                    rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                )
+        }
         match self.shard_integrity_write_mode {
             Some(ShardIntegrityWriteMode::Protected) => true,
             Some(ShardIntegrityWriteMode::Legacy) => false,
             None if self.data_movement => false,
             None => {
-                rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
-                    && rustfs_utils::get_env_bool(
-                        rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
-                        rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
-                    )
+                #[cfg(test)]
+                {
+                    read_env()
+                }
+                #[cfg(not(test))]
+                {
+                    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read_env);
+                    *ENABLED
+                }
             }
         }
     }
@@ -1142,6 +1643,7 @@ impl ObjectOptions {
 impl std::fmt::Debug for ObjectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectOptions")
+            .field("read_encryption_resolver", &self.read_encryption_resolver.is_some())
             .field("max_parity", &self.max_parity)
             .field("mod_time", &self.mod_time)
             .field("part_number", &self.part_number)
@@ -1155,6 +1657,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("expected_bucket_incarnation_id", &self.expected_bucket_incarnation_id)
             .field("no_lock", &self.no_lock)
             .field("metadata_cache_safe", &self.metadata_cache_safe)
+            .field("metadata_cache_fence_proof", &self.metadata_cache_fence_proof.is_some())
             .field("versioned", &self.versioned)
             .field("version_suspended", &self.version_suspended)
             .field("incl_free_versions", &self.incl_free_versions)
@@ -1166,6 +1669,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("scanner_publication_commit_scope", &self.scanner_publication_commit_scope)
             .field("data_movement", &self.data_movement)
             .field("raw_data_movement_read", &self.raw_data_movement_read)
+            .field("data_movement_transferred_tier_versions", &self.data_movement_transferred_tier_versions)
             .field("include_part_checksums", &self.include_part_checksums)
             .field("src_pool_idx", &self.src_pool_idx)
             .field("user_defined_count", &self.user_defined.len())
@@ -1187,6 +1691,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("replication_legalhold_timestamp", &self.replication_legalhold_timestamp)
             .field("preserve_ciphertext", &self.preserve_ciphertext)
             .field("delete_marker", &self.delete_marker)
+            .field("replica_delete_marker_create", &self.replica_delete_marker_create)
             .field("synthetic_version_id", &self.synthetic_version_id)
             .field(
                 "transition",
@@ -1233,6 +1738,7 @@ impl ObjectOptions {
         let mut opts = self.clone();
         opts.no_lock = true;
         opts.metadata_cache_safe = false;
+        opts.metadata_cache_fence_proof = None;
         opts.include_part_checksums = true;
         opts
     }
@@ -1254,6 +1760,14 @@ impl ObjectOptions {
 
     pub(crate) fn overwrites_existing_version(&self) -> bool {
         self.version_id.is_some() || !self.versioned || self.version_suspended
+    }
+
+    /// Version slot replaced by a PUT. A fresh named version has no predecessor.
+    pub(crate) fn replaced_version_id(&self) -> crate::error::Result<Option<Uuid>> {
+        if let Some(id) = self.version_id.as_deref() {
+            return Ok(Some(Uuid::parse_str(id)?));
+        }
+        Ok(self.overwrites_existing_version().then(Uuid::nil))
     }
 
     #[doc(hidden)]
@@ -1301,6 +1815,11 @@ impl ObjectOptions {
         if let Some(signal) = guard.lock_lost_signal() {
             self.add_namespace_lock_lost_signal(signal);
         }
+    }
+
+    pub(crate) fn add_metadata_cache_read_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {
+        self.add_namespace_lock_guard(guard);
+        self.metadata_cache_fence_proof = guard.cache_fence_proof().cloned().map(Arc::new);
     }
 
     pub fn add_bucket_lifecycle_lock_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {
@@ -1353,25 +1872,33 @@ impl ObjectOptions {
             .unwrap_or(ReplicationStatusType::Empty)
     }
 
+    pub(crate) fn is_inbound_multipart_replica(&self) -> bool {
+        self.replication_request || self.delete_marker_replication_status() == ReplicationStatusType::Replica
+    }
+
     pub fn put_replication_state(&self) -> ReplicationState {
-        if self
+        self.put_replication_state_ref().into_owned()
+    }
+
+    pub(crate) fn put_replication_state_ref(&self) -> Cow<'_, ReplicationState> {
+        if let Some(state) = self
             .delete_replication
             .as_ref()
-            .is_some_and(|state| !state.replica_status.is_empty())
+            .filter(|state| !state.replica_status.is_empty())
         {
-            return self.delete_replication.clone().unwrap_or_default();
+            return Cow::Borrowed(state);
         }
 
         let rs = match rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_STATUS) {
             Some(v) => v,
-            None => return ReplicationState::default(),
+            None => return Cow::Owned(ReplicationState::default()),
         };
 
-        ReplicationState {
+        Cow::Owned(ReplicationState {
             replication_status_internal: Some(rs.to_string()),
             targets: replication_statuses_map(rs.as_str()),
             ..Default::default()
-        }
+        })
     }
 
     pub fn precondition_check(&self, obj_info: &ObjectInfo) -> Result<()> {
@@ -1425,7 +1952,27 @@ fn update_replication_fingerprint_optional_str(hasher: &mut Sha256, value: Optio
     }
 }
 
-#[derive(Debug, Default)]
+static EMPTY_USER_DEFINED: std::sync::LazyLock<Arc<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| Arc::new(HashMap::new()));
+static EMPTY_USER_TAGS: std::sync::LazyLock<Arc<String>> = std::sync::LazyLock::new(|| Arc::new(String::new()));
+static EMPTY_PARTS: std::sync::LazyLock<Arc<Vec<ObjectPartInfo>>> = std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+
+#[inline]
+fn empty_user_defined() -> Arc<HashMap<String, String>> {
+    Arc::clone(&EMPTY_USER_DEFINED)
+}
+
+#[inline]
+fn empty_user_tags() -> Arc<String> {
+    Arc::clone(&EMPTY_USER_TAGS)
+}
+
+#[inline]
+fn empty_parts() -> Arc<Vec<ObjectPartInfo>> {
+    Arc::clone(&EMPTY_PARTS)
+}
+
+#[derive(Debug)]
 pub struct ObjectInfo {
     pub bucket: String,
     pub name: String,
@@ -1471,6 +2018,63 @@ pub struct ObjectInfo {
     /// published by the same upload. Callers must not repeat quota, replication,
     /// lifecycle, or object-created side effects for that response.
     pub multipart_completion_replayed: bool,
+    /// Logical usage observed under the object locks for this PUT.
+    pub put_usage: Option<crate::data_usage::PutUsageReceipt>,
+    /// Previous current version's size observed during `rename_data` commit.
+    pub backfilled_old_current_size: Option<crate::disk::OldCurrentSize>,
+    /// Persisted EC block size of a local version, projected from its erasure
+    /// layout for response headers. It is deliberately not part of
+    /// `user_defined`: every writer that turns `user_defined` back into stored
+    /// metadata would otherwise persist it. Read it through
+    /// [`ObjectInfo::effective_ec_block_size`].
+    pub ec_block_size: Option<usize>,
+}
+
+impl Default for ObjectInfo {
+    fn default() -> Self {
+        Self {
+            bucket: String::new(),
+            name: String::new(),
+            storage_class: None,
+            mod_time: None,
+            size: 0,
+            actual_size: 0,
+            is_dir: false,
+            user_defined: empty_user_defined(),
+            parity_blocks: 0,
+            data_blocks: 0,
+            version_id: None,
+            data_dir: None,
+            delete_marker: false,
+            transitioned_object: TransitionedObject::default(),
+            transition_version_state: rustfs_filemeta::TransitionVersionState::default(),
+            restore_ongoing: false,
+            restore_expires: None,
+            user_tags: empty_user_tags(),
+            parts: empty_parts(),
+            is_latest: false,
+            content_type: None,
+            content_encoding: None,
+            expires: None,
+            num_versions: 0,
+            successor_mod_time: None,
+            put_object_reader: None,
+            etag: None,
+            inlined: false,
+            metadata_only: false,
+            version_only: false,
+            replication_status_internal: None,
+            replication_status: ReplicationStatusType::default(),
+            version_purge_status_internal: None,
+            version_purge_status: VersionPurgeStatusType::default(),
+            replication_decision: String::new(),
+            checksum: None,
+            multipart_completion_replayed: false,
+            put_usage: None,
+            backfilled_old_current_size: None,
+            ec_block_size: None,
+        }
+    }
 }
 
 impl Clone for ObjectInfo {
@@ -1512,12 +2116,26 @@ impl Clone for ObjectInfo {
             replication_decision: self.replication_decision.clone(),
             checksum: self.checksum.clone(),
             multipart_completion_replayed: self.multipart_completion_replayed,
+            put_usage: self.put_usage,
+            backfilled_old_current_size: self.backfilled_old_current_size,
+            ec_block_size: self.ec_block_size,
             expires: self.expires,
         }
     }
 }
 
 impl ObjectInfo {
+    /// A pending replicated purge is a local deletion of the selected data version.
+    pub fn replication_purge_read_error(&self, explicit_version: bool) -> Option<crate::error::StorageError> {
+        (!self.version_purge_status.is_empty()).then_some(crate::error::StorageError::ObjectVersionPurged { explicit_version })
+    }
+
+    /// Return the persisted EC block size exposed by the response-side
+    /// projection.  Callers must not infer this value from request metadata.
+    pub fn effective_ec_block_size(&self) -> Option<usize> {
+        self.ec_block_size
+    }
+
     pub(crate) fn shard_integrity_write_mode(&self) -> ShardIntegrityWriteMode {
         // Any declaration requires protection. Malformed declarations remain
         // errors in the source reader and must never select the legacy path.
@@ -1682,10 +2300,10 @@ impl ObjectInfo {
     }
 
     pub fn compression_read_plan(&self) -> Result<(CompressionAlgorithm, crate::io_support::rio::ReadCompressionBackend, bool)> {
-        let scheme = rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
+        let scheme = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
 
         if let Some(scheme) = scheme {
-            let (algorithm, backend) = crate::io_support::rio::compression_scheme_to_read_plan(&scheme)?;
+            let (algorithm, backend) = crate::io_support::rio::compression_scheme_to_read_plan(scheme)?;
             Ok((algorithm, backend, true))
         } else {
             Ok((CompressionAlgorithm::None, crate::io_support::rio::ReadCompressionBackend::Legacy, false))
@@ -1744,8 +2362,20 @@ impl ObjectInfo {
             && self.transitioned_object.tier.is_empty()
     }
 
+    /// The plaintext size of an encrypted object, when it can be known without
+    /// decrypting: recorded in metadata, or implied by a stored layout this
+    /// build reads.
+    ///
+    /// # Errors
+    ///
+    /// When the recorded size is malformed, or the stored sizes cannot belong
+    /// to the layout the metadata names.
     pub fn encryption_original_size(&self) -> std::io::Result<Option<i64>> {
-        rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)
+        if let Some(size) = rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)? {
+            return Ok(Some(size));
+        }
+
+        super::readers::unrecorded_plaintext_size(self)
     }
 
     pub fn decrypted_size(&self) -> std::io::Result<i64> {
@@ -1753,15 +2383,24 @@ impl ObjectInfo {
     }
 
     pub fn get_actual_size(&self) -> std::io::Result<i64> {
-        if self.actual_size < -1 || (self.actual_size == -1 && !self.is_compressed()) {
-            return Err(std::io::Error::other("invalid negative actual size"));
-        }
+        self.resolve_actual_size(false)
+    }
+
+    /// Resolve the plaintext size once the read plan has validated compression.
+    pub(super) fn compressed_actual_size(&self) -> std::io::Result<i64> {
+        self.resolve_actual_size(true)
+    }
+
+    fn resolve_actual_size(&self, known_compressed: bool) -> std::io::Result<i64> {
         if self.actual_size > 0 {
             return Ok(self.actual_size);
         }
+        if self.actual_size < -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
 
-        if self.is_compressed() {
-            if let Some(size_str) = rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE)
+        if known_compressed || self.is_compressed() {
+            if let Some(size_str) = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE)
                 && !size_str.is_empty()
             {
                 let size = size_str.parse::<i64>().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1793,6 +2432,9 @@ impl ObjectInfo {
             return Ok(actual_size);
         }
 
+        if self.actual_size == -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
         if let Some(size) = self.encryption_original_size()? {
             return Ok(size);
         }
@@ -1812,6 +2454,16 @@ impl ObjectInfo {
             .unwrap_or_else(|_| self.size.max(0))
     }
 
+    /// Logical body revision preserved across pool data movement (`rebalance` /
+    /// `decommission`), falling back to physical `data_dir` when no internal
+    /// logical revision marker is present.
+    pub fn logical_body_revision(&self) -> Option<Uuid> {
+        rustfs_utils::http::get_consistent_str(&self.user_defined, LOGICAL_BODY_REVISION_SUFFIX)
+            .and_then(|value| Uuid::parse_str(value.trim()).ok())
+            .filter(|id| !id.is_nil())
+            .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
+    }
+
     pub fn from_file_info(fi: &FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
         let mut version_id = fi.version_id;
 
@@ -1822,8 +2474,48 @@ impl ObjectInfo {
         Self::from_file_info_with_version_id(fi, bucket, object, version_id)
     }
 
+    pub fn from_owned_file_info(mut fi: FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
+        let mut version_id = fi.version_id;
+
+        if versioned && version_id.is_none() {
+            version_id = Some(Uuid::nil())
+        }
+
+        let inlined = fi.inline_data();
+        let free_version = fi.tier_free_version();
+        let is_remote = fi.is_remote();
+        let metadata = std::mem::take(&mut fi.metadata);
+        let parts = std::mem::take(&mut fi.parts);
+        Self::from_file_info_parts(&fi, inlined, free_version, is_remote, metadata, parts, bucket, object, version_id)
+    }
+
     pub(crate) fn from_file_info_with_version_id(
         fi: &FileInfo,
+        bucket: &str,
+        object: &str,
+        version_id: Option<Uuid>,
+    ) -> ObjectInfo {
+        Self::from_file_info_parts(
+            fi,
+            fi.inline_data(),
+            fi.tier_free_version(),
+            fi.is_remote(),
+            fi.metadata.clone(),
+            fi.parts.clone(),
+            bucket,
+            object,
+            version_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_file_info_parts(
+        fi: &FileInfo,
+        inlined: bool,
+        free_version: bool,
+        is_remote: bool,
+        mut metadata: HashMap<String, String>,
+        parts: Vec<ObjectPartInfo>,
         bucket: &str,
         object: &str,
         version_id: Option<Uuid>,
@@ -1832,33 +2524,30 @@ impl ObjectInfo {
 
         // etag
         let (content_type, content_encoding, etag) = {
-            let content_type = fi.metadata.get("content-type").cloned();
-            let content_encoding = fi.metadata.get("content-encoding").cloned();
-            let etag = fi.metadata.get("etag").cloned();
+            let content_type = metadata.get("content-type").cloned();
+            let content_encoding = metadata.get("content-encoding").cloned();
+            let etag = metadata.remove("etag");
 
             (content_type, content_encoding, etag)
         };
 
         // tags
-        let user_tags: Arc<String> = fi
-            .metadata
-            .get(AMZ_OBJECT_TAGGING)
-            .map(|s| Arc::new(s.clone()))
-            .unwrap_or_default();
-
-        let inlined = fi.inline_data();
+        let user_tags: Arc<String> = metadata
+            .remove(AMZ_OBJECT_TAGGING)
+            .map(Arc::new)
+            .unwrap_or_else(empty_user_tags);
 
         // Parse expires from metadata (HTTP date format RFC 7231 or ISO 8601)
-        let expires = fi.metadata.get("expires").and_then(|s| {
+        let expires = metadata.remove("expires").and_then(|s| {
             // Try parsing as ISO 8601 first
-            OffsetDateTime::parse(s, &time::format_description::well_known::Iso8601::DEFAULT)
+            OffsetDateTime::parse(&s, &time::format_description::well_known::Iso8601::DEFAULT)
                 .or_else(|_| {
                     // Try RFC 2822 format
-                    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc2822)
+                    OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc2822)
                 })
                 .or_else(|_| {
                     // Try RFC 3339 format
-                    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                    OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339)
                 })
                 .ok()
         });
@@ -1877,13 +2566,7 @@ impl ObjectInfo {
             .map(|v| v.replicate_decision_str.clone())
             .unwrap_or_default();
 
-        let mut replication_status = replication_status_from_filemeta(fi.replication_status());
-        if replication_status.is_empty()
-            && let Some(status) = fi.metadata.get(metadata_keys::REPLICATION_STATUS).cloned()
-            && status == ReplicationStatusType::Replica.as_str()
-        {
-            replication_status = ReplicationStatusType::Replica;
-        }
+        let replication_status = object_replication_status(fi, &metadata);
 
         let version_purge_status = version_purge_status_from_filemeta(fi.version_purge_status());
 
@@ -1895,19 +2578,24 @@ impl ObjectInfo {
                 .or_else(|| fi.transition_version_id.map(|version_id| version_id.to_string()))
                 .unwrap_or_default(),
             status: fi.transition_status.clone(),
-            free_version: fi.tier_free_version(),
+            free_version,
             tier: fi.transition_tier.clone(),
         };
 
-        let metadata = {
-            let mut v = fi.metadata.clone();
-            clean_metadata(&mut v);
-            v
-        };
+        // ETag, expiration, and tags have already been taken from the map.
+        metadata.retain(|key, value| match key.as_str() {
+            "md5Sum" | "last-modified" => false,
+            metadata_keys::STORAGE_CLASS => value != storageclass::STANDARD,
+            _ => rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+                !suffix.eq_ignore_ascii_case(crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+                    && !suffix.eq_ignore_ascii_case(crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX)
+            }),
+        });
+        let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
         let storage_class = Some(
             storageclass::effective_class(
-                fi.metadata.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
+                metadata.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
                 (fi.transition_status == rustfs_filemeta::TRANSITION_COMPLETE && !fi.transition_tier.is_empty())
                     .then_some(fi.transition_tier.as_str()),
             )
@@ -1916,29 +2604,19 @@ impl ObjectInfo {
 
         let mut restore_ongoing = false;
         let mut restore_expires = None;
-        if let Some(restore_status) = fi.metadata.get(metadata_keys::RESTORE).cloned()
-            && let Ok(restore_status) = parse_restore_obj_status(&restore_status)
+        if let Some(restore_status) = metadata.get(metadata_keys::RESTORE)
+            && let Ok(restore_status) = parse_restore_obj_status(restore_status)
         {
             restore_ongoing = restore_status.on_going();
             restore_expires = restore_status.expiry();
         }
 
-        // Convert parts from rustfs_filemeta::ObjectPartInfo to object_api::ObjectPartInfo
-        let parts = fi
-            .parts
-            .iter()
-            .map(|part| ObjectPartInfo {
-                etag: part.etag.clone(),
-                index: part.index.clone(),
-                size: part.size,
-                actual_size: part.actual_size,
-                mod_time: part.mod_time,
-                checksums: part.checksums.clone(),
-                number: part.number,
-                error: part.error.clone(),
-                integrity: part.integrity.clone(),
-            })
-            .collect::<Vec<_>>();
+        let user_defined = if metadata.is_empty() {
+            empty_user_defined()
+        } else {
+            Arc::new(metadata)
+        };
+        let parts = if parts.is_empty() { empty_parts() } else { Arc::new(parts) };
 
         ObjectInfo {
             bucket: bucket.to_string(),
@@ -1951,7 +2629,7 @@ impl ObjectInfo {
             delete_marker: fi.deleted,
             mod_time: fi.mod_time,
             size: fi.size,
-            parts: Arc::new(parts),
+            parts,
             is_latest: fi.is_latest,
             user_tags,
             content_type,
@@ -1961,7 +2639,7 @@ impl ObjectInfo {
             successor_mod_time: fi.successor_mod_time,
             etag,
             inlined,
-            user_defined: Arc::new(metadata),
+            user_defined,
             transitioned_object,
             transition_version_state: fi.transition_version_state,
             checksum: fi.checksum.clone(),
@@ -1973,6 +2651,7 @@ impl ObjectInfo {
             version_purge_status_internal,
             version_purge_status,
             replication_decision,
+            ec_block_size,
             ..Default::default()
         }
     }
@@ -2081,7 +2760,7 @@ impl ObjectInfo {
                     }
                 }
 
-                let file_infos = match entry.file_info_versions(bucket) {
+                let mut file_infos = match entry.file_info_versions(bucket) {
                     Ok(res) => res,
                     Err(err) => {
                         if fail_on_decode_error {
@@ -2092,19 +2771,18 @@ impl ObjectInfo {
                     }
                 };
 
-                let versions = if let Some(marker) = after_version_marker.take() {
-                    versions_after_marker(&file_infos, marker)
-                } else {
-                    &file_infos.versions
-                };
+                let start_idx = after_version_marker
+                    .take()
+                    .and_then(|marker| version_marker_index(&file_infos, marker))
+                    .map_or(0, |idx| idx + 1);
+                let versioned = vcfg.as_ref().is_some_and(|(v, _)| v.versioned(&entry.name));
 
-                for fi in versions.iter() {
+                for fi in file_infos.versions.drain(start_idx..) {
                     if !include_version_purge && !fi.version_purge_status().is_empty() {
                         continue;
                     }
 
-                    let versioned = vcfg.clone().map(|v| v.0.versioned(&entry.name)).unwrap_or_default();
-                    objects.push(ObjectInfo::from_file_info(fi, bucket, &entry.name, versioned));
+                    objects.push(ObjectInfo::from_owned_file_info(fi, bucket, &entry.name, versioned));
                 }
                 continue;
             }
@@ -2152,6 +2830,23 @@ impl ObjectInfo {
         let mut prev_prefix = "";
         for entry in entries.entries() {
             if entry.is_object() {
+                let matched_delimiter = delimiter.as_ref().and_then(|delimiter| {
+                    let remaining = if entry.name.starts_with(prefix) {
+                        &entry.name[prefix.len()..]
+                    } else {
+                        entry.name.as_str()
+                    };
+                    remaining.find(delimiter.as_str()).map(|idx| {
+                        let idx = prefix.len() + idx + delimiter.len();
+                        entry.name.get(0..idx)
+                    })
+                });
+                if let Some(Some(curr_prefix)) = matched_delimiter
+                    && curr_prefix == prev_prefix
+                {
+                    continue;
+                }
+
                 let fi = match entry.to_fileinfo(bucket) {
                     Ok(res) => Some(res),
                     Err(err) => {
@@ -2164,38 +2859,26 @@ impl ObjectInfo {
                     continue;
                 }
 
-                if let Some(delimiter) = &delimiter {
-                    let remaining = if entry.name.starts_with(prefix) {
-                        &entry.name[prefix.len()..]
-                    } else {
-                        entry.name.as_str()
-                    };
-                    if let Some(idx) = remaining.find(delimiter.as_str()) {
-                        let idx = prefix.len() + idx + delimiter.len();
-                        if let Some(curr_prefix) = entry.name.get(0..idx) {
-                            if curr_prefix == prev_prefix {
-                                continue;
-                            }
+                if let Some(maybe_prefix) = matched_delimiter {
+                    if let Some(curr_prefix) = maybe_prefix {
+                        prev_prefix = curr_prefix;
 
-                            prev_prefix = curr_prefix;
-
-                            objects.push(ObjectInfo {
-                                is_dir: true,
-                                bucket: bucket.to_owned(),
-                                name: curr_prefix.to_owned(),
-                                ..Default::default()
-                            });
-                        }
-                        continue;
+                        objects.push(ObjectInfo {
+                            is_dir: true,
+                            bucket: bucket.to_owned(),
+                            name: curr_prefix.to_owned(),
+                            ..Default::default()
+                        });
                     }
+                    continue;
                 }
 
                 let Some(fi) = fi else {
                     continue;
                 };
 
-                let versioned = vcfg.clone().map(|v| v.0.versioned(&entry.name)).unwrap_or_default();
-                objects.push(ObjectInfo::from_file_info(&fi, bucket, &entry.name, versioned));
+                let versioned = vcfg.as_ref().is_some_and(|(v, _)| v.versioned(&entry.name));
+                objects.push(ObjectInfo::from_owned_file_info(fi, bucket, &entry.name, versioned));
 
                 continue;
             }
@@ -2241,8 +2924,8 @@ impl ObjectInfo {
             replication_status_internal: self.replication_status_internal.clone(),
             version_purge_status_internal: self.version_purge_status_internal.clone(),
             replicate_decision_str: self.replication_decision.clone(),
-            targets: replication_statuses_map(self.replication_status_internal.clone().unwrap_or_default().as_str()),
-            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.clone().unwrap_or_default().as_str()),
+            targets: replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default()),
+            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.as_deref().unwrap_or_default()),
             reset_statuses_map: self
                 .user_defined
                 .iter()
@@ -2290,27 +2973,119 @@ impl ObjectInfo {
                 return Ok((HashMap::new(), false));
             }
 
-            let (checksums, is_multipart) = rustfs_rio::read_checksums(data.as_ref(), 0);
-            return Ok((checksums, is_multipart));
+            if part == 0 {
+                return Ok(rustfs_rio::read_checksums(data.as_ref(), 0));
+            }
+            return Ok(self.part_checksum_from_record(data.as_ref(), part));
         }
 
         Ok((HashMap::new(), false))
     }
+
+    /// The checksum of part number `part` (1-based) in the object's checksum
+    /// record. A completed multipart upload records the digest of each part in
+    /// completion order, so the part is looked up by its position, which is not
+    /// its number when the upload skipped numbers. The checksum type reported
+    /// is the object's. A record that does not list its parts has no checksum
+    /// for a part of a multipart object.
+    fn part_checksum_from_record(&self, record: &[u8], part: usize) -> (HashMap<String, String>, bool) {
+        let position = match self.parts.iter().position(|p| p.number == part) {
+            Some(index) => index + 1,
+            None if self.parts.is_empty() => part,
+            None => return (HashMap::new(), false),
+        };
+        let Ok(position) = i32::try_from(position) else {
+            return (HashMap::new(), false);
+        };
+        let (mut checksums, is_multipart) = rustfs_rio::read_checksums(record, position);
+        if checksums.is_empty() || (!is_multipart && self.parts.len() > 1) {
+            return (HashMap::new(), false);
+        }
+        // `read_checksums` reports FULL_OBJECT for the whole object only.
+        if let Some(object_type) = rustfs_rio::read_checksums(record, 0)
+            .0
+            .remove(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE)
+        {
+            checksums.insert(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE.to_string(), object_type);
+        }
+        (checksums, is_multipart)
+    }
 }
 
-fn versions_after_marker(file_infos: &rustfs_filemeta::FileInfoVersions, marker: VersionMarker) -> &[FileInfo] {
-    let marker_idx = match marker {
+fn version_marker_index(file_infos: &rustfs_filemeta::FileInfoVersions, marker: VersionMarker) -> Option<usize> {
+    match marker {
         VersionMarker::Null => file_infos.versions.iter().position(|version| version.version_id.is_none()),
         VersionMarker::Version(vid) => file_infos.find_version_index(vid),
-    };
+    }
+}
 
-    marker_idx
+#[cfg(test)]
+fn versions_after_marker(file_infos: &rustfs_filemeta::FileInfoVersions, marker: VersionMarker) -> &[FileInfo] {
+    version_marker_index(file_infos, marker)
         .map(|idx| &file_infos.versions[idx + 1..])
         .unwrap_or(&file_infos.versions)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Tests of code only one build variant compiles live in a module of their own.
+    #[cfg(feature = "m-compatible")]
+    mod m_compatible;
+    #[cfg(not(feature = "m-compatible"))]
+    mod native;
+
+    #[test]
+    fn bulk_delete_windows_share_io_permits_only_for_the_same_erasure_set_and_request() {
+        let first_window = ObjectOptions {
+            bulk_delete_io_budget: Some(Arc::default()),
+            ..Default::default()
+        };
+        let second_window = first_window.clone();
+        let first_set = first_window
+            .bulk_delete_io_budget
+            .as_ref()
+            .expect("window I/O budget")
+            .for_set(0, 1);
+        let same_set = second_window
+            .bulk_delete_io_budget
+            .as_ref()
+            .expect("window I/O budget")
+            .for_set(0, 1);
+        let _reads = first_set
+            .source_reads
+            .try_acquire_many(BULK_DELETE_SOURCE_READS as u32)
+            .expect("reserve all permits for this set");
+        let _journals = first_set
+            .journal_publications
+            .try_acquire_many(BULK_DELETE_JOURNAL_PUBLICATIONS as u32)
+            .expect("reserve all permits for this set");
+        assert!(same_set.source_reads.try_acquire().is_err());
+        assert!(same_set.journal_publications.try_acquire().is_err());
+        let options = second_window.bulk_delete_io_budget.expect("second window I/O budget");
+        for independent in [
+            options.for_set(0, 2),
+            options.for_set(1, 1),
+            BulkDeleteIoBudget::default().for_set(0, 1),
+        ] {
+            assert!(independent.source_reads.try_acquire().is_ok());
+            assert!(independent.journal_publications.try_acquire().is_ok());
+        }
+    }
+
+    #[test]
+    fn hourly_expiry_recognizes_both_null_version_representations() {
+        let mut current = ObjectInfo {
+            mod_time: Some(OffsetDateTime::now_utc()),
+            version_id: Some(Uuid::nil()),
+            ..Default::default()
+        };
+        let expected = HourlyExpiryTarget::from(&current);
+        current.version_id = None;
+        assert!(expected.matches(&current));
+        current.version_id = Some(Uuid::new_v4());
+        assert!(!expected.matches(&current));
+    }
 
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {
@@ -2496,6 +3271,10 @@ mod tests {
         let state = opts.put_replication_state();
 
         assert_eq!(state.composite_replication_status(), ReplicationStatusType::Replica);
+        let borrowed = opts.put_replication_state_ref();
+        assert!(matches!(&borrowed, Cow::Borrowed(value) if std::ptr::eq(*value, opts.delete_replication.as_ref().unwrap())));
+        let filemeta = crate::bucket::replication::replication_state_to_filemeta(&borrowed);
+        assert_eq!(filemeta.replica_status.as_str(), ReplicationStatusType::Replica.as_str());
     }
 
     #[test]
@@ -2834,6 +3613,25 @@ mod tests {
         assert_eq!(info.get_actual_size().unwrap(), 77);
     }
 
+    /// Metadata of an SSE object under MinIO's sealed object key, with nothing
+    /// that records a plaintext size.
+    fn minio_sealed_object_metadata(multipart: bool) -> Arc<HashMap<String, String>> {
+        let mut metadata = HashMap::from([
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_ALGORITHM_HEADER.to_string(),
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_SEAL_ALGORITHM.to_string(),
+            ),
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER.to_string(),
+                "sealed-object-key".to_string(),
+            ),
+        ]);
+        if multipart {
+            metadata.insert(rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER.to_string(), String::new());
+        }
+        Arc::new(metadata)
+    }
+
     #[test]
     fn precondition_check_ignores_empty_etag_conditions() {
         let opts = ObjectOptions {
@@ -2881,6 +3679,71 @@ mod tests {
     }
 
     #[test]
+    fn from_file_info_projects_persisted_ec_block_size_for_responses() {
+        let mut fi = FileInfo::new("bucket/object", 4, 2);
+        fi.size = 1;
+        fi.erasure.block_size = 64 * 1024;
+        rustfs_utils::http::metadata_compat::insert_str(
+            &mut fi.metadata,
+            crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX,
+            "1".into(),
+        );
+
+        let quantum_keys = ["X-RustFS-Internal-EC-Read-Quantum", "x-minio-INTERNAL-ec-read-quantum"];
+        for key in quantum_keys {
+            fi.metadata.insert(key.to_owned(), "4096".into());
+        }
+        fi.metadata.insert("x-amz-meta-ec-read-quantum".into(), "public".into());
+
+        let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
+
+        assert_eq!(info.effective_ec_block_size(), Some(64 * 1024));
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"]
+            .into_iter()
+            .chain(quantum_keys)
+        {
+            assert!(
+                !info.user_defined.contains_key(key),
+                "the projection must not enter metadata that writers persist: {key}"
+            );
+        }
+
+        assert_eq!(info.user_defined.get("x-amz-meta-ec-read-quantum").map(String::as_str), Some("public"));
+
+        fi.erasure.block_size = 131_072;
+        let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
+        assert_eq!(info.effective_ec_block_size(), Some(131_072));
+
+        fi.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
+        let info = ObjectInfo::from_file_info(&fi, "bucket", "remote-object", false);
+        assert_eq!(info.effective_ec_block_size(), None);
+    }
+
+    #[test]
+    fn from_owned_file_info_preserves_restored_ec_block_size_projection() {
+        let mut fi = FileInfo::new("bucket/object", 4, 2);
+        fi.size = 1;
+        fi.erasure.block_size = 64 * 1024;
+        fi.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
+        let restore = rustfs_filemeta::RestoreStatus {
+            is_restore_in_progress: Some(false),
+            restore_expiry_date: Some(OffsetDateTime::now_utc() + time::Duration::days(1)),
+        };
+        fi.metadata.insert(metadata_keys::RESTORE.to_string(), restore.to_string());
+        assert!(!fi.is_remote(), "the restored source has a local copy");
+
+        let borrowed = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
+        let owned = ObjectInfo::from_owned_file_info(fi, "bucket", "object", false);
+
+        assert_eq!(owned.effective_ec_block_size(), Some(64 * 1024));
+        assert_eq!(borrowed.effective_ec_block_size(), Some(64 * 1024));
+        assert_eq!(owned.user_defined, borrowed.user_defined);
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"] {
+            assert!(!owned.user_defined.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
     fn from_file_info_reports_effective_storage_class_for_legacy_metadata() {
         for legacy_label in [
             storageclass::STANDARD_IA,
@@ -2899,6 +3762,10 @@ mod tests {
                 info.storage_class.as_deref(),
                 Some(storageclass::STANDARD),
                 "{legacy_label} was only a label and must report the effective STANDARD layout"
+            );
+            assert_eq!(
+                info.user_defined.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
+                Some(legacy_label)
             );
         }
     }
@@ -2940,7 +3807,7 @@ mod tests {
             map
         };
 
-        let info = ObjectInfo {
+        let mut info = ObjectInfo {
             size: 12,
             actual_size: 0,
             user_defined: Arc::new(user_defined),
@@ -2958,6 +3825,17 @@ mod tests {
         };
 
         assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.actual_size = -1;
+        assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.user_defined = Arc::default();
+        assert!(info.get_actual_size().is_err());
+
+        info.actual_size = -2;
+        assert!(info.compressed_actual_size().is_err());
     }
 
     #[test]
@@ -3062,6 +3940,135 @@ mod tests {
 
         assert!(!is_multipart);
         assert_eq!(checksums.get(&checksum_key), Some(&expected_checksum));
+    }
+
+    /// A completed upload's checksum record and the checksums of its parts, as
+    /// `complete_multipart_upload` writes them, with `parts` numbered as given.
+    fn multipart_checksum_info(
+        checksum_type: rustfs_rio::ChecksumType,
+        part_numbers: &[usize],
+    ) -> (ObjectInfo, Vec<rustfs_rio::Checksum>, String) {
+        let mut running = rustfs_rio::Checksum {
+            checksum_type,
+            ..Default::default()
+        };
+        let mut combined = Vec::new();
+        let mut part_checksums = Vec::new();
+        for number in part_numbers {
+            let data = format!("payload of part {number}");
+            let part = rustfs_rio::Checksum::new_from_data(checksum_type, data.as_bytes()).expect("part checksum");
+            if checksum_type.full_object_requested() {
+                running
+                    .add_part(&part, i64::try_from(data.len()).expect("part size"))
+                    .expect("add part to the full-object checksum");
+            }
+            combined.extend_from_slice(&part.raw);
+            part_checksums.push(part);
+        }
+        // The record `multipart_object_checksum_record` writes.
+        let mut record_type = checksum_type;
+        record_type
+            .merge(rustfs_rio::ChecksumType::MULTIPART)
+            .merge(rustfs_rio::ChecksumType::INCLUDES_MULTIPART);
+        let record = if checksum_type.full_object_requested() {
+            running.checksum_type = record_type;
+            running
+        } else {
+            rustfs_rio::Checksum::new_from_data(record_type, &combined).expect("record")
+        };
+        let info = ObjectInfo {
+            checksum: Some(record.to_bytes(&combined)),
+            parts: Arc::new(
+                part_numbers
+                    .iter()
+                    .map(|&number| ObjectPartInfo {
+                        number,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        (info, part_checksums, checksum_type.to_string())
+    }
+
+    #[test]
+    fn decrypt_checksums_reads_each_part_checksum_of_a_multipart_record() {
+        let (info, parts, key) = multipart_checksum_info(rustfs_rio::ChecksumType::from_string("sha256"), &[1, 2, 3]);
+
+        for (index, part) in parts.iter().enumerate() {
+            let (checksums, is_multipart) = info
+                .decrypt_checksums(index + 1, &HeaderMap::new())
+                .expect("part checksum should decode");
+            assert!(is_multipart);
+            assert_eq!(checksums.get(&key), Some(&part.encoded), "part {}", index + 1);
+            assert_eq!(checksums.get(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE), None);
+        }
+
+        let (checksums, _) = info
+            .decrypt_checksums(0, &HeaderMap::new())
+            .expect("object checksum should decode");
+        assert!(checksums.get(&key).is_some_and(|object| object.ends_with("-3")));
+    }
+
+    #[test]
+    fn decrypt_checksums_finds_a_part_by_number_when_the_upload_skipped_numbers() {
+        let (info, parts, key) = multipart_checksum_info(rustfs_rio::ChecksumType::from_string("sha256"), &[1, 3, 4]);
+
+        for (number, part) in [1, 3, 4].into_iter().zip(&parts) {
+            let (checksums, _) = info
+                .decrypt_checksums(number, &HeaderMap::new())
+                .expect("part checksum should decode");
+            assert_eq!(checksums.get(&key), Some(&part.encoded), "part {number}");
+        }
+
+        let (checksums, is_multipart) = info
+            .decrypt_checksums(2, &HeaderMap::new())
+            .expect("a missing part should decode");
+        assert!(checksums.is_empty());
+        assert!(!is_multipart);
+    }
+
+    #[test]
+    fn decrypt_checksums_keeps_the_full_object_type_for_a_part() {
+        let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type("crc32", "FULL_OBJECT");
+        let (info, parts, key) = multipart_checksum_info(checksum_type, &[1, 2]);
+
+        let (checksums, is_multipart) = info
+            .decrypt_checksums(2, &HeaderMap::new())
+            .expect("part checksum should decode");
+        assert!(is_multipart);
+        assert_eq!(checksums.get(&key), Some(&parts[1].encoded));
+        assert_eq!(
+            checksums
+                .get(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE)
+                .map(String::as_str),
+            Some("FULL_OBJECT")
+        );
+    }
+
+    #[test]
+    fn decrypt_checksums_has_no_part_checksum_in_a_record_without_parts() {
+        // A record without the MULTIPART flag, on an object of two parts.
+        let checksum = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, b"whole object").expect("checksum");
+        let info = ObjectInfo {
+            checksum: Some(checksum.to_bytes(&[])),
+            parts: Arc::new(
+                [1, 2]
+                    .map(|number| ObjectPartInfo {
+                        number,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            ),
+            ..Default::default()
+        };
+
+        for part in [1, 2] {
+            let (checksums, is_multipart) = info.decrypt_checksums(part, &HeaderMap::new()).expect("record should decode");
+            assert!(checksums.is_empty(), "part {part}");
+            assert!(!is_multipart);
+        }
     }
 
     #[test]
@@ -3604,5 +4611,96 @@ mod tests {
         assert!(opts.tier_free_version_receipt_sink.is_none());
         opts.ensure_lifecycle_delete_all_journal();
         assert!(opts.lifecycle_delete_all_journal().is_some());
+    }
+
+    #[tokio::test]
+    async fn from_owned_file_info_matches_borrowed_and_delimiter_skips_duplicate_prefix_decode() {
+        let valid_bytes = rustfs_filemeta::test_data::create_realistic_object_xlmeta().expect("realistic xl.meta");
+        let mut fi = rustfs_filemeta::FileMeta::load(&valid_bytes)
+            .expect("load realistic xl.meta")
+            .into_fileinfo("bucket", "photos/a.jpg", "", false, false, true)
+            .expect("decode fileinfo");
+        fi.metadata.insert("etag".to_string(), "etag-123".to_string());
+        fi.metadata.insert("md5Sum".to_string(), "md5-123".to_string());
+        fi.metadata.insert("last-modified".to_string(), "ignored".to_string());
+        fi.metadata
+            .insert("x-amz-meta-last-modified".to_string(), "retained".to_string());
+        fi.metadata.insert("expires".to_string(), "2024-01-16T10:30:00Z".to_string());
+        fi.metadata
+            .insert(AMZ_OBJECT_TAGGING.to_string(), "env=prod&team=storage".to_string());
+        fi.metadata
+            .insert(metadata_keys::STORAGE_CLASS.to_string(), "STANDARD".to_string());
+
+        fi.set_tier_free_version();
+        let borrowed = ObjectInfo::from_file_info(&fi, "bucket", "photos/a.jpg", true);
+        let owned = ObjectInfo::from_owned_file_info(fi, "bucket", "photos/a.jpg", true);
+        assert!(owned.inlined);
+        assert!(owned.transitioned_object.free_version);
+        assert_eq!(owned.etag.as_deref(), Some("etag-123"));
+        assert_eq!(owned.expires, Some(time::macros::datetime!(2024-01-16 10:30 UTC)));
+        assert_eq!(owned.user_tags.as_str(), "env=prod&team=storage");
+        for key in [
+            "etag",
+            "expires",
+            AMZ_OBJECT_TAGGING,
+            "md5Sum",
+            "last-modified",
+            metadata_keys::STORAGE_CLASS,
+        ] {
+            assert!(!owned.user_defined.contains_key(key), "projected metadata must omit {key}");
+        }
+        assert_eq!(owned.user_defined.get("x-amz-meta-last-modified").map(String::as_str), Some("retained"));
+        assert_eq!(
+            (
+                &owned.bucket,
+                &owned.name,
+                owned.version_id,
+                owned.size,
+                owned.inlined,
+                owned.transitioned_object.free_version,
+                &owned.etag,
+                owned.expires,
+                &owned.user_tags,
+                &owned.user_defined,
+                &owned.parts,
+                &owned.storage_class
+            ),
+            (
+                &borrowed.bucket,
+                &borrowed.name,
+                borrowed.version_id,
+                borrowed.size,
+                borrowed.inlined,
+                borrowed.transitioned_object.free_version,
+                &borrowed.etag,
+                borrowed.expires,
+                &borrowed.user_tags,
+                &borrowed.user_defined,
+                &borrowed.parts,
+                &borrowed.storage_class
+            ),
+        );
+
+        let entries = MetaCacheEntriesSorted {
+            o: rustfs_filemeta::MetaCacheEntries(vec![
+                Some(rustfs_filemeta::MetaCacheEntry {
+                    name: "photos/a.jpg".to_string(),
+                    metadata: valid_bytes,
+                    cached: None,
+                    reusable: false,
+                }),
+                Some(rustfs_filemeta::MetaCacheEntry {
+                    name: "photos/b.jpg".to_string(),
+                    metadata: b"corrupt-duplicate-prefix-entry".to_vec(),
+                    cached: None,
+                    reusable: false,
+                }),
+            ]),
+            ..Default::default()
+        };
+        let grouped = ObjectInfo::from_meta_cache_entries_sorted_infos(&entries, "bucket", "", Some("/".to_string())).await;
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].is_dir);
+        assert_eq!(grouped[0].name, "photos/");
     }
 }

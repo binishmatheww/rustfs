@@ -20,7 +20,7 @@
 # each run with Docker and then runs the `#[ignore]` reader tests in
 # rustfs/src/storage/minio_generated_read_test.rs.
 #
-# Scope: MinIO-to-RustFS SSE read interop is implemented behind the `rio-v2`
+# Scope: MinIO-to-RustFS SSE read interop is implemented behind the `m-compatible`
 # feature for MinIO's builtin static-KMS deployments — SSE-S3 and SSE-KMS
 # (single- and multipart) since rustfs/rustfs#6191, SSE-C detection since the
 # rustfs/backlog#1638 D2 close-out. This job is the standing evidence: it
@@ -57,6 +57,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   minio-interop:
     name: MinIO interop (EC + SSE read parity)
@@ -65,8 +69,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      # Fixed 32-byte test KMS key baked into the fixture lab; not a secret.
-      RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
       # Single definition of "the interop tests", shared by the guard step and
       # the run step so the two cannot drift apart.
       #
@@ -78,10 +80,15 @@ jobs:
       # since (cargo-nextest 0.9.140 now rejects it outright: "operator didn't
       # match any binary names", exit 94).
       INTEROP_PACKAGE: rustfs
-      INTEROP_FEATURES: rio-v2
+      INTEROP_FEATURES: m-compatible
       INTEROP_FILTER: "test(minio_generated_read_test::)"
       INTEROP_REQUIRED_TESTS: '["reads_minio_generated_sse_s3_multipart_fixture", "reads_minio_generated_sse_kms_multipart_fixture", "rejects_minio_generated_sse_s3_fixture_with_wrong_kms_key", "rejects_minio_generated_sse_s3_fixture_with_truncated_ciphertext"]'
     steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
@@ -91,10 +98,15 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-minio-interop
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
 
       - name: Generate real MinIO fixtures via Docker
+        env:
+          # Fixed 32-byte test KMS key baked into the fixture lab; not a secret.
+          # Kept at step level so RUSTFS_* does not alter the rust-cache key hash.
+          RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
         run: bash crates/rio-v2/tests/minio_fixture_lab/capture_via_docker.sh
 
       # `binary(...)` at least dies loudly when nothing matches, but `test(...)`
@@ -109,8 +121,8 @@ jobs:
       - name: Assert the interop selector still matches tests
         run: |
           set -euo pipefail
-          selection="$(cargo nextest list --run-ignored ignored-only \
-            -p "$INTEROP_PACKAGE" --features "$INTEROP_FEATURES" \
+          selection="$(cargo nextest list --locked --run-ignored ignored-only \
+            -p "$INTEROP_PACKAGE" --lib --features "$INTEROP_FEATURES" \
             -E "$INTEROP_FILTER" --message-format json \
             | python3 -c 'import json,os,sys; d=json.load(sys.stdin); required=json.loads(os.environ["INTEROP_REQUIRED_TESTS"]); matched=[name for suite in d.get("rust-suites", {}).values() for name,test in suite.get("testcases", {}).items() if test.get("filter-match", {}).get("status") == "matches"]; missing=[test for test in required if not any(name.endswith("minio_generated_read_test::" + test) for name in matched)]; print(len(matched)); print(",".join(missing))')"
           count="$(printf '%s\n' "$selection" | sed -n '1p')"
@@ -122,9 +134,11 @@ jobs:
           fi
 
       - name: Run MinIO interop reader tests
+        env:
+          RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
         run: |
-          cargo nextest run --run-ignored ignored-only --no-tests=fail \
-            -p "$INTEROP_PACKAGE" --features "$INTEROP_FEATURES" \
+          cargo nextest run --locked --run-ignored ignored-only --no-tests=fail \
+            -p "$INTEROP_PACKAGE" --lib --features "$INTEROP_FEATURES" \
             -E "$INTEROP_FILTER"
 
   alert-on-failure:

@@ -14,13 +14,19 @@
 
 //! Snowball auto-extract (PutObject x-amz-meta-snowball-auto-extract) path.
 
+use super::put_input::{PutObjectWriteInput, PutObjectWriteOutput};
 use super::*;
+use crate::app::RequestEnvelope;
+use crate::app::storage_api::object_usecase::access::AuthorizationRequest;
+use crate::app::storage_api::object_usecase::bucket::object_lock::types::LegalHoldStatus;
 use crate::app::storage_api::object_usecase::bucket::replication::ReplicateDecision;
 #[cfg(test)]
 use crate::app::storage_api::object_usecase::concurrency::SNOWBALL_MEMBER_COMMIT_LIMIT;
 use crate::app::storage_api::object_usecase::concurrency::SNOWBALL_STAGING_BYTES_LIMIT;
-use crate::app::trailer_adapter::trailer_source;
 use futures::stream::FuturesUnordered;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
+use rustfs_utils::http::SUFFIX_SOURCE_VERSION_ID;
+use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
 use std::collections::HashSet;
 
 // One logical member can be preceded by local PAX, GNU long-name, and GNU
@@ -30,22 +36,50 @@ const EXTRACT_ARCHIVE_PHYSICAL_ENTRY_MULTIPLIER: u64 = 4;
 // Sparse maps are metadata, so bound them independently of object byte quotas.
 const EXTRACT_ARCHIVE_MAX_SPARSE_ENTRIES: u64 = 4_096;
 const EXTRACT_ARCHIVE_MAX_SPARSE_CONTINUATION_BLOCKS: u64 = 256;
+// Drain bounded remaining archive bytes on early non-transport errors so the
+// gateway's verified request body can settle cleanly instead of turning an
+// InvalidArgument rejection into IncompleteBody.
+const EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn ensure_legacy_archive_size_within_quota(result: &QuotaCheckResult, total_unpacked_size: u64) -> S3Result<()> {
+fn quota_exceeded_extract_error(current_usage: u64, quota_limit: u64) -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::InvalidRequest,
+        format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
+    );
+    error.set_source(Box::new(StorageError::QuotaExceeded {
+        current: current_usage,
+        limit: quota_limit,
+    }));
+    error
+}
+
+fn ensure_extract_member_within_quota(
+    result: &QuotaCheckResult,
+    member_size: u64,
+    cumulative_unpacked_size: u64,
+) -> S3Result<()> {
+    let Some(quota_limit) = result.quota_limit else {
+        return Ok(());
+    };
+    // A single extracted member larger than the bucket's total quota limit can
+    // never fit, even when overwriting an existing object. Reject it before
+    // staging or writing any bytes to erasure disks under both durable and
+    // legacy snapshot quotas.
+    if member_size > quota_limit {
+        return Err(quota_exceeded_extract_error(result.current_usage.unwrap_or(0), quota_limit));
+    }
     if result.uses_durable_reservations {
         return Ok(());
     }
-    let (Some(current_usage), Some(quota_limit)) = (result.current_usage, result.quota_limit) else {
+    let Some(current_usage) = result.current_usage else {
         return Ok(());
     };
     let expected_usage = current_usage
-        .checked_add(total_unpacked_size)
+        .checked_add(cumulative_unpacked_size)
         .ok_or_else(|| s3_error!(InvalidArgument, "Archive total size overflowed quota accounting"))?;
     if expected_usage > quota_limit {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
-        ));
+        return Err(quota_exceeded_extract_error(current_usage, quota_limit));
     }
     Ok(())
 }
@@ -131,6 +165,157 @@ fn extract_archive_incomplete_body(remaining: u64) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, rustfs_rio::IncompleteBody { remaining })
 }
 
+struct RecoveredUploadChunks {
+    chunks: super::request_body::UploadChunks,
+    polled: bool,
+    bytes_consumed: u64,
+}
+
+/// Retains ownership of the raw upload chunk stream so early archive validation
+/// failures can drop the decoder stack, recover the remaining transport stream,
+/// and drain it to EOF within a bounded budget.
+struct RecoverableUploadChunks {
+    inner: Option<super::request_body::UploadChunks>,
+    polled: bool,
+    bytes_consumed: u64,
+    slot: Arc<Mutex<Option<RecoveredUploadChunks>>>,
+}
+
+impl RecoverableUploadChunks {
+    fn wrap(
+        inner: super::request_body::UploadChunks,
+    ) -> (super::request_body::UploadChunks, Arc<Mutex<Option<RecoveredUploadChunks>>>) {
+        let slot = Arc::new(Mutex::new(None));
+        let wrapper = Self {
+            inner: Some(inner),
+            polled: false,
+            bytes_consumed: 0,
+            slot: Arc::clone(&slot),
+        };
+        (Box::new(wrapper), slot)
+    }
+}
+
+impl Stream for RecoverableUploadChunks {
+    type Item = Result<Bytes, rustfs_s3_types::StdError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        this.polled = true;
+        let poll = Pin::new(inner).poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(bytes))) => {
+                this.bytes_consumed = this.bytes_consumed.saturating_add(bytes.len() as u64);
+            }
+            Poll::Ready(None) => {
+                this.inner = None;
+            }
+            _ => {}
+        }
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.as_ref().map_or((0, Some(0)), Stream::size_hint)
+    }
+}
+
+impl Drop for RecoverableUploadChunks {
+    fn drop(&mut self) {
+        if let Some(chunks) = self.inner.take()
+            && let Ok(mut guard) = self.slot.lock()
+        {
+            *guard = Some(RecoveredUploadChunks {
+                chunks,
+                polled: self.polled,
+                bytes_consumed: self.bytes_consumed,
+            });
+        }
+    }
+}
+
+pub(crate) fn is_extract_body_or_digest_error(code: &str) -> bool {
+    matches!(
+        code,
+        "IncompleteBody"
+            | "RequestTimeout"
+            | "BadDigest"
+            | "InvalidDigest"
+            | "XAmzContentSHA256Mismatch"
+            | "XAmzContentChecksumMismatch"
+    )
+}
+
+fn should_drain_extract_body_on_early_error(err: &S3Error, polled: bool, remaining_archive_bytes: u64) -> bool {
+    polled
+        && remaining_archive_bytes <= EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES
+        && !is_extract_body_or_digest_error(err.code().as_str())
+}
+
+fn drain_extract_upload_chunks(mut chunks: super::request_body::UploadChunks) -> futures::future::BoxFuture<'static, ()> {
+    async move {
+        let _ = tokio::time::timeout(EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT, async move {
+            let mut drained = 0u64;
+            while let Some(chunk) = chunks.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        drained = drained.saturating_add(bytes.len() as u64);
+                        if drained > EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+    }
+    .boxed()
+}
+
+/// Resolves the authoritative archive payload size using the same aws-chunked
+/// precedence as regular PutObject uploads (`put::resolve_put_object_authoritative_size`).
+fn resolve_extract_authoritative_size(headers: &HeaderMap, content_length: Option<i64>) -> S3Result<i64> {
+    let decoded_content_length = decoded_content_length_from_headers(headers)?;
+    let aws_chunked = request_uses_aws_chunked(headers) || request_body_is_aws_chunked_framed(headers);
+    let size = match (aws_chunked, decoded_content_length, content_length) {
+        (true, Some(decoded), _) => Some(decoded),
+        (true, None, raw) if !request_body_is_aws_chunked_framed(headers) => raw,
+        (true, None, _) => None,
+        (false, decoded, raw) => raw.or(decoded),
+    };
+
+    size.filter(|&size| size >= 0)
+        .ok_or_else(|| with_archive_error_message(s3_error!(UnexpectedContent)))
+}
+
+/// Settle the transport checksum and trailers before giving the final frame to the TAR parser.
+/// A parser that rejects that frame may never poll the body again.
+fn archive_transport_chunks(
+    chunks: super::request_body::UploadChunks,
+    expected_length: u64,
+) -> impl Stream<Item = std::io::Result<Bytes>> {
+    futures::stream::try_unfold((chunks.fuse(), expected_length), |(mut chunks, remaining)| async move {
+        let Some(chunk) = chunks.next().await else {
+            return Ok(None);
+        };
+        let chunk = chunk.map_err(s3s_body_error_to_io)?;
+        let overlong = || std::io::Error::new(std::io::ErrorKind::InvalidData, "archive body exceeded expected Content-Length");
+        let remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(overlong)?;
+        if remaining == 0 {
+            while let Some(trailing) = chunks.next().await {
+                if !trailing.map_err(s3s_body_error_to_io)?.is_empty() {
+                    return Err(overlong());
+                }
+            }
+        }
+        Ok(Some((chunk, (chunks, remaining))))
+    })
+}
+
 impl<R: AsyncRead> AsyncRead for ExtractArchiveEtagReader<R> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let mut this = self.project();
@@ -183,7 +368,9 @@ impl<R: AsyncRead> AsyncRead for ExtractArchiveEtagReader<R> {
                         this.md5.update(final_buf.filled());
                         *this.bytes_read = match this.bytes_read.checked_add(1) {
                             Some(bytes_read) => bytes_read,
-                            None => return Poll::Ready(Err(std::io::Error::other("archive read length overflow"))),
+                            None => {
+                                return Poll::Ready(Err(std::io::Error::other("archive read length overflow")));
+                            }
                         };
                         *this.pending_final_byte = Some(final_buf.filled()[0]);
                         *this.validating_eof = true;
@@ -210,11 +397,15 @@ impl<R: AsyncRead> AsyncRead for ExtractArchiveEtagReader<R> {
             };
             let read = match u64::try_from(read_len) {
                 Ok(read) => read,
-                Err(_) => return Poll::Ready(Err(std::io::Error::other("archive read length exceeds u64"))),
+                Err(_) => {
+                    return Poll::Ready(Err(std::io::Error::other("archive read length exceeds u64")));
+                }
             };
             *this.bytes_read = match this.bytes_read.checked_add(read) {
                 Some(bytes_read) => bytes_read,
-                None => return Poll::Ready(Err(std::io::Error::other("archive read length overflow"))),
+                None => {
+                    return Poll::Ready(Err(std::io::Error::other("archive read length overflow")));
+                }
             };
             buf.advance(read_len);
             return Poll::Ready(Ok(()));
@@ -270,8 +461,12 @@ fn track_extract_member_read_errors(reader: HashReader) -> std::io::Result<(Hash
     Ok((tracked, failed))
 }
 
-fn classify_extract_member_write_error(error: S3Error, member_read_failed: &AtomicBool) -> ExtractCommitError {
-    if member_read_failed.load(Ordering::Acquire) {
+fn classify_extract_member_write_error(
+    error: S3Error,
+    member_read_failed: &AtomicBool,
+    is_quota_exceeded: bool,
+) -> ExtractCommitError {
+    if is_quota_exceeded || member_read_failed.load(Ordering::Acquire) {
         ExtractCommitError::Fatal(error)
     } else {
         ExtractCommitError::StorageWrite(error)
@@ -448,20 +643,27 @@ impl AsyncRead for ExtractStagedBody {
     }
 }
 
-async fn stage_extract_member_body<R>(body: &mut R, size: usize) -> S3Result<ExtractStagedBody>
+fn stage_extract_member_body<'a, R>(body: &'a mut R, size: usize) -> futures::future::BoxFuture<'a, S3Result<ExtractStagedBody>>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Send + Unpin + 'a,
 {
-    if size == 0 {
-        return Ok(ExtractStagedBody::empty());
-    }
+    async move {
+        if size == 0 {
+            return Ok(ExtractStagedBody::empty());
+        }
 
-    let pool = get_concurrency_manager().bytes_pool();
-    let mut buffer = pool.acquire_buffer(size).await;
-    super::put::read_small_put_body_into(body, &mut *buffer, size).await?;
-    Ok(ExtractStagedBody {
-        reader: Some(super::put::PooledBufferReader::new(buffer, size)),
-    })
+        let pool = get_concurrency_manager().bytes_pool();
+        let mut buffer = pool
+            .try_acquire_buffer(size)
+            .unwrap_or_else(|| rustfs_io_core::PooledBuffer::unpooled(size));
+        super::put::read_small_put_body_into(body, &mut *buffer, size)
+            .await
+            .map_err(with_archive_error_message)?;
+        Ok(ExtractStagedBody {
+            reader: Some(super::put::PooledBufferReader::new(buffer, size)),
+        })
+    }
+    .boxed()
 }
 
 fn checked_extract_hash_map_allocation<K, V>(map: &HashMap<K, V>) -> Option<usize> {
@@ -484,84 +686,86 @@ fn checked_extract_member_staging_weight(
     // retained key copies plus all dynamic maps frozen into ObjectOptions;
     // the fixed allowance covers the remaining options/write-plan handles.
     let mut total = body_reservation
-        .checked_add(
-            path.len()
-                .checked_mul(2)
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball prepared member path size overflowed"))?,
-        )
+        .checked_add(path.len().checked_mul(2).ok_or_else(|| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball prepared member path size overflowed")
+        })?)
         .and_then(|bytes| bytes.checked_add(EXTRACT_MEMBER_CONTEXT_OVERHEAD_BYTES))
-        .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball prepared member size overflowed"))?;
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball prepared member size overflowed"))?;
     for metadata in std::iter::once(&opts.user_defined).chain(opts.eval_metadata.iter()) {
         for (name, value) in metadata {
             total = total
                 .checked_add(name.len())
                 .and_then(|bytes| bytes.checked_add(value.len()))
                 .and_then(|bytes| bytes.checked_add(EXTRACT_METADATA_ENTRY_OVERHEAD_BYTES))
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball prepared member size overflowed"))?;
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball prepared member size overflowed"))?;
         }
     }
     total = total
-        .checked_add(
-            checked_extract_hash_map_allocation(&replication.targets_map)
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball replication decision size overflowed"))?,
-        )
-        .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball prepared member size overflowed"))?;
+        .checked_add(checked_extract_hash_map_allocation(&replication.targets_map).ok_or_else(|| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball replication decision size overflowed")
+        })?)
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball prepared member size overflowed"))?;
     for (target_name, target) in &replication.targets_map {
         total = total
             .checked_add(target_name.capacity())
             .and_then(|bytes| bytes.checked_add(target.arn.capacity()))
             .and_then(|bytes| bytes.checked_add(target.id.capacity()))
-            .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball replication decision size overflowed"))?;
+            .ok_or_else(|| {
+                S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball replication decision size overflowed")
+            })?;
     }
     Ok(total)
 }
 
 fn try_acquire_extract_staging_permit(manager: &ConcurrencyManager, staging_weight: usize) -> S3Result<OwnedSemaphorePermit> {
     if staging_weight > SNOWBALL_STAGING_BYTES_LIMIT {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::SlowDown,
             "Snowball member retained state exceeds the global staging budget",
         ));
     }
     let permits = u32::try_from(staging_weight).map_err(|_| {
-        object_s3_error(S3ErrorCode::SlowDown, "Snowball member retained state exceeds the global staging budget")
+        S3Error::with_message(S3ErrorCode::SlowDown, "Snowball member retained state exceeds the global staging budget")
     })?;
     manager.try_acquire_snowball_staging_bytes(permits).ok_or_else(|| {
-        object_s3_error(
+        S3Error::with_message(
             S3ErrorCode::SlowDown,
             "Snowball staging budget is exhausted, please reduce your request rate",
         )
     })
 }
 
-async fn build_admitted_extract_archive_decoder<R>(
-    manager: &ConcurrencyManager,
-    key: &str,
+fn build_admitted_extract_archive_decoder<'a, R>(
+    manager: &'a ConcurrencyManager,
+    key: &'a str,
     tracked_archive: R,
-) -> S3Result<ExtractArchiveDecoderReader<Box<dyn AsyncRead + Send + Unpin>>>
+) -> futures::future::BoxFuture<'a, S3Result<ExtractArchiveDecoderReader<Box<dyn AsyncRead + Send + Unpin>>>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    // Admission precedes stream inspection so saturation cannot allocate or
-    // drive another codec. The returned reader owns the permit through archive
-    // finalization and transport-length validation.
-    let permit = manager.try_acquire_snowball_archive_decoder().ok_or_else(|| {
-        object_s3_error(
-            S3ErrorCode::SlowDown,
-            "Snowball archive decoder limit reached, please reduce your request rate",
-        )
-    })?;
-    let (detected_archive_format, sniffed_archive) =
-        CompressionFormat::sniff(tracked_archive).await.map_err(|err| match err {
-            ZipError::InspectStream(source) => map_extract_archive_error(source),
-            _ => s3_error!(InvalidArgument, "Failed to detect archive compression"),
+    async move {
+        // Admission precedes stream inspection so saturation cannot allocate or
+        // drive another codec. The returned reader owns the permit through archive
+        // finalization and transport-length validation.
+        let permit = manager.try_acquire_snowball_archive_decoder().ok_or_else(|| {
+            S3Error::with_message(
+                S3ErrorCode::SlowDown,
+                "Snowball archive decoder limit reached, please reduce your request rate",
+            )
         })?;
-    let archive_format = resolve_extract_archive_format(key, detected_archive_format);
-    let decoder = archive_format.get_decoder(sniffed_archive).map_err(|e| {
-        error!(error = ?e, "Archive decoder creation failed");
-        s3_error!(InvalidArgument, "get_decoder err")
-    })?;
-    Ok(ExtractArchiveDecoderReader::new(decoder, permit))
+        let (detected_archive_format, sniffed_archive) =
+            CompressionFormat::sniff(tracked_archive).await.map_err(|err| match err {
+                ZipError::InspectStream(source) => map_extract_archive_error(source),
+                _ => s3_error!(InvalidArgument, "Failed to detect archive compression"),
+            })?;
+        let archive_format = resolve_extract_archive_format(key, detected_archive_format);
+        let decoder = archive_format.get_decoder(sniffed_archive).map_err(|e| {
+            error!(error = ?e, "Archive decoder creation failed");
+            s3_error!(InvalidArgument, "get_decoder err")
+        })?;
+        Ok(ExtractArchiveDecoderReader::new(decoder, permit))
+    }
+    .boxed()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,175 +886,193 @@ struct ExtractCommitOutcome {
     error: Option<ExtractCommitError>,
 }
 
-async fn run_extract_owned_task<T, F>(task: F) -> S3Result<T>
+fn run_extract_owned_task<T, F>(task: F) -> futures::future::BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: std::future::Future<Output = T> + Send + 'static,
 {
-    spawn_traced_join(task)
-        .await
-        .map_err(|error| S3Error::with_message(S3ErrorCode::InternalError, format!("Snowball commit owner task failed: {error}")))
+    let handle = spawn_traced_join(task);
+    async move {
+        handle.await.map_err(|error| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("Snowball commit owner task failed: {error}"))
+        })
+    }
+    .boxed()
 }
 
-async fn complete_extract_member_post_commit(
+fn complete_extract_member_post_commit(
     context: Arc<ExtractCommitContext>,
     key: String,
     opts: ObjectOptions,
     replication: ReplicateDecision,
     obj_info: ObjectInfo,
     backfilled_old_current_size: Option<OldCurrentSize>,
-) -> ExtractCommitSuccess {
-    let extract_versioned = opts.versioned;
-    let post_commit_error = match quota_accounting_object_size(&obj_info, context.quota_enabled) {
-        Ok(committed_size) => {
-            match previous_current_size_from_backfill(backfilled_old_current_size) {
-                Some(previous_current_size) => {
-                    if extract_versioned {
-                        record_bucket_object_version_write_memory(&context.bucket, previous_current_size, committed_size).await;
-                    } else {
-                        record_bucket_object_write_memory(&context.bucket, previous_current_size, committed_size).await;
-                    }
-                }
-                None => {
-                    record_bucket_object_write_unknown_previous_memory(&context.bucket, committed_size, extract_versioned).await;
-                }
+) -> futures::future::BoxFuture<'static, ExtractCommitSuccess> {
+    async move {
+        let extract_versioned = opts.versioned;
+        let post_commit_error = match quota_accounting_object_size(&obj_info, context.quota_enabled) {
+            Ok(committed_size) => {
+                record_committed_usage(
+                    &context.bucket,
+                    &obj_info,
+                    None,
+                    backfilled_old_current_size,
+                    committed_size,
+                    extract_versioned,
+                )
+                .await;
+                None
             }
-            None
+            Err(err) => Some(err),
+        };
+        let _ = invalidate_object_data_cache_after_put_success(&context.cache_adapter, &context.bucket, &key).await;
+
+        if replication.replicate_any() {
+            schedule_object_replication(
+                obj_info.clone(),
+                context.store.clone(),
+                replication,
+                opts.expected_bucket_incarnation_id,
+            )
+            .await;
         }
-        Err(err) => Some(err),
-    };
-    let _ = invalidate_object_data_cache_after_put_success(&context.cache_adapter, &context.bucket, &key).await;
 
-    if replication.replicate_any() {
-        schedule_object_replication(obj_info.clone(), context.store.clone(), replication).await;
+        let actual_version_id = extract_notification_version_id(obj_info.version_id, opts.versioned, opts.version_suspended);
+        let mut event_object = convert_ecstore_object_info(obj_info);
+        event_object.version_id = (!actual_version_id.is_empty()).then_some(actual_version_id.clone());
+        let event = rustfs_notify::EventArgs {
+            bucket_incarnation_id: opts.expected_bucket_incarnation_id,
+            bucket_removed_targets: None,
+            event_name: put_event_name_for_post_object(false),
+            bucket_name: context.bucket.clone(),
+            object: event_object,
+            req_params: context.req_params.clone(),
+            resp_elements: build_owned_event_resp_elements(&HeaderMap::new(), &context.request_context.request_id),
+            version_id: actual_version_id,
+            host: context.host.clone(),
+            port: context.port,
+            user_agent: context.user_agent.clone(),
+        };
+
+        ExtractCommitSuccess {
+            event,
+            post_commit_error,
+        }
     }
-
-    let e_tag = obj_info.etag.clone().map(|etag| to_s3s_etag(&etag));
-    let output = PutObjectOutput {
-        e_tag,
-        ..Default::default()
-    };
-    let actual_version_id = extract_notification_version_id(obj_info.version_id, opts.versioned, opts.version_suspended);
-    let mut event_object = convert_ecstore_object_info(obj_info);
-    event_object.version_id = (!actual_version_id.is_empty()).then_some(actual_version_id.clone());
-    let event = rustfs_notify::EventArgs {
-        event_name: put_event_name_for_post_object(false),
-        bucket_name: context.bucket.clone(),
-        object: event_object,
-        req_params: context.req_params.clone(),
-        resp_elements: build_event_resp_elements(&S3Response::new(output), &context.request_context.request_id),
-        version_id: actual_version_id,
-        host: context.host.clone(),
-        port: context.port,
-        user_agent: context.user_agent.clone(),
-    };
-
-    ExtractCommitSuccess {
-        event,
-        post_commit_error,
-    }
+    .boxed()
 }
 
-async fn commit_extract_member_inner<R>(
+fn commit_extract_member_inner<R>(
     context: Arc<ExtractCommitContext>,
     member: ExtractPreparedMember<R>,
     foreground_permit: Option<OwnedSemaphorePermit>,
-) -> Result<ExtractCommitSuccess, ExtractCommitError>
+) -> futures::future::BoxFuture<'static, Result<ExtractCommitSuccess, ExtractCommitError>>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
-    let ExtractPreparedMember {
-        archive_seq: _,
-        key,
-        size,
-        actual_size,
-        body,
-        write_plan,
-        mut opts,
-        table_data_plane_publication_guards,
-        replication,
-        producer_identity,
-        staging_permit,
-        member_permit,
-    } = member;
-    let hrd = HashReader::from_stream(body, size, actual_size, None, None, false).map_err(ApiError::from)?;
-    let hrd = write_plan.apply(hrd, actual_size).map_err(ApiError::from)?;
-    let (hrd, member_read_failed) = track_extract_member_read_errors(hrd).map_err(ApiError::from)?;
-    let mut reader = PutObjReader::new(hrd);
-    if let Some(guards) = table_data_plane_publication_guards.as_ref() {
-        guards.add_lock_loss_fences(&mut opts);
-    }
-    let _ = invalidate_object_data_cache_before_mutation(&context.cache_adapter, &context.bucket, &key).await;
-
-    let (obj_info, backfilled_old_current_size) = match context
-        .store
-        .put_object_with_old_current_size(&context.bucket, &key, &mut reader, &opts)
-        .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let error: S3Error = ApiError::from(error).into();
-            return Err(classify_extract_member_write_error(error, &member_read_failed));
+    async move {
+        let ExtractPreparedMember {
+            archive_seq: _,
+            key,
+            size,
+            actual_size,
+            body,
+            write_plan,
+            mut opts,
+            table_data_plane_publication_guards,
+            replication,
+            producer_identity,
+            staging_permit,
+            member_permit,
+        } = member;
+        let hrd = HashReader::from_stream(body, size, actual_size, None, None, false).map_err(ApiError::from)?;
+        let hrd = write_plan.apply(hrd, actual_size).map_err(ApiError::from)?;
+        let (hrd, member_read_failed) = track_extract_member_read_errors(hrd).map_err(ApiError::from)?;
+        let mut reader = PutObjReader::new(hrd);
+        if let Some(guards) = table_data_plane_publication_guards.as_ref() {
+            guards.add_lock_loss_fences(&mut opts);
         }
-    };
-    drop(reader);
-    drop(staging_permit);
-    drop(foreground_permit);
+        let _ = invalidate_object_data_cache_before_mutation(&context.cache_adapter, &context.bucket, &key).await;
 
-    // The independently owned commit publishes the authoritative mutation to
-    // the scanner before its post-store awaits, then retains the lifecycle slot
-    // through quota, cache, replication, and event construction.
-    if !context.wrote_any_entry.swap(true, Ordering::AcqRel) {
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(&context.bucket, producer_identity);
+        let (obj_info, backfilled_old_current_size) = match context
+            .store
+            .put_object_with_old_current_size(&context.bucket, &key, &mut reader, &opts)
+            .boxed()
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let is_quota_exceeded = matches!(error, StorageError::QuotaExceeded { .. });
+                let error: S3Error = ApiError::from(error).into();
+                return Err(classify_extract_member_write_error(error, &member_read_failed, is_quota_exceeded));
+            }
+        };
+        drop(reader);
+        drop(staging_permit);
+        drop(foreground_permit);
+
+        // The independently owned commit publishes the authoritative mutation to
+        // the scanner before its post-store awaits, then retains the lifecycle slot
+        // through quota, cache, replication, and event construction.
+        if !context.wrote_any_entry.swap(true, Ordering::AcqRel) {
+            rustfs_scanner::record_dirty_usage_bucket_from_producer(&context.bucket, producer_identity);
+        }
+        let success =
+            complete_extract_member_post_commit(context, key, opts, replication, obj_info, backfilled_old_current_size).await;
+        drop(member_permit);
+        Ok(success)
     }
-    let success =
-        complete_extract_member_post_commit(context, key, opts, replication, obj_info, backfilled_old_current_size).await;
-    drop(member_permit);
-    Ok(success)
+    .boxed()
 }
 
-async fn commit_extract_member<R>(context: Arc<ExtractCommitContext>, member: ExtractPreparedMember<R>) -> ExtractCommitOutcome
+fn commit_extract_member<R>(
+    context: Arc<ExtractCommitContext>,
+    member: ExtractPreparedMember<R>,
+) -> futures::future::BoxFuture<'static, ExtractCommitOutcome>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
-    let archive_seq = member.archive_seq;
-    let manager = get_concurrency_manager();
-    let foreground_permit = match manager.admit_snowball_foreground_write(member.actual_size).await {
-        Ok(ForegroundWriteAdmission::Disabled) => None,
-        Ok(ForegroundWriteAdmission::Admitted(permit)) => Some(permit),
-        Ok(ForegroundWriteAdmission::Rejected) => {
-            return ExtractCommitOutcome {
+    async move {
+        let archive_seq = member.archive_seq;
+        let manager = get_concurrency_manager();
+        let foreground_permit = match manager.admit_snowball_foreground_write(member.actual_size).await {
+            Ok(ForegroundWriteAdmission::Disabled) => None,
+            Ok(ForegroundWriteAdmission::Admitted(permit)) => Some(permit),
+            Ok(ForegroundWriteAdmission::Rejected(_)) => {
+                return ExtractCommitOutcome {
+                    archive_seq,
+                    event: None,
+                    error: Some(ExtractCommitError::StorageWrite(S3Error::with_message(
+                        S3ErrorCode::SlowDown,
+                        "foreground write concurrency limit reached, please reduce your request rate",
+                    ))),
+                };
+            }
+            Err(_) => {
+                return ExtractCommitOutcome {
+                    archive_seq,
+                    event: None,
+                    error: Some(ExtractCommitError::Fatal(S3Error::with_message(
+                        S3ErrorCode::InternalError,
+                        "Snowball foreground write admission closed",
+                    ))),
+                };
+            }
+        };
+        match commit_extract_member_inner(context, member, foreground_permit).await {
+            Ok(success) => ExtractCommitOutcome {
+                archive_seq,
+                event: Some(success.event),
+                error: success.post_commit_error.map(ExtractCommitError::Fatal),
+            },
+            Err(error) => ExtractCommitOutcome {
                 archive_seq,
                 event: None,
-                error: Some(ExtractCommitError::StorageWrite(object_s3_error(
-                    S3ErrorCode::SlowDown,
-                    "foreground write concurrency limit reached, please reduce your request rate",
-                ))),
-            };
+                error: Some(error),
+            },
         }
-        Err(_) => {
-            return ExtractCommitOutcome {
-                archive_seq,
-                event: None,
-                error: Some(ExtractCommitError::Fatal(object_s3_error(
-                    S3ErrorCode::InternalError,
-                    "Snowball foreground write admission closed",
-                ))),
-            };
-        }
-    };
-    match commit_extract_member_inner(context, member, foreground_permit).await {
-        Ok(success) => ExtractCommitOutcome {
-            archive_seq,
-            event: Some(success.event),
-            error: success.post_commit_error.map(ExtractCommitError::Fatal),
-        },
-        Err(error) => ExtractCommitOutcome {
-            archive_seq,
-            event: None,
-            error: Some(error),
-        },
     }
+    .boxed()
 }
 
 fn ordered_extract_outcomes(
@@ -908,84 +1130,106 @@ fn finish_extract_outcomes(
     }
 }
 
-async fn run_extract_outcomes_owner<F>(context: Arc<ExtractCommitContext>, ignore_errors: bool, commits: F) -> S3Result<()>
+fn run_extract_outcomes_owner<F>(
+    context: Arc<ExtractCommitContext>,
+    ignore_errors: bool,
+    commits: F,
+) -> futures::future::BoxFuture<'static, S3Result<()>>
 where
     F: std::future::Future<Output = Vec<ExtractCommitOutcome>> + Send + 'static,
 {
-    run_extract_owned_task(async move {
-        let outcomes = commits.await;
-        finish_extract_outcomes(outcomes, &context, ignore_errors)
-    })
-    .await?
-}
-
-async fn drain_extract_commits<F>(mut commits: FuturesUnordered<F>) -> Vec<ExtractCommitOutcome>
-where
-    F: std::future::Future<Output = ExtractCommitOutcome>,
-{
-    let mut outcomes = Vec::with_capacity(commits.len());
-    while let Some(outcome) = commits.next().await {
-        outcomes.push(outcome);
+    async move {
+        run_extract_owned_task(async move {
+            let outcomes = commits.await;
+            finish_extract_outcomes(outcomes, &context, ignore_errors)
+        })
+        .await?
     }
-    outcomes
+    .boxed()
 }
 
-async fn run_extract_commits<T, F, Fut>(members: impl IntoIterator<Item = T>, mut commit: F) -> Vec<ExtractCommitOutcome>
+fn drain_extract_commits<'a, F>(mut commits: FuturesUnordered<F>) -> futures::future::BoxFuture<'a, Vec<ExtractCommitOutcome>>
+where
+    F: std::future::Future<Output = ExtractCommitOutcome> + Send + 'a,
+{
+    async move {
+        let mut outcomes = Vec::with_capacity(commits.len());
+        while let Some(outcome) = commits.next().await {
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+    .boxed()
+}
+
+fn run_extract_commits<'a, T, F, Fut>(
+    members: impl IntoIterator<Item = T>,
+    mut commit: F,
+) -> futures::future::BoxFuture<'a, Vec<ExtractCommitOutcome>>
 where
     F: FnMut(T) -> Fut,
-    Fut: std::future::Future<Output = ExtractCommitOutcome>,
+    Fut: std::future::Future<Output = ExtractCommitOutcome> + Send + 'a,
 {
     let commits = FuturesUnordered::new();
     for member in members {
         commits.push(commit(member));
     }
-    drain_extract_commits(commits).await
+    drain_extract_commits(commits)
 }
 
-async fn flush_extract_batch(
-    batch: &mut Vec<ExtractPreparedMember>,
-    batch_state: &mut ExtractBatchState,
-    context: &Arc<ExtractCommitContext>,
+fn flush_extract_batch<'a>(
+    batch: &'a mut Vec<ExtractPreparedMember>,
+    batch_state: &'a mut ExtractBatchState,
+    context: &'a Arc<ExtractCommitContext>,
     ignore_errors: bool,
-) -> S3Result<()> {
-    if batch.is_empty() {
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    async move {
+        if batch.is_empty() {
+            batch_state.clear();
+            return Ok(());
+        }
+
+        let members = batch.split_off(0);
         batch_state.clear();
-        return Ok(());
+        let commit_context = context.clone();
+        run_extract_outcomes_owner(
+            context.clone(),
+            ignore_errors,
+            async move { run_extract_commits(members, |member| commit_extract_member(commit_context.clone(), member)).await }
+                .boxed(),
+        )
+        .await
     }
-
-    let members = batch.split_off(0);
-    batch_state.clear();
-    let commit_context = context.clone();
-    run_extract_outcomes_owner(context.clone(), ignore_errors, async move {
-        run_extract_commits(members, |member| commit_extract_member(commit_context.clone(), member)).await
-    })
-    .await
+    .boxed()
 }
 
-async fn acquire_extract_member_lifecycle_permit(
-    batch: &mut Vec<ExtractPreparedMember>,
-    batch_state: &mut ExtractBatchState,
-    context: &Arc<ExtractCommitContext>,
+fn acquire_extract_member_lifecycle_permit<'a>(
+    batch: &'a mut Vec<ExtractPreparedMember>,
+    batch_state: &'a mut ExtractBatchState,
+    context: &'a Arc<ExtractCommitContext>,
     ignore_errors: bool,
-) -> S3Result<OwnedSemaphorePermit> {
-    let manager = get_concurrency_manager();
-    if let Some(permit) = manager.try_acquire_snowball_member_commit() {
-        return Ok(permit);
-    }
-    if !batch.is_empty() {
-        flush_extract_batch(batch, batch_state, context, ignore_errors).await?;
+) -> futures::future::BoxFuture<'a, S3Result<OwnedSemaphorePermit>> {
+    async move {
+        let manager = get_concurrency_manager();
         if let Some(permit) = manager.try_acquire_snowball_member_commit() {
             return Ok(permit);
         }
+        if !batch.is_empty() {
+            flush_extract_batch(batch, batch_state, context, ignore_errors).await?;
+            if let Some(permit) = manager.try_acquire_snowball_member_commit() {
+                return Ok(permit);
+            }
+        }
+        manager
+            .acquire_snowball_member_commit()
+            .await
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Snowball member lifecycle admission closed"))
     }
-    manager
-        .acquire_snowball_member_commit()
-        .await
-        .map_err(|_| object_s3_error(S3ErrorCode::InternalError, "Snowball member lifecycle admission closed"))
+    .boxed()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct PutObjectExtractOptions {
+pub(super) struct PutObjectExtractOptions {
     prefix: Option<String>,
     ignore_dirs: bool,
     ignore_errors: bool,
@@ -1048,7 +1292,7 @@ fn is_header_only_special_entry(entry_type: tokio_tar::EntryType) -> bool {
 
 fn validate_extract_special_entry_size(entry_type: tokio_tar::EntryType, size: u64) -> S3Result<()> {
     if is_header_only_special_entry(entry_type) && size != 0 {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Snowball special archive member declares a non-zero body",
         ));
@@ -1060,7 +1304,7 @@ fn is_legacy_null_directory(header: &tokio_tar::Header, path: &str) -> bool {
     header.as_bytes()[TAR_TYPEFLAG_OFFSET] == b'\0' && path.as_bytes().ends_with(b"/")
 }
 
-fn is_snowball_transport_header(key: &str) -> bool {
+pub(super) fn is_snowball_transport_header(key: &str) -> bool {
     if key.eq_ignore_ascii_case(AMZ_SNOWBALL_EXTRACT) || key.eq_ignore_ascii_case(AMZ_SNOWBALL_EXTRACT_COMPAT) {
         return true;
     }
@@ -1083,17 +1327,48 @@ fn is_snowball_transport_header(key: &str) -> bool {
             || key.ends_with(SNOWBALL_IGNORE_ERRORS_SUFFIX_LOWER))
 }
 
+fn is_snowball_excluded_replication_header(key: &str) -> bool {
+    key.starts_with("x-rustfs-source-")
+        || key.starts_with("x-minio-source-")
+        || key.starts_with("x-rustfs-replication-")
+        || key.starts_with("x-minio-replication-")
+}
+
 fn snowball_member_headers(headers: &HeaderMap) -> HeaderMap {
     let mut member_headers = headers.clone();
-    let transport_headers: Vec<_> = member_headers
+    let excluded_headers: Vec<_> = member_headers
         .keys()
-        .filter(|name| is_snowball_transport_header(name.as_str()))
+        .filter(|name| is_snowball_transport_header(name.as_str()) || is_snowball_excluded_replication_header(name.as_str()))
         .cloned()
         .collect();
-    for name in transport_headers {
+    for name in excluded_headers {
         member_headers.remove(name);
     }
     member_headers
+}
+
+/// Resolves the archive-level destination version so every extracted member is
+/// authorized against the same version ID that storage will write. Query
+/// `versionId` takes precedence over the replication source-version-id header.
+fn resolve_extract_outer_version_id(
+    version_id: Option<String>,
+    headers: &HeaderMap,
+    replication_authorized: bool,
+) -> Option<String> {
+    let raw = version_id.or_else(|| {
+        replication_authorized
+            .then(|| get_header(headers, SUFFIX_SOURCE_VERSION_ID).map(std::borrow::Cow::into_owned))
+            .flatten()
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Some("null".to_owned());
+    }
+    Some(match Uuid::parse_str(trimmed) {
+        Ok(id) if id.is_nil() => "null".to_owned(),
+        Ok(id) => id.to_string(),
+        Err(_) => trimmed.to_owned(),
+    })
 }
 
 fn normalize_extract_version_id(value: &str) -> S3Result<ExtractNormalizedVersion> {
@@ -1118,7 +1393,7 @@ fn normalize_extract_version_id(value: &str) -> S3Result<ExtractNormalizedVersio
 fn apply_extract_version_id(value: &str, opts: &mut ObjectOptions) -> S3Result<String> {
     let normalized = normalize_extract_version_id(value)?;
     if normalized.requires_versioning && !opts.versioned {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Snowball version ID requires bucket versioning to be enabled",
         ));
@@ -1135,7 +1410,7 @@ fn extract_notification_version_id(version_id: Option<Uuid>, versioned: bool, ve
     }
 }
 
-pub(super) fn is_put_object_extract_requested(headers: &HeaderMap) -> bool {
+pub(crate) fn is_put_object_extract_requested(headers: &HeaderMap) -> bool {
     header_value_is_true(headers, AMZ_SNOWBALL_EXTRACT) || header_value_is_true(headers, AMZ_SNOWBALL_EXTRACT_COMPAT)
 }
 
@@ -1207,20 +1482,30 @@ pub fn normalize_extract_entry_key(path: &str, prefix: Option<&str>, is_dir: boo
     rustfs_utils::path::normalize_extract_entry_key(path, prefix, is_dir).map_err(|msg| s3_error!(InvalidArgument, "{msg}"))
 }
 
+// Archive failures have historically included the S3 code's default message when their
+// producer supplied none. Keep explicit messages and typed causes intact.
+fn with_archive_error_message(mut error: S3Error) -> S3Error {
+    if error.message().is_none()
+        && let Some(message) = error.code().default_message()
+    {
+        error.set_message(message);
+    }
+    error
+}
+
 fn map_extract_archive_error(err: std::io::Error) -> S3Error {
-    let message = err.to_string();
     let api_error = ApiError::from(err);
-    if matches!(api_error.code, S3ErrorCode::BadDigest | S3ErrorCode::IncompleteBody) {
+    if api_error.code != S3ErrorCode::InternalError {
         return api_error.into();
     }
 
-    let mut archive_error = s3_error!(InvalidArgument, "Failed to process archive entry: {}", message);
+    let mut archive_error = s3_error!(InvalidArgument, "Failed to process archive entry: {}", api_error.message);
     archive_error.set_source(Box::new(api_error));
     archive_error
 }
 
 fn map_extract_pax_text_error(err: impl std::fmt::Display) -> S3Error {
-    object_s3_error(S3ErrorCode::InvalidArgument, format!("Failed to decode archive PAX metadata: {}", err))
+    S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to decode archive PAX metadata: {}", err))
 }
 
 #[derive(Debug)]
@@ -1266,10 +1551,10 @@ fn extract_archive_entry_mod_time(header: &tokio_tar::Header) -> S3Result<Option
     }
 
     let modified_at_secs = i64::try_from(modified_at_secs)
-        .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Archive entry modification time is out of range"))?;
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Archive entry modification time is out of range"))?;
     OffsetDateTime::from_unix_timestamp(modified_at_secs)
         .map(Some)
-        .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Archive entry modification time is out of range"))
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Archive entry modification time is out of range"))
 }
 
 fn strict_extract_entry_path(path: &[u8]) -> Result<&str, ExtractEntryError> {
@@ -1283,7 +1568,7 @@ fn is_empty_extract_entry_path(path: &str) -> bool {
 
 fn validate_extract_member_key(path: &str, limits: ArchiveLimits) -> Result<(), ExtractEntryError> {
     validate_put_object_extract_entry_path(path, limits).map_err(ExtractEntryError::Recoverable)?;
-    validate_object_key(path, "PUT").map_err(ExtractEntryError::Recoverable)
+    validate_new_object_key(path, "PUT").map_err(ExtractEntryError::Recoverable)
 }
 
 fn record_extract_pax_metadata_bytes(
@@ -1297,32 +1582,32 @@ fn record_extract_pax_metadata_bytes(
         .checked_add(value_size)
         .and_then(|size| u64::try_from(size).ok())
         .ok_or_else(|| {
-            ExtractEntryError::Fatal(object_s3_error(
+            ExtractEntryError::Fatal(S3Error::with_message(
                 S3ErrorCode::InvalidArgument,
                 "Archive PAX metadata size overflowed while processing entry",
             ))
         })?;
     *entry_size = (*entry_size).checked_add(record_size).ok_or_else(|| {
-        ExtractEntryError::Fatal(object_s3_error(
+        ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive PAX metadata size overflowed while processing entry",
         ))
     })?;
     *total_size = (*total_size).checked_add(record_size).ok_or_else(|| {
-        ExtractEntryError::Fatal(object_s3_error(
+        ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive total PAX metadata size overflowed",
         ))
     })?;
 
     if *entry_size > limits.max_pax_metadata_size {
-        return Err(ExtractEntryError::Fatal(object_s3_error(
+        return Err(ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive PAX metadata exceeds per-entry limit",
         )));
     }
     if *total_size > limits.max_total_pax_metadata_size {
-        return Err(ExtractEntryError::Fatal(object_s3_error(
+        return Err(ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive total PAX metadata exceeds limit",
         )));
@@ -1337,26 +1622,26 @@ fn record_extract_pax_metadata_record(
     limits: ArchiveLimits,
 ) -> Result<(), ExtractEntryError> {
     *entry_records = entry_records.checked_add(1).ok_or_else(|| {
-        ExtractEntryError::Fatal(object_s3_error(
+        ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive PAX metadata record count overflowed",
         ))
     })?;
     *total_records = total_records.checked_add(1).ok_or_else(|| {
-        ExtractEntryError::Fatal(object_s3_error(
+        ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive total PAX metadata record count overflowed",
         ))
     })?;
 
     if *entry_records > limits.max_pax_metadata_records {
-        return Err(ExtractEntryError::Fatal(object_s3_error(
+        return Err(ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive PAX metadata record count exceeds per-entry limit",
         )));
     }
     if *total_records > limits.max_total_pax_metadata_records {
-        return Err(ExtractEntryError::Fatal(object_s3_error(
+        return Err(ExtractEntryError::Fatal(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Archive total PAX metadata record count exceeds limit",
         )));
@@ -1377,7 +1662,7 @@ fn extract_pax_header_bytes(name: &http::HeaderName, value: &HeaderValue) -> usi
 
 fn validate_extract_pax_header_budget(headers: &HeaderMap) -> S3Result<()> {
     if headers.len() > EXTRACT_MAX_EFFECTIVE_PAX_FIELDS {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Snowball PAX metadata field count exceeds limit",
         ));
@@ -1389,22 +1674,22 @@ fn validate_extract_pax_header_budget(headers: &HeaderMap) -> S3Result<()> {
         let field_bytes = extract_pax_header_bytes(name, value);
         header_bytes = header_bytes
             .checked_add(field_bytes)
-            .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball PAX metadata size overflowed"))?;
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball PAX metadata size overflowed"))?;
         if is_extract_user_metadata_header(name) {
-            user_metadata_bytes = user_metadata_bytes
-                .checked_add(field_bytes)
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball PAX user metadata size overflowed"))?;
+            user_metadata_bytes = user_metadata_bytes.checked_add(field_bytes).ok_or_else(|| {
+                S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball PAX user metadata size overflowed")
+            })?;
         }
     }
 
     if header_bytes > EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Snowball PAX metadata exceeds effective size limit",
         ));
     }
     if user_metadata_bytes > EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Snowball PAX user metadata exceeds effective size limit",
         ));
@@ -1413,17 +1698,16 @@ fn validate_extract_pax_header_budget(headers: &HeaderMap) -> S3Result<()> {
 }
 
 fn try_insert_extract_header(headers: &mut HeaderMap, name: http::HeaderName, value: HeaderValue) -> S3Result<()> {
-    headers
-        .try_insert(name, value)
-        .map(|_| ())
-        .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball PAX metadata field count exceeds header capacity"))
+    headers.try_insert(name, value).map(|_| ()).map_err(|_| {
+        S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball PAX metadata field count exceeds header capacity")
+    })
 }
 
 fn replace_extract_header(headers: &mut HeaderMap, name: &'static str, value: &str) -> S3Result<()> {
     let value = HeaderValue::from_str(value)
-        .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Invalid canonical Snowball PAX metadata value"))?;
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid canonical Snowball PAX metadata value"))?;
     let name = http::HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Invalid canonical Snowball PAX metadata header"))?;
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid canonical Snowball PAX metadata header"))?;
     try_insert_extract_header(headers, name, value)
 }
 
@@ -1436,16 +1720,18 @@ fn extract_pax_metadata_delta_bytes(baseline: &HashMap<String, String>, metadata
                 .len()
                 .checked_add(value.len())
                 .and_then(|size| u64::try_from(size).ok())
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball expanded PAX metadata size overflowed"))?;
-            total
-                .checked_add(field_bytes)
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball expanded PAX metadata size overflowed"))
+                .ok_or_else(|| {
+                    S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball expanded PAX metadata size overflowed")
+                })?;
+            total.checked_add(field_bytes).ok_or_else(|| {
+                S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball expanded PAX metadata size overflowed")
+            })
         })
 }
 
 fn validate_extract_expanded_pax_metadata_total(total: u64) -> S3Result<()> {
     if total > EXTRACT_MAX_EXPANDED_PAX_METADATA_BYTES {
-        return Err(object_s3_error(
+        return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Snowball expanded PAX metadata exceeds archive limit",
         ));
@@ -1454,8 +1740,10 @@ fn validate_extract_expanded_pax_metadata_total(total: u64) -> S3Result<()> {
 }
 
 impl ExtractPaxOverrides {
-    fn overlay_record(&mut self, key: &str, value: &str) -> S3Result<()> {
+    fn overlay_record(&mut self, key: &str, value: impl AsRef<[u8]>) -> S3Result<()> {
+        let value = value.as_ref();
         if key == "minio.versionId" {
+            let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
             if value.is_empty() {
                 self.version_id = None;
             } else {
@@ -1467,6 +1755,7 @@ impl ExtractPaxOverrides {
         let Some(meta_key) = key.strip_prefix("minio.metadata.") else {
             return Ok(());
         };
+        let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
         if meta_key.is_empty() {
             return Ok(());
         }
@@ -1487,7 +1776,7 @@ impl ExtractPaxOverrides {
             return Ok(());
         }
         let header_value = HeaderValue::from_str(value)
-            .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Invalid Snowball PAX metadata value"))?;
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid Snowball PAX metadata value"))?;
 
         let previous_bytes = self
             .headers
@@ -1499,9 +1788,9 @@ impl ExtractPaxOverrides {
             .header_bytes
             .checked_sub(previous_bytes)
             .and_then(|bytes| bytes.checked_add(next_bytes))
-            .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball PAX metadata size overflowed"))?;
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball PAX metadata size overflowed"))?;
         if next_header_bytes > EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES {
-            return Err(object_s3_error(
+            return Err(S3Error::with_message(
                 S3ErrorCode::InvalidArgument,
                 "Snowball PAX metadata exceeds effective size limit",
             ));
@@ -1511,18 +1800,20 @@ impl ExtractPaxOverrides {
             self.user_metadata_bytes
                 .checked_sub(previous_bytes)
                 .and_then(|bytes| bytes.checked_add(next_bytes))
-                .ok_or_else(|| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball PAX user metadata size overflowed"))?
+                .ok_or_else(|| {
+                    S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball PAX user metadata size overflowed")
+                })?
         } else {
             self.user_metadata_bytes
         };
         if next_user_metadata_bytes > EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES {
-            return Err(object_s3_error(
+            return Err(S3Error::with_message(
                 S3ErrorCode::InvalidArgument,
                 "Snowball PAX user metadata exceeds effective size limit",
             ));
         }
         if !self.headers.contains_key(&name) && self.headers.len() >= EXTRACT_MAX_EFFECTIVE_PAX_FIELDS {
-            return Err(object_s3_error(
+            return Err(S3Error::with_message(
                 S3ErrorCode::InvalidArgument,
                 "Snowball PAX metadata field count exceeds limit",
             ));
@@ -1535,33 +1826,35 @@ impl ExtractPaxOverrides {
     }
 }
 
-async fn overlay_extract_pax_extensions<R>(
-    entry: &mut tokio_tar::Entry<Archive<R>>,
-    overrides: &mut ExtractPaxOverrides,
-) -> S3Result<()>
+fn overlay_extract_pax_extensions<'a, R>(
+    entry: &'a mut tokio_tar::Entry<Archive<R>>,
+    overrides: &'a mut ExtractPaxOverrides,
+) -> futures::future::BoxFuture<'a, S3Result<()>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let Some(extensions) = entry.pax_extensions().await.map_err(map_extract_archive_error)? else {
-        return Ok(());
-    };
+    async move {
+        let Some(extensions) = entry.pax_extensions().await.map_err(map_extract_archive_error)? else {
+            return Ok(());
+        };
 
-    for ext in extensions {
-        let ext = ext.map_err(map_extract_archive_error)?;
-        let key = ext.key().map_err(map_extract_pax_text_error)?;
-        let value = ext.value().map_err(map_extract_pax_text_error)?;
-        overrides.overlay_record(key, value)?;
+        for ext in extensions {
+            let ext = ext.map_err(map_extract_archive_error)?;
+            let key = ext.key().map_err(map_extract_pax_text_error)?;
+            overrides.overlay_record(key, ext.value_bytes())?;
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
 #[derive(Debug, Default)]
 struct ExtractEntryPaxAuthorization {
     headers: HeaderMap,
     version_id: Option<String>,
-    object_lock_legal_hold_status: Option<ObjectLockLegalHoldStatus>,
-    object_lock_mode: Option<ObjectLockMode>,
-    object_lock_retain_until_date: Option<Timestamp>,
+    object_lock_legal_hold_status: Option<String>,
+    object_lock_mode: Option<String>,
+    object_lock_retain_until_date: Option<OffsetDateTime>,
     expanded_metadata_bytes: u64,
 }
 
@@ -1575,9 +1868,9 @@ struct ExtractMemberIamRequirements {
 
 fn extract_member_iam_requirements(
     metadata: &HashMap<String, String>,
-    object_lock_legal_hold_status: Option<&ObjectLockLegalHoldStatus>,
-    object_lock_mode: Option<&ObjectLockMode>,
-    object_lock_retain_until_date: Option<&Timestamp>,
+    object_lock_legal_hold_status: Option<&String>,
+    object_lock_mode: Option<&String>,
+    object_lock_retain_until_date: Option<&OffsetDateTime>,
     explicit_version_id: Option<&str>,
     replica: bool,
 ) -> ExtractMemberIamRequirements {
@@ -1585,8 +1878,31 @@ fn extract_member_iam_requirements(
         tagging: metadata.contains_key(AMZ_OBJECT_TAGGING),
         retention: object_lock_mode.is_some() || object_lock_retain_until_date.is_some(),
         legal_hold: object_lock_legal_hold_status.is_some(),
-        replication: explicit_version_id.is_some() || replica,
+        replication: explicit_version_id.is_some() || replica || metadata.contains_key(AMZ_BUCKET_REPLICATION_STATUS),
     }
+}
+
+// Version and replica controls require authorization even when the archive does not set a time.
+// An mtime-only member can still be uploaded with server time when the caller lacks that permission.
+fn authorized_extract_member_mod_time<'a, R: AuthorizationRequest + Send + ?Sized>(
+    req: &'a mut R,
+    replication_required: bool,
+    archive_time: Option<OffsetDateTime>,
+) -> futures::future::BoxFuture<'a, S3Result<Option<OffsetDateTime>>> {
+    async move {
+        if !replication_required {
+            if archive_time.is_none() {
+                return Ok(None);
+            }
+            req_info_mut(req)?.suppress_denial_log = true;
+        }
+        match authorize_request(req, Action::S3Action(S3Action::ReplicateObjectAction)).await {
+            Ok(()) => Ok(archive_time),
+            Err(err) if !replication_required && err.code() == &S3ErrorCode::AccessDenied => Ok(None),
+            Err(err) => Err(with_archive_error_message(err)),
+        }
+    }
+    .boxed()
 }
 
 fn apply_extract_pax_overrides(
@@ -1615,12 +1931,12 @@ fn apply_extract_pax_overrides(
                 .to_str()
                 .map(str::trim)
                 .map(str::to_owned)
-                .map_err(|_| object_s3_error_default(S3ErrorCode::InvalidStorageClass))
+                .map_err(|_| with_archive_error_message(S3Error::new(S3ErrorCode::InvalidStorageClass)))
         })
         .transpose()?;
     if let Some(storage_class) = storage_class.as_deref() {
         if !is_valid_storage_class(storage_class) {
-            return Err(object_s3_error_default(S3ErrorCode::InvalidStorageClass));
+            return Err(with_archive_error_message(S3Error::new(S3ErrorCode::InvalidStorageClass)));
         }
         replace_extract_header(&mut canonical_headers, AMZ_STORAGE_CLASS, storage_class)?;
     }
@@ -1641,16 +1957,12 @@ fn apply_extract_pax_overrides(
     let object_lock_mode = canonical_headers
         .get(AMZ_OBJECT_LOCK_MODE_LOWER)
         .map(|value| {
-            let value = value
+            value
                 .to_str()
-                .map(str::trim)
-                .map(str::to_ascii_uppercase)
-                .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Invalid Snowball Object Lock mode"))?;
-            match value.as_str() {
-                ObjectLockMode::GOVERNANCE => Ok(ObjectLockMode::from_static(ObjectLockMode::GOVERNANCE)),
-                ObjectLockMode::COMPLIANCE => Ok(ObjectLockMode::from_static(ObjectLockMode::COMPLIANCE)),
-                _ => Err(s3_error!(InvalidArgument, "Invalid Snowball Object Lock mode")),
-            }
+                .ok()
+                .and_then(|value| RetentionMode::parse(value.trim()))
+                .map(|value| value.as_str().to_owned())
+                .ok_or_else(|| s3_error!(InvalidArgument, "Invalid Snowball Object Lock mode"))
         })
         .transpose()?;
     if let Some(mode) = object_lock_mode.as_ref() {
@@ -1660,16 +1972,15 @@ fn apply_extract_pax_overrides(
     let object_lock_retain_until_date = canonical_headers
         .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
         .map(|value| {
-            let value = value
-                .to_str()
-                .map(str::trim)
-                .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Invalid Snowball Object Lock retain-until date"))?;
-            Timestamp::parse(TimestampFormat::DateTime, value)
+            let value = value.to_str().map(str::trim).map_err(|_| {
+                S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid Snowball Object Lock retain-until date")
+            })?;
+            OffsetDateTime::parse(value, &Rfc3339)
                 .map_err(|_| s3_error!(InvalidArgument, "Invalid Snowball Object Lock retain-until date"))
         })
         .transpose()?;
     if let Some(retain_until_date) = object_lock_retain_until_date.as_ref() {
-        let formatted = OffsetDateTime::from(retain_until_date.clone())
+        let formatted = (*retain_until_date)
             .to_offset(time::UtcOffset::UTC)
             .format(&Rfc3339)
             .map_err(|_| s3_error!(InvalidArgument, "Invalid Snowball Object Lock retain-until date"))?;
@@ -1679,15 +1990,12 @@ fn apply_extract_pax_overrides(
     let object_lock_legal_hold_status = canonical_headers
         .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
         .map(|value| {
-            let value =
-                value.to_str().map(str::trim).map(str::to_ascii_uppercase).map_err(|_| {
-                    object_s3_error(S3ErrorCode::InvalidArgument, "Invalid Snowball Object Lock legal-hold status")
-                })?;
-            match value.as_str() {
-                ObjectLockLegalHoldStatus::ON => Ok(ObjectLockLegalHoldStatus::from_static(ObjectLockLegalHoldStatus::ON)),
-                ObjectLockLegalHoldStatus::OFF => Ok(ObjectLockLegalHoldStatus::from_static(ObjectLockLegalHoldStatus::OFF)),
-                _ => Err(s3_error!(InvalidArgument, "Invalid Snowball Object Lock legal-hold status")),
-            }
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| LegalHoldStatus::parse(value.trim()))
+                .map(|value| value.as_str().to_owned())
+                .ok_or_else(|| s3_error!(InvalidArgument, "Invalid Snowball Object Lock legal-hold status"))
         })
         .transpose()?;
     if let Some(status) = object_lock_legal_hold_status.as_ref() {
@@ -1759,12 +2067,12 @@ fn apply_extract_pax_overrides(
         );
         opts.set_replica_status(ReplicationStatusType::Replica);
     }
-    if let Some(object_lock_metadata) = build_put_like_object_lock_metadata(
+    if let Some(object_lock_metadata) = build_put_like_object_lock_metadata_native(
         bucket,
         object_lock_config_state,
         object_lock_legal_hold_status.clone(),
         object_lock_mode.clone(),
-        object_lock_retain_until_date.clone(),
+        object_lock_retain_until_date,
     )? {
         metadata.extend(object_lock_metadata);
     }
@@ -1780,56 +2088,62 @@ fn apply_extract_pax_overrides(
     })
 }
 
-async fn count_extract_entry_pax_metadata<R>(
-    entry: &mut tokio_tar::Entry<Archive<R>>,
-    total_pax_metadata_size: &mut u64,
-    total_pax_metadata_records: &mut usize,
+fn count_extract_entry_pax_metadata<'a, R>(
+    entry: &'a mut tokio_tar::Entry<Archive<R>>,
+    total_pax_metadata_size: &'a mut u64,
+    total_pax_metadata_records: &'a mut usize,
     limits: ArchiveLimits,
-) -> Result<(), ExtractEntryError>
+) -> futures::future::BoxFuture<'a, Result<(), ExtractEntryError>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let Some(extensions) = entry
-        .pax_extensions()
-        .await
-        .map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?
-    else {
-        return Ok(());
-    };
+    async move {
+        let Some(extensions) = entry
+            .pax_extensions()
+            .await
+            .map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?
+        else {
+            return Ok(());
+        };
 
-    let mut entry_pax_metadata_size = 0u64;
-    let mut entry_pax_metadata_records = 0usize;
-    for ext in extensions {
-        let ext = ext.map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?;
-        record_extract_pax_metadata_record(&mut entry_pax_metadata_records, total_pax_metadata_records, limits)?;
-        record_extract_pax_metadata_bytes(
-            &mut entry_pax_metadata_size,
-            total_pax_metadata_size,
-            ext.key_bytes().len(),
-            ext.value_bytes().len(),
-            limits,
-        )?;
+        let mut entry_pax_metadata_size = 0u64;
+        let mut entry_pax_metadata_records = 0usize;
+        for ext in extensions {
+            let ext = ext.map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?;
+            record_extract_pax_metadata_record(&mut entry_pax_metadata_records, total_pax_metadata_records, limits)?;
+            record_extract_pax_metadata_bytes(
+                &mut entry_pax_metadata_size,
+                total_pax_metadata_size,
+                ext.key_bytes().len(),
+                ext.value_bytes().len(),
+                limits,
+            )?;
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
-async fn apply_extract_entry_pax_extensions<R>(
-    entry: &mut tokio_tar::Entry<Archive<R>>,
-    bucket: &str,
-    object_name: &str,
-    object_lock_config_state: &metadata_sys::ObjectLockConfigState,
-    metadata: &mut HashMap<String, String>,
-    opts: &mut ObjectOptions,
-) -> Result<ExtractEntryPaxAuthorization, ExtractEntryError>
+fn apply_extract_entry_pax_extensions<'a, R>(
+    entry: &'a mut tokio_tar::Entry<Archive<R>>,
+    bucket: &'a str,
+    object_name: &'a str,
+    object_lock_config_state: &'a metadata_sys::ObjectLockConfigState,
+    metadata: &'a mut HashMap<String, String>,
+    opts: &'a mut ObjectOptions,
+) -> futures::future::BoxFuture<'a, Result<ExtractEntryPaxAuthorization, ExtractEntryError>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let mut overrides = ExtractPaxOverrides::default();
-    overlay_extract_pax_extensions(entry, &mut overrides)
-        .await
-        .map_err(ExtractEntryError::Recoverable)?;
-    apply_extract_pax_overrides(&overrides, bucket, object_name, object_lock_config_state, metadata, opts)
-        .map_err(ExtractEntryError::Recoverable)
+    async move {
+        let mut overrides = ExtractPaxOverrides::default();
+        overlay_extract_pax_extensions(entry, &mut overrides)
+            .await
+            .map_err(ExtractEntryError::Recoverable)?;
+        apply_extract_pax_overrides(&overrides, bucket, object_name, object_lock_config_state, metadata, opts)
+            .map_err(ExtractEntryError::Recoverable)
+    }
+    .boxed()
 }
 
 #[cfg(test)]
@@ -1856,7 +2170,7 @@ where
     apply_extract_entry_pax_extensions(entry, bucket, object_name, object_lock_config_state, metadata, opts).await
 }
 
-fn resolve_put_object_extract_options(headers: &HeaderMap) -> S3Result<PutObjectExtractOptions> {
+pub(super) fn resolve_put_object_extract_options(headers: &HeaderMap) -> S3Result<PutObjectExtractOptions> {
     let prefix = snowball_meta_value(headers, SNOWBALL_PREFIX_HEADER_KEYS, SNOWBALL_PREFIX_SUFFIX_LOWER)
         .map(|value| normalize_snowball_prefix(&value))
         .transpose()?
@@ -1960,8 +2274,7 @@ fn validate_put_object_extract_entry_path(path: &str, limits: ArchiveLimits) -> 
     if path.len() > limits.max_path_length {
         return Err(s3_error!(
             InvalidArgument,
-            "Archive entry path exceeds limit for {}: length={}, limit={}",
-            path,
+            "Archive entry path exceeds limit: length={}, limit={}",
             path.len(),
             limits.max_path_length
         ));
@@ -1970,48 +2283,88 @@ fn validate_put_object_extract_entry_path(path: &str, limits: ArchiveLimits) -> 
 }
 
 impl DefaultObjectUsecase {
-    #[instrument(level = "debug", skip(self, req))]
-    #[hotpath::measure(impl_type = "DefaultObjectUsecase")]
-    pub async fn execute_put_object_extract(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
-        self.execute_put_object_extract_boxed(req).await
-    }
-
-    fn execute_put_object_extract_boxed(
+    pub(crate) fn execute_put_object_extract_owned(
         &self,
-        req: S3Request<PutObjectInput>,
-    ) -> impl std::future::Future<Output = S3Result<S3Response<PutObjectOutput>>> + Send + '_ {
-        Box::pin(self.execute_put_object_extract_inner(req))
+        envelope: RequestEnvelope,
+        input: PutObjectWriteInput,
+    ) -> futures::future::BoxFuture<'_, S3Result<PutObjectWriteOutput>> {
+        #[hotpath::measure(impl_type = "DefaultObjectUsecase")]
+        async fn execute_put_object_extract_owned<Fut>(fut: Fut) -> S3Result<PutObjectWriteOutput>
+        where
+            Fut: std::future::Future<Output = S3Result<PutObjectWriteOutput>>,
+        {
+            fut.await
+        }
+
+        tracing::Instrument::instrument(
+            execute_put_object_extract_owned(async move {
+                // The legacy edge has no verified replay binding for individual members.
+                if envelope.post_object().is_some() && !envelope.is_gateway_post() {
+                    return Err(s3_error!(NotImplemented, "POST archive extraction is not supported"));
+                }
+                let input = if envelope.is_gateway_post() {
+                    let mut input = input;
+                    let archive = input
+                        .post_archive
+                        .take()
+                        .ok_or_else(|| s3_error!(NotImplemented, "POST archive extraction is not supported"))?;
+                    if input.body.is_some()
+                        || input.content_length.is_some()
+                        || input.frame_trailers.is_some()
+                        || input.trailing_headers.is_some()
+                    {
+                        return Err(s3_error!(InvalidRequest, "POST archive replay is ambiguous"));
+                    }
+                    let (body, length) = archive.into_replay(&envelope, &input.bucket, &input.key)?;
+                    input.body = Some(body);
+                    input.content_length = Some(length);
+                    input
+                } else {
+                    if input.post_archive.is_some() {
+                        return Err(s3_error!(InvalidRequest, "POST archive replay requires its original request"));
+                    }
+                    input
+                };
+                self.execute_put_object_extract_inner(envelope, input).await
+            }),
+            tracing::debug_span!("execute_put_object_extract"),
+        )
+        .boxed()
     }
 
-    async fn execute_put_object_extract_inner(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
-        let helper = OperationHelper::new(&req, EventName::ObjectCreatedPut, S3Operation::PutObject).suppress_event();
-        let request_context = helper.request_context_or_from_request(&req);
-        let extract_options = resolve_put_object_extract_options(&req.headers)?;
-        let member_request_headers = snowball_member_headers(&req.headers);
-        let auth_method = req.method.clone();
-        let auth_uri = req.uri.clone();
-        // Authorization retains the complete signed request context. Snowball
-        // transport controls are filtered only at member metadata/storage boundaries.
-        let auth_headers = req.headers.clone();
-        let auth_extensions = req.extensions.clone();
-        let auth_credentials = req.credentials.clone();
-        let auth_region = req.region.clone();
-        let auth_service = req.service.clone();
-        let auth_trailing_headers = req.trailing_headers.clone();
+    fn execute_put_object_extract_inner(
+        &self,
+        envelope: RequestEnvelope,
+        input: PutObjectWriteInput,
+    ) -> futures::future::BoxFuture<'_, S3Result<PutObjectWriteOutput>> {
+        async move {
+        let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectCreatedPut, S3Operation::PutObject)
+            .suppress_event();
+        let request_context = helper.request_context_or_from_view(&envelope.audit_view());
+        let is_post_object = envelope.post_object().is_some() || envelope.is_gateway_post();
+        let extract_options = resolve_put_object_extract_options(envelope.headers())?;
+        let member_request_headers = if let Some(metadata_headers) = input.metadata_headers.as_ref() {
+            snowball_member_headers(metadata_headers)
+        } else if is_post_object {
+            HeaderMap::new()
+        } else {
+            snowball_member_headers(envelope.headers())
+        };
+        let checksum_headers = input.checksum_headers.as_ref().unwrap_or_else(|| envelope.headers());
         // Extract uploads reject SSE-KMS before reaching the SSE layer, so the principal is
         // only carried for the day that restriction lifts; the NotImplemented answer below
         // deliberately stays ahead of any key authorization.
-        let extract_principal = SseKmsPrincipal::from_request(&req);
-        if is_sse_kms_requested(&req.input, &req.headers) {
+        let extract_principal = SseKmsPrincipal::from_request(&envelope);
+        if is_sse_kms_requested(&input, envelope.headers()) {
             return Err(s3_error!(NotImplemented, "SSE-KMS is not supported for extract uploads"));
         }
-        let replication_authorized = replication_request_authorized(&req);
+        let replication_authorized = !is_post_object && replication_request_authorized(&envelope);
         let mut bucket_generation_opts = ObjectOptions::default();
-        apply_bucket_generation_guard(&req, &req.input.bucket, &mut bucket_generation_opts)?;
+        apply_bucket_generation_guard(&envelope, &input.bucket, &mut bucket_generation_opts)?;
         let expected_bucket_incarnation_id = bucket_generation_opts.expected_bucket_incarnation_id;
-        let input = req.input;
+        let trailing_headers = input.trailing_headers.clone();
 
-        let PutObjectInput {
+        let PutObjectWriteInput {
             body,
             bucket,
             key,
@@ -2038,15 +2391,22 @@ impl DefaultObjectUsecase {
             ..
         } = input;
 
-        let outer_version_id = version_id;
-        let (h_algo, h_key, h_md5) = extract_ssec_params_from_headers(&req.headers)?;
-        let sse_customer_algorithm = sse_customer_algorithm.or(h_algo);
-        let sse_customer_key = sse_customer_key.or(h_key);
-        let sse_customer_key_md5 = sse_customer_key_md5.or(h_md5);
-
-        let original_sse = server_side_encryption.or(extract_server_side_encryption_from_headers(&req.headers)?);
+        let outer_version_id = resolve_extract_outer_version_id(version_id, envelope.headers(), replication_authorized);
+        let (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, original_sse) = if is_post_object {
+            if super::put::has_wire_sse_headers(envelope.headers()) {
+                return Err(s3_error!(AccessDenied, "POST encryption parameters must be supplied as form fields"));
+            }
+            (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, server_side_encryption)
+        } else {
+            let (h_algo, h_key, h_md5) = extract_ssec_params_from_headers(envelope.headers())?;
+            let sse_customer_algorithm = sse_customer_algorithm.or(h_algo);
+            let sse_customer_key = sse_customer_key.or(h_key);
+            let sse_customer_key_md5 = sse_customer_key_md5.or(h_md5);
+            let original_sse = server_side_encryption.or(extract_server_side_encryption_from_headers(envelope.headers())?);
+            (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, original_sse)
+        };
         let bucket_sse_config = load_bucket_default_sse_config(&bucket).await?;
-        let (mut effective_sse, mut effective_kms_key_id) = resolve_bucket_default_sse(
+        let (effective_sse, effective_kms_key_id) = resolve_bucket_default_sse(
             bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
             original_sse,
             ssekms_key_id,
@@ -2054,58 +2414,63 @@ impl DefaultObjectUsecase {
         );
         if effective_sse
             .as_ref()
-            .is_some_and(|sse| sse.as_str().eq_ignore_ascii_case(ServerSideEncryption::AWS_KMS))
+            .is_some_and(|sse| sse.as_str().eq_ignore_ascii_case(AMZ_ENCRYPTION_KMS))
         {
             return Err(s3_error!(NotImplemented, "SSE-KMS is not supported for extract uploads"));
         }
+        let ssekms_context = if is_post_object {
+            None
+        } else {
+            extract_ssekms_context_from_headers(envelope.headers())?
+        };
         validate_sse_headers_for_write(
-            effective_sse.as_ref(),
+            effective_sse.as_deref(),
             effective_kms_key_id.as_ref(),
-            extract_ssekms_context_from_headers(&req.headers)?.as_ref(),
+            ssekms_context.as_ref(),
             sse_customer_algorithm.as_ref(),
             sse_customer_key.as_ref(),
             sse_customer_key_md5.as_ref(),
             true,
         )?;
-        let Some(body) = body else { return Err(s3_error!(IncompleteBody)) };
-        let body = guard_put_object_body_read_timeout(
-            body,
-            &bucket,
-            &key,
-            &request_context.request_id,
-            content_length,
-            put_object_body_read_timeout(),
-        );
-
-        let size = match content_length {
-            Some(c) => c,
-            None => {
-                if let Some(val) = req.headers.get(AMZ_DECODED_CONTENT_LENGTH) {
-                    match atoi::atoi::<i64>(val.as_bytes()) {
-                        Some(x) => x,
-                        None => return Err(s3_error!(UnexpectedContent)),
-                    }
-                } else {
-                    return Err(s3_error!(UnexpectedContent));
-                }
-            }
+        let Some(body) = body else {
+            return Err(with_archive_error_message(s3_error!(IncompleteBody)));
         };
-        if size < 0 {
-            return Err(s3_error!(UnexpectedContent));
-        }
-        validate_object_key(&key, "PUT")?;
-        validate_table_catalog_object_mutation(&bucket, &key).await?;
-        let _ = self
-            .check_bucket_quota(
+        let (chunks, _) = super::native_body::BodyChunks::with_trailers(body, input.frame_trailers);
+        let body: super::request_body::UploadChunks = Box::new(chunks);
+        let (body, progress_control) = if let Some(control) = envelope.body_read_control() {
+            control.activate_upload(
+                put_object_body_read_timeout(),
                 &bucket,
-                QuotaOperation::PutObject,
-                u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
+                &key,
+                &request_context.request_id,
+                content_length.unwrap_or_default().max(0) as u64,
+            );
+            (body, control.clone())
+        } else {
+            super::request_body::guard_native_upload_progress(
+                body,
+                put_object_body_read_timeout(),
+                &bucket,
+                &key,
+                &request_context.request_id,
+                content_length.unwrap_or_default().max(0) as u64,
             )
-            .await?;
+        };
+        let body = super::request_body::demand_native_upload(body, progress_control.clone());
+
+        let size = resolve_extract_authoritative_size(envelope.headers(), content_length)?;
+        validate_new_object_key(&key, "PUT")?;
+        validate_table_catalog_object_mutation(&bucket, &key).await?;
+        let extract_quota_check = self.check_bucket_quota(&bucket, QuotaOperation::PutObject, 0).await?;
+        // A zero-byte lookup does not enforce the legacy snapshot limit itself.
+        // Durable overwrites still require the authoritative net-delta check.
+        if let Some(quota_check) = extract_quota_check.as_ref() {
+            ensure_extract_member_within_quota(quota_check, 0, 0)?;
+        }
         match get_concurrency_manager()
             .admit_put_object(size)
             .await
-            .map_err(|_| object_s3_error(S3ErrorCode::InternalError, "foreground write admission closed"))?
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?
         {
             ForegroundWriteAdmission::Disabled => {}
             ForegroundWriteAdmission::Admitted(permit) => {
@@ -2114,9 +2479,9 @@ impl DefaultObjectUsecase {
                 // its own logical size against the same foreground PUT policy.
                 drop(permit);
             }
-            ForegroundWriteAdmission::Rejected => {
+            ForegroundWriteAdmission::Rejected(_) => {
                 counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
-                return Err(object_s3_error(
+                return Err(S3Error::with_message(
                     S3ErrorCode::SlowDown,
                     "foreground write concurrency limit reached, please reduce your request rate",
                 ));
@@ -2128,8 +2493,19 @@ impl DefaultObjectUsecase {
         // Uses workload profile configuration (enabled by default) to select appropriate buffer size.
         // Buffer sizes range from 32KB to 4MB depending on file size and configured workload profile.
         let buffer_size = get_buffer_size_opt_in(size);
-        let body =
-            tokio::io::BufReader::with_capacity(buffer_size, StreamReader::new(body.map(|f| f.map_err(s3s_body_error_to_io))));
+        let expected_archive_length = u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?;
+        let mut checksums = PutObjectChecksums {
+            crc32: input.checksum_crc32,
+            crc32c: input.checksum_crc32c,
+            sha1: input.checksum_sha1,
+            sha256: input.checksum_sha256,
+            crc64nvme: input.checksum_crc64nvme,
+        };
+        let checksum_algorithm = input.checksum_algorithm;
+        let (recoverable_body, recovered_chunks) = RecoverableUploadChunks::wrap(body);
+        let extract_result: S3Result<PutObjectWriteOutput> = async {
+            let chunks = Box::pin(archive_transport_chunks(recoverable_body, expected_archive_length));
+            let body = tokio::io::BufReader::with_capacity(buffer_size, StreamReader::new(chunks));
 
         let md5hex = if let Some(base64_md5) = content_md5 {
             let md5 = base64_simd::STANDARD
@@ -2140,23 +2516,23 @@ impl DefaultObjectUsecase {
             None
         };
 
-        let sha256hex = get_content_sha256_with_query(&req.headers, req.uri.query());
+        let sha256hex = get_content_sha256_with_query(envelope.headers(), envelope.uri().query());
         let actual_size = size;
 
         let mut archive_reader =
             HashReader::from_stream(body, size, actual_size, md5hex, sha256hex, false).map_err(ApiError::from)?;
 
-        if let Err(err) = archive_reader.add_checksum(&req.headers, trailer_source(req.trailing_headers.clone()), false) {
+        if let Err(err) = archive_reader.add_checksum(checksum_headers, trailing_headers.clone(), false) {
             return Err(ApiError::from(err).into());
         }
 
-        let expected_archive_length = u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?;
         let archive_upload_state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
         let extract_limits = put_object_extract_limits();
         let tracked_archive =
             ExtractArchiveEtagReader::new(archive_reader, expected_archive_length, archive_upload_state.clone());
         let decoder = build_admitted_extract_archive_decoder(get_concurrency_manager(), &key, tracked_archive).await?;
         let decoder = ExtractDecodedLimitReader::new(decoder, extract_limits.max_decoded_size);
+        let decoder = super::request_body::DemandReader::new(decoder, progress_control);
 
         let mut ar = build_put_object_extract_archive(decoder, extract_limits);
         let mut entries = ar.entries().map_err(|e| {
@@ -2168,22 +2544,14 @@ impl DefaultObjectUsecase {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
-        let extract_quota_check = if let Some(metadata_sys) = self.bucket_metadata_sys() {
-            let quota_checker = QuotaChecker::new(metadata_sys);
-            let check_result =
-                map_quota_check_outcome(&bucket, quota_checker.check_quota(&bucket, QuotaOperation::PutObject, 0).await)?;
-            Some(check_result)
-        } else {
-            None
-        };
         let extract_quota_enabled = extract_quota_check
             .as_ref()
             .is_some_and(|result| result.quota_limit.is_some());
         let notify = current_notify_interface_for_context(self.context.as_deref());
-        let req_params = rustfs_targets::extract_params_header(&req.headers);
-        let host = get_request_host(&req.headers);
-        let port = get_request_port(&req.headers);
-        let user_agent = get_request_user_agent(&req.headers);
+        let req_params = rustfs_targets::extract_params_header(envelope.headers());
+        let host = get_request_host(envelope.headers());
+        let port = get_request_port(envelope.headers());
+        let user_agent = get_request_user_agent(envelope.headers());
         let mut extracted_entry_count = 0usize;
         let mut resource_total_size = 0u64;
         let mut legacy_quota_growth = 0u64;
@@ -2239,14 +2607,7 @@ impl DefaultObjectUsecase {
         }
 
         while let Some(entry) = entries.next().await {
-            let mut f = match entry {
-                Ok(f) => f,
-                Err(error) => {
-                    error!(error = %error, "Archive entry read failed");
-                    flush_extract_batch(&mut batch, &mut batch_state, &commit_context, extract_options.ignore_errors).await?;
-                    return Err(s3_error!(InvalidArgument, "Failed to read archive entry: {:?}", error));
-                }
-            };
+            let mut f = extract_try!(entry.map_err(map_extract_archive_error));
             extracted_entry_count = extracted_entry_count.saturating_add(1);
             extract_try!(validate_put_object_extract_entry_count(extracted_entry_count, extract_limits,));
             let entry_size = f.effective_size();
@@ -2315,17 +2676,10 @@ impl DefaultObjectUsecase {
             }
             extract_try!(validate_table_catalog_object_mutation(&bucket, &fpath).await);
 
-            let mut auth_req = S3Request {
-                input: PutObjectInput::default(),
-                method: auth_method.clone(),
-                uri: auth_uri.clone(),
-                headers: auth_headers.clone(),
-                extensions: auth_extensions.clone(),
-                credentials: auth_credentials.clone(),
-                region: auth_region.clone(),
-                service: auth_service.clone(),
-                trailing_headers: auth_trailing_headers.clone(),
-            };
+            let mut auth_req = envelope.fork_for_authorization();
+            // The outer archive's cached tags may predate an overwrite of this
+            // same key; each member needs a fresh authorization snapshot.
+            let _ = auth_req.take_object_tag_conditions();
             {
                 let req_info = extract_try!(req_info_mut(&mut auth_req));
                 req_info.bucket = Some(bucket.clone());
@@ -2341,19 +2695,21 @@ impl DefaultObjectUsecase {
             let archive_entry_mod_time = extract_try!(extract_archive_entry_mod_time(f.header()));
             let mut metadata = HashMap::new();
             let has_explicit_object_lock_retention = object_lock_mode.is_some() || object_lock_retain_until_date.is_some();
-            extract_try!(apply_put_request_metadata(
+            extract_try!(apply_put_request_metadata_native(
                 &mut metadata,
                 &member_request_headers,
                 &fpath,
-                cache_control.clone(),
-                content_disposition.clone(),
-                content_encoding.clone(),
-                content_language.clone(),
-                content_type.clone(),
-                expires.clone(),
-                website_redirect_location.clone(),
-                tagging.clone(),
-                storage_class.clone(),
+                PutObjectContentInput {
+                    cache_control: cache_control.clone(),
+                    content_disposition: content_disposition.clone(),
+                    content_encoding: content_encoding.clone(),
+                    content_language: content_language.clone(),
+                    content_type: content_type.clone(),
+                    expires: expires.clone(),
+                    website_redirect_location: website_redirect_location.clone(),
+                    tagging: tagging.clone(),
+                    storage_class: storage_class.clone(),
+                }
             ));
             extract_try!(apply_bucket_default_lock_retention(
                 &bucket,
@@ -2365,11 +2721,15 @@ impl DefaultObjectUsecase {
                 put_opts_with_replication_authorization(
                     &bucket,
                     &fpath,
-                    outer_version_id.clone(),
+                    // The DTO version is applied with any PAX override below, then
+                    // authorized against this member before publication. Header
+                    // replication controls still require the outer authorization.
+                    None,
                     &member_request_headers,
                     metadata.clone(),
                     replication_authorized,
                 )
+                .boxed()
                 .await
                 .map_err(ApiError::from)
             );
@@ -2398,31 +2758,21 @@ impl DefaultObjectUsecase {
                 total_expanded_pax_metadata
                     .checked_add(pax_authorization.expanded_metadata_bytes)
                     .ok_or_else(|| {
-                        object_s3_error(S3ErrorCode::InvalidArgument, "Snowball expanded PAX metadata size overflowed")
+                        S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball expanded PAX metadata size overflowed")
                     })
             );
             extract_try!(validate_extract_expanded_pax_metadata_total(total_expanded_pax_metadata,));
-            if let Some(quota_check) = extract_quota_check.as_ref() {
-                let next_legacy_quota_growth = extract_try!(
-                    legacy_quota_growth
-                        .checked_add(extract_entry_quota_growth(
-                            if is_dir { ExtractEntryKind::Directory } else { entry_kind },
-                            entry_size,
-                        ))
-                        .ok_or_else(|| {
-                            object_s3_error(
-                                S3ErrorCode::InvalidArgument,
-                                "Archive quota growth overflowed while processing entries",
-                            )
-                        })
-                );
-                extract_try!(ensure_legacy_archive_size_within_quota(quota_check, next_legacy_quota_growth,));
-                legacy_quota_growth = next_legacy_quota_growth;
-            }
+            // POST authorization reads the form projection, so PAX overrides
+            // must describe the same stored member in both authorization views.
             for (name, value) in &pax_authorization.headers {
-                extract_try!(auth_req.headers.try_insert(name.clone(), value.clone()).map_err(|_| {
-                    object_s3_error(S3ErrorCode::InvalidArgument, "Snowball IAM condition header capacity exceeded")
+                extract_try!(auth_req.headers_mut().try_insert(name.clone(), value.clone()).map_err(|_| {
+                    S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball IAM condition header capacity exceeded")
                 }));
+                if let Some(headers) = auth_req.post_object_policy_headers_mut() {
+                    extract_try!(headers.try_insert(name.clone(), value.clone()).map_err(|_| {
+                        S3Error::with_message(S3ErrorCode::InvalidArgument, "Snowball IAM condition header capacity exceeded")
+                    }));
+                }
             }
             let explicit_version_id = pax_authorization.version_id.as_deref().or(outer_version_id.as_deref());
             let authorization_version_id = extract_try!(
@@ -2439,10 +2789,10 @@ impl DefaultObjectUsecase {
                 if pax_authorization.object_lock_mode.is_some() || pax_authorization.object_lock_retain_until_date.is_some() {
                     (
                         pax_authorization.object_lock_mode.clone(),
-                        pax_authorization.object_lock_retain_until_date.clone(),
+                        pax_authorization.object_lock_retain_until_date,
                     )
                 } else {
-                    (object_lock_mode.clone(), object_lock_retain_until_date.clone())
+                    (object_lock_mode.clone(), object_lock_retain_until_date)
                 };
             let iam_requirements = extract_member_iam_requirements(
                 &metadata,
@@ -2453,7 +2803,7 @@ impl DefaultObjectUsecase {
                 opts.delete_marker_replication_status() == ReplicationStatusType::Replica,
             );
             // auth_req inherits the outer request's date; a PAX override replaces it.
-            set_requested_object_lock_retain_until(&mut auth_req, effective_object_lock_retain_until_date.as_ref());
+            set_requested_object_lock_retain_until(&mut auth_req, effective_object_lock_retain_until_date);
             extract_try!(authorize_request(&mut auth_req, Action::S3Action(S3Action::PutObjectAction)).await);
             if iam_requirements.tagging {
                 extract_try!(authorize_request(&mut auth_req, Action::S3Action(S3Action::PutObjectTaggingAction)).await);
@@ -2464,14 +2814,34 @@ impl DefaultObjectUsecase {
             if iam_requirements.legal_hold {
                 extract_try!(authorize_request(&mut auth_req, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await);
             }
-            if iam_requirements.replication {
-                extract_try!(authorize_request(&mut auth_req, Action::S3Action(S3Action::ReplicateObjectAction)).await);
+            if let Some(mod_time) = extract_try!(
+                authorized_extract_member_mod_time(&mut auth_req, iam_requirements.replication, archive_entry_mod_time,).await
+            ) {
+                opts.mod_time = Some(mod_time);
+            }
+            if let Some(quota_check) = extract_quota_check.as_ref() {
+                let member_quota_growth = extract_entry_quota_growth(
+                    if is_dir { ExtractEntryKind::Directory } else { entry_kind },
+                    entry_size,
+                );
+                let next_legacy_quota_growth = extract_try!(legacy_quota_growth.checked_add(member_quota_growth).ok_or_else(
+                    || {
+                        S3Error::with_message(
+                            S3ErrorCode::InvalidArgument,
+                            "Archive quota growth overflowed while processing entries",
+                        )
+                    }
+                ));
+                extract_try!(ensure_extract_member_within_quota(
+                    quota_check,
+                    member_quota_growth,
+                    next_legacy_quota_growth,
+                ));
+                legacy_quota_growth = next_legacy_quota_growth;
             }
             let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&auth_req);
             drop(auth_req);
-            if archive_entry_mod_time.is_some() {
-                opts.mod_time = archive_entry_mod_time;
-            }
+            extract_try!(reject_veeam_sosapi_mutation(|| Some(Arc::clone(&commit_context.store)), &bucket, &fpath).await);
 
             debug!("Extracting file: {}, size: {} bytes", fpath, size);
 
@@ -2488,7 +2858,7 @@ impl DefaultObjectUsecase {
                 insert_str(&mut metadata, SUFFIX_ACTUAL_SIZE, size.to_string());
                 write_plan = write_plan.with_compression(algorithm);
             }
-            extract_try!(apply_put_request_object_lock_opts(
+            extract_try!(apply_put_request_object_lock_opts_native(
                 &bucket,
                 object_lock_config_state,
                 effective_object_lock_legal_hold_status,
@@ -2502,17 +2872,16 @@ impl DefaultObjectUsecase {
                     key: &fpath,
                     server_side_encryption: effective_sse.clone(),
                     ssekms_key_id: effective_kms_key_id.clone(),
-                    ssekms_context: extract_try!(extract_ssekms_context_from_headers(&req.headers)),
+                    ssekms_context: ssekms_context.clone(),
                     sse_customer_algorithm: sse_customer_algorithm.clone(),
                     sse_customer_key: sse_customer_key.clone(),
                     sse_customer_key_md5: sse_customer_key_md5.clone(),
                     content_size: actual_size,
                     principal: extract_principal.as_ref(),
                 })
+                .boxed()
                 .await
             ) {
-                effective_sse = Some(material.server_side_encryption.clone());
-                effective_kms_key_id = material.response_kms_key_id();
                 write_plan = write_plan.with_encryption(material.write_encryption(None));
                 let encryption_metadata = extract_try!(encryption_material_to_metadata(&material));
                 metadata.extend(encryption_metadata.clone());
@@ -2542,12 +2911,17 @@ impl DefaultObjectUsecase {
                 &opts.user_defined,
                 "".to_string(),
                 opts.delete_marker_replication_status(),
-                opts.clone(),
+                opts.replication_request,
             )
+            .boxed()
             .await;
             if replication.replicate_any() {
                 insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-                insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_TIMESTAMP, jiff::Zoned::now().to_string());
+                insert_str(
+                    &mut opts.user_defined,
+                    SUFFIX_REPLICATION_TIMESTAMP,
+                    jiff::ZonedDateTime::now().to_string(),
+                );
                 insert_str(
                     &mut opts.user_defined,
                     SUFFIX_REPLICATION_STATUS,
@@ -2560,10 +2934,10 @@ impl DefaultObjectUsecase {
             // accounts every serial or staged member until storage returns.
             let manager = get_concurrency_manager();
 
-            let member_size = extract_try!(
-                usize::try_from(size)
-                    .map_err(|_| object_s3_error(S3ErrorCode::InvalidArgument, "Snowball member size does not fit into usize"))
-            );
+            let member_size = extract_try!(usize::try_from(size).map_err(|_| S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                "Snowball member size does not fit into usize"
+            )));
             let staging_weight = extract_try!(checked_extract_member_staging_weight(&fpath, member_size, &opts, &replication,));
             let action = batch_state.action(&fpath, member_size, staging_weight, max_inflight, durable_quota);
 
@@ -2601,54 +2975,63 @@ impl DefaultObjectUsecase {
                 if is_dir {
                     drop(f);
                     extract_try!(
-                        run_extract_outcomes_owner(owner_context, extract_options.ignore_errors, async move {
-                            vec![
-                                commit_extract_member(
-                                    member_context,
-                                    ExtractPreparedMember {
-                                        archive_seq: extracted_entry_count,
-                                        key: fpath,
-                                        size,
-                                        actual_size,
-                                        body: std::io::Cursor::new(Vec::new()),
-                                        write_plan,
-                                        opts,
-                                        table_data_plane_publication_guards,
-                                        replication,
-                                        producer_identity: rustfs_scanner::SegmentInvalidationProducerIdentity::DirectoryObject,
-                                        staging_permit,
-                                        member_permit,
-                                    },
-                                )
-                                .await,
-                            ]
-                        })
+                        run_extract_outcomes_owner(
+                            owner_context,
+                            extract_options.ignore_errors,
+                            Box::pin(async move {
+                                vec![
+                                    commit_extract_member(
+                                        member_context,
+                                        ExtractPreparedMember {
+                                            archive_seq: extracted_entry_count,
+                                            key: fpath,
+                                            size,
+                                            actual_size,
+                                            body: std::io::Cursor::new(Vec::new()),
+                                            write_plan,
+                                            opts,
+                                            table_data_plane_publication_guards,
+                                            replication,
+                                            producer_identity:
+                                                rustfs_scanner::SegmentInvalidationProducerIdentity::DirectoryObject,
+                                            staging_permit,
+                                            member_permit,
+                                        },
+                                    )
+                                    .await,
+                                ]
+                            })
+                        )
                         .await
                     );
                 } else {
                     extract_try!(
-                        run_extract_outcomes_owner(owner_context, extract_options.ignore_errors, async move {
-                            vec![
-                                commit_extract_member(
-                                    member_context,
-                                    ExtractPreparedMember {
-                                        archive_seq: extracted_entry_count,
-                                        key: fpath,
-                                        size,
-                                        actual_size,
-                                        body: f,
-                                        write_plan,
-                                        opts,
-                                        table_data_plane_publication_guards,
-                                        replication,
-                                        producer_identity: rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
-                                        staging_permit,
-                                        member_permit,
-                                    },
-                                )
-                                .await,
-                            ]
-                        })
+                        run_extract_outcomes_owner(
+                            owner_context,
+                            extract_options.ignore_errors,
+                            Box::pin(async move {
+                                vec![
+                                    commit_extract_member(
+                                        member_context,
+                                        ExtractPreparedMember {
+                                            archive_seq: extracted_entry_count,
+                                            key: fpath,
+                                            size,
+                                            actual_size,
+                                            body: f,
+                                            write_plan,
+                                            opts,
+                                            table_data_plane_publication_guards,
+                                            replication,
+                                            producer_identity: rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
+                                            staging_permit,
+                                            member_permit,
+                                        },
+                                    )
+                                    .await,
+                                ]
+                            })
+                        )
                         .await
                     );
                 }
@@ -2683,13 +3066,6 @@ impl DefaultObjectUsecase {
         }
         extract_try!(flush_extract_batch(&mut batch, &mut batch_state, &commit_context, extract_options.ignore_errors,).await);
 
-        let mut checksums = PutObjectChecksums {
-            crc32: input.checksum_crc32,
-            crc32c: input.checksum_crc32c,
-            sha1: input.checksum_sha1,
-            sha256: input.checksum_sha256,
-            crc64nvme: input.checksum_crc64nvme,
-        };
         warn!(
             "put object extract checksum_crc32={:?}, checksum_crc32c={:?}, checksum_sha1={:?}, checksum_sha256={:?}, checksum_crc64nvme={:?}",
             checksums.crc32, checksums.crc32c, checksums.sha1, checksums.sha256, checksums.crc64nvme,
@@ -2698,7 +3074,9 @@ impl DefaultObjectUsecase {
         drop(entries);
         let mut decoder = match ar.into_inner() {
             Ok(decoder) => decoder,
-            Err(_) => return Err(s3_error!(InvalidArgument, "Failed to finalize archive reader")),
+            Err(_) => {
+                return Err(s3_error!(InvalidArgument, "Failed to finalize archive reader"));
+            }
         };
         tokio::io::copy(&mut decoder, &mut tokio::io::sink())
             .await
@@ -2706,2118 +3084,56 @@ impl DefaultObjectUsecase {
         let archive_etag = {
             let state = archive_upload_state
                 .lock()
-                .map_err(|_| object_s3_error(S3ErrorCode::InternalError, "Archive upload state lock was poisoned"))?;
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Archive upload state lock was poisoned"))?;
             if !state.body_complete {
-                return Err(object_s3_error(
+                return Err(S3Error::with_message(
                     S3ErrorCode::UnexpectedContent,
                     "Archive decoder did not consume the complete request body",
                 ));
             }
-            state.etag.as_ref().map(|etag| to_s3s_etag(etag))
+            state.etag.clone()
         };
         // Keep decoder admission through body-complete validation, then release
         // it before response checksum and completion bookkeeping.
         drop(decoder);
-        apply_trailing_checksums(
-            input.checksum_algorithm.as_ref().map(|a| a.as_str()),
-            &req.trailing_headers,
-            &mut checksums,
-        );
+        apply_trailing_checksums_native(checksum_algorithm.as_deref(), &trailing_headers, &mut checksums);
 
-        let output = PutObjectOutput {
-            e_tag: archive_etag,
-            checksum_crc32: checksums.crc32,
-            checksum_crc32c: checksums.crc32c,
-            checksum_sha1: checksums.sha1,
-            checksum_sha256: checksums.sha256,
-            checksum_crc64nvme: checksums.crc64nvme,
-            ..Default::default()
-        };
-        let result = Ok(S3Response::new(output));
-        let _ = helper.complete(&result);
-        put_request_guard.finish_ok();
-        result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use http::{HeaderMap, HeaderName, HeaderValue};
-    use s3s::dto::{ObjectLockConfiguration, ObjectLockEnabled};
-    use tokio::io::AsyncReadExt;
-    use tokio_tar::{Builder, EntryType, Header};
-
-    struct RecordingNotify {
-        events: tokio::sync::mpsc::UnboundedSender<String>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::runtime_sources::NotifyInterface for RecordingNotify {
-        async fn notify(&self, args: rustfs_notify::EventArgs) {
-            let _ = self.events.send(args.version_id);
+            let output = PutObjectWriteOutput {
+                e_tag: archive_etag,
+                checksum_crc32: checksums.crc32,
+                checksum_crc32c: checksums.crc32c,
+                checksum_sha1: checksums.sha1,
+                checksum_sha256: checksums.sha256,
+                checksum_crc64nvme: checksums.crc64nvme,
+                ..Default::default()
+            };
+            Ok(output)
         }
-
-        async fn validate_event_specific_rules(
-            &self,
-            _bucket_name: &str,
-            _region: &str,
-            _event_rules: &[(Vec<rustfs_targets::EventName>, String, String, Vec<rustfs_targets::arn::TargetID>)],
-        ) -> Result<(), rustfs_notify::NotificationError> {
-            Ok(())
-        }
-
-        async fn add_event_specific_rules(
-            &self,
-            _bucket_name: &str,
-            _region: &str,
-            _event_rules: &[(Vec<rustfs_targets::EventName>, String, String, Vec<rustfs_targets::arn::TargetID>)],
-        ) -> Result<(), rustfs_notify::NotificationError> {
-            Ok(())
-        }
-
-        async fn clear_bucket_notification_rules(&self, _bucket_name: &str) -> Result<(), rustfs_notify::NotificationError> {
-            Ok(())
-        }
-    }
-
-    async fn recording_extract_commit_context(
-        notify: Arc<dyn crate::runtime_sources::NotifyInterface>,
-    ) -> Arc<ExtractCommitContext> {
-        Arc::new(ExtractCommitContext {
-            store: crate::app::gating_test_env::shared_gating_ecstore().await,
-            cache_adapter: ObjectDataCacheAdapter::disabled_arc(),
-            notify,
-            bucket: "snowball-owner-test".to_string(),
-            quota_enabled: false,
-            request_context: request_context::RequestContext::from_headers(&HeaderMap::new()),
-            req_params: hashbrown::HashMap::new(),
-            host: String::new(),
-            port: 0,
-            user_agent: String::new(),
-            wrote_any_entry: AtomicBool::new(false),
-        })
-    }
-
-    #[tokio::test]
-    async fn snowball_archive_decoder_admission_is_global_and_lifetime_bound() {
-        struct PanicOnRead;
-        struct ErrorOnRead;
-
-        impl AsyncRead for PanicOnRead {
-            fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-                panic!("a saturated decoder admission must not inspect the archive body")
-            }
-        }
-
-        impl AsyncRead for ErrorOnRead {
-            fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Err(std::io::Error::other("injected decoder source failure")))
-            }
-        }
-
-        let manager = ConcurrencyManager::new();
-        let clone = manager.clone();
-        let mut held = Vec::new();
-        while let Some(permit) = manager.try_acquire_snowball_archive_decoder() {
-            held.push(permit);
-        }
-        assert!(!held.is_empty(), "the global decoder gate must admit at least one archive");
-
-        let error = match build_admitted_extract_archive_decoder(&clone, "archive.tar", PanicOnRead).await {
-            Ok(_) => panic!("a saturated decoder gate must reject without constructing another decoder"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code(), &S3ErrorCode::SlowDown);
-
-        drop(
-            held.pop()
-                .expect("one decoder permit must be available for the lifetime test"),
-        );
-        let error = match build_admitted_extract_archive_decoder(&clone, "archive.tar", ErrorOnRead).await {
-            Ok(_) => panic!("archive inspection failure must remain an error"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
-        let released_after_error = clone
-            .try_acquire_snowball_archive_decoder()
-            .expect("archive inspection failure must release decoder capacity");
-        drop(released_after_error);
-
-        let mut builder = Builder::new(Vec::new());
-        let mut header = Header::new_gnu();
-        header.set_size(0);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "member.txt", &b""[..])
-            .await
-            .expect("decoder lifetime fixture should append its member");
-        let archive_bytes = builder.into_inner().await.expect("decoder lifetime fixture should finalize");
-        let expected_length = u64::try_from(archive_bytes.len()).expect("fixture length must fit u64");
-        let upload_state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
-        let tracked_archive =
-            ExtractArchiveEtagReader::new(std::io::Cursor::new(archive_bytes), expected_length, upload_state.clone());
-        let decoder = build_admitted_extract_archive_decoder(&clone, "archive.tar", tracked_archive)
-            .await
-            .expect("released decoder capacity must be reusable");
-        assert!(
-            manager.try_acquire_snowball_archive_decoder().is_none(),
-            "the decoder reader must retain admission while it is active"
-        );
-
-        let extract_limits = put_object_extract_limits();
-        let decoder = ExtractDecodedLimitReader::new(decoder, extract_limits.max_decoded_size);
-        let mut archive = build_put_object_extract_archive(decoder, extract_limits);
-        let mut entries = archive.entries().expect("admitted archive entries should be readable");
-        let entry = entries
-            .next()
-            .await
-            .expect("admitted archive should contain its member")
-            .expect("admitted archive member should parse");
-        assert_eq!(entry.path_bytes().expect("archive member path should parse").as_ref(), b"member.txt");
-        drop(entry);
-        assert!(entries.next().await.is_none(), "admitted archive should contain one member");
-        drop(entries);
-        let mut decoder = match archive.into_inner() {
-            Ok(decoder) => decoder,
-            Err(_) => panic!("admitted archive should finalize"),
-        };
-        tokio::io::copy(&mut decoder, &mut tokio::io::sink())
-            .await
-            .expect("admitted archive should consume its remaining transport body");
-        assert!(
-            upload_state
-                .lock()
-                .expect("archive upload state lock must remain healthy")
-                .body_complete,
-            "transport-length validation must complete while decoder admission is held"
-        );
-        assert!(
-            manager.try_acquire_snowball_archive_decoder().is_none(),
-            "archive finalization and transport validation must retain decoder admission"
-        );
-        drop(decoder);
-        assert!(
-            clone.try_acquire_snowball_archive_decoder().is_some(),
-            "dropping the finalized decoder must release its global slot"
-        );
-
-        let cancelled =
-            build_admitted_extract_archive_decoder(&manager, "archive.tar", std::io::Cursor::new(b"cancelled".to_vec()))
-                .await
-                .expect("the decoder gate must remain reusable");
-        drop(cancelled);
-        assert!(
-            clone.try_acquire_snowball_archive_decoder().is_some(),
-            "dropping an unfinished decoder must release admission for cancellation"
-        );
-    }
-
-    #[test]
-    fn snowball_max_inflight_has_a_serial_compatibility_floor_and_bounded_ceiling() {
-        assert_eq!(EXTRACT_DEFAULT_MAX_INFLIGHT, EXTRACT_BATCH_MAX_MEMBERS);
-        assert_eq!(normalize_put_object_extract_max_inflight(0), 1);
-        assert_eq!(normalize_put_object_extract_max_inflight(1), 1);
-        assert_eq!(normalize_put_object_extract_max_inflight(usize::MAX), EXTRACT_BATCH_MAX_MEMBERS);
-        assert_eq!(
-            select_put_object_extract_max_inflight(EXTRACT_BATCH_MAX_MEMBERS, false, false),
-            1,
-            "requests that stop on write errors must preserve serial member semantics"
-        );
-        assert_eq!(
-            select_put_object_extract_max_inflight(EXTRACT_BATCH_MAX_MEMBERS, true, false),
-            EXTRACT_BATCH_MAX_MEMBERS,
-            "ignore-errors requests may use bounded parallel member commits"
-        );
-        assert_eq!(
-            select_put_object_extract_max_inflight(EXTRACT_BATCH_MAX_MEMBERS, true, true),
-            1,
-            "quota accounting can fail after storage commit and must remain serial"
-        );
-    }
-
-    #[test]
-    fn snowball_archive_limits_preserve_defaults_and_clamp_operator_overrides() {
-        let defaults = ArchiveLimits::default();
-        assert_eq!(
-            normalize_put_object_extract_limits(
-                rustfs_config::DEFAULT_SNOWBALL_MAX_ENTRY_BYTES,
-                rustfs_config::DEFAULT_SNOWBALL_MAX_UNPACKED_BYTES,
-            ),
-            defaults
-        );
-
-        let minimum = normalize_put_object_extract_limits(0, 0);
-        assert_eq!(minimum.max_entry_size, 1);
-        assert_eq!(minimum.max_total_unpacked_size, 1);
-        assert_eq!(minimum.max_decoded_size, 2);
-
-        let bounded = normalize_put_object_extract_limits(u64::MAX, u64::MAX);
-        assert_eq!(bounded.max_entry_size, rustfs_config::MAX_SNOWBALL_ENTRY_BYTES);
-        assert_eq!(bounded.max_total_unpacked_size, rustfs_config::MAX_SNOWBALL_UNPACKED_BYTES);
-        assert_eq!(
-            bounded.max_decoded_size,
-            rustfs_config::MAX_SNOWBALL_UNPACKED_BYTES + rustfs_config::MAX_SNOWBALL_ENTRY_BYTES
-        );
-
-        let entry_is_bounded_by_the_request_total = normalize_put_object_extract_limits(1024, 512);
-        assert_eq!(entry_is_bounded_by_the_request_total.max_entry_size, 512);
-        assert_eq!(entry_is_bounded_by_the_request_total.max_total_unpacked_size, 512);
-    }
-
-    #[test]
-    fn snowball_batch_state_flushes_on_duplicates_limits_and_serial_barriers() {
-        let mut state = ExtractBatchState::default();
-        assert_eq!(
-            state.action("first", 4096, 8192, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::Stage
-        );
-        state.record("first", 8192);
-        assert_eq!(
-            state.action("first", 4096, 8192, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::FlushThenStage
-        );
-        assert_eq!(
-            state.action("large", EXTRACT_SMALL_MEMBER_MAX_BYTES + 1, 8192, EXTRACT_BATCH_MAX_MEMBERS, false,),
-            ExtractBatchAction::SerialBarrier
-        );
-        assert_eq!(
-            state.action("quota", 4096, 8192, EXTRACT_BATCH_MAX_MEMBERS, true),
-            ExtractBatchAction::SerialBarrier
-        );
-        assert_eq!(state.action("compat", 4096, 8192, 1, false), ExtractBatchAction::SerialBarrier);
-        assert_eq!(
-            state.action(
-                "exact-small-boundary",
-                EXTRACT_SMALL_MEMBER_MAX_BYTES,
-                8192,
-                EXTRACT_BATCH_MAX_MEMBERS,
-                false,
-            ),
-            ExtractBatchAction::Stage
-        );
-        assert_eq!(
-            state.action(
-                "oversized-context",
-                4096,
-                EXTRACT_BATCH_MAX_STAGING_BYTES + 1,
-                EXTRACT_BATCH_MAX_MEMBERS,
-                false,
-            ),
-            ExtractBatchAction::SerialBarrier
-        );
-
-        state.clear();
-        state.staging_bytes = EXTRACT_BATCH_MAX_STAGING_BYTES - 1024;
-        assert_eq!(
-            state.action("exact-memory", 4096, 1024, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::Stage
-        );
-        assert_eq!(
-            state.action("memory", 4096, 2048, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::FlushThenStage
-        );
-
-        state.clear();
-        for index in 0..EXTRACT_BATCH_MAX_MEMBERS {
-            state.record(&format!("key-{index}"), 1);
-        }
-        assert_eq!(
-            state.action("overflow", 1, 1, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::FlushThenStage
-        );
-    }
-
-    #[test]
-    fn snowball_staging_weight_includes_body_capacity_path_and_frozen_metadata() {
-        let mut opts = ObjectOptions::default();
-        opts.user_defined.insert("x-amz-meta-one".to_string(), "value".to_string());
-        opts.eval_metadata = Some(HashMap::from([("auth-view".to_string(), "retained".to_string())]));
-        let path = "prefix/object";
-        let weight = checked_extract_member_staging_weight(path, 1, &opts, &ReplicateDecision::new())
-            .expect("valid metadata must have a weight");
-        assert_eq!(
-            weight,
-            EXTRACT_SMALL_MEMBER_MAX_BYTES
-                + EXTRACT_MEMBER_CONTEXT_OVERHEAD_BYTES
-                + (2 * path.len())
-                + "x-amz-meta-one".len()
-                + "value".len()
-                + EXTRACT_METADATA_ENTRY_OVERHEAD_BYTES
-                + "auth-view".len()
-                + "retained".len()
-                + EXTRACT_METADATA_ENTRY_OVERHEAD_BYTES
-        );
-        let empty_weight = checked_extract_member_staging_weight(path, 0, &ObjectOptions::default(), &ReplicateDecision::new())
-            .expect("empty member must have a weight");
-        assert_eq!(empty_weight, EXTRACT_MEMBER_CONTEXT_OVERHEAD_BYTES + (2 * path.len()));
-    }
-
-    #[test]
-    fn snowball_staging_weight_accounts_replication_target_capacity() {
-        let path = "replicated/object";
-        let opts = ObjectOptions::default();
-        let baseline = checked_extract_member_staging_weight(path, 0, &opts, &ReplicateDecision::new())
-            .expect("empty replication decision must have a weight");
-
-        let mut target_name = String::with_capacity(128);
-        target_name.push_str("target");
-        let mut replication = ReplicateDecision::new();
-        replication.targets_map.insert(target_name, Default::default());
-        let map_allocation =
-            checked_extract_hash_map_allocation(&replication.targets_map).expect("target map allocation must fit");
-        let retained_strings = {
-            let (name, target) = replication.targets_map.iter_mut().next().expect("target must exist");
-            let mut arn = String::with_capacity(EXTRACT_BATCH_MAX_STAGING_BYTES);
-            arn.push('a');
-            target.arn = arn;
-            let mut id = String::with_capacity(256);
-            id.push_str("id");
-            target.id = id;
-            name.capacity() + target.arn.capacity() + target.id.capacity()
-        };
-        let weight = checked_extract_member_staging_weight(path, 0, &opts, &replication)
-            .expect("replication decision must have a bounded weight");
-        assert_eq!(weight, baseline + retained_strings + map_allocation);
-        assert_eq!(
-            ExtractBatchState::default().action("replicated/object", 0, weight, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::SerialBarrier,
-            "a retained target capacity above the micro-batch budget must remain serial"
-        );
-    }
-
-    #[test]
-    fn snowball_serial_members_consume_the_global_staging_budget() {
-        let manager = ConcurrencyManager::new();
-        let serial_weight = EXTRACT_BATCH_MAX_STAGING_BYTES + 1;
-        assert_eq!(
-            ExtractBatchState::default().action("large-context", 0, serial_weight, EXTRACT_BATCH_MAX_MEMBERS, false),
-            ExtractBatchAction::SerialBarrier
-        );
-
-        let first = try_acquire_extract_staging_permit(&manager, serial_weight)
-            .expect("the first serial member must reserve its retained context");
-        let error = try_acquire_extract_staging_permit(&manager, serial_weight)
-            .expect_err("a second serial member must not exceed the global staging budget");
-        assert_eq!(error.code(), &S3ErrorCode::SlowDown);
-
-        drop(first);
-        assert!(
-            try_acquire_extract_staging_permit(&manager, serial_weight).is_ok(),
-            "serial staging capacity must be reusable after storage releases it"
-        );
-    }
-
-    #[test]
-    fn snowball_staging_admission_rejects_without_retaining_waiters() {
-        let manager = ConcurrencyManager::new();
-        let full_budget = manager
-            .try_acquire_snowball_staging_bytes(
-                u32::try_from(SNOWBALL_STAGING_BYTES_LIMIT).expect("the staging budget must fit into u32"),
-            )
-            .expect("the exact global staging budget must be available");
-        let error =
-            try_acquire_extract_staging_permit(&manager, 1).expect_err("a saturated staging budget must reject immediately");
-        assert_eq!(error.code(), &S3ErrorCode::SlowDown);
-        drop(full_budget);
-
-        let error = try_acquire_extract_staging_permit(&manager, SNOWBALL_STAGING_BYTES_LIMIT + 1)
-            .expect_err("a single retained context larger than the global budget must reject");
-        assert_eq!(error.code(), &S3ErrorCode::SlowDown);
-    }
-
-    #[tokio::test]
-    async fn snowball_staging_rejects_truncated_and_oversized_member_bodies() {
-        let mut truncated = std::io::Cursor::new(b"ab".to_vec());
-        let error = stage_extract_member_body(&mut truncated, 3)
-            .await
-            .err()
-            .expect("a truncated TAR member must fail staging");
-        assert_eq!(error.code(), &S3ErrorCode::IncompleteBody);
-
-        let mut oversized = std::io::Cursor::new(b"abc".to_vec());
-        let error = stage_extract_member_body(&mut oversized, 2)
-            .await
-            .err()
-            .expect("a TAR member longer than its declared size must fail staging");
-        assert_eq!(error.code(), &S3ErrorCode::UnexpectedContent);
-    }
-
-    #[tokio::test]
-    async fn snowball_staging_consumes_each_tar_entry_before_advancing() {
-        let mut builder = Builder::new(Vec::new());
-        for (path, payload) in [("first", b"first-body".as_slice()), ("second", b"second-body".as_slice())] {
-            let mut header = Header::new_gnu();
-            header.set_size(payload.len() as u64);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, path, std::io::Cursor::new(payload))
-                .await
-                .expect("TAR member must append");
-        }
-        let archive_bytes = builder.into_inner().await.expect("TAR fixture must finalize");
-        let mut archive = Archive::new(std::io::Cursor::new(archive_bytes));
-        let mut entries = archive.entries().expect("TAR entries must open");
-
-        let mut first = entries
-            .next()
-            .await
-            .expect("first entry must exist")
-            .expect("first entry must parse");
-        let mut staged = stage_extract_member_body(&mut first, "first-body".len())
-            .await
-            .expect("first body must stage");
-        let mut staged_bytes = Vec::new();
-        staged.read_to_end(&mut staged_bytes).await.expect("staged body must read");
-        assert_eq!(staged_bytes, b"first-body");
-        drop(first);
-
-        let mut second = entries
-            .next()
-            .await
-            .expect("second entry must exist")
-            .expect("second entry must parse");
-        let mut second_bytes = Vec::new();
-        second.read_to_end(&mut second_bytes).await.expect("second body must read");
-        assert_eq!(second_bytes, b"second-body");
-        drop(second);
-        drop(entries);
-        assert!(archive.into_inner().is_ok(), "no TAR entry may escape the sequential producer");
-    }
-
-    #[test]
-    fn snowball_batch_error_selection_uses_archive_order() {
-        let outcomes = vec![
-            ExtractCommitOutcome {
-                archive_seq: 2,
-                event: None,
-                error: Some(ExtractCommitError::Fatal(object_s3_error(S3ErrorCode::InvalidArgument, "later"))),
-            },
-            ExtractCommitOutcome {
-                archive_seq: 1,
-                event: None,
-                error: Some(ExtractCommitError::Fatal(object_s3_error(S3ErrorCode::NoSuchKey, "earlier"))),
-            },
-        ];
-        let (_, error) = ordered_extract_outcomes(outcomes, false);
-        let error = error.expect("the earliest archive error must be returned");
-        assert_eq!(error.code(), &S3ErrorCode::NoSuchKey);
-    }
-
-    #[test]
-    fn snowball_batch_notifications_follow_archive_order() {
-        let outcomes = vec![
-            ExtractCommitOutcome {
-                archive_seq: 2,
-                event: Some(EventArgsBuilder::default().version_id("second").build()),
-                error: None,
-            },
-            ExtractCommitOutcome {
-                archive_seq: 1,
-                event: Some(EventArgsBuilder::default().version_id("first").build()),
-                error: None,
-            },
-        ];
-        let (events, error) = ordered_extract_outcomes(outcomes, false);
-        assert!(error.is_none(), "successful outcomes must be accepted");
-        assert_eq!(
-            events.iter().map(|event| event.version_id.as_str()).collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-    }
-
-    #[tokio::test]
-    async fn snowball_notification_dispatch_detaches_slow_delivery() {
-        let started = Arc::new(tokio::sync::Notify::new());
-        spawn_extract_notification_batch(None, vec![EventArgsBuilder::default().version_id("slow-target").build()], {
-            let started = started.clone();
-            move |_event| {
-                let started = started.clone();
-                async move {
-                    started.notify_one();
-                    std::future::pending::<()>().await;
-                }
-            }
-        });
-
-        tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
-            .await
-            .expect("detached notification delivery must start without blocking the caller");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn snowball_commit_owner_survives_request_cancellation() {
-        let entered = Arc::new(tokio::sync::Barrier::new(2));
-        let release = Arc::new(tokio::sync::Barrier::new(2));
-        let (events, mut received_events) = tokio::sync::mpsc::unbounded_channel();
-        let context = recording_extract_commit_context(Arc::new(RecordingNotify { events })).await;
-        let manager = ConcurrencyManager::new();
-        let owner_permit = manager
-            .acquire_snowball_member_commit()
-            .await
-            .expect("owner lifecycle admission must remain open");
-        let mut other_permits = Vec::with_capacity(SNOWBALL_MEMBER_COMMIT_LIMIT - 1);
-        for _ in 1..SNOWBALL_MEMBER_COMMIT_LIMIT {
-            other_permits.push(
-                manager
-                    .acquire_snowball_member_commit()
-                    .await
-                    .expect("remaining lifecycle admission must remain open"),
-            );
-        }
-
-        let request = spawn_traced_join({
-            let entered = entered.clone();
-            let release = release.clone();
-            async move {
-                run_extract_outcomes_owner(context, false, async move {
-                    let owner_permit = owner_permit;
-                    entered.wait().await;
-                    release.wait().await;
-                    let outcome = ExtractCommitOutcome {
-                        archive_seq: 1,
-                        event: Some(EventArgsBuilder::default().version_id("cancelled-owner-event").build()),
-                        error: None,
-                    };
-                    drop(owner_permit);
-                    vec![outcome]
-                })
-                .await
-            }
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), entered.wait())
-            .await
-            .expect("commit owner must start before the request waits for storage");
-        request.abort();
-        let join_error = request.await.expect_err("request task must be cancelled");
-        assert!(join_error.is_cancelled());
-        assert!(
-            manager.try_acquire_snowball_member_commit().is_none(),
-            "a cancelled request must not admit a 33rd member while its detached tail is running"
-        );
-        release.wait().await;
-        let replacement = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if let Some(permit) = manager.try_acquire_snowball_member_commit() {
-                    break permit;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("commit owner must finish after request cancellation");
-        let event = tokio::time::timeout(std::time::Duration::from_secs(1), received_events.recv())
-            .await
-            .expect("the detached owner must dispatch its committed event")
-            .expect("the notification recorder must remain open");
-        assert_eq!(event, "cancelled-owner-event");
-        assert!(
-            matches!(
-                received_events.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty | tokio::sync::mpsc::error::TryRecvError::Disconnected)
-            ),
-            "the detached owner must dispatch the committed event exactly once"
-        );
-        drop((replacement, other_permits));
-    }
-
-    #[test]
-    fn snowball_ignore_errors_skips_storage_write_failure_and_keeps_later_success() {
-        let outcomes = vec![
-            ExtractCommitOutcome {
-                archive_seq: 1,
-                event: None,
-                error: Some(ExtractCommitError::StorageWrite(object_s3_error(
-                    S3ErrorCode::InternalError,
-                    "injected write failure",
-                ))),
-            },
-            ExtractCommitOutcome {
-                archive_seq: 2,
-                event: Some(EventArgsBuilder::default().version_id("later-success").build()),
-                error: None,
-            },
-        ];
-
-        let (events, error) = ordered_extract_outcomes(outcomes, true);
-        assert!(error.is_none(), "ignore-errors must skip a storage-only write failure");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].version_id, "later-success");
-
-        let slowdown = ExtractCommitError::StorageWrite(object_s3_error(S3ErrorCode::SlowDown, "injected admission rejection"));
-        assert!(
-            slowdown.into_unignored(true).is_none(),
-            "ignore-errors must treat member admission rejection as a skipped write"
-        );
-        let slowdown = ExtractCommitError::StorageWrite(object_s3_error(S3ErrorCode::SlowDown, "injected admission rejection"));
-        assert_eq!(
-            slowdown
-                .into_unignored(false)
-                .expect("non-ignore requests must return admission rejection")
-                .code(),
-            &S3ErrorCode::SlowDown
-        );
-    }
-
-    #[test]
-    fn snowball_ignore_errors_never_skips_reader_or_other_fatal_failures() {
-        let outcomes = vec![ExtractCommitOutcome {
-            archive_seq: 1,
-            event: None,
-            error: Some(ExtractCommitError::Fatal(object_s3_error(
-                S3ErrorCode::IncompleteBody,
-                "injected reader failure",
-            ))),
-        }];
-
-        let (_, error) = ordered_extract_outcomes(outcomes, true);
-        let error = error.expect("ignore-errors must not hide reader, codec, length, resource, or post-commit failures");
-        assert_eq!(error.code(), &S3ErrorCode::IncompleteBody);
-    }
-
-    #[tokio::test]
-    async fn snowball_batch_runner_polls_commits_concurrently_and_drains_every_outcome() {
-        let completed = Arc::new(AtomicUsize::new(0));
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_active = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(tokio::sync::Barrier::new(3));
-        let outcomes = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            run_extract_commits(1..=3, {
-                let active = active.clone();
-                let max_active = max_active.clone();
-                let barrier = barrier.clone();
-                let completed = completed.clone();
-                move |archive_seq| {
-                    let active = active.clone();
-                    let max_active = max_active.clone();
-                    let barrier = barrier.clone();
-                    let completed = completed.clone();
-                    async move {
-                        let current = active.fetch_add(1, Ordering::AcqRel) + 1;
-                        max_active.fetch_max(current, Ordering::AcqRel);
-                        barrier.wait().await;
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        completed.fetch_add(1, Ordering::Relaxed);
-                        ExtractCommitOutcome {
-                            archive_seq,
-                            event: None,
-                            error: (archive_seq == 2)
-                                .then(|| ExtractCommitError::Fatal(object_s3_error(S3ErrorCode::InvalidArgument, "injected"))),
-                        }
+        .await;
+        let output = match extract_result {
+            Ok(output) => output,
+            Err(err) => {
+                if let Some(recovered) = recovered_chunks.lock().ok().and_then(|mut guard| guard.take()) {
+                    let remaining_archive_bytes = expected_archive_length.saturating_sub(recovered.bytes_consumed);
+                    if should_drain_extract_body_on_early_error(&err, recovered.polled, remaining_archive_bytes) {
+                        drain_extract_upload_chunks(recovered.chunks).await;
                     }
                 }
-            }),
-        )
-        .await
-        .expect("the production batch runner must poll all commits concurrently");
-        assert_eq!(outcomes.len(), 3);
-        assert_eq!(completed.load(Ordering::Relaxed), 3);
-        assert_eq!(max_active.load(Ordering::Acquire), 3);
-        assert_eq!(outcomes.iter().filter(|outcome| outcome.error.is_some()).count(), 1);
-    }
-
-    #[test]
-    fn archive_format_uses_only_the_ambiguous_zlib_extension_as_a_fallback() {
-        assert_eq!(
-            resolve_extract_archive_format("archive.zlib", CompressionFormat::Tar),
-            CompressionFormat::Zlib
-        );
-        assert_eq!(
-            resolve_extract_archive_format("archive.zz", CompressionFormat::Tar),
-            CompressionFormat::Zlib
-        );
-        assert_eq!(
-            resolve_extract_archive_format("raw-but-named.tar.gz", CompressionFormat::Tar),
-            CompressionFormat::Tar
-        );
-        assert_eq!(
-            resolve_extract_archive_format("gzip-but-named.zlib", CompressionFormat::Gzip),
-            CompressionFormat::Gzip
-        );
-    }
-
-    #[tokio::test]
-    async fn raw_tar_member_names_starting_with_codec_magic_are_not_misdetected() {
-        let cases = [
-            ("PK\u{3}\u{4}-member.txt", b"PK\x03\x04".as_slice()),
-            ("BZh9-report.txt", b"BZh9".as_slice()),
-            ("\u{4}\"M\u{18}-report.txt", b"\x04\x22\x4d\x18".as_slice()),
-        ];
-
-        for (path, expected_prefix) in cases {
-            let mut builder = Builder::new(Vec::new());
-            let mut header = Header::new_gnu();
-            header.set_size(0);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, path, &b""[..])
-                .await
-                .expect("raw TAR fixture should accept the codec-like member name");
-            let bytes = builder.into_inner().await.expect("raw TAR fixture should finalize");
-            assert_eq!(&bytes[..expected_prefix.len()], expected_prefix);
-
-            let (format, sniffed) = CompressionFormat::sniff(std::io::Cursor::new(bytes))
-                .await
-                .expect("raw TAR prefix should be inspected");
-            assert_eq!(format, CompressionFormat::Tar, "member path={path:?}");
-            let decoder = format.get_decoder(sniffed).expect("raw TAR decoder should be created");
-            let mut archive = Archive::new(decoder);
-            let mut entries = archive.entries().expect("raw TAR entry stream should be created");
-            let entry = entries
-                .next()
-                .await
-                .expect("raw TAR should contain its first member")
-                .expect("raw TAR member should parse");
-
-            assert_eq!(entry.path_bytes().expect("raw TAR member path should parse").as_ref(), path.as_bytes());
-        }
-    }
-
-    #[tokio::test]
-    async fn archive_etag_reader_validates_sha256_before_completion() {
-        let payload = b"archive-with-wrong-sha256".to_vec();
-        let expected_length = i64::try_from(payload.len()).expect("fixture length must fit i64");
-        let hash_reader = HashReader::from_stream(
-            std::io::Cursor::new(payload),
-            expected_length,
-            expected_length,
-            None,
-            Some("00".repeat(32)),
-            false,
-        )
-        .expect("hash reader should be created");
-        let state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
-        let mut reader = ExtractArchiveEtagReader::new(
-            hash_reader,
-            u64::try_from(expected_length).expect("fixture length must fit u64"),
-            state.clone(),
-        );
-        let mut output = Vec::new();
-        let err = reader
-            .read_to_end(&mut output)
-            .await
-            .expect_err("SHA-256 must be checked before upload completion");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(!state.lock().expect("archive state lock must remain healthy").body_complete);
-    }
-
-    fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
-        let body_len = 1 + key.len() + 1 + value.len() + 1;
-        let mut len = body_len + 1;
-        loop {
-            let actual_len = len.to_string().len() + body_len;
-            if actual_len == len {
-                break;
+                return Err(err);
             }
-            len = actual_len;
+        };
+        let result = Ok(output);
+        let _ = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
+        put_request_guard.finish_ok();
+        result
         }
-
-        let mut record = format!("{len} {key}=").into_bytes();
-        record.extend_from_slice(value);
-        record.push(b'\n');
-        assert_eq!(record.len(), len);
-        record
-    }
-
-    async fn entry_with_local_pax(record: &[u8], entry_type: EntryType) -> tokio_tar::Entry<Archive<std::io::Cursor<Vec<u8>>>> {
-        let mut builder = Builder::new(std::io::Cursor::new(Vec::new()));
-        let mut extension = Header::new_ustar();
-        extension.set_size(record.len() as u64);
-        extension.set_entry_type(EntryType::XHeader);
-        builder
-            .append_data(&mut extension, "pax", record)
-            .await
-            .expect("local PAX fixture should be appended");
-
-        let mut member = Header::new_ustar();
-        member.set_size(0);
-        member.set_entry_type(entry_type);
-        if entry_type == EntryType::Symlink {
-            member.set_link_name("target").expect("symlink fixture should have a target");
-        }
-        builder
-            .append_data(&mut member, "member", std::io::Cursor::new(Vec::new()))
-            .await
-            .expect("member fixture should be appended");
-
-        let bytes = builder
-            .into_inner()
-            .await
-            .expect("fixture builder should finish")
-            .into_inner();
-        let mut archive = Archive::new(std::io::Cursor::new(bytes));
-        let mut entries = archive.entries().expect("fixture archive should be iterable");
-        entries
-            .next()
-            .await
-            .expect("fixture should contain a logical member")
-            .expect("fixture member should parse")
-    }
-
-    #[tokio::test]
-    async fn archive_etag_reader_validates_raw_eof_before_returning_final_byte() {
-        let payload = b"decoder-consumed-exact-body".to_vec();
-        let state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
-        let mut reader = ExtractArchiveEtagReader::new(
-            std::io::Cursor::new(payload.clone()),
-            u64::try_from(payload.len()).expect("fixture length must fit u64"),
-            state.clone(),
-        );
-        let mut output = Vec::new();
-
-        reader
-            .read_to_end(&mut output)
-            .await
-            .expect("exact body should validate through raw EOF");
-
-        assert_eq!(output, payload);
-        let expected_etag = hex_simd::encode_to_string(Md5::digest(&payload), hex_simd::AsciiCase::Lower);
-        let state = state.lock().expect("archive state lock must remain healthy");
-        assert!(state.body_complete);
-        assert_eq!(state.etag.as_deref(), Some(expected_etag.as_str()));
-    }
-
-    #[tokio::test]
-    async fn archive_etag_reader_rejects_short_and_overlong_bodies() {
-        let payload = b"body-length-fixture".to_vec();
-
-        let short_state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
-        let mut short = ExtractArchiveEtagReader::new(
-            std::io::Cursor::new(payload.clone()),
-            u64::try_from(payload.len() + 1).expect("fixture length must fit u64"),
-            short_state.clone(),
-        );
-        let short_err = short
-            .read_to_end(&mut Vec::new())
-            .await
-            .expect_err("short body must be rejected");
-        assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
-        assert!(
-            !short_state
-                .lock()
-                .expect("archive state lock must remain healthy")
-                .body_complete
-        );
-
-        let overlong_state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
-        let mut overlong = ExtractArchiveEtagReader::new(
-            std::io::Cursor::new(payload.clone()),
-            u64::try_from(payload.len() - 1).expect("fixture length must fit u64"),
-            overlong_state.clone(),
-        );
-        let overlong_err = overlong
-            .read_to_end(&mut Vec::new())
-            .await
-            .expect_err("overlong body must be rejected");
-        assert_eq!(overlong_err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(
-            !overlong_state
-                .lock()
-                .expect("archive state lock must remain healthy")
-                .body_complete
-        );
-    }
-
-    #[tokio::test]
-    async fn archive_etag_reader_validates_content_md5_before_completion() {
-        let payload = b"archive-with-wrong-content-md5".to_vec();
-        let expected_length = i64::try_from(payload.len()).expect("fixture length must fit i64");
-        let hash_reader = HashReader::from_stream(
-            std::io::Cursor::new(payload),
-            expected_length,
-            expected_length,
-            Some("00000000000000000000000000000000".to_string()),
-            None,
-            false,
-        )
-        .expect("hash reader should be created");
-        let state = Arc::new(Mutex::new(ExtractArchiveUploadState::default()));
-        let mut reader = ExtractArchiveEtagReader::new(
-            hash_reader,
-            u64::try_from(expected_length).expect("fixture length must fit u64"),
-            state.clone(),
-        );
-
-        let err = reader
-            .read_to_end(&mut Vec::new())
-            .await
-            .expect_err("Content-MD5 must be checked before upload completion");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(!state.lock().expect("archive state lock must remain healthy").body_complete);
-    }
-
-    #[tokio::test]
-    async fn snowball_pax_rejects_unpaired_object_lock_retention() {
-        let record = pax_record("minio.metadata.x-amz-object-lock-mode", b"GOVERNANCE");
-        let mut builder = Builder::new(Vec::new());
-        let mut extension = Header::new_ustar();
-        extension.set_size(record.len() as u64);
-        extension.set_entry_type(EntryType::XHeader);
-        builder.append_data(&mut extension, "pax", &record[..]).await.unwrap();
-
-        let mut file = Header::new_ustar();
-        file.set_size(0);
-        builder.append_data(&mut file, "object", &b""[..]).await.unwrap();
-        let mut archive = Archive::new(std::io::Cursor::new(builder.into_inner().await.unwrap()));
-        let mut entries = archive.entries().unwrap();
-        let mut entry = entries.next().await.unwrap().unwrap();
-        let mut metadata = HashMap::from([
-            (AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), ObjectLockRetentionMode::COMPLIANCE.to_string()),
-            (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_string(), "2030-01-01T00:00:00Z".to_string()),
-        ]);
-        let mut opts = ObjectOptions::default();
-        let state = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-                rule: None,
-            },
-            updated_at: OffsetDateTime::now_utc(),
-        };
-
-        let err = apply_extract_entry_pax_extensions_for_test(&mut entry, "bucket", "object", &state, &mut metadata, &mut opts)
-            .await
-            .unwrap_err()
-            .into_s3_error();
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert_eq!(metadata.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str), Some("COMPLIANCE"));
-    }
-
-    #[tokio::test]
-    async fn snowball_pax_privileged_fields_require_independent_authorization() {
-        let mut retention = pax_record("minio.metadata.X-Amz-Object-Lock-Mode", b"GOVERNANCE");
-        retention.extend(pax_record("minio.metadata.X-Amz-Object-Lock-Retain-Until-Date", b"2099-01-01T00:00:00Z"));
-        let cases = [
-            ("retention", retention, (true, false, false)),
-            (
-                "legal-hold",
-                pax_record("minio.metadata.X-Amz-Object-Lock-Legal-Hold", b"ON"),
-                (false, true, false),
-            ),
-            (
-                "version-id",
-                pax_record("minio.versionId", Uuid::nil().to_string().as_bytes()),
-                (false, false, true),
-            ),
-            (
-                "replication-status",
-                pax_record("minio.metadata.x-amz-replication-status", b"REPLICA"),
-                (false, false, true),
-            ),
-        ];
-        let state = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-                rule: None,
-            },
-            updated_at: OffsetDateTime::now_utc(),
-        };
-
-        for (case, record, expected) in cases {
-            let mut builder = Builder::new(Vec::new());
-            let mut extension = Header::new_ustar();
-            extension.set_size(record.len() as u64);
-            extension.set_entry_type(EntryType::XHeader);
-            builder.append_data(&mut extension, "pax", &record[..]).await.unwrap();
-            let mut file = Header::new_ustar();
-            file.set_size(0);
-            builder.append_data(&mut file, "object", &b""[..]).await.unwrap();
-            let mut archive = Archive::new(std::io::Cursor::new(builder.into_inner().await.unwrap()));
-            let mut entries = archive.entries().unwrap();
-            let mut entry = entries.next().await.unwrap().unwrap();
-
-            let mut opts = ObjectOptions::default();
-            let authorization = apply_extract_entry_pax_extensions_for_test(
-                &mut entry,
-                "bucket",
-                "object",
-                &state,
-                &mut HashMap::new(),
-                &mut opts,
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                (
-                    authorization.object_lock_mode.is_some() || authorization.object_lock_retain_until_date.is_some(),
-                    authorization.object_lock_legal_hold_status.is_some(),
-                    opts.version_id.is_some() || opts.delete_marker_replication_status() == ReplicationStatusType::Replica,
-                ),
-                expected,
-                "{case} must request only its own additional authorization"
-            );
-            match case {
-                "retention" => {
-                    assert!(authorization.headers.contains_key(AMZ_OBJECT_LOCK_MODE_LOWER));
-                    assert!(authorization.headers.contains_key(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER));
-                }
-                "legal-hold" => {
-                    assert_eq!(
-                        authorization
-                            .headers
-                            .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
-                            .and_then(|value| value.to_str().ok()),
-                        Some("ON")
-                    );
-                    assert!(authorization.object_lock_legal_hold_status.is_some());
-                }
-                "version-id" => assert_eq!(opts.version_id.as_deref(), Some(Uuid::nil().to_string().as_str())),
-                "replication-status" => {
-                    assert!(!authorization.headers.contains_key(AMZ_BUCKET_REPLICATION_STATUS));
-                    assert_eq!(opts.delete_marker_replication_status(), ReplicationStatusType::Replica);
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn snowball_pax_rejects_invalid_retention_and_replication_values() {
-        let mut invalid_mode = pax_record("minio.metadata.X-Amz-Object-Lock-Mode", b"INVALID");
-        invalid_mode.extend(pax_record("minio.metadata.X-Amz-Object-Lock-Retain-Until-Date", b"2099-01-01T00:00:00Z"));
-        let mut invalid_date = pax_record("minio.metadata.X-Amz-Object-Lock-Mode", b"COMPLIANCE");
-        invalid_date.extend(pax_record("minio.metadata.X-Amz-Object-Lock-Retain-Until-Date", b"not-a-date"));
-        let cases = [
-            ("invalid-mode", invalid_mode),
-            ("invalid-date", invalid_date),
-            (
-                "invalid-replication-status",
-                pax_record("minio.metadata.x-amz-replication-status", b"INVALID"),
-            ),
-            ("invalid-version-id", pax_record("minio.versionId", b"not-a-uuid")),
-            ("non-exact-null-version-id", pax_record("minio.versionId", b"NULL")),
-        ];
-        let state = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-                rule: None,
-            },
-            updated_at: OffsetDateTime::now_utc(),
-        };
-
-        for (case, record) in cases {
-            let mut builder = Builder::new(Vec::new());
-            let mut extension = Header::new_ustar();
-            extension.set_size(record.len() as u64);
-            extension.set_entry_type(EntryType::XHeader);
-            builder.append_data(&mut extension, "pax", &record[..]).await.unwrap();
-            let mut file = Header::new_ustar();
-            file.set_size(0);
-            builder.append_data(&mut file, "object", &b""[..]).await.unwrap();
-            let mut archive = Archive::new(std::io::Cursor::new(builder.into_inner().await.unwrap()));
-            let mut entries = archive.entries().unwrap();
-            let mut entry = entries.next().await.unwrap().unwrap();
-            let err = apply_extract_entry_pax_extensions_for_test(
-                &mut entry,
-                "bucket",
-                "object",
-                &state,
-                &mut HashMap::new(),
-                &mut ObjectOptions::default(),
-            )
-            .await
-            .unwrap_err()
-            .into_s3_error();
-
-            assert!(
-                err.code() == &S3ErrorCode::InvalidArgument || err.code() == &S3ErrorCode::MalformedXML,
-                "{case}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn snowball_pax_preserves_canonical_minio_metadata_and_valid_retention() {
-        let mut record = pax_record("minio.metadata.Content-Type", b"text/plain");
-        record.extend(pax_record("minio.metadata.X-Amz-Meta-Owner", b"alice"));
-        record.extend(pax_record("minio.metadata.project", b"alpha-demo"));
-        record.extend(pax_record("minio.metadata.x-amz-tagging", b"classification=public"));
-        record.extend(pax_record("minio.versionId", Uuid::nil().to_string().as_bytes()));
-        record.extend(pax_record("minio.metadata.x-amz-replication-status", b"REPLICA"));
-        record.extend(pax_record("minio.metadata.X-Amz-Object-Lock-Mode", b"GOVERNANCE"));
-        record.extend(pax_record("minio.metadata.X-Amz-Object-Lock-Retain-Until-Date", b"2099-01-01T00:00:00Z"));
-        record.extend(pax_record("minio.metadata.X-Amz-Object-Lock-Legal-Hold", b"ON"));
-        let mut builder = Builder::new(Vec::new());
-        let mut extension = Header::new_ustar();
-        extension.set_size(record.len() as u64);
-        extension.set_entry_type(EntryType::XHeader);
-        builder.append_data(&mut extension, "pax", &record[..]).await.unwrap();
-
-        let mut file = Header::new_ustar();
-        file.set_size(0);
-        builder.append_data(&mut file, "object.txt", &b""[..]).await.unwrap();
-        let mut archive = Archive::new(std::io::Cursor::new(builder.into_inner().await.unwrap()));
-        let mut entries = archive.entries().unwrap();
-        let mut entry = entries.next().await.unwrap().unwrap();
-        let mut metadata = HashMap::from([
-            (AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), ObjectLockRetentionMode::COMPLIANCE.to_string()),
-            (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_string(), "2030-01-01T00:00:00Z".to_string()),
-        ]);
-        let mut opts = ObjectOptions::default();
-        let state = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-                rule: None,
-            },
-            updated_at: OffsetDateTime::now_utc(),
-        };
-
-        let authorization =
-            apply_extract_entry_pax_extensions_for_test(&mut entry, "bucket", "object.txt", &state, &mut metadata, &mut opts)
-                .await
-                .unwrap();
-
-        assert_eq!(metadata.get("content-type").map(String::as_str), Some("text/plain"));
-        assert_eq!(metadata.get("owner").map(String::as_str), Some("alice"));
-        assert_eq!(metadata.get("project").map(String::as_str), Some("alpha-demo"));
-        assert_eq!(metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("classification=public"));
-        assert!(!metadata.contains_key("x-amz-tagging"));
-        assert_eq!(metadata.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str), Some("GOVERNANCE"));
-        assert_eq!(
-            metadata.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER).map(String::as_str),
-            Some("2099-01-01T00:00:00Z")
-        );
-        assert_eq!(metadata.get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER).map(String::as_str), Some("ON"));
-        assert!(metadata.contains_key("x-rustfs-internal-objectlock-legalhold-timestamp"));
-        assert!(metadata.contains_key("x-minio-internal-objectlock-legalhold-timestamp"));
-        assert_eq!(metadata.get(AMZ_BUCKET_REPLICATION_STATUS).map(String::as_str), Some("REPLICA"));
-        assert_eq!(opts.version_id.as_deref(), Some("00000000-0000-0000-0000-000000000000"));
-        assert!(authorization.object_lock_mode.is_some());
-        assert!(authorization.object_lock_retain_until_date.is_some());
-        assert!(authorization.object_lock_legal_hold_status.is_some());
-        assert!(opts.version_id.is_some());
-        assert!(!authorization.headers.contains_key(AMZ_BUCKET_REPLICATION_STATUS));
-        assert_eq!(opts.delete_marker_replication_status(), ReplicationStatusType::Replica);
-    }
-
-    #[test]
-    fn snowball_pax_retention_auth_view_normalizes_offset_to_same_instant() {
-        let mut overrides = ExtractPaxOverrides::default();
-        overrides
-            .overlay_record("minio.metadata.x-amz-object-lock-mode", "GOVERNANCE")
-            .expect("retention mode should parse");
-        overrides
-            .overlay_record("minio.metadata.x-amz-object-lock-retain-until-date", "2099-01-01T00:00:00-02:00")
-            .expect("offset retention date should parse");
-        let state = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-                rule: None,
-            },
-            updated_at: OffsetDateTime::now_utc(),
-        };
-        let mut metadata = HashMap::new();
-        let authorization =
-            apply_extract_pax_overrides(&overrides, "bucket", "object", &state, &mut metadata, &mut ObjectOptions::default())
-                .expect("valid offset retention should apply");
-
-        let auth_value = authorization
-            .headers
-            .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
-            .and_then(|value| value.to_str().ok())
-            .expect("IAM view should contain canonical retention date");
-        assert_eq!(auth_value, "2099-01-01T02:00:00Z");
-        let stored_value = metadata
-            .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
-            .expect("retention date should be persisted");
-        let auth_instant = OffsetDateTime::parse(auth_value, &Rfc3339).expect("canonical auth time should parse");
-        let stored_instant = OffsetDateTime::parse(stored_value, &Rfc3339).expect("stored retention time should parse");
-        assert_eq!(auth_instant, stored_instant);
-    }
-
-    #[tokio::test]
-    async fn snowball_pax_rejects_legal_hold_without_bucket_object_lock() {
-        let record = pax_record("minio.metadata.X-Amz-Object-Lock-Legal-Hold", b"ON");
-        let mut builder = Builder::new(Vec::new());
-        let mut extension = Header::new_ustar();
-        extension.set_size(record.len() as u64);
-        extension.set_entry_type(EntryType::XHeader);
-        builder.append_data(&mut extension, "pax", &record[..]).await.unwrap();
-
-        let mut file = Header::new_ustar();
-        file.set_size(0);
-        builder.append_data(&mut file, "object", &b""[..]).await.unwrap();
-        let mut archive = Archive::new(std::io::Cursor::new(builder.into_inner().await.unwrap()));
-        let mut entries = archive.entries().unwrap();
-        let mut entry = entries.next().await.unwrap().unwrap();
-        let mut metadata = HashMap::new();
-        let err = apply_extract_entry_pax_extensions_for_test(
-            &mut entry,
-            "bucket",
-            "object",
-            &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            &mut metadata,
-            &mut ObjectOptions::default(),
-        )
-        .await
-        .unwrap_err()
-        .into_s3_error();
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-        assert!(!metadata.contains_key(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER));
-    }
-
-    #[tokio::test]
-    async fn snowball_pax_rejects_invalid_legal_hold_status() {
-        let record = pax_record("minio.metadata.X-Amz-Object-Lock-Legal-Hold", b"INVALID");
-        let mut builder = Builder::new(Vec::new());
-        let mut extension = Header::new_ustar();
-        extension.set_size(record.len() as u64);
-        extension.set_entry_type(EntryType::XHeader);
-        builder.append_data(&mut extension, "pax", &record[..]).await.unwrap();
-
-        let mut file = Header::new_ustar();
-        file.set_size(0);
-        builder.append_data(&mut file, "object", &b""[..]).await.unwrap();
-        let mut archive = Archive::new(std::io::Cursor::new(builder.into_inner().await.unwrap()));
-        let mut entries = archive.entries().unwrap();
-        let mut entry = entries.next().await.unwrap().unwrap();
-        let mut metadata = HashMap::new();
-        let state = metadata_sys::ObjectLockConfigState::Configured {
-            config: ObjectLockConfiguration {
-                object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-                rule: None,
-            },
-            updated_at: OffsetDateTime::now_utc(),
-        };
-        let err = apply_extract_entry_pax_extensions_for_test(
-            &mut entry,
-            "bucket",
-            "object",
-            &state,
-            &mut metadata,
-            &mut ObjectOptions::default(),
-        )
-        .await
-        .unwrap_err()
-        .into_s3_error();
-
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        assert!(!metadata.contains_key(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER));
-    }
-
-    #[test]
-    fn snowball_entry_type_allowlist_matches_minio_object_semantics() {
-        for entry_type in [
-            EntryType::Regular,
-            EntryType::new(b'\0'),
-            EntryType::Char,
-            EntryType::Block,
-            EntryType::Fifo,
-            EntryType::GNUSparse,
-        ] {
-            assert_eq!(classify_extract_entry_type(entry_type), ExtractEntryKind::Object);
-        }
-        assert_eq!(classify_extract_entry_type(EntryType::Directory), ExtractEntryKind::Directory);
-        for entry_type in [
-            EntryType::Link,
-            EntryType::Symlink,
-            EntryType::Continuous,
-            EntryType::XGlobalHeader,
-            EntryType::XHeader,
-            EntryType::SolarisXHeader,
-            EntryType::Other(b'9'),
-        ] {
-            assert_eq!(classify_extract_entry_type(entry_type), ExtractEntryKind::Skip);
-        }
-    }
-
-    #[test]
-    fn snowball_legacy_null_regular_directory_uses_effective_path_suffix() {
-        let mut header = Header::new_old();
-        header.as_mut_bytes()[TAR_TYPEFLAG_OFFSET] = b'\0';
-
-        assert!(is_legacy_null_directory(&header, "directory/"));
-        assert!(!is_legacy_null_directory(&header, "object"));
-
-        header.set_entry_type(EntryType::Regular);
-        assert!(!is_legacy_null_directory(&header, "directory/"));
-    }
-
-    #[test]
-    fn snowball_special_members_require_zero_declared_size() {
-        for entry_type in [EntryType::Char, EntryType::Block, EntryType::Fifo] {
-            validate_extract_special_entry_size(entry_type, 0).expect("zero-sized special member should be accepted");
-            assert!(validate_extract_special_entry_size(entry_type, 1).is_err());
-        }
-        validate_extract_special_entry_size(EntryType::GNUSparse, 1).expect("GNU sparse members retain payload semantics");
-    }
-
-    #[test]
-    fn snowball_header_views_preserve_auth_context_and_filter_member_storage() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
-        headers.insert(AMZ_SNOWBALL_EXTRACT_COMPAT, HeaderValue::from_static("true"));
-        headers.insert(AMZ_MINIO_SNOWBALL_PREFIX, HeaderValue::from_static("prefix"));
-        headers.insert("x-amz-meta-acme-snowball-ignore-dirs", HeaderValue::from_static("true"));
-        headers.insert("snowball-auto-extract", HeaderValue::from_static("true"));
-        headers.insert("rustfs-snowball-ignore-errors", HeaderValue::from_static("true"));
-        headers.insert("x-amz-meta-owner", HeaderValue::from_static("alice"));
-        headers.insert("cache-control", HeaderValue::from_static("max-age=60"));
-
-        let auth_headers = headers.clone();
-        let member_headers = snowball_member_headers(&headers);
-
-        assert_eq!(auth_headers, headers, "IAM conditions must see every signed request header");
-        assert!(auth_headers.contains_key(AMZ_SNOWBALL_EXTRACT));
-        assert!(auth_headers.contains_key(AMZ_MINIO_SNOWBALL_PREFIX));
-        assert!(!member_headers.contains_key(AMZ_SNOWBALL_EXTRACT));
-        assert!(!member_headers.contains_key(AMZ_SNOWBALL_EXTRACT_COMPAT));
-        assert!(!member_headers.contains_key(AMZ_MINIO_SNOWBALL_PREFIX));
-        assert!(!member_headers.contains_key("x-amz-meta-acme-snowball-ignore-dirs"));
-        assert!(!member_headers.contains_key("snowball-auto-extract"));
-        assert!(!member_headers.contains_key("rustfs-snowball-ignore-errors"));
-        assert_eq!(member_headers.get("x-amz-meta-owner"), Some(&HeaderValue::from_static("alice")));
-        assert_eq!(member_headers.get("cache-control"), Some(&HeaderValue::from_static("max-age=60")));
-    }
-
-    #[test]
-    fn snowball_pax_tagging_reuses_put_tag_parser_and_validator() {
-        let mut valid = ExtractPaxOverrides::default();
-        valid
-            .overlay_record("minio.metadata.x-amz-tagging", "project=rustfs&label=snowball%20import")
-            .expect("encoded tags should fit in a PAX header");
-        let mut metadata = HashMap::new();
-        apply_extract_pax_overrides(
-            &valid,
-            "bucket",
-            "tagged.txt",
-            &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            &mut metadata,
-            &mut ObjectOptions::default(),
-        )
-        .expect("valid object tags should be canonicalized");
-        assert_eq!(
-            metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str),
-            Some("project=rustfs&label=snowball+import")
-        );
-
-        let too_many = (0..11)
-            .map(|index| format!("k{index}=v{index}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        for (case, tagging) in [
-            ("duplicate", "project=rustfs&project=cli".to_string()),
-            ("bad-percent-encoding", "project=rustfs%ZZ".to_string()),
-            ("too-many", too_many),
-        ] {
-            let mut invalid = ExtractPaxOverrides::default();
-            invalid
-                .overlay_record("minio.metadata.x-amz-tagging", &tagging)
-                .expect("tag validation should happen at member application");
-            let err = apply_extract_pax_overrides(
-                &invalid,
-                "bucket",
-                "tagged.txt",
-                &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-                &mut HashMap::new(),
-                &mut ObjectOptions::default(),
-            )
-            .expect_err("invalid PAX object tags must be rejected");
-            assert_eq!(err.code(), &S3ErrorCode::InvalidTag, "{case}");
-        }
-    }
-
-    #[test]
-    fn snowball_pax_auth_view_only_contains_applied_condition_fields() {
-        let mut overrides = ExtractPaxOverrides::default();
-        for (name, value) in [
-            ("user-agent", "trusted"),
-            ("authorization", "AWS4-HMAC-SHA256 injected"),
-            ("x-amz-server-side-encryption", "AES256"),
-            (AMZ_STORAGE_CLASS, "STANDARD"),
-            ("x-amz-tagging", "project=rustfs"),
-        ] {
-            overrides
-                .overlay_record(&format!("minio.metadata.{name}"), value)
-                .expect("test PAX metadata should parse");
-        }
-
-        let authorization = apply_extract_pax_overrides(
-            &overrides,
-            "bucket",
-            "object",
-            &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            &mut HashMap::new(),
-            &mut ObjectOptions::default(),
-        )
-        .expect("allowed PAX metadata should apply");
-
-        assert_eq!(authorization.headers.len(), 2);
-        assert_eq!(authorization.headers.get(AMZ_STORAGE_CLASS), Some(&HeaderValue::from_static("STANDARD")));
-        assert_eq!(
-            authorization.headers.get("x-amz-tagging"),
-            Some(&HeaderValue::from_static("project=rustfs"))
-        );
-        for prohibited in ["user-agent", "authorization", "x-amz-server-side-encryption"] {
-            assert!(!authorization.headers.contains_key(prohibited));
-        }
-    }
-
-    #[test]
-    fn snowball_pax_rejects_invalid_storage_class() {
-        let mut overrides = ExtractPaxOverrides::default();
-        overrides
-            .overlay_record("minio.metadata.x-amz-storage-class", "INVALID")
-            .expect("storage class validation should happen after PAX parsing");
-
-        let err = apply_extract_pax_overrides(
-            &overrides,
-            "bucket",
-            "object",
-            &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            &mut HashMap::new(),
-            &mut ObjectOptions::default(),
-        )
-        .expect_err("invalid PAX storage class must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidStorageClass);
-    }
-
-    #[test]
-    fn snowball_pax_enforces_effective_metadata_budgets_without_panicking() {
-        let header_name = "x-test";
-        let exact_header_value = "v".repeat(EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES - header_name.len());
-        let mut exact_headers = ExtractPaxOverrides::default();
-        exact_headers
-            .overlay_record(&format!("minio.metadata.{header_name}"), &exact_header_value)
-            .expect("exact effective header budget should be accepted");
-        assert_eq!(exact_headers.header_bytes, EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES);
-        assert!(
-            exact_headers
-                .overlay_record(
-                    &format!("minio.metadata.{header_name}"),
-                    &"v".repeat(EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES - header_name.len() + 1),
-                )
-                .is_err()
-        );
-
-        let user_name = "x-amz-meta-owner";
-        let exact_user_value = "u".repeat(EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES - user_name.len());
-        let mut exact_user_metadata = ExtractPaxOverrides::default();
-        exact_user_metadata
-            .overlay_record(&format!("minio.metadata.{user_name}"), &exact_user_value)
-            .expect("exact user metadata budget should be accepted");
-        assert_eq!(exact_user_metadata.user_metadata_bytes, EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES);
-        assert!(
-            exact_user_metadata
-                .overlay_record(
-                    &format!("minio.metadata.{user_name}"),
-                    &"u".repeat(EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES - user_name.len() + 1),
-                )
-                .is_err()
-        );
-
-        let mut many_fields = ExtractPaxOverrides::default();
-        let mut first_error = None;
-        for index in 0..EXTRACT_MAX_EFFECTIVE_PAX_FIELDS + 1 {
-            if let Err(err) = many_fields.overlay_record(&format!("minio.metadata.x-field-{index}"), "v") {
-                first_error = Some(err);
-                break;
-            }
-        }
-        assert!(first_error.is_some(), "bounded PAX state must reject before HeaderMap capacity");
-        assert!(many_fields.headers.len() < EXTRACT_MAX_EFFECTIVE_PAX_FIELDS);
-    }
-
-    #[test]
-    fn snowball_expanded_pax_metadata_total_accepts_exact_limit() {
-        validate_extract_expanded_pax_metadata_total(EXTRACT_MAX_EXPANDED_PAX_METADATA_BYTES)
-            .expect("exact expanded metadata limit should be accepted");
-        assert!(validate_extract_expanded_pax_metadata_total(EXTRACT_MAX_EXPANDED_PAX_METADATA_BYTES + 1).is_err());
-    }
-
-    #[test]
-    fn snowball_pax_metadata_precedence_is_outer_then_local() {
-        let mut local = ExtractPaxOverrides::default();
-        local
-            .overlay_record("minio.metadata.x-amz-meta-snowball-auto-extract", "true")
-            .expect("transport metadata should be ignored");
-        local
-            .overlay_record("minio.metadata.X-Amz-Meta-Owner", "local")
-            .expect("local owner metadata should parse");
-        local
-            .overlay_record("minio.metadata.x-amz-tagging", "classification=public")
-            .expect("local tags should parse");
-        let mut local_metadata = HashMap::from([("owner".to_string(), "outer".to_string())]);
-        let authorization = apply_extract_pax_overrides(
-            &local,
-            "bucket",
-            "local.txt",
-            &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            &mut local_metadata,
-            &mut ObjectOptions::default(),
-        )
-        .expect("local PAX metadata should apply");
-        assert_eq!(local_metadata.get("owner").map(String::as_str), Some("local"));
-        assert_eq!(local_metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("classification=public"));
-        assert!(!local_metadata.contains_key("snowball-auto-extract"));
-        assert!(!authorization.headers.contains_key(AMZ_SNOWBALL_EXTRACT));
-    }
-
-    #[test]
-    fn snowball_version_id_accepts_exact_null_and_requires_versioning_for_uuids() {
-        let mut unversioned = ObjectOptions::default();
-        assert_eq!(
-            apply_extract_version_id("null", &mut unversioned).expect("exact null should be accepted"),
-            "null"
-        );
-        assert_eq!(unversioned.version_id.as_deref(), Some(Uuid::nil().to_string().as_str()));
-        assert!(apply_extract_version_id("NULL", &mut ObjectOptions::default()).is_err());
-
-        let version_id = Uuid::new_v4().to_string();
-        assert!(apply_extract_version_id(&version_id, &mut ObjectOptions::default()).is_err());
-        let mut versioned = ObjectOptions {
-            versioned: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            apply_extract_version_id(&version_id, &mut versioned).expect("UUID should be accepted for a versioned key"),
-            version_id
-        );
-    }
-
-    #[test]
-    fn snowball_notification_version_id_follows_member_versioning_state() {
-        let nil = Some(Uuid::nil());
-        assert!(extract_notification_version_id(nil, false, false).is_empty());
-        assert_eq!(extract_notification_version_id(nil, true, false), "null");
-        assert_eq!(extract_notification_version_id(nil, false, true), "null");
-        assert!(extract_notification_version_id(None, true, false).is_empty());
-
-        let version_id = Uuid::new_v4();
-        assert_eq!(extract_notification_version_id(Some(version_id), true, false), version_id.to_string());
-    }
-
-    #[test]
-    fn snowball_iam_requirements_follow_final_member_state() {
-        let metadata = HashMap::from([(AMZ_OBJECT_TAGGING.to_string(), "project=snowball".to_string())]);
-        let legal_hold = ObjectLockLegalHoldStatus::from("ON".to_string());
-        let mode = ObjectLockMode::from("GOVERNANCE".to_string());
-        let retain_until = Timestamp::from(OffsetDateTime::now_utc());
-
-        assert_eq!(
-            extract_member_iam_requirements(&metadata, Some(&legal_hold), Some(&mode), Some(&retain_until), Some("null"), true,),
-            ExtractMemberIamRequirements {
-                tagging: true,
-                retention: true,
-                legal_hold: true,
-                replication: true,
-            }
-        );
-
-        let bucket_default_retention = HashMap::from([
-            (AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), "COMPLIANCE".to_string()),
-            (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_string(), "2099-01-01T00:00:00Z".to_string()),
-        ]);
-        assert!(!extract_member_iam_requirements(&bucket_default_retention, None, None, None, None, false,).retention);
-    }
-
-    #[test]
-    fn is_put_object_extract_requested_accepts_meta_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
-
-        assert!(is_put_object_extract_requested(&headers));
-    }
-
-    #[test]
-    fn is_put_object_extract_requested_accepts_compat_header_case_insensitive() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_EXTRACT_COMPAT, HeaderValue::from_static(" TRUE "));
-
-        assert!(is_put_object_extract_requested(&headers));
-    }
-
-    #[test]
-    fn is_put_object_extract_requested_rejects_missing_or_false_value() {
-        let mut headers = HeaderMap::new();
-        assert!(!is_put_object_extract_requested(&headers));
-
-        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("false"));
-        assert!(!is_put_object_extract_requested(&headers));
-    }
-
-    #[test]
-    fn normalize_snowball_prefix_trims_slashes_and_whitespace() {
-        assert_eq!(
-            normalize_snowball_prefix(" /batch/incoming/ ").unwrap(),
-            Some("batch/incoming".to_string())
-        );
-        assert_eq!(normalize_snowball_prefix("///").unwrap(), None);
-    }
-
-    #[test]
-    fn normalize_snowball_prefix_rejects_parent_dir_components() {
-        assert!(normalize_snowball_prefix("../victim-bucket").is_err());
-        assert!(normalize_snowball_prefix("safe/../../victim-bucket").is_err());
-        assert!(normalize_snowball_prefix("safe\\..\\victim-bucket").is_err());
-    }
-
-    #[test]
-    fn normalize_extract_entry_key_applies_prefix_and_directory_suffix() {
-        assert_eq!(
-            normalize_extract_entry_key("nested/path.txt", Some("imports"), false).unwrap(),
-            "imports/nested/path.txt"
-        );
-        assert_eq!(
-            normalize_extract_entry_key("nested/dir/", Some("imports"), true).unwrap(),
-            "imports/nested/dir/"
-        );
-        assert_eq!(normalize_extract_entry_key("top-level", None, false).unwrap(), "top-level");
-    }
-
-    #[test]
-    fn normalize_extract_entry_key_rejects_bucket_escape_paths() {
-        assert!(normalize_extract_entry_key("../victim-bucket/evil.txt", None, false).is_err());
-        assert!(normalize_extract_entry_key("safe/../../victim-bucket/evil.txt", None, false).is_err());
-        assert!(normalize_extract_entry_key("safe\\..\\victim-bucket\\evil.txt", None, false).is_err());
-        assert!(normalize_extract_entry_key("evil.txt", Some("../victim-bucket"), false).is_err());
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_defaults_when_headers_missing() {
-        let headers = HeaderMap::new();
-        let options = resolve_put_object_extract_options(&headers).unwrap();
-        assert_eq!(
-            options,
-            PutObjectExtractOptions {
-                prefix: None,
-                ignore_dirs: false,
-                ignore_errors: false
-            }
-        );
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_accepts_internal_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_PREFIX_INTERNAL, HeaderValue::from_static("/internal/prefix/"));
-        headers.insert(AMZ_SNOWBALL_IGNORE_DIRS_INTERNAL, HeaderValue::from_static("true"));
-        headers.insert(AMZ_SNOWBALL_IGNORE_ERRORS_INTERNAL, HeaderValue::from_static("TRUE"));
-
-        let options = resolve_put_object_extract_options(&headers).unwrap();
-        assert_eq!(options.prefix.as_deref(), Some("internal/prefix"));
-        assert!(options.ignore_dirs);
-        assert!(options.ignore_errors);
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_accepts_standard_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_PREFIX, HeaderValue::from_static(" /standard/prefix/ "));
-        headers.insert(AMZ_SNOWBALL_IGNORE_DIRS, HeaderValue::from_static(" true "));
-        headers.insert(AMZ_SNOWBALL_IGNORE_ERRORS, HeaderValue::from_static("TRUE"));
-
-        let options = resolve_put_object_extract_options(&headers).unwrap();
-        assert_eq!(options.prefix.as_deref(), Some("standard/prefix"));
-        assert!(options.ignore_dirs);
-        assert!(options.ignore_errors);
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_accepts_suffix_compatible_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-amz-meta-acme-snowball-prefix"),
-            HeaderValue::from_static(" /partner/import "),
-        );
-        headers.insert(
-            HeaderName::from_static("x-amz-meta-acme-snowball-ignore-dirs"),
-            HeaderValue::from_static(" true "),
-        );
-        headers.insert(
-            HeaderName::from_static("x-amz-meta-acme-snowball-ignore-errors"),
-            HeaderValue::from_static("TRUE"),
-        );
-
-        let options = resolve_put_object_extract_options(&headers).unwrap();
-        assert_eq!(options.prefix.as_deref(), Some("partner/import"));
-        assert!(options.ignore_dirs);
-        assert!(options.ignore_errors);
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_prefers_exact_headers_over_suffix_fallback() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-amz-meta-acme-snowball-prefix", HeaderValue::from_static("/fallback/prefix/"));
-        headers.insert(AMZ_RUSTFS_SNOWBALL_PREFIX, HeaderValue::from_static("/internal/prefix/"));
-        headers.insert(AMZ_SNOWBALL_PREFIX, HeaderValue::from_static("/standard/prefix/"));
-        headers.insert(AMZ_MINIO_SNOWBALL_PREFIX, HeaderValue::from_static("/minio/prefix/"));
-
-        let options = resolve_put_object_extract_options(&headers).unwrap();
-        assert_eq!(options.prefix.as_deref(), Some("minio/prefix"));
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_exact_flags_override_suffix_fallback() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_IGNORE_DIRS, HeaderValue::from_static("false"));
-        headers.insert("x-amz-meta-acme-snowball-ignore-dirs", HeaderValue::from_static("true"));
-        headers.insert(AMZ_RUSTFS_SNOWBALL_IGNORE_ERRORS, HeaderValue::from_static("false"));
-        headers.insert("x-amz-meta-acme-snowball-ignore-errors", HeaderValue::from_static("true"));
-
-        let options = resolve_put_object_extract_options(&headers).unwrap();
-        assert!(!options.ignore_dirs);
-        assert!(!options.ignore_errors);
-    }
-
-    #[test]
-    fn resolve_put_object_extract_options_rejects_unsafe_prefix_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AMZ_SNOWBALL_PREFIX, HeaderValue::from_static("../victim-bucket"));
-
-        assert!(resolve_put_object_extract_options(&headers).is_err());
-    }
-
-    #[test]
-    fn validate_put_object_extract_entry_count_rejects_limit_overflow() {
-        let limits = ArchiveLimits {
-            max_entries: 1,
-            ..ArchiveLimits::default()
-        };
-
-        let err = validate_put_object_extract_entry_count(2, limits).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_put_object_extract_entry_size_rejects_oversized_entry() {
-        let limits = ArchiveLimits {
-            max_entry_size: 8,
-            ..ArchiveLimits::default()
-        };
-
-        let err = validate_put_object_extract_entry_size("payload.bin", 9, limits).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_put_object_extract_total_size_rejects_cumulative_overflow() {
-        let limits = ArchiveLimits {
-            max_total_unpacked_size: 16,
-            ..ArchiveLimits::default()
-        };
-
-        let err = validate_put_object_extract_total_size(17, limits).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn validate_put_object_extract_entry_path_rejects_overlong_path() {
-        let limits = ArchiveLimits {
-            max_path_length: 8,
-            ..ArchiveLimits::default()
-        };
-
-        let err = validate_put_object_extract_entry_path("toolong-path", limits).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn extract_entry_error_boundary_only_ignores_recoverable_members() {
-        let recoverable = ExtractEntryError::Recoverable(object_s3_error(S3ErrorCode::InvalidArgument, "invalid member"));
-        recoverable
-            .ignore_or_return(true)
-            .expect("recoverable member should be skipped");
-
-        let recoverable = ExtractEntryError::Recoverable(object_s3_error(S3ErrorCode::InvalidArgument, "invalid member"));
-        assert_eq!(
-            recoverable
-                .ignore_or_return(false)
-                .expect_err("recoverable member should fail without ignore-errors")
-                .code(),
-            &S3ErrorCode::InvalidArgument
-        );
-
-        let fatal = ExtractEntryError::Fatal(object_s3_error(S3ErrorCode::InvalidArgument, "invalid archive"));
-        assert_eq!(
-            fatal
-                .ignore_or_return(true)
-                .expect_err("fatal archive errors must ignore ignore-errors")
-                .code(),
-            &S3ErrorCode::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn strict_extract_entry_path_rejects_non_utf8_without_lossy_replacement() {
-        let invalid = strict_extract_entry_path(b"same-\xff-key").expect_err("non-UTF-8 member path must be rejected");
-        assert!(invalid.is_recoverable());
-        invalid
-            .ignore_or_return(true)
-            .expect("ignore-errors should skip an invalid member key");
-    }
-
-    #[test]
-    fn classify_extract_entry_type_skips_links_extensions_and_continuous_entries() {
-        assert_eq!(classify_extract_entry_type(EntryType::Regular), ExtractEntryKind::Object);
-        assert_eq!(classify_extract_entry_type(EntryType::Directory), ExtractEntryKind::Directory);
-        for entry_type in [
-            EntryType::Link,
-            EntryType::Symlink,
-            EntryType::Continuous,
-            EntryType::XGlobalHeader,
-            EntryType::Other(b'V'),
-        ] {
-            assert_eq!(
-                classify_extract_entry_type(entry_type),
-                ExtractEntryKind::Skip,
-                "{entry_type:?} must not be materialized as an object"
-            );
-        }
-    }
-
-    #[test]
-    fn extract_entry_quota_growth_counts_only_materialized_files() {
-        assert_eq!(extract_entry_quota_growth(ExtractEntryKind::Object, 9), 9);
-        assert_eq!(extract_entry_quota_growth(ExtractEntryKind::Directory, 9), 0);
-        assert_eq!(extract_entry_quota_growth(ExtractEntryKind::Skip, 9), 0);
-    }
-
-    #[test]
-    fn archive_mod_time_treats_negative_gnu_base256_as_unset() {
-        let mut header = Header::new_gnu();
-        header.as_old_mut().mtime.fill(0xff);
-
-        assert_eq!(
-            extract_archive_entry_mod_time(&header).expect("negative GNU mtime should be accepted"),
-            None
-        );
-    }
-
-    #[test]
-    fn archive_mod_time_keeps_malformed_octal_fatal() {
-        let mut header = Header::new_ustar();
-        header.as_old_mut().mtime.fill(b'9');
-
-        let err = extract_archive_entry_mod_time(&header).expect_err("malformed octal mtime must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn pax_metadata_budget_is_fatal_even_with_ignore_errors() {
-        let limits = ArchiveLimits {
-            max_pax_metadata_size: 3,
-            ..ArchiveLimits::default()
-        };
-        let mut entry_size = 0;
-        let mut total_size = 0;
-        let err = record_extract_pax_metadata_bytes(&mut entry_size, &mut total_size, 2, 2, limits)
-            .expect_err("PAX metadata over the resource budget must fail");
-        assert!(!err.is_recoverable());
-        assert!(err.ignore_or_return(true).is_err(), "ignore-errors must not bypass resource limits");
-    }
-
-    #[test]
-    fn pax_metadata_record_budget_is_fatal_even_with_ignore_errors() {
-        let limits = ArchiveLimits {
-            max_pax_metadata_records: 1,
-            ..ArchiveLimits::default()
-        };
-        let mut entry_records = 0;
-        let mut total_records = 0;
-
-        record_extract_pax_metadata_record(&mut entry_records, &mut total_records, limits)
-            .expect("first PAX record should fit the budget");
-        let err = record_extract_pax_metadata_record(&mut entry_records, &mut total_records, limits)
-            .expect_err("second PAX record must exceed the per-entry budget");
-
-        assert!(!err.is_recoverable());
-        assert!(err.ignore_or_return(true).is_err(), "ignore-errors must not bypass record limits");
-
-        let limits = ArchiveLimits {
-            max_pax_metadata_records: 2,
-            max_total_pax_metadata_records: 1,
-            ..ArchiveLimits::default()
-        };
-        let mut first_entry_records = 0;
-        let mut second_entry_records = 0;
-        let mut total_records = 0;
-        record_extract_pax_metadata_record(&mut first_entry_records, &mut total_records, limits)
-            .expect("first archive PAX record should fit the total budget");
-        let err = record_extract_pax_metadata_record(&mut second_entry_records, &mut total_records, limits)
-            .expect_err("second archive PAX record must exceed the total budget");
-        assert!(!err.is_recoverable());
-    }
-
-    #[tokio::test]
-    async fn extract_archive_builder_rejects_oversized_extension_payload() {
-        let record = pax_record("comment", b"value");
-        let mut builder = Builder::new(Vec::new());
-        let mut extension = Header::new_ustar();
-        extension.set_entry_type(EntryType::XHeader);
-        extension.set_size(u64::try_from(record.len()).expect("fixture size must fit u64"));
-        extension.set_cksum();
-        builder
-            .append_data(&mut extension, "pax", record.as_slice())
-            .await
-            .expect("PAX extension fixture should be appended");
-        let bytes = builder.into_inner().await.expect("PAX extension fixture should finalize");
-        let limits = ArchiveLimits {
-            max_pax_metadata_size: u64::try_from(record.len() - 1).expect("fixture size must fit u64"),
-            ..ArchiveLimits::default()
-        };
-
-        let mut archive = build_put_object_extract_archive(std::io::Cursor::new(bytes), limits);
-        let err = archive
-            .entries()
-            .expect("archive entry stream should be created")
-            .next()
-            .await
-            .expect("extension header should produce a result")
-            .expect_err("dependency must reject the extension before buffering its payload");
-
-        assert_eq!(err.to_string(), "archive extension entry size limit exceeded");
-    }
-
-    #[tokio::test]
-    async fn pax_metadata_budget_counts_format_skipped_members() {
-        let record = pax_record("comment", b"oversized-symlink-metadata");
-        let mut entry = entry_with_local_pax(&record, EntryType::Symlink).await;
-        let limits = ArchiveLimits {
-            max_pax_metadata_size: 8,
-            ..ArchiveLimits::default()
-        };
-        let mut total_size = 0;
-        let mut total_records = 0;
-
-        let err = count_extract_entry_pax_metadata(&mut entry, &mut total_size, &mut total_records, limits)
-            .await
-            .expect_err("format-skipped members must still consume the PAX budget");
-
-        assert!(!err.is_recoverable());
-        assert!(err.ignore_or_return(true).is_err());
-    }
-
-    #[tokio::test]
-    async fn pax_metadata_budget_precedes_recoverable_semantic_errors() {
-        let invalid_key = "minio.metadata.x-amz-meta-owner";
-        let mut record = pax_record(invalid_key, b"\0");
-        record.extend(pax_record("comment", b"oversized-tail"));
-        let mut entry = entry_with_local_pax(&record, EntryType::Regular).await;
-
-        let semantic_err = apply_extract_entry_pax_extensions(
-            &mut entry,
-            "bucket",
-            "member",
-            &metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            &mut HashMap::new(),
-            &mut ObjectOptions::default(),
-        )
-        .await
-        .expect_err("NUL metadata value should be a recoverable member error");
-        assert!(semantic_err.is_recoverable());
-
-        let limits = ArchiveLimits {
-            max_pax_metadata_size: u64::try_from(invalid_key.len() + 1).expect("fixture size must fit u64"),
-            ..ArchiveLimits::default()
-        };
-        let mut total_size = 0;
-        let mut total_records = 0;
-        let budget_err = count_extract_entry_pax_metadata(&mut entry, &mut total_size, &mut total_records, limits)
-            .await
-            .expect_err("the oversized tail must be counted before ignore-errors can skip the member");
-
-        assert!(!budget_err.is_recoverable());
-        assert!(budget_err.ignore_or_return(true).is_err());
-    }
-
-    #[tokio::test]
-    async fn extract_decoded_reader_enforces_exact_byte_limit() {
-        let mut exact = ExtractDecodedLimitReader::new(std::io::Cursor::new(b"1234"), 4);
-        let mut exact_bytes = Vec::new();
-        exact
-            .read_to_end(&mut exact_bytes)
-            .await
-            .expect("decoded stream at the limit should succeed");
-        assert_eq!(exact_bytes, b"1234");
-
-        let mut oversized = ExtractDecodedLimitReader::new(std::io::Cursor::new(b"12345"), 4);
-        let mut oversized_bytes = Vec::new();
-        let err = oversized
-            .read_to_end(&mut oversized_bytes)
-            .await
-            .expect_err("decoded stream over the limit must fail");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    #[tokio::test]
-    async fn extract_member_read_tracker_keeps_integrity_errors_fatal_under_ignore_errors() {
-        struct FailingReader;
-
-        impl AsyncRead for FailingReader {
-            fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "member decoder failed")))
-            }
-        }
-
-        let reader = HashReader::from_stream(FailingReader, 1, 1, None, None, false).unwrap();
-        let (mut tracked, failed) = track_extract_member_read_errors(reader).unwrap();
-        let mut output = Vec::new();
-        let err = tracked.read_to_end(&mut output).await.unwrap_err();
-
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(failed.load(Ordering::Acquire));
-        let classified = classify_extract_member_write_error(object_s3_error_default(S3ErrorCode::IncompleteBody), &failed)
-            .into_unignored(true)
-            .expect("a reader-backed store error must remain fatal");
-        assert_eq!(classified.code(), &S3ErrorCode::IncompleteBody);
-
-        let storage_only_failure = AtomicBool::new(false);
-        assert!(
-            classify_extract_member_write_error(object_s3_error_default(S3ErrorCode::InternalError), &storage_only_failure)
-                .into_unignored(true)
-                .is_none(),
-            "a storage-only write failure may be ignored"
-        );
-    }
-
-    #[tokio::test]
-    async fn snowball_extract_body_guard_aborts_stalled_upload() {
-        let body = StreamingBlob::wrap(futures::stream::pending::<Result<Bytes, std::io::Error>>());
-        let mut guarded = guard_put_object_body_read_timeout(
-            body,
-            "test-bucket",
-            "archive.tar",
-            "snowball-timeout",
-            Some(512),
-            Duration::from_millis(1),
-        );
-
-        let err = guarded
-            .next()
-            .await
-            .expect("stalled Snowball body should yield an error")
-            .expect_err("stalled Snowball body must not hang");
-        let io_err = err
-            .downcast_ref::<std::io::Error>()
-            .expect("stall error should retain its I/O kind");
-        assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[test]
-    fn legacy_archive_quota_rejects_cumulative_size_and_overflow() {
-        let legacy = QuotaCheckResult {
-            allowed: true,
-            current_usage: Some(4),
-            quota_limit: Some(5),
-            operation_size: 0,
-            remaining: Some(1),
-            uses_durable_reservations: false,
-        };
-        assert!(ensure_legacy_archive_size_within_quota(&legacy, 2).is_err());
-        assert!(ensure_legacy_archive_size_within_quota(&legacy, 1).is_ok());
-
-        let maxed = QuotaCheckResult {
-            current_usage: Some(u64::MAX),
-            quota_limit: Some(u64::MAX),
-            ..legacy
-        };
-        assert!(ensure_legacy_archive_size_within_quota(&maxed, 1).is_err());
+        .boxed()
     }
 }
+
+#[path = "extract/post_archive_preflight.rs"]
+pub(super) mod post_archive_preflight;
+
+#[cfg(test)]
+#[path = "extract_tests.rs"]
+mod tests;

@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::authorize_admin_request;
-use crate::admin::router::{AdminOperation, Operation, S3Router};
-use crate::admin::runtime_sources::{current_action_credentials, object_store_from_extensions};
+use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::runtime_sources::{current_action_credentials, object_store_from_envelope};
 use crate::admin::storage_api::bucket::{is_reserved_or_invalid_bucket, utils::is_valid_object_prefix};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::lifecycle::{
@@ -37,12 +38,13 @@ use crate::admin::storage_api::lifecycle::{
 };
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::storage_api::s3::{S3ErrorCode as AdminS3ErrorCode, error as admin_s3_error};
-use crate::admin::utils::json_response;
-use crate::server::{ADMIN_PREFIX, RemoteAddr};
+use crate::admin::utils::owned_json_response;
+use crate::server::ADMIN_PREFIX;
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
     aead::{Aead, KeyInit},
 };
+use futures::{FutureExt as _, future::BoxFuture};
 use http::{HeaderMap, HeaderValue, header};
 use hyper::{Method, StatusCode};
 use matchit::Params;
@@ -50,12 +52,12 @@ use rand::RngExt;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_credentials::Credentials;
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::{
     MaskedAccessKey, base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad,
     crypto::hex_sha256,
     http::{AMZ_REQUEST_ID, REQUEST_ID_HEADER},
 };
-use s3s::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -393,10 +395,8 @@ fn admin_request_id(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-fn admin_remote_addr(req: &S3Request<Body>) -> Option<String> {
-    req.extensions
-        .get::<Option<RemoteAddr>>()
-        .and_then(|opt| opt.map(|addr| addr.0.to_string()))
+fn admin_remote_addr(req: &AdminRequest) -> Option<String> {
+    req.remote_addr().map(|addr| addr.to_string())
 }
 
 fn log_manual_transition_rejected(reason: &str, request_id: &str, actor: &str, remote_addr: &str) {
@@ -477,33 +477,39 @@ fn log_manual_transition_completed(
     );
 }
 
-async fn authorize_manual_transition_request(req: &S3Request<Body>) -> S3Result<String> {
-    authorize_transition_admin_request(req, AdminAction::SetTierAction).await
+fn authorize_manual_transition_request<'a>(req: &'a AdminRequest) -> BoxFuture<'a, S3Result<String>> {
+    authorize_transition_admin_request(req, AdminAction::SetTierAction)
 }
 
 /// Recovery endpoints bind their audit actor to the authenticated access key
 /// (hashed, never the presented key itself); the credential pre-check keeps
 /// this endpoint family's historical missing-credentials message.
-async fn authorize_recovery_admin_request(req: &S3Request<Body>, action: AdminAction) -> S3Result<String> {
-    if req.credentials.is_none() {
-        return Err(admin_s3_error(AdminS3ErrorCode::InvalidRequest, "authentication required"));
+fn authorize_recovery_admin_request<'a>(req: &'a AdminRequest, action: AdminAction) -> BoxFuture<'a, S3Result<String>> {
+    async move {
+        if req.credentials().is_none() {
+            return Err(admin_s3_error(AdminS3ErrorCode::InvalidRequest, "authentication required"));
+        }
+        let credentials = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(recovery_actor_sha256(&credentials))
     }
-    let credentials = authorize_admin_request(req, vec![Action::AdminAction(action)]).await?;
-    Ok(recovery_actor_sha256(&credentials))
+    .boxed()
 }
 
 /// The credential pre-check keeps this endpoint family's historical
 /// missing-credentials message (the shared gate reports "get cred failed") and
 /// still yields the masked actor every transition audit log records.
-async fn authorize_transition_admin_request(req: &S3Request<Body>, action: AdminAction) -> S3Result<String> {
-    let Some(input_cred) = req.credentials.as_ref() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-    let actor = MaskedAccessKey(&input_cred.access_key).to_string();
+fn authorize_transition_admin_request<'a>(req: &'a AdminRequest, action: AdminAction) -> BoxFuture<'a, S3Result<String>> {
+    async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-    authorize_admin_request(req, vec![Action::AdminAction(action)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
 
-    Ok(actor)
+        Ok(actor)
+    }
+    .boxed()
 }
 
 fn transition_transaction_id_from_params(params: &Params<'_, '_>) -> S3Result<Uuid> {
@@ -1317,15 +1323,27 @@ fn map_manual_transition_job_load_error(err: StorageError, job_id: Uuid) -> S3Er
     }
 }
 
-async fn update_manual_transition_job_record_if_owned(
+fn update_manual_transition_job_record_if_owned<'a>(
     store: Arc<ECStore>,
     job_id: Uuid,
     expected_lease_id: Uuid,
-    mut update: impl FnMut(&mut ManualTransitionJobRecord) -> bool,
-) -> S3Result<ManualTransitionJobRecord> {
-    update_manual_transition_job_record(store, job_id, Some(expected_lease_id), |record| update(record))
-        .await
-        .map_err(|err| map_manual_transition_job_load_error(err, job_id))
+    update: impl FnMut(&mut ManualTransitionJobRecord) -> bool + Send + 'a,
+) -> BoxFuture<'a, S3Result<ManualTransitionJobRecord>> {
+    update_manual_transition_job_record_if_owned_erased(store, job_id, expected_lease_id, Box::new(update))
+}
+
+fn update_manual_transition_job_record_if_owned_erased<'a>(
+    store: Arc<ECStore>,
+    job_id: Uuid,
+    expected_lease_id: Uuid,
+    mut update: Box<dyn FnMut(&mut ManualTransitionJobRecord) -> bool + Send + 'a>,
+) -> BoxFuture<'a, S3Result<ManualTransitionJobRecord>> {
+    async move {
+        update_manual_transition_job_record(store, job_id, Some(expected_lease_id), |record| update(record))
+            .await
+            .map_err(|err| map_manual_transition_job_load_error(err, job_id))
+    }
+    .boxed()
 }
 
 fn manual_transition_durable_cancel_check(store: Arc<ECStore>, job_id: Uuid) -> ManualTransitionCancelCheck {
@@ -1394,55 +1412,58 @@ fn release_manual_transition_admission(store: Arc<ECStore>, record: &ManualTrans
     });
 }
 
-async fn finalize_manual_transition_job(
+fn finalize_manual_transition_job(
     store: Arc<ECStore>,
     job_id: Uuid,
     lease_id: Uuid,
     result: Result<ManualTransitionRunReport, StorageError>,
-) -> Option<ManualTransitionJobRecord> {
-    let updated = update_manual_transition_job_record_if_owned(store.clone(), job_id, lease_id, |record| {
-        if record.is_terminal() {
-            return false;
-        }
-        let cancel_requested = record.cancel_requested;
-        match &result {
-            Ok(report) => {
-                let mut report = report.clone();
-                if cancel_requested {
-                    report.cancelled = true;
+) -> BoxFuture<'static, Option<ManualTransitionJobRecord>> {
+    async move {
+        let updated = update_manual_transition_job_record_if_owned(store.clone(), job_id, lease_id, |record| {
+            if record.is_terminal() {
+                return false;
+            }
+            let cancel_requested = record.cancel_requested;
+            match &result {
+                Ok(report) => {
+                    let mut report = report.clone();
+                    if cancel_requested {
+                        report.cancelled = true;
+                    }
+                    record.complete(report, manual_transition_queue_snapshot());
+                    if cancel_requested {
+                        record.mark_cancel_requested();
+                    }
                 }
-                record.complete(report, manual_transition_queue_snapshot());
-                if cancel_requested {
-                    record.mark_cancel_requested();
+                Err(err) => {
+                    record.fail(err.to_string());
+                    if cancel_requested {
+                        record.mark_cancel_requested();
+                    }
                 }
             }
+            true
+        })
+        .await;
+        match updated {
+            Ok(record) => Some(record),
+            Err(err) if err.code() == &S3ErrorCode::OperationAborted => None,
             Err(err) => {
-                record.fail(err.to_string());
-                if cancel_requested {
-                    record.mark_cancel_requested();
-                }
+                error!(
+                    event = EVENT_ADMIN_ILM_TRANSITION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_ILM_TRANSITION,
+                    operation = "manual_transition_job",
+                    result = "failed",
+                    job_id = %job_id,
+                    error = %err,
+                    "failed to persist manual transition job terminal state"
+                );
+                None
             }
-        }
-        true
-    })
-    .await;
-    match updated {
-        Ok(record) => Some(record),
-        Err(err) if err.code() == &S3ErrorCode::OperationAborted => None,
-        Err(err) => {
-            error!(
-                event = EVENT_ADMIN_ILM_TRANSITION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_ILM_TRANSITION,
-                operation = "manual_transition_job",
-                result = "failed",
-                job_id = %job_id,
-                error = %err,
-                "failed to persist manual transition job terminal state"
-            );
-            None
         }
     }
+    .boxed()
 }
 
 fn spawn_manual_transition_job_heartbeat(
@@ -1495,93 +1516,98 @@ enum StartManualTransitionJobResult {
     Conflict(ManualTransitionJobConflictResponse),
 }
 
-async fn start_manual_transition_job(
+fn start_manual_transition_job(
     store: Arc<ECStore>,
     bucket: String,
     options: ManualTransitionRunOptions,
-) -> S3Result<StartManualTransitionJobResult> {
-    let job_id = Uuid::new_v4();
-    let record = ManualTransitionJobRecord::new(job_id, &bucket, &options, manual_transition_owner_id());
-    save_manual_transition_job_record(store.clone(), &record)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("manual transition job store failed: {err}")))?;
-    match claim_manual_transition_scope_admission(store.clone(), &ManualTransitionScopeAdmission::from_job(&record)).await {
-        Ok(ManualTransitionScopeAdmissionClaim::Claimed) => {}
-        Ok(ManualTransitionScopeAdmissionClaim::Conflict(active)) => {
-            let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
-                if record.is_terminal() {
-                    return false;
-                }
-                record.fail("manual transition admission conflict");
-                true
-            })
-            .await;
-            return Ok(StartManualTransitionJobResult::Conflict(manual_transition_job_conflict_response(*active)));
+) -> BoxFuture<'static, S3Result<StartManualTransitionJobResult>> {
+    async move {
+        let job_id = Uuid::new_v4();
+        let record = ManualTransitionJobRecord::new(job_id, &bucket, &options, manual_transition_owner_id());
+        save_manual_transition_job_record(store.clone(), &record)
+            .await
+            .map_err(|err| {
+                S3Error::with_message(S3ErrorCode::InternalError, format!("manual transition job store failed: {err}"))
+            })?;
+        match claim_manual_transition_scope_admission(store.clone(), &ManualTransitionScopeAdmission::from_job(&record)).await {
+            Ok(ManualTransitionScopeAdmissionClaim::Claimed) => {}
+            Ok(ManualTransitionScopeAdmissionClaim::Conflict(active)) => {
+                let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
+                    if record.is_terminal() {
+                        return false;
+                    }
+                    record.fail("manual transition admission conflict");
+                    true
+                })
+                .await;
+                return Ok(StartManualTransitionJobResult::Conflict(manual_transition_job_conflict_response(*active)));
+            }
+            Err(err) => {
+                let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
+                    if record.is_terminal() {
+                        return false;
+                    }
+                    record.fail(format!("manual transition admission failed: {err}"));
+                    true
+                })
+                .await;
+                return Err(S3Error::with_message(
+                    S3ErrorCode::InternalError,
+                    format!("manual transition admission failed: {err}"),
+                ));
+            }
         }
-        Err(err) => {
-            let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
-                if record.is_terminal() {
-                    return false;
-                }
-                record.fail(format!("manual transition admission failed: {err}"));
-                true
-            })
-            .await;
-            return Err(S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("manual transition admission failed: {err}"),
-            ));
-        }
+
+        let scan_cancel_token = CancellationToken::new();
+        let heartbeat_shutdown_token = CancellationToken::new();
+        insert_active_manual_transition_job(job_id, scan_cancel_token.clone());
+        let mut run_options = options;
+        let lease_id = record.lease_id;
+        run_options.job_id = Some(job_id);
+        run_options.cancel_token = Some(scan_cancel_token.clone());
+        run_options.cancel_check = Some(manual_transition_durable_cancel_check(store.clone(), job_id));
+        run_options.progress_sink = Some(manual_transition_progress_sink(store.clone(), job_id, lease_id));
+        let run_store = store.clone();
+        let job_scan_cancel_token = scan_cancel_token.clone();
+        let job_heartbeat_shutdown_token = heartbeat_shutdown_token.clone();
+        spawn_manual_transition_job_heartbeat(store, job_id, lease_id, scan_cancel_token, heartbeat_shutdown_token);
+        tokio::spawn(async move {
+            #[cfg(feature = "e2e-test-hooks")]
+            if std::env::var_os(E2E_MANUAL_TRANSITION_CANCEL_BARRIER_ENV).is_some() {
+                job_scan_cancel_token.cancelled().await;
+            }
+            let result = enqueue_transition_for_existing_objects_scoped(run_store.clone(), &bucket, run_options).await;
+            if let Some(final_record) = finalize_manual_transition_job(run_store.clone(), job_id, lease_id, result).await
+                && final_record.is_terminal()
+            {
+                release_manual_transition_admission(run_store, &final_record);
+                job_scan_cancel_token.cancel();
+                job_heartbeat_shutdown_token.cancel();
+                remove_active_manual_transition_job(job_id);
+            }
+        });
+
+        Ok(StartManualTransitionJobResult::Started(Box::new(record)))
     }
-
-    let scan_cancel_token = CancellationToken::new();
-    let heartbeat_shutdown_token = CancellationToken::new();
-    insert_active_manual_transition_job(job_id, scan_cancel_token.clone());
-    let mut run_options = options;
-    let lease_id = record.lease_id;
-    run_options.job_id = Some(job_id);
-    run_options.cancel_token = Some(scan_cancel_token.clone());
-    run_options.cancel_check = Some(manual_transition_durable_cancel_check(store.clone(), job_id));
-    run_options.progress_sink = Some(manual_transition_progress_sink(store.clone(), job_id, lease_id));
-    let run_store = store.clone();
-    let job_scan_cancel_token = scan_cancel_token.clone();
-    let job_heartbeat_shutdown_token = heartbeat_shutdown_token.clone();
-    spawn_manual_transition_job_heartbeat(store, job_id, lease_id, scan_cancel_token, heartbeat_shutdown_token);
-    tokio::spawn(async move {
-        #[cfg(feature = "e2e-test-hooks")]
-        if std::env::var_os(E2E_MANUAL_TRANSITION_CANCEL_BARRIER_ENV).is_some() {
-            job_scan_cancel_token.cancelled().await;
-        }
-        let result = enqueue_transition_for_existing_objects_scoped(run_store.clone(), &bucket, run_options).await;
-        if let Some(final_record) = finalize_manual_transition_job(run_store.clone(), job_id, lease_id, result).await
-            && final_record.is_terminal()
-        {
-            release_manual_transition_admission(run_store, &final_record);
-            job_scan_cancel_token.cancel();
-            job_heartbeat_shutdown_token.cancel();
-            remove_active_manual_transition_job(job_id);
-        }
-    });
-
-    Ok(StartManualTransitionJobResult::Started(Box::new(record)))
+    .boxed()
 }
 
 pub struct ManualTransitionRunHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ManualTransitionRunHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let request_id = admin_request_id(&req.headers).unwrap_or_default().to_string();
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
         let remote_addr = admin_remote_addr(&req).unwrap_or_default();
         let actor = authorize_manual_transition_request(&req).await?;
-        let (bucket, options, run_mode) = match parse_manual_transition_query(req.uri.query()) {
+        let (bucket, options, run_mode) = match parse_manual_transition_query(req.uri().query()) {
             Ok(parsed) => parsed,
             Err(err) => {
                 log_manual_transition_rejected("invalid_query_parameters", &request_id, &actor, &remote_addr);
                 return Err(err);
             }
         };
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             log_manual_transition_rejected("object_store_not_initialized", &request_id, &actor, &remote_addr);
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
@@ -1598,10 +1624,10 @@ impl Operation for ManualTransitionRunHandler {
                         cancel_endpoint: Some(status_endpoint),
                         report: record.report,
                     };
-                    return json_response(StatusCode::ACCEPTED, &response);
+                    return owned_json_response(StatusCode::ACCEPTED, &response);
                 }
                 StartManualTransitionJobResult::Conflict(response) => {
-                    return json_response(StatusCode::CONFLICT, &response);
+                    return owned_json_response(StatusCode::CONFLICT, &response);
                 }
             }
         }
@@ -1637,7 +1663,7 @@ impl Operation for ManualTransitionRunHandler {
             report,
         };
 
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -1645,10 +1671,10 @@ pub struct ManualTransitionJobStatusHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ManualTransitionJobStatusHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_manual_transition_request(&req).await?;
         let job_id = manual_transition_job_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
         let mut record = load_manual_transition_job_record(store.clone(), job_id)
@@ -1677,7 +1703,7 @@ impl Operation for ManualTransitionJobStatusHandler {
                 release_manual_transition_admission(store, &record);
             }
         }
-        json_response(StatusCode::OK, &manual_transition_job_response(record))
+        owned_json_response(StatusCode::OK, &manual_transition_job_response(record))
     }
 }
 
@@ -1685,10 +1711,10 @@ pub struct ManualTransitionJobCancelHandler {}
 
 #[async_trait::async_trait]
 impl Operation for ManualTransitionJobCancelHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_manual_transition_request(&req).await?;
         let job_id = manual_transition_job_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
         let record = request_manual_transition_job_cancel(store, job_id)
@@ -1699,7 +1725,7 @@ impl Operation for ManualTransitionJobCancelHandler {
         {
             cancel_token.cancel();
         }
-        json_response(StatusCode::OK, &manual_transition_job_response(record))
+        owned_json_response(StatusCode::OK, &manual_transition_job_response(record))
     }
 }
 
@@ -1707,16 +1733,16 @@ pub struct IlmRecoveryControlListHandler {}
 
 #[async_trait::async_trait]
 impl Operation for IlmRecoveryControlListHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_transition_admin_request(&req, AdminAction::ListTierAction).await?;
-        let query = parse_recovery_control_list_query(req.uri.query())?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let query = parse_recovery_control_list_query(req.uri().query())?;
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(AdminS3ErrorCode::InternalError, "object store is not initialized"));
         };
         let page = list_recovery_controls(store, query.protocol, query.classification, query.limit, query.marker)
             .await
             .map_err(map_recovery_control_error)?;
-        json_response(StatusCode::OK, &page)
+        owned_json_response(StatusCode::OK, &page)
     }
 }
 
@@ -1724,10 +1750,10 @@ pub struct IlmRecoveryControlInspectHandler {}
 
 #[async_trait::async_trait]
 impl Operation for IlmRecoveryControlInspectHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let actor_sha256 = authorize_recovery_admin_request(&req, AdminAction::ListTierAction).await?;
         let control_id = recovery_control_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(AdminS3ErrorCode::InternalError, "object store is not initialized"));
         };
         let control = inspect_recovery_control(store.clone(), &control_id)
@@ -1785,7 +1811,7 @@ impl Operation for IlmRecoveryControlInspectHandler {
             }
             Err(_) => (false, Some("fleet_or_source_not_ready"), None, None, None, None),
         };
-        json_response(
+        owned_json_response(
             StatusCode::OK,
             &IlmRecoveryControlInspectResponse {
                 control,
@@ -1806,15 +1832,19 @@ pub struct IlmRecoveryRecordMutationHandler {}
 
 #[async_trait::async_trait]
 impl Operation for IlmRecoveryRecordMutationHandler {
-    async fn call(&self, mut req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let actor_sha256 = authorize_recovery_admin_request(&req, AdminAction::SetTierAction).await?;
         let control_id = recovery_control_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(AdminS3ErrorCode::InternalError, "object store is not initialized"));
         };
-        let body = req.input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await.map_err(|_| {
-            admin_s3_error(AdminS3ErrorCode::InvalidRequest, "ILM recovery request body is too large or unreadable")
-        })?;
+        let body = req
+            .take_body()
+            .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|_| {
+                admin_s3_error(AdminS3ErrorCode::InvalidRequest, "ILM recovery request body is too large or unreadable")
+            })?;
         let request = parse_recovery_record_mutation_request(&body)?;
         let mutation = validate_recovery_record_mutation_request(&request)?;
         let now = OffsetDateTime::now_utc();
@@ -1841,7 +1871,7 @@ impl Operation for IlmRecoveryRecordMutationHandler {
                     export_id: created.export_id,
                     export_sha256: created.content_sha256,
                 };
-                json_response(StatusCode::OK, &response)
+                owned_json_response(StatusCode::OK, &response)
             }
             ValidatedIlmRecoveryRecordMutation::AbandonDryRun {
                 observation_receipt,
@@ -1871,7 +1901,7 @@ impl Operation for IlmRecoveryRecordMutationHandler {
                     IlmRecoveryReceiptMode::Execute,
                     execute_receipt_now,
                 )?;
-                json_response(
+                owned_json_response(
                     StatusCode::OK,
                     &IlmRecoveryDispositionDryRunResponse {
                         action: IlmRecoveryReceiptAction::AbandonRemoteCleanup,
@@ -1909,7 +1939,7 @@ impl Operation for IlmRecoveryRecordMutationHandler {
                         .await
                         .map_err(map_recovery_disposition_error)?;
                 let state = recovery_disposition_response_state(execution.state)?;
-                json_response(
+                owned_json_response(
                     StatusCode::OK,
                     &IlmRecoveryDispositionExecuteResponse {
                         action: IlmRecoveryReceiptAction::AbandonRemoteCleanup,
@@ -1937,7 +1967,7 @@ impl Operation for IlmRecoveryRecordMutationHandler {
                 {
                     return Err(map_transition_operator_error(TransitionOperatorError::StaleRecoveryControl));
                 }
-                json_response(
+                owned_json_response(
                     StatusCode::OK,
                     &IlmTransitionRecoveryRetryDryRunResponse {
                         action: "retry_transition_recovery",
@@ -1958,7 +1988,7 @@ impl Operation for IlmRecoveryRecordMutationHandler {
                 )
                 .await
                 .map_err(map_transition_operator_error)?;
-                json_response(
+                owned_json_response(
                     StatusCode::OK,
                     &IlmTransitionRecoveryRetryExecuteResponse {
                         action: "retry_transition_recovery",
@@ -1975,17 +2005,17 @@ pub struct IlmRecoveryExportDownloadHandler {}
 
 #[async_trait::async_trait]
 impl Operation for IlmRecoveryExportDownloadHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_transition_admin_request(&req, AdminAction::SetTierAction).await?;
         let export_id = recovery_export_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(AdminS3ErrorCode::InternalError, "object store is not initialized"));
         };
         let export = load_recovery_export(store, &export_id)
             .await
             .map_err(map_recovery_export_error)?;
         let headers = recovery_export_download_headers(&export_id, export.encoded.len())?;
-        Ok(S3Response::with_headers((StatusCode::OK, Body::from(export.encoded)), headers))
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(export.encoded), headers))
     }
 }
 
@@ -1993,16 +2023,16 @@ pub struct TransitionReconcileInspectHandler {}
 
 #[async_trait::async_trait]
 impl Operation for TransitionReconcileInspectHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_transition_admin_request(&req, AdminAction::ListTierAction).await?;
         let transaction_id = transition_transaction_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
         let status = inspect_transition_transaction_for_operator(store, transaction_id)
             .await
             .map_err(map_transition_operator_error)?;
-        json_response(StatusCode::OK, &status)
+        owned_json_response(StatusCode::OK, &status)
     }
 }
 
@@ -2010,15 +2040,15 @@ pub struct TransitionReconcileApplyHandler {}
 
 #[async_trait::async_trait]
 impl Operation for TransitionReconcileApplyHandler {
-    async fn call(&self, req: S3Request<Body>, params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
-        let request_id = admin_request_id(&req.headers).unwrap_or_default().to_string();
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
         let remote_addr = admin_remote_addr(&req).unwrap_or_default();
         let actor = authorize_transition_admin_request(&req, AdminAction::SetTierAction).await?;
         let transaction_id = transition_transaction_id_from_params(&params)?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
-        let mut input = req.input;
+        let mut input = req.take_body();
         let body = input
             .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
             .await
@@ -2037,7 +2067,7 @@ impl Operation for TransitionReconcileApplyHandler {
                     "exact_delete_completed_journal_already_finalized"
                 };
                 log_transition_reconcile_applied(transaction_id, "delete_candidate", outcome, &request_id, &actor, &remote_addr);
-                json_response(StatusCode::OK, &TransitionCandidateDeleteResponse { outcome, result })
+                owned_json_response(StatusCode::OK, &TransitionCandidateDeleteResponse { outcome, result })
             }
             ValidatedTransitionReconcileAction::FinalizeMissing => {
                 finalize_missing_transition_transaction_for_operator(store, transaction_id)
@@ -2051,7 +2081,7 @@ impl Operation for TransitionReconcileApplyHandler {
                     &actor,
                     &remote_addr,
                 );
-                json_response(
+                owned_json_response(
                     StatusCode::OK,
                     &TransitionFinalizeMissingResponse {
                         outcome: "journal_finalized",
@@ -2068,17 +2098,17 @@ pub struct LegacyTransitionStateReconcileInspectHandler {}
 
 #[async_trait::async_trait]
 impl Operation for LegacyTransitionStateReconcileInspectHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_transition_admin_request(&req, AdminAction::ListTierAction).await?;
-        let selector = parse_legacy_transition_state_reconcile_query(req.uri.query())?;
-        let Some(store) = object_store_from_extensions(&req.extensions) else {
+        let selector = parse_legacy_transition_state_reconcile_query(req.uri().query())?;
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(AdminS3ErrorCode::InternalError, "object store is not initialized"));
         };
         let response: LegacyTransitionStateReconcileResponse = store
             .inspect_legacy_transition_state(selector)
             .await
             .map_err(map_legacy_transition_state_reconcile_error)?;
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -2086,11 +2116,11 @@ pub struct LegacyTransitionStateReconcileApplyHandler {}
 
 #[async_trait::async_trait]
 impl Operation for LegacyTransitionStateReconcileApplyHandler {
-    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_transition_admin_request(&req, AdminAction::SetTierAction).await?;
-        let selector = parse_legacy_transition_state_reconcile_query(req.uri.query())?;
-        let store = object_store_from_extensions(&req.extensions);
-        let mut input = req.input;
+        let selector = parse_legacy_transition_state_reconcile_query(req.uri().query())?;
+        let store = object_store_from_envelope(req.envelope());
+        let mut input = req.take_body();
         let body = input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await.map_err(|_| {
             admin_s3_error(
                 AdminS3ErrorCode::InvalidRequest,
@@ -2112,7 +2142,7 @@ impl Operation for LegacyTransitionStateReconcileApplyHandler {
             .reconcile_legacy_transition_state(request)
             .await
             .map_err(map_legacy_transition_state_reconcile_error)?;
-        json_response(StatusCode::OK, &response)
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -2407,10 +2437,10 @@ mod tests {
             .expect("production source must precede tests");
         let gate = extract_block_between_markers(
             production,
-            "async fn authorize_recovery_admin_request",
-            "async fn authorize_transition_admin_request",
+            "fn authorize_recovery_admin_request",
+            "fn authorize_transition_admin_request",
         );
-        assert!(gate.contains("let credentials = authorize_admin_request("));
+        assert!(gate.contains("let credentials = authorize_admin_envelope("));
         assert!(gate.contains("recovery_actor_sha256(&credentials)"));
         assert!(!gate.contains("MaskedAccessKey"));
     }
@@ -2680,18 +2710,12 @@ mod tests {
         );
     }
 
-    fn credential_less_admin_request(method: Method, path: &'static str) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method,
-            uri: path.parse().expect("valid route"),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
+    fn credential_less_admin_request(method: Method, path: &'static str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(method, path.parse::<http::Uri>().expect("valid route"))
+            .headers(HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(Body::empty())
+            .build()
     }
 
     #[test]
@@ -3119,7 +3143,7 @@ mod tests {
     #[test]
     fn manual_transition_handler_requires_set_tier_action() {
         let src = include_str!("ilm_transition.rs");
-        let auth_block = extract_block_between_markers(src, "async fn authorize_manual_transition_request", "fn response_state");
+        let auth_block = extract_block_between_markers(src, "fn authorize_manual_transition_request", "fn response_state");
 
         assert!(auth_block.contains("AdminAction::SetTierAction"));
         assert!(!auth_block.contains("AdminAction::ServerInfoAdminAction"));
@@ -3162,21 +3186,21 @@ mod tests {
             .expect("production source must precede tests");
         let wrapper = extract_block_between_markers(
             production,
-            "async fn authorize_transition_admin_request",
+            "fn authorize_transition_admin_request",
             "fn transition_transaction_id_from_params",
         );
 
         assert_eq!(
-            wrapper.matches("authorize_admin_request(").count(),
+            wrapper.matches("authorize_admin_envelope(").count(),
             1,
             "the transition wrapper must use exactly one shared gate"
         );
         assert!(
-            wrapper.contains("authorize_admin_request(req, vec![Action::AdminAction(action)])"),
+            wrapper.contains("authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])"),
             "the transition wrapper must forward its parameterized action unchanged"
         );
         assert!(
-            wrapper.contains("MaskedAccessKey(&input_cred.access_key)"),
+            wrapper.contains("MaskedAccessKey(input_cred.access_key())"),
             "the transition wrapper must keep returning the masked actor"
         );
         assert!(!production.contains("check_key_valid(get_session_token"));
@@ -3349,12 +3373,9 @@ mod tests {
     #[test]
     fn manual_transition_logs_masked_actor_and_aggregate_counters() {
         let src = include_str!("ilm_transition.rs");
-        let auth_block = extract_block_between_markers(src, "async fn authorize_manual_transition_request", "fn response_state");
-        let log_block = extract_block_between_markers(
-            src,
-            "fn log_manual_transition_completed",
-            "async fn authorize_manual_transition_request",
-        );
+        let auth_block = extract_block_between_markers(src, "fn authorize_manual_transition_request", "fn response_state");
+        let log_block =
+            extract_block_between_markers(src, "fn log_manual_transition_completed", "fn authorize_manual_transition_request");
 
         assert!(auth_block.contains("MaskedAccessKey"));
         assert!(log_block.contains("EVENT_ADMIN_ILM_TRANSITION_STATE"));

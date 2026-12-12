@@ -8,7 +8,29 @@ collection:
 
 ## Operations
 
+- [Candidate release pipeline](operations/release-pipeline.md): frozen inputs, staged acceptance, immutable publication and recovery.
+
+- [Sampled local batch CPU diagnostics](operations/local-batch-cpu-diagnostics.md) — default-off request-correlated allocation and worker wall/CPU diagnosis.
+
+- [Heal scheduler failure diagnostics](operations/heal-scheduler-diagnostics.md) — scheduler event fields, suppression rules, and key correlation with the keyed storage repair event.
+- [Retained MRF responsibilities](operations/mrf-responsibilities.md) — cluster observations, explicit disposition, integrity audit boundaries, and unreadable checkpoint recovery.
+- [Read-only BTF declaration inspection](operations/btf-prototype-inspection.md) — bounded prototypes and scalar member layouts, explicit void handling, and independent native references.
+
+- [Internode HTTP streaming transport](operations/internode-http-transport.md) — protocol selection, pooled connection isolation, and distributed read validation.
+- [S3-over-RDMA on NIXL/UCX](operations/nixl-s3-over-rdma.md) — optional `nixl` feature: GET, PUT, UploadPart, and internode shard traffic over NIXL/UCX into client GPU or host memory; build, settings, wire contract, and large-PUT tuning.
+- [cuObject S3-over-RDMA](operations/cuobject-s3-over-rdma.md) — optional `cuobject` feature: GET, PUT, and UploadPart straight into client GPU/host memory via `x-amz-rdma-token` and GDS `cufile.json`; build, settings, wire contract.
+- [Erasure shard size](operations/erasure-shard-size.md) — `RUSTFS_ERASURE_SHARD_BYTES`: larger, aligned shards for new objects; rules and memory cost.
+- [Object data cache](operations/object-data-cache.md) — `RUSTFS_OBJECT_DATA_CACHE_*` settings, modes, cached requests, metrics, admin endpoints and the access-timing side channel.
+- [Object data cache fill on PUT](operations/object-data-cache-fill-on-put.md) — `RUSTFS_OBJECT_DATA_CACHE_FILL_ON_PUT`: insert plain streaming PUT bodies so the first GET hits.
+
+- [Persisted config compatibility](operations/persisted-config-compatibility.md) — ignored MinIO settings, bounded diagnostics, alias retention, and safe resets.
+- [Hourly lifecycle expiration](operations/hourly-lifecycle.md) — short-lived objects, bucket authorization, revisioned updates, and upgrades.
+
 - [Table maintenance periodic queueing](operations/s3-tables-maintenance-scheduler.md) — opt-in scheduling, limits, worker handoff, and recovery.
+
+- [S3 Tables catalog lifecycle](operations/s3-tables-catalog-lifecycle.md) — disablement, fenced empty-table cleanup, and registration-cache boundaries.
+
+- [S3 Vectors maintenance](operations/s3-vectors-maintenance.md) — background IAM identity, Catalog publications, exact cleanup, shutdown and upgrade requirements (for API and operational scope, see the [S3 Vectors support matrix](architecture/s3-vectors-support-matrix.md)).
 
 For PUT cleanup admission, blocking-pool isolation, and optional CPU affinity,
 see [PUT cleanup isolation](operations/put-cleanup-isolation.md).

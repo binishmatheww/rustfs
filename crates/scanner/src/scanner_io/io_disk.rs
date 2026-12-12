@@ -11,9 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-/// ScannerIODisk implementation for Disk: get_size and the per-disk bucket scan.
 use super::*;
-use crate::UNKNOWN_TIER;
+/// ScannerIODisk implementation for Disk: get_size and the per-disk bucket scan.
+use crate::data_usage_define::clone_cache_value;
+use crate::{DiskError, UNKNOWN_TIER};
+use rustfs_scanner_metrics::scan_observation::ScannerMetadataReadOutcome;
 
 ///
 /// Seed [`SizeSummary::tier_stats`] from the cached tier-name list.
@@ -38,6 +40,13 @@ pub(super) fn tier_stats_template(tier_names: &[String]) -> HashMap<String, Tier
     tier_stats
 }
 
+fn ensure_scanner_node_operation_active(cancellation: Option<&CancellationToken>) -> Result<()> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(StorageError::other("Scanner operation cancelled"));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl ScannerIODisk for Disk {
     async fn get_size(&self, item: ScannerItem) -> Result<SizeSummary> {
@@ -45,19 +54,47 @@ impl ScannerIODisk for Disk {
     }
 
     async fn get_size_with_tier_names(&self, mut item: ScannerItem, tier_names: &[String]) -> Result<SizeSummary> {
+        let cancellation = crate::workload_admission::scanner_node_operation_cancellation();
         let done_object = Metrics::time(Metric::ScanObject);
 
         if !is_xl_meta_path(&item.path) {
-            return Err(StorageError::other(SCANNER_SKIP_FILE_ERROR.to_string()));
+            return Err(StorageError::IsNotRegular);
         }
 
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
         let metadata_object_path = item.object_path();
-        let data = match self.read_metadata(&item.bucket, &metadata_object_path).await {
+        let metadata_result = crate::workload_admission::with_scanner_metadata_io(async {
+            let read = global_metrics().start_scanner_metadata_read();
+            let result = self.read_metadata(&item.bucket, &metadata_object_path).await;
+            let (outcome, bytes) = match &result {
+                Ok(data) => (ScannerMetadataReadOutcome::Success, u64::try_from(data.len()).unwrap_or(u64::MAX)),
+                Err(e) if DiskError::is_err_object_not_found(e) || DiskError::is_err_version_not_found(e) => {
+                    (ScannerMetadataReadOutcome::NotFound, 0)
+                }
+                Err(_) => (ScannerMetadataReadOutcome::Error, 0),
+            };
+            read.finish(outcome, bytes);
+            result
+        })
+        .await;
+        #[cfg(test)]
+        let metadata_result = if super::tests::local_drive_recovery::after_metadata_read(&item.bucket).await {
+            Err(DiskError::FaultyDisk)
+        } else {
+            metadata_result
+        };
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
+        check_local_scanner_handle(self)?;
+        let data = match metadata_result {
             Ok(data) => data,
             Err(e) if DiskError::is_err_object_not_found(&e) || DiskError::is_err_version_not_found(&e) => {
-                return Err(StorageError::other(SCANNER_SKIP_FILE_ERROR.to_string()));
+                return Err(StorageError::FileNotFound);
             }
             Err(e) => {
+                let e = StorageError::from(e);
+                if is_scanner_source_unavailable(&e) || matches!(e, StorageError::FileCorrupt) {
+                    return Err(e);
+                }
                 return Err(scanner_metadata_transient_error(
                     format!("failed to read metadata: {e}"),
                     &item.bucket,
@@ -69,24 +106,19 @@ impl ScannerIODisk for Disk {
         item.transform_meta_dir();
         let object_path = item.object_path();
 
-        let meta = FileMeta::load(&data)
-            .map_err(|e| scanner_metadata_corrupt_error(format!("failed to load metadata: {e}"), &item.bucket, &object_path))?;
-        let fivs = match meta.get_file_info_versions(item.bucket.as_str(), object_path.as_str(), false) {
-            Ok(versions) => versions,
-            Err(e) => {
-                return Err(scanner_metadata_corrupt_error(
-                    format!("failed to resolve file info versions: {e}"),
-                    &item.bucket,
-                    &object_path,
-                ));
-            }
-        };
+        let meta = FileMeta::load(&data).map_err(|_| StorageError::FileCorrupt)?;
+        let fivs = meta
+            .get_file_info_versions(item.bucket.as_str(), object_path.as_str(), false)
+            .map_err(|_| StorageError::FileCorrupt)?;
 
         // Single versioning lookup per object, shared with `apply_actions`
         // (which used to query it a second time). On failure keep the
         // historical fallback: default configuration (versioned = false) plus
         // the warn that `apply_actions` used to emit.
-        let versioning_config = match BucketVersioningSys::get(&item.bucket).await {
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
+        let versioning_result = BucketVersioningSys::get(&item.bucket).await;
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
+        let versioning_config = match versioning_result {
             Ok(versioning_config) => versioning_config,
             Err(_) => {
                 warn!(
@@ -122,7 +154,9 @@ impl ScannerIODisk for Disk {
             ..Default::default()
         };
 
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
         let lock_config = object_lock_config_for_scanner_item(&item).await;
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
 
         // Count every version this object contributes to the scan, independent
         // of any lifecycle configuration, so scan-coverage metrics stay honest
@@ -130,23 +164,41 @@ impl ScannerIODisk for Disk {
         // `object_infos`.
         global_metrics().record_scanner_versions_scanned(object_infos.len() as u64);
 
-        item.apply_actions(object_infos, lock_config, versioning_config, tier_names, &mut size_summary)
-            .await;
+        // A caller-provided item or persisted usage cache cannot choose another set.
+        item.heal_scope = crate::scanner_folder::scanner_disk_heal_scope(self);
+        #[cfg(test)]
+        let _ = crate::scanner_folder::observe_test_size_dispatch_boundary("apply_actions");
+        item.apply_actions_cancellable(
+            object_infos,
+            lock_config,
+            versioning_config,
+            tier_names,
+            &mut size_summary,
+            cancellation.as_ref(),
+        )
+        .await;
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
 
         if !free_version_infos.is_empty() {
             for oi in free_version_infos {
+                ensure_scanner_node_operation_active(cancellation.as_ref())?;
                 if ScannerItem::tier_is_known(&oi, tier_names) {
-                    enqueue_runtime_free_version(oi).await;
+                    #[cfg(test)]
+                    if crate::scanner_folder::observe_test_size_dispatch_boundary("free_version_dispatch") {
+                        continue;
+                    }
+                    enqueue_runtime_free_version(oi, cancellation.as_ref()).await;
                 }
             }
         }
 
+        ensure_scanner_node_operation_active(cancellation.as_ref())?;
         done_object();
 
         Ok(size_summary)
     }
 
-    #[tracing::instrument(skip(self, budget, updates, cache, set_disks, options), fields(scan_mode = ?options.scan_mode))]
+    #[tracing::instrument(level = "trace", skip(self, budget, updates, cache, set_disks, options), fields(scan_mode = ?options.scan_mode))]
     async fn nsscanner_disk(
         self: Arc<Self>,
         ctx: CancellationToken,
@@ -160,10 +212,18 @@ impl ScannerIODisk for Disk {
             scan_mode,
             prefix_scan_scope,
             checkpoint_tx,
+            local_stop,
         } = options;
+        let local_stop = local_stop.unwrap_or_default();
+        let retirement = self.local_retirement_token();
+        // Only this attempt stops; cycle budgets and the leader fence remain owned by the caller.
+        let ctx = ctx.child_token();
+        if retirement.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            local_stop.stop(ScannerLocalStopReason::Retired, &ctx);
+        }
         let done_drive = Metrics::time(Metric::ScanBucketDrive);
         let drive_start = std::time::Instant::now();
-        let bucket = cache.info.name.clone();
+        let bucket = clone_cache_value(&cache.info.name);
         let disk_path = self.path().to_string_lossy().to_string();
         let source = match scan_mode {
             HealScanMode::Deep => rustfs_scanner_metrics::metrics::ScannerWorkSource::Bitrot,
@@ -180,15 +240,22 @@ impl ScannerIODisk for Disk {
                 .await
                 .unwrap_or_else(|_| (BucketLifecycleConfiguration::default(), OffsetDateTime::now_utc()));
 
-        if lifecycle_config.has_active_rules("") {
-            cache.info.lifecycle = Some(Arc::new(lifecycle_config));
-        }
+        // Persisted usage caches are not an authority for lifecycle policy.
+        // Clear their old snapshot when configuration is absent, disabled, or unreadable.
+        cache.info.hourly_lifecycle = crate::storage_api::ecstore_with_background_disk_io(
+            ctx.clone(),
+            crate::storage_api::read_hourly_lifecycle_config(&cache.info.name),
+        )
+        .await
+        .ok()
+        .filter(|config| config.has_active_rules(""));
+        cache.info.lifecycle = lifecycle_config.has_active_rules("").then(|| Arc::new(lifecycle_config));
 
         let (replication_config, _) =
             crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_replication_config(&cache.info.name))
                 .await
                 .unwrap_or((
-                    ReplicationConfiguration {
+                    PersistedReplicationConfiguration {
                         role: "".to_string(),
                         rules: vec![],
                     },
@@ -215,14 +282,14 @@ impl ScannerIODisk for Disk {
         // separately rejects scopes in erasure mode.
         let prefix_scan_scope = (scan_mode == HealScanMode::Normal
             && cache.info.lifecycle.is_none()
+            && cache.info.hourly_lifecycle.is_none()
             && cache.info.replication.is_none()
             && cache.info.object_lock.is_none())
         .then_some(prefix_scan_scope)
         .flatten();
 
-        let result = crate::storage_api::ecstore_with_background_disk_io(
-            ctx.clone(),
-            scan_data_folder_scoped(
+        let result = crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), async {
+            let scan = scan_data_folder_scoped(
                 ctx.clone(),
                 budget,
                 set_disks,
@@ -230,15 +297,57 @@ impl ScannerIODisk for Disk {
                 cache,
                 updates,
                 scan_mode,
-                SCANNER_SLEEPER.clone(),
+                // Every walker of this local disk shares its background I/O budget.
+                SCANNER_SLEEPER.for_disk(&self.path()),
                 prefix_scan_scope,
                 checkpoint_tx,
-            ),
-        )
+                Some(local_stop.clone()),
+            );
+            tokio::pin!(scan);
+            loop {
+                tokio::select! {
+                    result = &mut scan => break result,
+                    _ = async {
+                        match &retirement {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if local_stop.reason().is_none() => {
+                        local_stop.stop(ScannerLocalStopReason::Retired, &ctx);
+                    }
+                }
+            }
+        })
         .await;
+
+        #[cfg(test)]
+        super::tests::local_drive_recovery::after_walk(&bucket, &self).await;
+        if retirement.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            local_stop.stop(ScannerLocalStopReason::Retired, &ctx);
+        }
+        if let Some(reason) = local_stop.reason() {
+            warn!(
+                target: "rustfs::scanner::io",
+                event = EVENT_SCANNER_DISK_BUCKET_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_IO,
+                state = "local_drive_interrupted",
+                bucket = %bucket,
+                endpoint = %crate::storage_api::owner::EcstoreDiskAPI::endpoint(self.as_ref()),
+                reason = reason.as_str(),
+                "Scanner retained unfinished work after a local drive interruption"
+            );
+        }
 
         match result {
             Ok(mut data_usage_info) => {
+                if local_stop.reason().is_some() {
+                    retain_interrupted_local_cache(&mut data_usage_info);
+                    done_drive();
+                    emit_scan_bucket_drive_partial(source, &bucket, &disk_path, drive_start.elapsed());
+                    failure_guard.mark_not_failed();
+                    return Ok(ScannerDiskScanOutcome::Partial(data_usage_info));
+                }
                 done_drive();
                 emit_scan_bucket_drive_complete(source, true, &bucket, &disk_path, drive_start.elapsed());
                 data_usage_info.info.last_update = Some(SystemTime::now());
@@ -246,6 +355,9 @@ impl ScannerIODisk for Disk {
                 Ok(ScannerDiskScanOutcome::Complete(data_usage_info))
             }
             Err(ScannerError::PartialCache(mut partial_cache)) => {
+                if local_stop.reason().is_some() {
+                    retain_interrupted_local_cache(&mut partial_cache);
+                }
                 done_drive();
                 emit_scan_bucket_drive_partial(source, &bucket, &disk_path, drive_start.elapsed());
                 partial_cache.info.last_update.get_or_insert_with(SystemTime::now);
@@ -267,7 +379,10 @@ impl ScannerIODisk for Disk {
                     done_drive();
                     emit_scan_bucket_drive_complete(source, false, &bucket, &disk_path, drive_start.elapsed());
                 }
-                Err(StorageError::other(format!("Failed to scan data folder: {e}")))
+                match e {
+                    ScannerError::SourceUnavailable(source) => Err(*source),
+                    other => Err(StorageError::other(format!("Failed to scan data folder: {other}"))),
+                }
             }
         }
     }

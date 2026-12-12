@@ -17,7 +17,11 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, Error as DeError, Visitor},
 };
-use std::{collections::HashMap, fmt, ops::Deref};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    ops::Deref,
+};
 
 use super::{
     Error as IamError, Validator,
@@ -50,12 +54,6 @@ impl ResourceSet {
         self.0.is_empty()
     }
 
-    fn push_unique(&mut self, resource: Resource) {
-        if !self.0.contains(&resource) {
-            self.0.push(resource);
-        }
-    }
-
     pub async fn is_match(&self, resource: &str, conditions: &HashMap<String, Vec<String>>) -> bool {
         self.is_match_with_resolver(resource, conditions, None).await
     }
@@ -66,8 +64,21 @@ impl ResourceSet {
         conditions: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
+        self.is_match_with_unresolved(resource, conditions, resolver, false).await
+    }
+
+    pub(crate) async fn is_match_with_unresolved(
+        &self,
+        resource: &str,
+        conditions: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+        unresolved_matches: bool,
+    ) -> bool {
         for re in self.0.iter() {
-            if re.is_match_with_resolver(resource, conditions, resolver).await {
+            if re
+                .is_match_with_unresolved(resource, conditions, resolver, unresolved_matches)
+                .await
+            {
                 return true;
             }
         }
@@ -130,9 +141,7 @@ impl<'de> Deserialize<'de> for ResourceSet {
                 E: de::Error,
             {
                 let resource = Resource::try_from(value).map_err(|e| E::custom(format!("invalid resource: {}", e)))?;
-                let mut resources = ResourceSet::default();
-                resources.push_unique(resource);
-                Ok(resources)
+                Ok(ResourceSet(vec![resource]))
             }
 
             fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
@@ -140,11 +149,14 @@ impl<'de> Deserialize<'de> for ResourceSet {
                 A: de::SeqAccess<'de>,
                 A::Error: DeError,
             {
-                let mut resources = ResourceSet(Vec::with_capacity(seq.size_hint().unwrap_or(0)));
+                let mut resources = ResourceSet::default();
+                let mut seen = HashSet::new();
                 while let Some(value) = seq.next_element::<String>()? {
                     match Resource::try_from(value.as_str()) {
                         Ok(resource) => {
-                            resources.push_unique(resource);
+                            if seen.insert(resource.clone()) {
+                                resources.0.push(resource);
+                            }
                         }
                         Err(e) => {
                             return Err(A::Error::custom(format!("invalid resource: {}", e)));
@@ -164,6 +176,283 @@ pub enum Resource {
     All,
     S3(String),
     Kms(String),
+    /// A complete S3 Vectors ARN pattern, including region and the empty account.
+    S3Vectors(String),
+}
+
+const S3_VECTORS_PREFIX: &str = "arn:aws:s3vectors:";
+
+fn vector_region_is_valid(region: &str, pattern: bool) -> bool {
+    !region.is_empty()
+        && region.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || (pattern && matches!(byte, b'*' | b'?'))
+        })
+}
+
+fn vector_name_is_valid(name: &str, index: bool) -> bool {
+    (3..=63).contains(&name.len())
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && name
+            .bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || (index && byte == b'.'))
+}
+
+fn parse_vector_arn(arn: &str, pattern: bool) -> Option<(&str, &str)> {
+    let suffix = arn.strip_prefix(S3_VECTORS_PREFIX)?;
+    let (region, resource) = suffix.split_once("::")?;
+    if !vector_region_is_valid(region, pattern) {
+        return None;
+    }
+    let names = resource.strip_prefix("bucket/")?;
+    if pattern && names.contains(['*', '?']) {
+        if names.split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
+            || !names.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.' | b'/' | b'*' | b'?')
+            })
+        {
+            return None;
+        }
+    } else if let Some((bucket, index)) = names.split_once("/index/") {
+        if !vector_name_is_valid(bucket, false) || !vector_name_is_valid(index, true) {
+            return None;
+        }
+    } else if !vector_name_is_valid(names, false) {
+        return None;
+    }
+    Some((region, resource))
+}
+
+/// Builds the request resource after the application has verified the selector
+/// against its deployment. Empty names represent ListVectorBuckets.
+pub(crate) fn s3vectors_request_resource(region: &str, bucket: &str, index: &str) -> Option<String> {
+    if !vector_region_is_valid(region, false) {
+        return None;
+    }
+    if bucket.is_empty() && index.is_empty() {
+        return Some("*".to_owned());
+    }
+    let arn = if index.is_empty() {
+        format!("{S3_VECTORS_PREFIX}{region}::bucket/{bucket}")
+    } else {
+        format!("{S3_VECTORS_PREFIX}{region}::bucket/{bucket}/index/{index}")
+    };
+    parse_vector_arn(&arn, false)?;
+    Some(arn)
+}
+
+enum ResourceToken {
+    Literal(u8),
+    Star,
+    Any,
+    Values(Vec<String>),
+}
+
+fn resource_bytes_match(pattern: &[u8], name: &str, wildcard: bool) -> bool {
+    if !wildcard {
+        return pattern == name.as_bytes();
+    }
+    let name = name.as_bytes();
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    while n < name.len() {
+        match pattern.get(p).copied() {
+            Some(b'*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(b'?') => {
+                p += 1;
+                n += 1;
+            }
+            Some(byte) if byte == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((star_pattern, star_name)) = star else { return false };
+                n = star_name + 1;
+                p = star_pattern + 1;
+                star = Some((star_pattern, n));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&byte| byte == b'*') || p == pattern.len()
+}
+
+fn resource_tokens_match(pattern: &[ResourceToken], name: &str, wildcard: bool) -> bool {
+    let name = name.as_bytes();
+    if pattern.iter().all(|token| !matches!(token, ResourceToken::Values(_))) {
+        let (mut p, mut n) = (0, 0);
+        let mut star = None;
+        while n < name.len() {
+            match pattern.get(p) {
+                Some(ResourceToken::Literal(byte)) if *byte == name[n] => {
+                    p += 1;
+                    n += 1;
+                }
+                Some(ResourceToken::Any) if wildcard => {
+                    p += 1;
+                    n += 1;
+                }
+                Some(ResourceToken::Star) if wildcard => {
+                    star = Some((p, n));
+                    p += 1;
+                }
+                Some(ResourceToken::Star) if name[n] == b'*' => {
+                    p += 1;
+                    n += 1;
+                }
+                Some(ResourceToken::Any) if name[n] == b'?' => {
+                    p += 1;
+                    n += 1;
+                }
+                _ => {
+                    let Some((star_pattern, star_name)) = star else { return false };
+                    n = star_name + 1;
+                    p = star_pattern + 1;
+                    star = Some((star_pattern, n));
+                }
+            }
+        }
+        return wildcard && pattern[p..].iter().all(|token| matches!(token, ResourceToken::Star)) || p == pattern.len();
+    }
+    let mut reachable = vec![false; name.len() + 1];
+    let mut next = vec![false; name.len() + 1];
+    reachable[0] = true;
+    for token in pattern {
+        next.fill(false);
+        match token {
+            ResourceToken::Star if wildcard => {
+                if let Some(first) = reachable.iter().position(|&matched| matched) {
+                    next[first..].fill(true);
+                }
+            }
+            ResourceToken::Any if wildcard => {
+                next[1..].copy_from_slice(&reachable[..name.len()]);
+            }
+            ResourceToken::Literal(byte) => {
+                for (pos, &matched) in reachable[..name.len()].iter().enumerate() {
+                    next[pos + 1] = matched && name[pos] == *byte;
+                }
+            }
+            ResourceToken::Values(values) => {
+                for (pos, &matched) in reachable.iter().enumerate() {
+                    if matched {
+                        for value in values {
+                            if name[pos..].starts_with(value.as_bytes()) {
+                                next[pos + value.len()] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            ResourceToken::Star | ResourceToken::Any => {
+                let byte = if matches!(token, ResourceToken::Star) { b'*' } else { b'?' };
+                for (pos, &matched) in reachable[..name.len()].iter().enumerate() {
+                    next[pos + 1] = matched && name[pos] == byte;
+                }
+            }
+        }
+        if !next.iter().any(|&matched| matched) {
+            return false;
+        }
+        std::mem::swap(&mut reachable, &mut next);
+    }
+    reachable[name.len()]
+}
+
+/// Compile policy operators before interpolation so identity values remain literal data.
+async fn resolve_resource_tokens(
+    pattern: &str,
+    conditions: &HashMap<String, Vec<String>>,
+    resolver: Option<&dyn PolicyVariableResolver>,
+    depth: usize,
+) -> Option<Vec<ResourceToken>> {
+    if depth >= 10 {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let bytes = pattern.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos..].starts_with(b"${") {
+            let start = pos + 2;
+            let mut end = start;
+            let mut brace_depth = 1;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth -= 1,
+                    _ => {}
+                }
+                if brace_depth == 0 {
+                    break;
+                }
+                end += 1;
+            }
+            if brace_depth != 0 {
+                return None;
+            }
+            let variable = &pattern[start..end];
+            let mut values = Vec::new();
+            if variable.contains("${") {
+                // Historical nested syntax substitutes the inner expression as
+                // the value itself, rather than looking it up again. Compile it
+                // recursively without expanding its Cartesian product or treating
+                // resulting wildcard characters as policy operators.
+                let nested = Box::pin(resolve_resource_tokens(variable, conditions, resolver, depth + 1)).await?;
+                tokens.extend(nested.into_iter().map(|token| match token {
+                    ResourceToken::Star => ResourceToken::Literal(b'*'),
+                    ResourceToken::Any => ResourceToken::Literal(b'?'),
+                    other => other,
+                }));
+                pos = end + 1;
+                continue;
+            } else {
+                let name = variable;
+                let resolved = if let Some(resolver) = resolver {
+                    resolver.resolve_multiple(name).await
+                } else {
+                    None
+                };
+                if let Some(resolved) = resolved {
+                    values.extend(resolved);
+                } else if let Some(key) = KeyName::COMMON_KEYS
+                    .iter()
+                    .find(|key| key.var_name() == format!("${{{name}}}"))
+                    && let Some(resolved) = conditions.get(key.name())
+                {
+                    values.extend(resolved.iter().cloned());
+                }
+            }
+            // Missing variables invalidate this resource rather than matching the
+            // placeholder's literal spelling, including for anonymous callers.
+            values.retain(|value| !value.is_empty());
+            if values.is_empty() {
+                return None;
+            }
+            // Keep alternatives separate; expanding their Cartesian product can
+            // exhaust memory or silently suppress an explicit Deny.
+            tokens.push(ResourceToken::Values(values));
+            pos = end + 1;
+        } else {
+            let token = match bytes[pos] {
+                b'*' => ResourceToken::Star,
+                b'?' => ResourceToken::Any,
+                byte => ResourceToken::Literal(byte),
+            };
+            tokens.push(token);
+            pos += 1;
+        }
+    }
+    Some(tokens)
 }
 
 impl Resource {
@@ -183,6 +472,14 @@ impl Resource {
         matches!(self, Resource::Kms(_))
     }
 
+    #[inline]
+    pub(crate) fn contains_variables(&self) -> bool {
+        match self {
+            Resource::All | Resource::S3Vectors(_) => false,
+            Resource::S3(s) | Resource::Kms(s) => s.contains("${"),
+        }
+    }
+
     pub async fn is_match(&self, resource: &str, conditions: &HashMap<String, Vec<String>>) -> bool {
         self.is_match_with_resolver(resource, conditions, None).await
     }
@@ -193,40 +490,69 @@ impl Resource {
         conditions: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
+        self.is_match_with_unresolved(resource, conditions, resolver, false).await
+    }
+
+    pub(crate) async fn is_match_with_unresolved(
+        &self,
+        resource: &str,
+        conditions: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+        unresolved_matches: bool,
+    ) -> bool {
         let pattern = match self {
             Resource::All => return true,
-            Resource::S3(s) => s.to_owned(),
-            Resource::Kms(s) => s.to_owned(),
-        };
-
-        let patterns = if let Some(res) = resolver {
-            super::variables::resolve_aws_variables(&pattern, res).await
-        } else {
-            vec![pattern.clone()]
-        };
-
-        for pattern in patterns {
-            let mut resolved_pattern = pattern;
-
-            // Apply condition substitutions
-            if !conditions.is_empty() {
-                for key in KeyName::COMMON_KEYS {
-                    if let Some(rvalue) = conditions.get(key.name())
-                        && matches!(rvalue.first().map(|c| !c.is_empty()), Some(true))
-                    {
-                        resolved_pattern = resolved_pattern.replace(&key.var_name(), &rvalue[0]);
-                    }
-                }
+            Resource::S3(s) => s.as_str(),
+            Resource::Kms(s) => s.as_str(),
+            Resource::S3Vectors(pattern) => {
+                let Some((region_pattern, resource_pattern)) = parse_vector_arn(pattern, true) else {
+                    return false;
+                };
+                let Some((region, resource)) = parse_vector_arn(resource, false) else {
+                    return false;
+                };
+                return wildcard::is_match(region_pattern, region) && wildcard::is_match(resource_pattern, resource);
             }
+        };
 
+        if !pattern.contains("${") {
             let cp = path::clean(resource);
-            if cp != "." && cp == resolved_pattern.as_str() {
+            if cp == "." {
+                return false;
+            }
+            let pat_bytes = pattern.as_bytes();
+            if resource_bytes_match(pat_bytes, &cp, false) {
+                return true;
+            }
+            if matches!(self, Resource::S3(_)) && resource.ends_with('/') && cp.contains('/') {
+                let mut wildcard_resource = String::with_capacity(cp.len() + 1);
+                wildcard_resource.push_str(&cp);
+                wildcard_resource.push('/');
+                return resource_bytes_match(pat_bytes, &wildcard_resource, true);
+            }
+            return resource_bytes_match(pat_bytes, &cp, true);
+        }
+
+        if let Some(pattern) = resolve_resource_tokens(pattern, conditions, resolver, 0).await {
+            let cp = path::clean(resource);
+            if cp != "." && resource_tokens_match(&pattern, &cp, false) {
                 return true;
             }
 
-            if cp != "." && wildcard::is_match(resolved_pattern, &cp) {
+            // Keep directory objects distinct from their bare key for prefix
+            // matching, while retaining path cleaning and exact-match compatibility.
+            if matches!(self, Resource::S3(_)) && resource.ends_with('/') && cp.contains('/') {
+                let mut wildcard_resource = String::with_capacity(cp.len() + 1);
+                wildcard_resource.push_str(&cp);
+                wildcard_resource.push('/');
+                if cp != "." && resource_tokens_match(&pattern, &wildcard_resource, true) {
+                    return true;
+                }
+            } else if cp != "." && resource_tokens_match(&pattern, &cp, true) {
                 return true;
             }
+        } else {
+            return unresolved_matches;
         }
 
         false
@@ -246,6 +572,8 @@ impl TryFrom<&str> for Resource {
             Resource::S3(suffix.into())
         } else if let Some(suffix) = value.strip_prefix(Self::KMS_PREFIX) {
             Resource::Kms(suffix.into())
+        } else if value.starts_with(S3_VECTORS_PREFIX) {
+            Resource::S3Vectors(value.into())
         } else {
             return Err(IamError::InvalidResource("unknown".into(), value.into()).into());
         };
@@ -280,6 +608,11 @@ impl Validator for Resource {
                     return Err(IamError::InvalidResource("kms".into(), pattern.into()).into());
                 }
             }
+            Self::S3Vectors(pattern) => {
+                if parse_vector_arn(pattern, true).is_none() {
+                    return Err(IamError::InvalidResource("s3vectors".into(), pattern.into()).into());
+                }
+            }
         }
         Ok(())
     }
@@ -294,6 +627,7 @@ impl Serialize for Resource {
             Resource::All => serializer.serialize_str("*"),
             Resource::S3(s) => serializer.serialize_str(&format!("{}{}", Self::S3_PREFIX, s)),
             Resource::Kms(s) => serializer.serialize_str(&format!("{}{}", Self::KMS_PREFIX, s)),
+            Resource::S3Vectors(arn) => serializer.serialize_str(arn),
         }
     }
 }
@@ -313,6 +647,176 @@ mod tests {
     use crate::policy::resource::Resource;
     use std::collections::HashMap;
     use test_case::test_case;
+
+    #[test]
+    fn large_resource_sets_deduplicate_without_changing_first_seen_order() {
+        let unique = (0..40_000)
+            .map(|index| format!("arn:aws:s3:::bucket/key-{index}"))
+            .collect::<Vec<_>>();
+        let mut repeated = unique.clone();
+        repeated.extend(unique.iter().rev().cloned());
+        let resources: super::ResourceSet = serde_json::from_slice(&serde_json::to_vec(&repeated).expect("encode resources"))
+            .expect("large valid resource list parses");
+        assert_eq!(resources.len(), unique.len());
+        assert_eq!(serde_json::to_value(resources).expect("serialize resources"), serde_json::json!(unique));
+        assert!(serde_json::from_str::<super::ResourceSet>(r#"["arn:aws:s3:::bucket/key","invalid"]"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn resource_variables_are_literal_and_missing_values_do_not_match() {
+        use super::KeyName;
+        use crate::policy::variables::{VariableContext, VariableResolver};
+        let resource = Resource::S3("bucket/${aws:username}/*".to_owned());
+        let conditions = HashMap::from([(
+            KeyName::COMMON_KEYS
+                .iter()
+                .find(|key| key.var_name() == "${aws:username}")
+                .expect("username common key")
+                .name()
+                .to_owned(),
+            vec!["team*?".to_owned()],
+        )]);
+        assert!(resource.is_match("bucket/team*?/file", &conditions).await);
+        assert!(!resource.is_match("bucket/team-other/file", &conditions).await);
+        assert!(!resource.is_match("bucket/${aws:username}/file", &HashMap::new()).await);
+        let prefix_resource = Resource::S3("bucket/${aws:username}*".to_owned());
+        let empty_conditions = HashMap::from([(
+            KeyName::COMMON_KEYS
+                .iter()
+                .find(|key| key.var_name() == "${aws:username}")
+                .expect("username common key")
+                .name()
+                .to_owned(),
+            vec![String::new()],
+        )]);
+        assert!(!prefix_resource.is_match("bucket/private", &empty_conditions).await);
+        let empty_resolver = VariableResolver::new(VariableContext {
+            username: Some(String::new()),
+            ..Default::default()
+        });
+        assert!(
+            !prefix_resource
+                .is_match_with_resolver("bucket/private", &HashMap::new(), Some(&empty_resolver))
+                .await
+        );
+        let resolver = VariableResolver::new(VariableContext {
+            username: Some("team*?".to_owned()),
+            ..Default::default()
+        });
+        assert!(
+            resource
+                .is_match_with_resolver("bucket/team*?/file", &HashMap::new(), Some(&resolver))
+                .await
+        );
+        assert!(
+            !resource
+                .is_match_with_resolver("bucket/team-other/file", &HashMap::new(), Some(&resolver))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_variable_alternatives_do_not_disappear_when_product_exceeds_limit() {
+        use super::KeyName;
+        let key = KeyName::COMMON_KEYS
+            .iter()
+            .find(|key| key.var_name() == "${aws:username}")
+            .expect("username common key")
+            .name()
+            .to_owned();
+        let values = (0..33).map(|index| format!("user-{index}")).collect();
+        let conditions = HashMap::from([(key, values)]);
+        let resource = Resource::S3("bucket/${aws:username}/${aws:username}/*".to_owned());
+        assert!(resource.is_match("bucket/user-32/user-31/object", &conditions).await);
+        assert!(!resource.is_match("bucket/user-32/not-listed/object", &conditions).await);
+    }
+
+    #[tokio::test]
+    async fn nested_resource_variables_preserve_compatibility_without_glob_injection() {
+        use crate::policy::variables::{VariableContext, VariableResolver};
+        let resolver = VariableResolver::new(VariableContext {
+            claims: Some(HashMap::from([("sub".to_owned(), serde_json::json!("user*"))])),
+            ..Default::default()
+        });
+        let resource = Resource::S3("bucket/${${aws:PrincipalType}-${aws:userid}}/*".to_owned());
+        assert!(
+            resource
+                .is_match_with_resolver("bucket/User-user*/file", &HashMap::new(), Some(&resolver))
+                .await
+        );
+        assert!(
+            !resource
+                .is_match_with_resolver("bucket/User-user-other/file", &HashMap::new(), Some(&resolver))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_resource_variables_enforce_recursion_limit() {
+        use crate::policy::variables::{VariableContext, VariableResolver};
+        let resolver = VariableResolver::new(VariableContext {
+            username: Some("alice".to_owned()),
+            ..Default::default()
+        });
+        let mut variable = "${aws:username}".to_owned();
+        for _ in 0..9 {
+            variable = format!("${{{variable}}}");
+        }
+        let within_limit = Resource::S3(format!("bucket/{variable}"));
+        assert!(
+            within_limit
+                .is_match_with_resolver("bucket/alice", &HashMap::new(), Some(&resolver))
+                .await
+        );
+        let beyond_limit = Resource::S3(format!("bucket/${{{variable}}}"));
+        assert!(
+            !beyond_limit
+                .is_match_with_resolver("bucket/alice", &HashMap::new(), Some(&resolver))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_exact_match_preserves_literal_wildcard_compatibility() {
+        let resource = Resource::S3("bucket/name?".to_owned());
+        assert!(resource.is_match("bucket/name?/", &HashMap::new()).await);
+    }
+
+    #[test]
+    fn authored_wildcard_matcher_agrees_with_existing_matcher() {
+        use super::{ResourceToken, resource_tokens_match};
+        fn strings(alphabet: &[u8], max_len: usize) -> Vec<String> {
+            let mut results = vec![String::new()];
+            for _ in 0..max_len {
+                let current = results.clone();
+                for prefix in current {
+                    for &byte in alphabet {
+                        results.push(format!("{prefix}{}", char::from(byte)));
+                    }
+                }
+            }
+            results.sort();
+            results.dedup();
+            results
+        }
+        for pattern in strings(b"ab*?", 4) {
+            let tokens: Vec<_> = pattern
+                .bytes()
+                .map(|byte| match byte {
+                    b'*' => ResourceToken::Star,
+                    b'?' => ResourceToken::Any,
+                    literal => ResourceToken::Literal(literal),
+                })
+                .collect();
+            for name in strings(b"ab", 4) {
+                assert_eq!(
+                    resource_tokens_match(&tokens, &name, true),
+                    crate::policy::utils::wildcard::is_match(&pattern, &name),
+                    "pattern={pattern:?} name={name:?}"
+                );
+            }
+        }
+    }
 
     #[test_case("*", "mybucket" => true; "all buckets")]
     #[test_case("*", "mybucket/myobject" => true; "all objects")]
@@ -335,6 +839,10 @@ mod tests {
     #[test_case("arn:aws:s3:::mybucket","mybucket/myobject" => false; "15")]
     #[test_case("arn:aws:s3:::attacker-bucket/*","attacker-bucket/../victim-bucket/evil.txt" => false; "16")]
     #[test_case("arn:aws:s3:::attacker-bucket/*","attacker-bucket/safe/../../victim-bucket/evil.txt" => false; "17")]
+    #[test_case("arn:aws:s3:::bucket/secret/*","bucket/secret/" => true; "directory prefix")]
+    #[test_case("arn:aws:s3:::bucket/secret","bucket/secret/" => true; "directory exact compatibility")]
+    #[test_case("arn:aws:s3:::bucket/*","bucket/" => false; "bucket is not a directory object")]
+    #[test_case("arn:aws:s3:::attacker-bucket/*","attacker-bucket/../victim-bucket/" => false; "directory traversal")]
     #[test_case("arn:aws:kms:::key/mykey","key/mykey" => true; "kms exact key")]
     #[test_case("arn:aws:kms:::key/mykey","key/otherkey" => false; "kms wrong key")]
     #[test_case("arn:aws:kms:::key/*","key/mykey" => true; "kms key wildcard")]
@@ -350,6 +858,19 @@ mod tests {
         let resource: Resource = resource.try_into().unwrap();
 
         pollster::block_on(resource.is_match(object, &HashMap::new()))
+    }
+
+    #[test_case("arn:aws:s3:::mybucket/${jwt:preferred_username}/*", "mybucket/alice/photo.jpg" => true; "jwt variable")]
+    #[test_case("arn:aws:s3:::mybucket/${jwt:preferred_username}/*", "mybucket/bob/photo.jpg" => false; "jwt variable other user")]
+    #[test_case("arn:aws:s3:::mybucket/${ldap:username}/*", "mybucket/alice-ldap/photo.jpg" => true; "ldap variable")]
+    fn test_resource_is_match_substitutes_condition_variables(resource: &str, object: &str) -> bool {
+        let resource: Resource = resource.try_into().unwrap();
+        let conditions = HashMap::from([
+            ("preferred_username".to_string(), vec!["alice".to_string()]),
+            ("username".to_string(), vec!["alice-ldap".to_string()]),
+        ]);
+
+        pollster::block_on(resource.is_match(object, &conditions))
     }
 
     #[test]

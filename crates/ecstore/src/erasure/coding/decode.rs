@@ -22,6 +22,7 @@ use crate::diagnostics::get::{
 use crate::disk::disk_store::get_object_disk_read_timeout;
 use crate::disk::error::{Error, is_terminal_read_error};
 use crate::disk::error_reduce::reduce_errs;
+use crate::erasure::codec::shard_buf::ShardBuf;
 use crate::erasure::codec::workspace::ShardBufferPool;
 use crate::erasure::coding::{BitrotReader, Erasure};
 use crate::io_support::bitrot::DeferredReaderStripeHandle;
@@ -42,9 +43,9 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, warn};
 
-type ShardReadFuture<'a> = Pin<Box<dyn Future<Output = (usize, ShardReadCost, Result<Vec<u8>, Error>, bool)> + Send + 'a>>;
+type ShardReadFuture<'a> = Pin<Box<dyn Future<Output = (usize, ShardReadCost, Result<ShardBuf, Error>, bool)> + Send + 'a>>;
 type OwnedShardReadFuture<'a, R> =
-    Pin<Box<dyn Future<Output = (usize, ShardReadCost, Result<Vec<u8>, Error>, Option<BitrotReader<R>>, bool)> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = (usize, ShardReadCost, Result<ShardBuf, Error>, Option<BitrotReader<R>>, bool)> + Send + 'a>>;
 pub(crate) type DeferredReaderReopener<R> = Arc<dyn Fn(usize) -> Option<BitrotReader<R>> + Send + Sync>;
 #[derive(Debug, Default)]
 pub(crate) struct DecodeOutcome {
@@ -52,6 +53,8 @@ pub(crate) struct DecodeOutcome {
     pub(crate) error: Option<std::io::Error>,
     pub(crate) exact_quorum: bool,
     pub(crate) repair: ShardReadRepair,
+    pub(crate) frame_count: usize,
+    pub(crate) read_dispatch_count: usize,
 }
 
 type ShardIndexes = SmallVec<[usize; INLINE_SHARD_SLOTS]>;
@@ -95,11 +98,11 @@ pub(crate) fn decode_read_policy() -> DecodeReadPolicy {
     DECODE_READ_POLICY.try_with(|policy| *policy).unwrap_or_default()
 }
 
-pub(crate) async fn with_decode_read_policy<F>(policy: DecodeReadPolicy, future: F) -> F::Output
+pub(crate) fn with_decode_read_policy<F>(policy: DecodeReadPolicy, future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    DECODE_READ_POLICY.scope(policy, future).await
+    DECODE_READ_POLICY.scope(policy, future)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,15 +128,26 @@ fn parse_shard_locality_scheduling_mode(value: &str) -> ShardLocalitySchedulingM
 }
 
 fn get_shard_locality_scheduling_mode() -> ShardLocalitySchedulingMode {
-    if let Some(value) = rustfs_utils::get_env_opt_str(ENV_RUSTFS_SHARD_LOCALITY_SCHEDULING) {
-        return parse_shard_locality_scheduling_mode(&value);
-    }
+    fn read() -> ShardLocalitySchedulingMode {
+        if let Some(value) = rustfs_utils::get_env_opt_str(ENV_RUSTFS_SHARD_LOCALITY_SCHEDULING) {
+            return parse_shard_locality_scheduling_mode(&value);
+        }
 
-    if rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SHARD_LOCALITY_PREFERENCE_ENABLE, false) {
-        return ShardLocalitySchedulingMode::On;
-    }
+        if rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SHARD_LOCALITY_PREFERENCE_ENABLE, false) {
+            return ShardLocalitySchedulingMode::On;
+        }
 
-    ShardLocalitySchedulingMode::Off
+        ShardLocalitySchedulingMode::Off
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static MODE: std::sync::LazyLock<ShardLocalitySchedulingMode> = std::sync::LazyLock::new(read);
+        *MODE
+    }
 }
 
 fn get_shard_locality_preference_enabled() -> bool {
@@ -155,10 +169,21 @@ const DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT: usize = 1;
 
 /// Get the stripe prefetch count from environment variable.
 fn get_decode_stripe_prefetch_count() -> usize {
-    rustfs_utils::get_env_usize(
-        ENV_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
-        DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
-    )
+    fn read() -> usize {
+        rustfs_utils::get_env_usize(
+            ENV_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
+            DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static COUNT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(read);
+        *COUNT
+    }
 }
 
 /// Enable overlapping bitrot verification with stripe decode.
@@ -175,26 +200,89 @@ const DEFAULT_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE: bool = false;
 /// stripe via their stripe handle — only when a data shard is missing or dies.
 /// This halves per-GET read bytes, IOPS, and bitrot hashing on healthy
 /// objects with 2+2 layouts.
-/// Default: false (current behavior: every live shard reader is read on every
-/// stripe).
+/// Default: false for raw `Erasure::decode` calls without deferred parity
+/// handles; `DataBlocksFirst` reader setup attaches deferred parity handles and
+/// leaves those parity reserves unengaged by default unless this env var is set
+/// to `false`.
 const ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE: &str = "RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE";
 const DEFAULT_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE: bool = false;
 
 /// Whether the data-shards-only lockstep GET read is enabled (backlog#923).
 pub(crate) fn get_lockstep_data_shards_only_enabled() -> bool {
-    matches!(decode_read_policy(), DecodeReadPolicy::DemandBound)
-        || rustfs_utils::get_env_bool(
+    if matches!(decode_read_policy(), DecodeReadPolicy::DemandBound) {
+        return true;
+    }
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE,
             DEFAULT_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE,
         )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
+}
+
+/// Whether `DataBlocksFirst` reader setup and `with_deferred_parity_handles`
+/// should keep parity shards deferred until needed on healthy GETs.
+pub(crate) fn get_lockstep_data_shards_only_with_deferred_parity_enabled() -> bool {
+    if matches!(decode_read_policy(), DecodeReadPolicy::DemandBound) {
+        return true;
+    }
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, true)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
+}
+
+/// Whether `RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE` was explicitly enabled
+/// in the process environment.
+pub(crate) fn is_lockstep_data_shards_only_explicitly_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, false)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 /// Get whether bitrot-decode overlap is enabled.
 fn is_bitrot_decode_overlap_enabled() -> bool {
-    rustfs_utils::get_env_bool(
-        ENV_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
-        DEFAULT_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
-    )
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
+            ENV_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
+            DEFAULT_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 /// Whether the legacy decode duplex loop should prefetch the next stripe while
@@ -261,38 +349,44 @@ fn shard_read_launch_rank(cost: ShardReadCost) -> u8 {
     }
 }
 
-#[allow(dead_code, reason = "launch ordering asserted by this file's tests (backlog#1823)")]
+#[cfg(test)]
 fn shard_read_launch_order(read_costs: &[ShardReadCost], num_readers: usize, locality_preference_enabled: bool) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..num_readers).collect();
-    if locality_preference_enabled {
-        order.sort_by_key(|index| {
-            (
-                shard_read_launch_rank(read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown)),
-                *index,
-            )
-        });
-    }
-    order
+    let mut readers: Vec<Option<BitrotReader<std::io::Cursor<Vec<u8>>>>> =
+        std::iter::repeat_with(|| None).take(num_readers).collect();
+    ReaderLaunchIter::new(&mut readers, read_costs, locality_preference_enabled)
+        .map(|(index, _)| index)
+        .collect()
 }
+
+const INLINE_LOCALITY_READER_SLOTS: usize = 8;
+type IndexedReader<'a, R> = (usize, &'a mut Option<BitrotReader<R>>);
 
 enum ReaderLaunchIter<'a, R> {
     Original(std::iter::Enumerate<std::slice::IterMut<'a, Option<BitrotReader<R>>>>),
-    Locality(std::vec::IntoIter<(usize, &'a mut Option<BitrotReader<R>>)>),
+    Locality(smallvec::IntoIter<[IndexedReader<'a, R>; INLINE_LOCALITY_READER_SLOTS]>),
+    WideLocality(std::vec::IntoIter<IndexedReader<'a, R>>),
 }
 
 impl<'a, R> ReaderLaunchIter<'a, R> {
     fn new(readers: &'a mut [Option<BitrotReader<R>>], read_costs: &[ShardReadCost], locality_preference_enabled: bool) -> Self {
-        if !locality_preference_enabled {
+        if !locality_preference_enabled || read_costs.is_empty() {
             return Self::Original(readers.iter_mut().enumerate());
         }
 
-        let mut ordered_readers: Vec<_> = readers.iter_mut().enumerate().collect();
-        ordered_readers.sort_by_key(|(index, _)| {
+        let sort_key = |(index, _): &IndexedReader<'_, R>| {
             (
                 shard_read_launch_rank(read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown)),
                 *index,
             )
-        });
+        };
+        if readers.len() > INLINE_LOCALITY_READER_SLOTS {
+            let mut ordered_readers: Vec<_> = readers.iter_mut().enumerate().collect();
+            ordered_readers.sort_by_key(sort_key);
+            return Self::WideLocality(ordered_readers.into_iter());
+        }
+
+        let mut ordered_readers: SmallVec<[_; INLINE_LOCALITY_READER_SLOTS]> = readers.iter_mut().enumerate().collect();
+        ordered_readers.sort_unstable_by_key(sort_key);
         Self::Locality(ordered_readers.into_iter())
     }
 }
@@ -304,6 +398,7 @@ impl<'a, R> Iterator for ReaderLaunchIter<'a, R> {
         match self {
             Self::Original(iter) => iter.next(),
             Self::Locality(iter) => iter.next(),
+            Self::WideLocality(iter) => iter.next(),
         }
     }
 }
@@ -321,20 +416,26 @@ async fn read_shard_result<R>(
     index: usize,
     read_cost: ShardReadCost,
     reader: &mut BitrotReader<R>,
-    recycled_buf: Option<Vec<u8>>,
+    recycled_buf: Option<ShardBuf>,
     shard_size: usize,
     data_shards: usize,
     read_timeout: Duration,
     metrics_path: Option<&'static str>,
-) -> (Result<Vec<u8>, Error>, bool)
+) -> (Result<ShardBuf, Error>, bool)
 where
     R: crate::erasure::coding::ShardSource,
 {
     let role = shard_role(index, data_shards);
     // Capacity, not length: `read_appending` writes every byte it returns, so
     // the buffer never needs zeroing first (rustfs/backlog#1159).
-    let mut buf = recycled_buf.unwrap_or_else(|| Vec::with_capacity(shard_size));
+    let mut buf = recycled_buf.unwrap_or_else(|| ShardBuf::with_capacity(shard_size));
     buf.clear();
+    if metrics_path.is_some() {
+        // Where the shard buffer lives, with the requested capacity as the
+        // recorded value so the summary shows it next to the arena block size.
+        let home = if buf.is_arena() { "shard_buf_arena" } else { "shard_buf_heap" };
+        rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", home, shard_size as f64);
+    }
     let read_start = metrics_path.map(|_| Instant::now());
     let read_result = if read_timeout.is_zero() {
         reader.read_appending(&mut buf, shard_size).await
@@ -407,7 +508,7 @@ fn read_shard<'a, R>(
     index: usize,
     read_cost: ShardReadCost,
     reader: &'a mut Option<BitrotReader<R>>,
-    recycled_buf: Option<Vec<u8>>,
+    recycled_buf: Option<ShardBuf>,
     shard_size: usize,
     data_shards: usize,
     read_timeout: Duration,
@@ -457,7 +558,7 @@ fn read_shard_owned<'a, R>(
     index: usize,
     read_cost: ShardReadCost,
     reader: Option<BitrotReader<R>>,
-    recycled_buf: Option<Vec<u8>>,
+    recycled_buf: Option<ShardBuf>,
     shard_size: usize,
     data_shards: usize,
     read_timeout: Duration,
@@ -571,6 +672,7 @@ pin_project! {
 pub(crate) struct ParallelReader<R> {
     #[pin]
     readers: Vec<Option<BitrotReader<R>>>,
+    erasure: Erasure,
     offset: usize,
     shard_size: usize,
     shard_file_size: usize,
@@ -751,14 +853,13 @@ where
         read_timeout: Duration,
         verify_reconstruction: bool,
     ) -> Self {
-        let read_costs = vec![ShardReadCost::Unknown; readers.len()];
         Self::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
             readers,
             e,
             offset,
             total_length,
             metrics_path,
-            read_costs,
+            Vec::new(),
             read_timeout,
             verify_reconstruction,
         )
@@ -780,7 +881,7 @@ where
         let shard_file_size = e.shard_file_size(total_length as i64) as usize;
 
         let offset = (offset / e.block_size) * shard_size;
-        read_costs.resize(readers.len(), ShardReadCost::Unknown);
+        // Slots without an explicit cost use Unknown at lookup time.
         read_costs.truncate(readers.len());
 
         // Ensure offset does not exceed shard_file_size
@@ -789,26 +890,29 @@ where
         // reads all live readers on every stripe — the pre-backlog#923
         // behavior. With the gate on, only data slots start engaged; parity is
         // engaged on demand, stripe-aligned through its deferred handle.
+        let data_shards = e.data_shards;
+        let total_shards = e.data_shards + e.parity_shards;
         let demand_bound_lockstep = get_lockstep_data_shards_only_enabled();
         let engaged: SmallVec<_> = (0..readers.len())
-            .map(|index| !demand_bound_lockstep || index < e.data_shards)
+            .map(|index| !demand_bound_lockstep || index < data_shards)
             .collect();
         let hedged_readers = smallvec![false; readers.len()];
         ParallelReader {
             integrity: readers.iter().flatten().find_map(BitrotReader::integrity_proof),
             readers,
+            erasure: e,
             offset,
             shard_size,
             shard_file_size,
-            data_shards: e.data_shards,
-            total_shards: e.data_shards + e.parity_shards,
+            data_shards,
+            total_shards,
             metrics_path,
             read_costs,
             read_timeout,
             verify_reconstruction,
             locality_preference_enabled: get_shard_locality_preference_enabled(),
             demand_bound_lockstep,
-            buffers: ShardBufferPool::new(e.data_shards + e.parity_shards),
+            buffers: ShardBufferPool::new(total_shards),
             stripe_state: None,
             engaged,
             deferred_handles: Vec::new(),
@@ -817,6 +921,58 @@ where
             stripe_index: 0,
             repair_evidence: None,
         }
+    }
+
+    /// Build a reconstruction-verifying reader for one q-aligned slice of a
+    /// logical EC block. The underlying erasure geometry still determines the
+    /// number of data and parity readers, while `read_shard_size` describes the
+    /// smaller byte vector that Reed-Solomon should reconstruct for this range.
+    ///
+    /// The q-range caller opens every reader at the same logical shard offset,
+    /// so this reader only needs one local stripe and no global shard cursor.
+    fn new_for_quantized_decode(
+        readers: Vec<Option<BitrotReader<R>>>,
+        e: Erasure,
+        read_shard_size: usize,
+        metrics_path: Option<&'static str>,
+        read_costs: Option<Vec<ShardReadCost>>,
+    ) -> Self {
+        let mut reader = if let Some(read_costs) = read_costs {
+            Self::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+                readers,
+                e,
+                0,
+                0,
+                metrics_path,
+                read_costs,
+                get_object_disk_read_timeout(),
+                true,
+            )
+        } else {
+            Self::new_with_metrics_path_read_timeout_and_reconstruction_verification(
+                readers,
+                e,
+                0,
+                0,
+                metrics_path,
+                get_object_disk_read_timeout(),
+                true,
+            )
+        };
+        reader.offset = 0;
+        reader.shard_size = read_shard_size;
+        reader.shard_file_size = read_shard_size;
+        // A q-range is already bounded to the exact shard frames needed by the
+        // client request.  Keep healthy reads demand-bound as well: read the
+        // data quorum and retain parity as stripe-aligned reserves for a failed
+        // data reader.  The ordinary GET rollout remains controlled by its
+        // deployment gate, while this bounded path avoids paying parity I/O for
+        // every small Range request.
+        reader.demand_bound_lockstep = true;
+        for (index, engaged) in reader.engaged.iter_mut().enumerate() {
+            *engaged = index < reader.data_shards;
+        }
+        reader
     }
 
     pub(crate) fn with_repair_evidence(mut self, evidence: Arc<ShardReadRepair>) -> Self {
@@ -832,6 +988,36 @@ where
     pub(crate) fn with_deferred_parity_handles(mut self, mut handles: Vec<Option<DeferredReaderStripeHandle>>) -> Self {
         handles.resize_with(self.readers.len(), || None);
         handles.truncate(self.readers.len());
+        if self.demand_bound_lockstep
+            || (self.integrity.is_some() && get_lockstep_data_shards_only_with_deferred_parity_enabled())
+        {
+            for (index, handle) in handles.iter().enumerate().skip(self.data_shards) {
+                if handle.is_some() {
+                    self.engaged[index] = false;
+                }
+            }
+        } else if get_lockstep_data_shards_only_with_deferred_parity_enabled()
+            && self.erasure.parity_shards > 1
+            && !legacy_stripe_prefetch_enabled()
+        {
+            // Without per-shard integrity proofs, healthy GETs need only one parity shard
+            // (`data_shards + 1` total) to detect any silent/swapped shard corruption via
+            // Reed-Solomon consistency verification. Prefer keeping a local parity shard
+            // engaged to eliminate remote HTTP/HMAC traffic on healthy multi-node reads, and
+            // keep remaining parity shards deferred; if corruption is detected or a shard
+            // fails, `read_next_stripe`/`read_lockstep` engages the remaining deferred parity
+            // shards on demand aligned to the failing stripe for full localization.
+            let preferred_parity = (self.data_shards..self.readers.len())
+                .find(|&idx| {
+                    self.readers[idx].is_some() && matches!(self.read_costs.get(idx).copied(), Some(ShardReadCost::Local))
+                })
+                .or_else(|| (self.data_shards..self.readers.len()).find(|&idx| self.readers[idx].is_some()));
+            for (index, handle) in handles.iter().enumerate().skip(self.data_shards) {
+                if handle.is_some() && Some(index) != preferred_parity {
+                    self.engaged[index] = false;
+                }
+            }
+        }
         self.deferred_handles = handles;
         self
     }
@@ -851,14 +1037,14 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn record_shard_read_result(
-    shards: &mut [Option<Vec<u8>>],
+    shards: &mut [Option<ShardBuf>],
     errs: &mut [Option<Error>],
     retire_readers: &mut ShardIndexes,
     success: &mut usize,
     successful_costs: &mut ShardReadCostCounts,
     i: usize,
     read_cost: ShardReadCost,
-    result: Result<Vec<u8>, Error>,
+    result: Result<ShardBuf, Error>,
     should_retire: bool,
 ) -> bool {
     match result {
@@ -878,6 +1064,13 @@ fn record_shard_read_result(
     }
 }
 
+/// A slow or misaligned shard reader is retired once per stripe of every read
+/// it lags on. The lines name only a shard index, so one per interval with the
+/// suppressed count is enough.
+const RETIRED_READER_LOG_INTERVAL_MS: u64 = 5_000;
+static ABANDONED_READER_LOGS: rustfs_utils::LogThrottle = rustfs_utils::LogThrottle::new(RETIRED_READER_LOG_INTERVAL_MS);
+static UNALIGNED_PARITY_READER_LOGS: rustfs_utils::LogThrottle = rustfs_utils::LogThrottle::new(RETIRED_READER_LOG_INTERVAL_MS);
+
 fn retire_abandoned_readers(errs: &mut [Option<Error>], retire_readers: &mut ShardIndexes, active_readers: &[bool]) {
     for (i, active) in active_readers.iter().enumerate() {
         if !*active {
@@ -888,15 +1081,38 @@ fn retire_abandoned_readers(errs: &mut [Option<Error>], retire_readers: &mut Sha
             errs[i] = Some(Error::from(io::Error::new(ErrorKind::TimedOut, "shard read abandoned after read quorum")));
         }
         retire_readers.push(i);
-        warn!(shard_index = i, "retiring in-flight shard reader after read quorum");
+        if let Some(suppressed) = ABANDONED_READER_LOGS.claim() {
+            warn!(shard_index = i, suppressed, "retiring in-flight shard reader after read quorum");
+        }
     }
 }
+
+const VERIFICATION_QUORUM_STRAGGLER_GRACE_MAX: Duration = Duration::from_millis(350);
 
 fn shard_read_hedge_delay(read_timeout: Duration) -> Option<Duration> {
     if read_timeout.is_zero() {
         None
     } else {
         Some(read_timeout.min(Duration::from_millis(100)))
+    }
+}
+
+/// Bounded post-hedge grace for an extra reconstruction-verification shard once
+/// decode quorum (`data_shards`) has already completed.
+///
+/// Kept strictly below the internode body-stall cutoff (~`read_timeout / 3`) so
+/// a full slow peer (e.g. 4 drives out of 16 in 4x4 EC(12+4)) settles cleanly at
+/// decode quorum without triggering `BodyStalled`, while still waiting for normal
+/// tail-latency verification shards (e.g. 200ms).
+fn verification_quorum_straggler_grace(read_timeout: Duration) -> Option<Duration> {
+    if read_timeout.is_zero() {
+        return None;
+    }
+    let fifth = read_timeout / 5;
+    if fifth.is_zero() {
+        None
+    } else {
+        Some(fifth.min(VERIFICATION_QUORUM_STRAGGLER_GRACE_MAX))
     }
 }
 
@@ -907,7 +1123,7 @@ fn shard_read_hedge_delay(read_timeout: Duration) -> Option<Duration> {
 /// layout from opening every remaining shard at once.  As a read completes the
 /// caller invokes this again, which refills one slot after a failure or a
 /// successful-but-insufficient parity result.
-fn demand_bound_parity_admission_limit(shards: &[Option<Vec<u8>>], active: &[bool], data_shards: usize) -> usize {
+fn demand_bound_parity_admission_limit(shards: &[Option<ShardBuf>], active: &[bool], data_shards: usize) -> usize {
     let missing_data = shards.iter().take(data_shards).filter(|shard| shard.is_none()).count();
     if missing_data == 0 {
         return 0;
@@ -967,6 +1183,15 @@ where
         state.into_parts()
     }
 
+    pub(crate) fn read_shape(&self) -> (usize, usize) {
+        self.readers.iter().flatten().fold((0, 0), |(frames, dispatches), reader| {
+            (
+                frames.saturating_add(reader.last_frame_count()),
+                dispatches.saturating_add(reader.last_read_dispatch_count()),
+            )
+        })
+    }
+
     async fn read_into_state(&mut self, state: &mut StripeReadState) {
         // On the reconstruction-verifying GET path, read every live shard reader
         // in lockstep so all readers advance one block per stripe and stay
@@ -1007,27 +1232,13 @@ where
         let (shards, errs) = state.parts_mut();
         let read_costs = self.read_costs.as_slice();
         let locality_preference_enabled = self.locality_preference_enabled;
-        let low_cost_available = self
-            .readers
-            .iter()
-            .enumerate()
-            .filter(|(index, reader)| {
-                reader.is_some()
-                    && read_costs
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(ShardReadCost::Unknown)
-                        .is_low_cost()
-            })
-            .count();
-        let remote_available = self
-            .readers
-            .iter()
-            .enumerate()
-            .filter(|(index, reader)| {
-                reader.is_some() && read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown).is_remote()
-            })
-            .count();
+        let (mut low_cost_available, mut remote_available) = (0, 0);
+        for (&cost, reader) in read_costs.iter().zip(&self.readers) {
+            if reader.is_some() {
+                low_cost_available += usize::from(cost.is_low_cost());
+                remote_available += usize::from(cost.is_remote());
+            }
+        }
         let mut successful_costs = ShardReadCostCounts::default();
         let mut local_preferred = 0usize;
         let mut fallback_to_remote = 0usize;
@@ -1325,15 +1536,24 @@ where
         self.buffers.ensure_slots(num_readers);
 
         // Engage parity up front when data slots are already known to be
-        // missing (offline at setup or retired on an earlier stripe), so the
-        // substitute reads run in parallel with the surviving data reads.
+        // missing (offline at setup or retired on an earlier stripe), or when
+        // RS verification needs a live parity shard (`self.integrity.is_none()`)
+        // and no engaged parity reader remains, so the substitute reads run in
+        // parallel with the surviving data reads.
+        let need_verification_parity = self.integrity.is_none() && self.erasure.parity_shards > 0;
         let missing_data_readers = self.readers.iter().take(self.data_shards).filter(|r| r.is_none()).count();
-        if missing_data_readers > 0 {
+        let want = if missing_data_readers > 0 {
             // One extra engaged parity beyond the reconstruction quorum keeps
             // reconstruction verification effective: with exactly
             // `data_shards` available shards the verification would silently
             // turn itself off.
-            let want = missing_data_readers + 1;
+            missing_data_readers + 1
+        } else if need_verification_parity {
+            1
+        } else {
+            0
+        };
+        if want > 0 {
             let mut have = (self.data_shards..num_readers)
                 .filter(|&i| self.engaged[i] && self.readers[i].is_some())
                 .count();
@@ -1360,11 +1580,17 @@ where
         }
 
         let data_shards = self.data_shards;
+        let reconstruction_quorum = if need_verification_parity {
+            data_shards + 1
+        } else {
+            data_shards
+        };
 
         let read_timeout = self.read_timeout;
         let metrics_path = self.metrics_path;
         let locality_preference_enabled = self.locality_preference_enabled;
         let stripe_read_start = metrics_path.map(|_| Instant::now());
+        let has_unengaged_parity = (data_shards..num_readers).any(|i| self.readers[i].is_some() && !self.engaged[i]);
 
         let mut retire_readers = ShardIndexes::new();
         let mut scheduled = 0usize;
@@ -1410,6 +1636,7 @@ where
             let hedge_delay = shard_read_hedge_delay(read_timeout);
             let hedge_sleep = hedge_delay.map(tokio::time::sleep);
             tokio::pin!(hedge_sleep);
+            let mut verification_grace_deadline: Option<tokio::time::Instant> = None;
             loop {
                 let item = match hedge_sleep.as_mut().as_pin_mut() {
                     Some(sleep) if !hedged => {
@@ -1429,19 +1656,41 @@ where
                                 // slot is engaged, so `sets` already holds data + parity
                                 // and this stops one slow shard from stalling the stripe
                                 // (and the GET's first byte) for the full read timeout
-                                // (backlog#1156). Otherwise keep waiting — the straggler
-                                // may be the verification source, or the only route to
-                                // quorum on a degraded stripe.
+                                // (backlog#1156). Otherwise, if decode quorum (`data_shards`)
+                                // is already present, wait a bounded grace for an extra
+                                // verification shard before retiring severely stalled peers.
                                 let succeeded = shards.iter().filter(|shard| shard.is_some()).count();
                                 let data_missing = shards.iter().take(data_shards).any(|shard| shard.is_none());
-                                if !data_missing || succeeded > data_shards {
+                                // When RS verification requires a parity shard (`need_verification_parity`),
+                                // only break on `!data_missing` if an unengaged deferred parity shard exists
+                                // for immediate post-hedge substitution; otherwise wait the bounded
+                                // `verification_quorum_straggler_grace` so the sole parity shard is not
+                                // retired prematurely at the 100ms hedge.
+                                if succeeded >= reconstruction_quorum
+                                    || (!data_missing && (!need_verification_parity || has_unengaged_parity))
+                                {
                                     break;
+                                }
+                                if succeeded >= data_shards {
+                                    verification_grace_deadline = verification_quorum_straggler_grace(read_timeout)
+                                        .map(|grace| tokio::time::Instant::now() + grace);
                                 }
                                 continue;
                             }
                         }
                     }
-                    _ => sets.next().await,
+                    _ => match verification_grace_deadline {
+                        Some(deadline) => {
+                            tokio::select! {
+                                biased;
+                                item = sets.next() => item,
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    break;
+                                }
+                            }
+                        }
+                        None => sets.next().await,
+                    },
                 };
                 let Some((i, _read_cost, result, _should_retire)) = item else {
                     break;
@@ -1473,10 +1722,23 @@ where
                 if hedged {
                     let succeeded = shards.iter().filter(|shard| shard.is_some()).count();
                     let data_missing = shards.iter().take(data_shards).any(|shard| shard.is_none());
-                    if !data_missing || succeeded > data_shards {
+                    if succeeded >= reconstruction_quorum
+                        || (!data_missing && (!need_verification_parity || has_unengaged_parity))
+                    {
                         break;
                     }
+                    if verification_grace_deadline.is_none() && succeeded >= data_shards {
+                        verification_grace_deadline =
+                            verification_quorum_straggler_grace(read_timeout).map(|grace| tokio::time::Instant::now() + grace);
+                    }
                 }
+            }
+        }
+
+        // Real peer read errors retire their slot permanently; never reopen them.
+        for &i in &retire_readers {
+            if let Some(reopener) = self.deferred_reopeners.get_mut(i) {
+                *reopener = None;
             }
         }
 
@@ -1506,16 +1768,33 @@ where
         // default (`RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE` off) every parity
         // slot is already engaged, so `!self.engaged[idx]` finds nothing and this
         // loop is a no-op — the hedged data shard is reconstructed from the parity
-        // already read above. It only substitutes deferred parity in the
-        // data-shards-only path (backlog#923).
+        // already read above. Previously hedged or setup-skipped slow shards are
+        // reopened only when surviving healthy shards fall below `data_shards`.
         loop {
             let success_now = shards.iter().filter(|shard| shard.is_some()).count();
             let data_shard_missing = shards.iter().take(data_shards).any(|shard| shard.is_none());
-            if !data_shard_missing || success_now > data_shards {
+            let still_need_verification_parity = need_verification_parity && success_now < reconstruction_quorum;
+            if (!data_shard_missing && !still_need_verification_parity) || success_now >= reconstruction_quorum {
                 break;
             }
             let deferred_parity = (data_shards..num_readers).find(|&i| self.readers[i].is_some() && !self.engaged[i]);
-            let Some(idx) = deferred_parity.or_else(|| self.hedged_readers.iter().position(|hedged| *hedged)) else {
+            let fallback_reopen = if success_now < data_shards {
+                self.hedged_readers
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, &was_hedged)| (was_hedged && errs[i].is_none()).then_some(i))
+                    .or_else(|| {
+                        (0..num_readers).find(|&i| {
+                            self.readers[i].is_none()
+                                && shards[i].is_none()
+                                && errs[i].is_none()
+                                && self.deferred_reopeners.get(i).is_some_and(Option::is_some)
+                        })
+                    })
+            } else {
+                None
+            };
+            let Some(idx) = deferred_parity.or(fallback_reopen) else {
                 break;
             };
             if self.hedged_readers[idx] {
@@ -1527,6 +1806,15 @@ where
                 if self.readers[idx].is_none() {
                     continue;
                 }
+            } else if self.readers[idx].is_none() {
+                // Setup skipped a deprioritized/straggler shard to avoid
+                // stalling healthy reads. Reopen it once only when surviving
+                // shards drop below decode quorum.
+                self.readers[idx] = self.deferred_reopeners[idx].take().and_then(|reopen| reopen(stripe_index));
+                if self.readers[idx].is_none() {
+                    continue;
+                }
+                self.engaged[idx] = true;
             } else if !self.try_engage_parity(idx, stripe_index) {
                 continue;
             }
@@ -1553,6 +1841,9 @@ where
                 Err(e) => {
                     errs[i] = Some(e);
                     retire_readers.push(i);
+                    if let Some(reopener) = self.deferred_reopeners.get_mut(i) {
+                        *reopener = None;
+                    }
                     failed += 1;
                 }
             }
@@ -1605,6 +1896,11 @@ where
         let missing_data_readers = self.readers.iter().take(self.data_shards).filter(|r| r.is_none()).count();
 
         let data_shards = self.data_shards;
+        let reconstruction_quorum = if self.integrity.is_some() {
+            data_shards
+        } else {
+            data_shards + 1
+        };
         let read_timeout = self.read_timeout;
         let metrics_path = self.metrics_path;
         let stripe_read_start = metrics_path.map(|_| Instant::now());
@@ -1732,7 +2028,7 @@ where
                 // parity candidates and race them now.
                 let data_missing = shards.iter().take(data_shards).any(|shard| shard.is_none());
                 data_failure_seen |= errs.iter().take(data_shards).any(Option::is_some);
-                if data_missing && success <= data_shards {
+                if data_missing && success < reconstruction_quorum {
                     let launched = self.launch_demand_bound_parity(
                         stripe_index,
                         demand_bound_parity_admission_limit(shards, &active, data_shards),
@@ -1802,6 +2098,9 @@ where
                         // fail a stripe that later reaches a real quorum.
                         self.engaged[i] = false;
                     } else {
+                        if let Some(evidence) = &self.repair_evidence {
+                            evidence.observe(&[Some(e.clone())]);
+                        }
                         errs[i] = Some(e);
                         // Lockstep cannot safely reuse a reader after any
                         // error, even when the low-level classifier called it
@@ -1819,7 +2118,7 @@ where
             // candidate at once.  Pending data futures stay in `sets` and can
             // still win the race if the source recovers.
             let data_missing = shards.iter().take(data_shards).any(|shard| shard.is_none());
-            if data_missing && success <= data_shards && (result_failed || fallback_admitted) {
+            if data_missing && success < reconstruction_quorum && (result_failed || fallback_admitted) {
                 let launched = self.launch_demand_bound_parity(
                     stripe_index,
                     demand_bound_parity_admission_limit(shards, &active, data_shards),
@@ -1850,7 +2149,7 @@ where
             if !data_missing {
                 break;
             }
-            if fallback_admitted && succeeded > data_shards {
+            if (fallback_admitted || data_failure_seen) && succeeded >= reconstruction_quorum {
                 break;
             }
         }
@@ -2008,21 +2307,82 @@ where
             self.engaged[idx] = true;
             true
         } else {
-            warn!(
-                shard_index = idx,
-                stripe_index, "retiring parity reader that cannot be aligned to the current stripe"
-            );
+            if let Some(suppressed) = UNALIGNED_PARITY_READER_LOGS.claim() {
+                warn!(
+                    shard_index = idx,
+                    stripe_index, suppressed, "retiring parity reader that cannot be aligned to the current stripe"
+                );
+            }
             self.readers[idx] = None;
             false
         }
     }
 
-    pub fn recycle_shards(&mut self, shards: &mut [Option<Vec<u8>>]) {
+    pub fn recycle_shards(&mut self, shards: &mut [Option<ShardBuf>]) {
         for (i, reader) in self.readers.iter().enumerate() {
             if reader.is_some()
                 && let Some(buf) = shards.get_mut(i).and_then(Option::take)
             {
                 self.buffers.put(i, buf);
+            }
+        }
+    }
+
+    async fn engage_remaining_deferred_parity_for_stripe(
+        &mut self,
+        shards: &mut [Option<ShardBuf>],
+        errs: &mut [Option<Error>],
+        shard_len: usize,
+    ) -> bool {
+        let current_stripe = self.stripe_index.saturating_sub(1);
+        let mut engaged_extra = false;
+        for idx in self.data_shards..self.readers.len() {
+            if self.readers[idx].is_some() && !self.engaged[idx] && self.try_engage_parity(idx, current_stripe) {
+                let read_cost = self.read_costs.get(idx).copied().unwrap_or(ShardReadCost::Unknown);
+                let recycled_buf = Some(self.buffers.take(idx, shard_len));
+                let (i, _cost, result, _should_retire) = read_shard(
+                    idx,
+                    read_cost,
+                    &mut self.readers[idx],
+                    recycled_buf,
+                    shard_len,
+                    self.data_shards,
+                    self.read_timeout,
+                    self.metrics_path,
+                )
+                .await;
+                match result {
+                    Ok(buf) => {
+                        if let Some(slot) = shards.get_mut(i) {
+                            *slot = Some(buf);
+                        }
+                        engaged_extra = true;
+                    }
+                    Err(err) => {
+                        if let Some(slot) = errs.get_mut(i) {
+                            *slot = Some(err);
+                        }
+                        self.readers[i] = None;
+                        if let Some(reopener) = self.deferred_reopeners.get_mut(i) {
+                            *reopener = None;
+                        }
+                    }
+                }
+            }
+        }
+        engaged_extra
+    }
+
+    fn retire_corrupt_shards(&mut self, bad_indices: &[usize]) {
+        for &idx in bad_indices {
+            if idx < self.readers.len() {
+                self.readers[idx] = None;
+            }
+            if let Some(reopener) = self.deferred_reopeners.get_mut(idx) {
+                *reopener = None;
+            }
+            if let Some(hedged) = self.hedged_readers.get_mut(idx) {
+                *hedged = false;
             }
         }
     }
@@ -2043,19 +2403,70 @@ where
         if let Some(evidence) = &self.repair_evidence {
             evidence.observe(state.parts_mut().1);
         }
-        if state.can_decode()
-            && let Some(proof) = &self.integrity
-        {
-            let result = match stripe {
-                Some(stripe) => proof.reconstruction_proof(stripe, state.shards_mut()).await,
-                None => Err(io::Error::new(ErrorKind::InvalidData, "invalid integrity stripe offset")),
-            };
-            match result {
-                Ok(proof) => state.integrity = proof,
-                Err(_) => {
-                    let (shards, errors) = state.parts_mut();
-                    shards.iter_mut().for_each(|shard| *shard = None);
-                    errors.fill(Some(Error::FileCorrupt));
+        if state.can_decode() {
+            if let Some(proof) = &self.integrity {
+                let result = match stripe {
+                    Some(stripe) => proof.reconstruction_proof(stripe, state.shards_mut()).await,
+                    None => Err(io::Error::new(ErrorKind::InvalidData, "invalid integrity stripe offset")),
+                };
+                match result {
+                    Ok(proof) => state.integrity = proof,
+                    Err(_) => {
+                        let (shards, errors) = state.parts_mut();
+                        shards.iter_mut().for_each(|shard| *shard = None);
+                        errors.fill(Some(Error::FileCorrupt));
+                    }
+                }
+            } else if self.verify_reconstruction && self.erasure.parity_shards > 0 && state.available_shards() > self.data_shards
+            {
+                let shard_len = state.shards_mut().iter().flatten().map(ShardBuf::len).max().unwrap_or(0);
+                if shard_len > 0 {
+                    let mut localize_result = self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
+                        state.shards_mut(),
+                        shard_len,
+                        super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                    );
+                    if localize_result.is_err() {
+                        // A single verification parity shard detected an inconsistency, but
+                        // localizing which shard is corrupt requires `>= data_shards + 2`
+                        // shards. Engage all remaining deferred parity shards aligned to this
+                        // stripe and re-run localization with the full available shard set.
+                        let (shards, errors) = state.parts_mut();
+                        if self
+                            .engage_remaining_deferred_parity_for_stripe(shards, errors, shard_len)
+                            .await
+                        {
+                            localize_result = self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
+                                state.shards_mut(),
+                                shard_len,
+                                super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                            );
+                        }
+                    }
+                    match localize_result {
+                        Ok(bad_indices) => {
+                            if !bad_indices.is_empty() {
+                                let (_, errors) = state.parts_mut();
+                                for &idx in &bad_indices {
+                                    if idx < errors.len() {
+                                        errors[idx] = Some(Error::FileCorrupt);
+                                    }
+                                }
+                                self.retire_corrupt_shards(&bad_indices);
+                                if let Some(evidence) = &self.repair_evidence {
+                                    evidence.observe(&[Some(Error::FileCorrupt)]);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let (shards, errors) = state.parts_mut();
+                            shards.iter_mut().for_each(|shard| *shard = None);
+                            errors.fill(None);
+                            if let Some(slot) = errors.first_mut() {
+                                *slot = Some(Error::Io(err));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2071,7 +2482,7 @@ where
 }
 
 /// Get the total length of data blocks
-fn get_data_block_len(shards: &[Option<Vec<u8>>], data_blocks: usize) -> usize {
+fn get_data_block_len(shards: &[Option<ShardBuf>], data_blocks: usize) -> usize {
     let mut size = 0;
     for shard in shards.iter().take(data_blocks).flatten() {
         size += shard.len();
@@ -2097,7 +2508,7 @@ where
 /// Write data blocks from encoded blocks to target, supporting offset and length
 async fn write_data_blocks<W>(
     writer: &mut W,
-    en_blocks: &[Option<Vec<u8>>],
+    en_blocks: &mut [Option<ShardBuf>],
     data_blocks: usize,
     mut offset: usize,
     length: usize,
@@ -2154,8 +2565,10 @@ where
     let mut total_written = 0;
     let mut write_left = length;
 
-    for block_op in &en_blocks[..data_blocks] {
-        let Some(block) = block_op else {
+    let emitter_offered = crate::erasure::codec::shard_emit::shard_emitter_offered();
+    let mut emitted_any = false;
+    for block_op in en_blocks[..data_blocks].iter_mut() {
+        let Some(block) = block_op.as_ref() else {
             let reason = GetObjectFailureReason::ShortRead;
             error!(
                 data_blocks,
@@ -2174,11 +2587,44 @@ where
             continue;
         }
 
-        let block_slice = &block[offset..];
+        let block_len = block.len();
+        let start = offset;
         offset = 0;
 
-        let write_len = write_left.min(block_slice.len());
+        let write_len = write_left.min(block_len - start);
         let write_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
+        // Zero-copy emit: a consumer that can send straight out of registered
+        // arena memory takes the whole shard; the bytes still go out in order.
+        // The three counters (zero duration, one per decision) show in the
+        // stage summary how many shards an emitter saw, how many lived in the
+        // arena and how many it took.
+        if emitter_offered && write_stage_start.is_some() {
+            rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_offered", 0.0);
+            if block.is_arena() {
+                rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_arena", 0.0);
+            }
+        }
+        if emitter_offered
+            && block.is_arena()
+            && crate::erasure::codec::shard_emit::emit_shard(block_op, start..start + write_len).await?
+        {
+            if write_stage_start.is_some() {
+                rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_taken", 0.0);
+            }
+            if let Some(write_stage_start) = write_stage_start {
+                rustfs_io_metrics::record_get_object_duplex_backpressure_duration(write_stage_start.elapsed().as_secs_f64());
+            }
+            emitted_any = true;
+            total_written += write_len;
+            write_left -= write_len;
+            if write_left == 0 {
+                crate::erasure::codec::shard_emit::flush_shards().await?;
+                return Ok(total_written);
+            }
+            continue;
+        }
+        let block = block_op.as_ref().expect("the shard was not taken");
+        let block_slice = &block[start..];
         if let Err(e) = writer.write_all(&block_slice[..write_len]).await {
             if let Some(write_stage_start) = write_stage_start {
                 rustfs_io_metrics::record_get_object_duplex_backpressure_duration(write_stage_start.elapsed().as_secs_f64());
@@ -2216,6 +2662,9 @@ where
         write_left -= write_len;
 
         if write_left == 0 {
+            if emitted_any {
+                crate::erasure::codec::shard_emit::flush_shards().await?;
+            }
             return Ok(total_written);
         }
     }
@@ -2248,7 +2697,7 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new())
+            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new(), None)
             .await;
         (outcome.written, outcome.error)
     }
@@ -2268,7 +2717,17 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, Some(read_costs), Vec::new(), Vec::new())
+            .decode_inner(
+                writer,
+                readers,
+                offset,
+                length,
+                total_length,
+                Some(read_costs),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
             .await;
         (outcome.written, outcome.error)
     }
@@ -2337,6 +2796,7 @@ impl Erasure {
                 read_costs,
                 deferred_handles,
                 deferred_reopeners,
+                None,
             )
             .await;
         (outcome.written, outcome.error)
@@ -2367,8 +2827,338 @@ impl Erasure {
             read_costs,
             deferred_handles,
             deferred_reopeners,
+            None,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal<W, R>(
+        &self,
+        writer: &mut W,
+        readers: Vec<Option<BitrotReader<R>>>,
+        offset: usize,
+        length: usize,
+        total_length: usize,
+        read_costs: Option<Vec<ShardReadCost>>,
+        deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
+        deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        exact_quorum_signal: &std::sync::atomic::AtomicBool,
+    ) -> DecodeOutcome
+    where
+        W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
+    {
+        self.decode_inner(
+            writer,
+            readers,
+            offset,
+            length,
+            total_length,
+            read_costs,
+            deferred_handles,
+            deferred_reopeners,
+            Some(exact_quorum_signal),
+        )
+        .await
+    }
+
+    /// Decode a range that was opened as one q-aligned slice of every data
+    /// shard. The caller supplies the output offset within the concatenated
+    /// q-slices (`shard_index * read_shard_size + offset_in_shard`). Keeping
+    /// this path separate from `decode_inner` preserves the normal full-shard
+    /// reader geometry for legacy and full-object GETs.
+    /// `allow_direct_data_shard` requires the caller to have established its
+    /// metadata/open quorum and enabled frame authentication; policies requiring
+    /// reconstruction evidence must leave it false.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn decode_quantized_range_with_stripe_handles_and_reopeners<W, R>(
+        &self,
+        writer: &mut W,
+        mut readers: Vec<Option<BitrotReader<R>>>,
+        output_offset: usize,
+        length: usize,
+        read_shard_size: usize,
+        read_costs: Option<Vec<ShardReadCost>>,
+        mut deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
+        mut deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        allow_direct_data_shard: bool,
+    ) -> DecodeOutcome
+    where
+        W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
+    {
+        if readers.len() != self.data_shards + self.parity_shards {
+            record_get_object_pipeline_failure(GET_STAGE_RANGE, GetObjectFailureReason::RangeOrLengthInvalid);
+            return DecodeOutcome {
+                error: Some(io::Error::new(ErrorKind::InvalidInput, "Invalid number of readers")),
+                ..Default::default()
+            };
+        }
+        if read_shard_size == 0 {
+            record_get_object_pipeline_failure(GET_STAGE_RANGE, GetObjectFailureReason::RangeOrLengthInvalid);
+            return DecodeOutcome {
+                error: Some(io::Error::new(ErrorKind::InvalidInput, "quantized shard size must be non-zero")),
+                ..Default::default()
+            };
+        }
+        let Some(required_len) = output_offset.checked_add(length) else {
+            record_get_object_pipeline_failure(GET_STAGE_RANGE, GetObjectFailureReason::RangeOrLengthInvalid);
+            return DecodeOutcome {
+                error: Some(io::Error::new(ErrorKind::InvalidInput, "quantized output range overflows")),
+                ..Default::default()
+            };
+        };
+        let Some(max_len) = self.data_shards.checked_mul(read_shard_size) else {
+            record_get_object_pipeline_failure(GET_STAGE_RANGE, GetObjectFailureReason::RangeOrLengthInvalid);
+            return DecodeOutcome {
+                error: Some(io::Error::new(ErrorKind::InvalidInput, "quantized shard geometry overflows")),
+                ..Default::default()
+            };
+        };
+        if required_len > max_len {
+            record_get_object_pipeline_failure(GET_STAGE_RANGE, GetObjectFailureReason::RangeOrLengthInvalid);
+            return DecodeOutcome {
+                error: Some(io::Error::new(ErrorKind::InvalidInput, "quantized output range exceeds shard geometry")),
+                ..Default::default()
+            };
+        }
+        if length == 0 {
+            return DecodeOutcome::default();
+        }
+
+        let target_shard = output_offset / read_shard_size;
+        let within_shard = output_offset % read_shard_size;
+        // The caller has already established the normal metadata and reader-
+        // open quorum. A healthy systematic shard can serve a single-shard
+        // range after authenticating every frame in its opened q-slice. Other
+        // data shards contain no requested bytes; read them only if this shard
+        // fails and reconstruction becomes necessary. Protected layouts and
+        // policies requiring reconstruction evidence keep the quorum decoder.
+        if allow_direct_data_shard
+            && !self.uses_legacy_codec()
+            && length <= read_shard_size - within_shard
+            && readers.iter().flatten().all(|reader| reader.integrity_proof().is_none())
+            && let Some(mut direct_reader) = readers[target_shard].take()
+        {
+            let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+            let metrics_path = (stage_metrics_enabled || rustfs_io_metrics::get_stage_local_summary_enabled())
+                .then_some(GET_OBJECT_PATH_LEGACY_DUPLEX);
+            let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
+            let read_cost = read_costs
+                .as_ref()
+                .and_then(|costs| costs.get(target_shard))
+                .copied()
+                .unwrap_or(ShardReadCost::Unknown);
+            let read_timeout = get_object_disk_read_timeout();
+            let mut direct_read = Box::pin(read_shard_result(
+                target_shard,
+                read_cost,
+                &mut direct_reader,
+                None,
+                read_shard_size,
+                self.data_shards,
+                read_timeout,
+                metrics_path,
+            ));
+            let initial_result = if let Some(delay) = shard_read_hedge_delay(read_timeout) {
+                tokio::select! {
+                    biased;
+                    result = &mut direct_read => Some(result.0),
+                    _ = tokio::time::sleep(delay) => None,
+                }
+            } else {
+                Some((&mut direct_read).await.0)
+            };
+            let mut outcome = DecodeOutcome::default();
+            let selected_data;
+            match initial_result {
+                Some(Ok(data)) => selected_data = Some((data, within_shard)),
+                initial_result => {
+                    let repair = Arc::new(ShardReadRepair::default());
+                    // Keep a pending target alive through its real deadline.
+                    // The hedge only admits competing reconstruction; it is
+                    // not evidence that this healthy source is missing.
+                    if let Some(handle) = deferred_handles.get_mut(target_shard) {
+                        *handle = None;
+                    }
+                    if let Some(reopener) = deferred_reopeners.get_mut(target_shard) {
+                        *reopener = None;
+                    }
+                    if let Some(Err(error)) = &initial_result {
+                        repair.observe(&[Some(error.clone())]);
+                    }
+                    // Buffer at most one requested data-shard slice. Neither
+                    // contender writes to the downstream until authenticated
+                    // direct bytes or a complete verified quorum has won.
+                    let mut fallback_data = Vec::with_capacity(length);
+                    let mut fallback = Box::pin(self.decode_quantized_range_quorum(
+                        &mut fallback_data,
+                        readers,
+                        output_offset,
+                        length,
+                        read_shard_size,
+                        read_costs,
+                        deferred_handles,
+                        deferred_reopeners,
+                        Some(target_shard),
+                        Arc::clone(&repair),
+                    ));
+                    if initial_result.is_some() {
+                        outcome = (&mut fallback).await;
+                        drop(fallback);
+                        selected_data = (outcome.written == length).then_some((fallback_data.into(), 0));
+                    } else {
+                        let race = tokio::select! {
+                            biased;
+                            result = &mut direct_read => Ok(result.0),
+                            outcome = &mut fallback => Err(outcome),
+                        };
+                        match race {
+                            Ok(Ok(data)) => {
+                                drop(fallback);
+                                selected_data = Some((data, within_shard));
+                            }
+                            Ok(Err(error)) => {
+                                repair.observe(&[Some(error)]);
+                                outcome = (&mut fallback).await;
+                                drop(fallback);
+                                selected_data = (outcome.written == length).then_some((fallback_data.into(), 0));
+                            }
+                            Err(fallback_outcome) => {
+                                drop(fallback);
+                                if fallback_outcome.written == length {
+                                    outcome = fallback_outcome;
+                                    selected_data = Some((fallback_data.into(), 0));
+                                } else {
+                                    // A failed alternative quorum must not vote
+                                    // away a still-pending healthy target.
+                                    match (&mut direct_read).await.0 {
+                                        Ok(data) => selected_data = Some((data, within_shard)),
+                                        Err(error) => {
+                                            repair.observe(&[Some(error)]);
+                                            outcome = fallback_outcome;
+                                            selected_data = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    outcome.repair = repair.snapshot();
+                }
+            }
+            drop(direct_read);
+            outcome.frame_count = outcome.frame_count.saturating_add(direct_reader.last_frame_count());
+            outcome.read_dispatch_count = outcome
+                .read_dispatch_count
+                .saturating_add(direct_reader.last_read_dispatch_count());
+            record_get_stage_duration_if_enabled(GET_OBJECT_PATH_LEGACY_DUPLEX, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
+            if let Some((data, start)) = selected_data {
+                let emit_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
+                let result = writer.write_all(&data[start..start + length]).await;
+                record_get_stage_duration_if_enabled(GET_OBJECT_PATH_LEGACY_DUPLEX, GET_STAGE_EMIT, emit_stage_start);
+                if let Err(error) = result {
+                    outcome.written = 0;
+                    outcome.error = Some(error);
+                } else {
+                    outcome.written = length;
+                }
+            }
+            return outcome;
+        }
+        self.decode_quantized_range_quorum(
+            writer,
+            readers,
+            output_offset,
+            length,
+            read_shard_size,
+            read_costs,
+            deferred_handles,
+            deferred_reopeners,
+            None,
+            Arc::new(ShardReadRepair::default()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decode_quantized_range_quorum<W, R>(
+        &self,
+        writer: &mut W,
+        readers: Vec<Option<BitrotReader<R>>>,
+        output_offset: usize,
+        length: usize,
+        read_shard_size: usize,
+        read_costs: Option<Vec<ShardReadCost>>,
+        deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
+        deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        pending_target: Option<usize>,
+        repair: Arc<ShardReadRepair>,
+    ) -> DecodeOutcome
+    where
+        W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
+    {
+        let metrics_path = Some(GET_OBJECT_PATH_LEGACY_DUPLEX);
+        let mut reader =
+            ParallelReader::new_for_quantized_decode(readers, self.clone(), read_shard_size, metrics_path, read_costs)
+                .with_deferred_parity_handles(deferred_handles)
+                .with_deferred_parity_reopeners(deferred_reopeners)
+                .with_repair_evidence(Arc::clone(&repair));
+        let integrity = reader.integrity.clone();
+        // The q-range reader still verifies each bitrot frame.  Requiring an
+        // additional reconstruction source for a healthy range would defeat
+        // demand-bound parity and turn every request back into an all-shard
+        // read; parity is admitted by the lockstep reader only when data is
+        // missing or fails verification.
+        let require_surplus_source = false;
+
+        let stripe_read_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
+        let (mut shards, mut errs) = reader.read().await;
+        if let Some(target_shard) = pending_target {
+            // This slot is owned by the direct contender, rather than missing
+            // from storage. Clear only its synthetic error; actual successful
+            // shards still determine the reconstruction quorum below.
+            errs[target_shard] = None;
+        }
+        let (frame_count, read_dispatch_count) = reader.read_shape();
+        record_get_stage_duration_if_enabled(GET_OBJECT_PATH_LEGACY_DUPLEX, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
+        let exact_quorum = shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+        let mut written = 0;
+        let mut ret_err = None;
+        let flow = self
+            .emit_decoded_stripe(
+                writer,
+                &mut shards,
+                &mut errs,
+                output_offset,
+                length,
+                &mut written,
+                &mut ret_err,
+                &repair,
+                rustfs_io_metrics::get_stage_metrics_enabled(),
+                require_surplus_source,
+                integrity.as_ref(),
+                0,
+                Some(&mut reader),
+            )
+            .await;
+        if matches!(flow, StripeFlow::Continue) {
+            reader.recycle_shards(&mut shards);
+        }
+        if ret_err.is_none() && written < length {
+            ret_err = Some(Error::LessData.into());
+        }
+
+        DecodeOutcome {
+            written,
+            error: ret_err,
+            exact_quorum,
+            repair: repair.snapshot(),
+            frame_count,
+            read_dispatch_count,
+        }
     }
 
     /// Reconstruct and emit one already-read stripe.
@@ -2381,11 +3171,11 @@ impl Erasure {
     /// caller owns that, because under prefetch the buffers must not return to
     /// the pool until the overlapping next-stripe read has claimed its own.
     #[allow(clippy::too_many_arguments)]
-    async fn emit_decoded_stripe<W>(
+    async fn emit_decoded_stripe<W, R>(
         &self,
         writer: &mut W,
-        shards: &mut [Option<Vec<u8>>],
-        errs: &[Option<Error>],
+        shards: &mut [Option<ShardBuf>],
+        errs: &mut [Option<Error>],
         block_offset: usize,
         block_length: usize,
         written: &mut usize,
@@ -2395,9 +3185,11 @@ impl Erasure {
         require_surplus_source: bool,
         integrity: Option<&std::sync::Arc<crate::io_support::shard_integrity::PartProofReader>>,
         request_offset: usize,
+        mut parity_fallback: Option<&mut ParallelReader<R>>,
     ) -> StripeFlow
     where
         W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
     {
         repair.observe(errs);
         if ret_err.is_none()
@@ -2447,8 +3239,43 @@ impl Erasure {
         } else {
             None
         };
-        let decode_result = if require_surplus_source {
-            self.decode_data_with_reconstruction_verification_for_lockstep(shards)
+        let decode_result = if proof.is_none() && self.parity_shards > 0 && available_shards > self.data_shards {
+            let stripe_shard_len = shards.iter().flatten().map(ShardBuf::len).max().unwrap_or(0);
+            let mut localize_result = self.verify_and_localize_corrupt_shard_buffers_with_budget(
+                shards,
+                stripe_shard_len,
+                super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+            );
+            if localize_result.is_err()
+                && let Some(fallback_reader) = parity_fallback.as_deref_mut()
+                && fallback_reader
+                    .engage_remaining_deferred_parity_for_stripe(shards, errs, stripe_shard_len)
+                    .await
+            {
+                localize_result = self.verify_and_localize_corrupt_shard_buffers_with_budget(
+                    shards,
+                    stripe_shard_len,
+                    super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                );
+            }
+            match localize_result {
+                Ok(bad_indices) => {
+                    if !bad_indices.is_empty() {
+                        if let Some(fallback_reader) = parity_fallback {
+                            fallback_reader.retire_corrupt_shards(&bad_indices);
+                        }
+                        repair.observe(&[Some(Error::FileCorrupt)]);
+                        Ok(true)
+                    } else if require_surplus_source {
+                        self.decode_data_with_reconstruction_verification_for_lockstep(shards)
+                    } else {
+                        self.decode_data_with_reconstruction_verification(shards)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else if require_surplus_source {
+            self.decode_data_with_reconstruction_verification_for_lockstep_with_proof(shards, proof.is_some())
         } else {
             self.decode_data_with_reconstruction_verification(shards)
         };
@@ -2527,6 +3354,7 @@ impl Erasure {
         read_costs: Option<Vec<ShardReadCost>>,
         deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
         deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        exact_quorum_signal: Option<&std::sync::atomic::AtomicBool>,
     ) -> DecodeOutcome
     where
         W: AsyncWrite + Send + Sync + Unpin,
@@ -2596,7 +3424,9 @@ impl Erasure {
         // the ordinary GET read quorum. Only the opt-in GET rollout requires a
         // surplus source; available surplus shards and integrity proofs are
         // still verified before any reconstructed copy bytes are emitted.
-        let require_surplus_source = reader.demand_bound_lockstep && matches!(decode_read_policy(), DecodeReadPolicy::Default);
+        let require_surplus_source = integrity.is_none()
+            && get_lockstep_data_shards_only_enabled()
+            && matches!(decode_read_policy(), DecodeReadPolicy::Default);
 
         let start = offset / self.block_size;
         let end = end_offset.saturating_sub(1) / self.block_size;
@@ -2656,10 +3486,14 @@ impl Erasure {
 
                 for idx in 0..blocks.len() {
                     let (block_offset, block_length) = blocks[idx];
-                    let Some((mut shards, errs)) = current.take() else {
+                    let Some((mut shards, mut errs)) = current.take() else {
                         break;
                     };
-                    exact_quorum |= shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                    let stripe_exact_quorum = shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                    exact_quorum |= stripe_exact_quorum;
+                    if stripe_exact_quorum && let Some(signal) = exact_quorum_signal {
+                        signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
 
                     if idx + 1 < blocks.len() {
                         // Overlap: read stripe idx+1 while reconstructing/emitting idx.
@@ -2692,10 +3526,10 @@ impl Erasure {
                         // drop is what cancels the still-in-flight prefetch read.
                         let (flow, next): (Option<StripeFlow>, Option<StripeReadOutput>) = {
                             let read_fut = read_stripe_timed(&mut reader, stage_metrics_enabled);
-                            let emit_fut = self.emit_decoded_stripe(
+                            let emit_fut = self.emit_decoded_stripe::<_, R>(
                                 writer,
                                 &mut shards,
-                                &errs,
+                                &mut errs,
                                 block_offset,
                                 block_length,
                                 &mut written,
@@ -2705,6 +3539,7 @@ impl Erasure {
                                 require_surplus_source,
                                 integrity.as_ref(),
                                 offset,
+                                None,
                             );
                             tokio::pin!(read_fut);
                             tokio::pin!(emit_fut);
@@ -2743,10 +3578,10 @@ impl Erasure {
                     } else {
                         // Final stripe: nothing left to prefetch.
                         match self
-                            .emit_decoded_stripe(
+                            .emit_decoded_stripe::<_, R>(
                                 writer,
                                 &mut shards,
-                                &errs,
+                                &mut errs,
                                 block_offset,
                                 block_length,
                                 &mut written,
@@ -2756,6 +3591,7 @@ impl Erasure {
                                 require_surplus_source,
                                 integrity.as_ref(),
                                 offset,
+                                None,
                             )
                             .await
                         {
@@ -2778,8 +3614,12 @@ impl Erasure {
 
                 let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
                 let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-                let (mut shards, errs) = reader.read().await;
-                exact_quorum |= shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                let (mut shards, mut errs) = reader.read().await;
+                let stripe_exact_quorum = shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                exact_quorum |= stripe_exact_quorum;
+                if stripe_exact_quorum && let Some(signal) = exact_quorum_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 record_get_stage_duration_if_enabled(
                     GET_OBJECT_PATH_LEGACY_DUPLEX,
                     GET_STAGE_STRIPE_READ,
@@ -2790,7 +3630,7 @@ impl Erasure {
                     .emit_decoded_stripe(
                         writer,
                         &mut shards,
-                        &errs,
+                        &mut errs,
                         block_offset,
                         block_length,
                         &mut written,
@@ -2800,6 +3640,7 @@ impl Erasure {
                         require_surplus_source,
                         integrity.as_ref(),
                         offset,
+                        Some(&mut reader),
                     )
                     .await
                 {
@@ -2820,6 +3661,8 @@ impl Erasure {
             error: ret_err,
             exact_quorum,
             repair,
+            frame_count: 0,
+            read_dispatch_count: 0,
         }
     }
 }
@@ -2827,6 +3670,29 @@ impl Erasure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning is bounded; the retirement is not. Every call retires every
+    /// reader still in flight and records why, however many calls came before.
+    #[test]
+    fn abandoned_readers_are_retired_on_every_call_while_their_log_is_bounded() {
+        let active_readers = [true, false, true, true];
+        for _ in 0..1_000 {
+            let mut errs: Vec<Option<Error>> = vec![None, None, Some(Error::other("already failed")), None];
+            let mut retire_readers = ShardIndexes::new();
+            retire_abandoned_readers(&mut errs, &mut retire_readers, &active_readers);
+
+            assert_eq!(retire_readers.as_slice(), &[0, 2, 3]);
+            assert!(errs[1].is_none(), "an inactive reader is left alone");
+            assert!(errs[0].is_some() && errs[3].is_some(), "an abandoned reader gets its timeout error");
+            assert!(
+                errs[2]
+                    .as_ref()
+                    .is_some_and(|error| error.to_string().contains("already failed")),
+                "an existing error is kept"
+            );
+        }
+        assert!(ABANDONED_READER_LOGS.claim().is_none(), "the burst used the window");
+    }
     use crate::{
         disk::error::DiskError,
         erasure::coding::{BitrotReader, BitrotWriter},
@@ -2947,6 +3813,373 @@ mod tests {
                 self.bytes_read.fetch_add(delta, Ordering::SeqCst);
             }
             result
+        }
+    }
+
+    async fn quantized_counting_readers(
+        erasure: &Erasure,
+        data: &[u8],
+        frame_size: usize,
+        slice_offset: usize,
+        slice_length: usize,
+        corrupt_shard: Option<usize>,
+    ) -> (Vec<Option<BitrotReader<CountingShardReader>>>, Vec<Arc<AtomicUsize>>) {
+        let shards = erasure.encode_data(data).expect("quantized fixture must encode");
+        let mut readers = Vec::with_capacity(shards.len());
+        let mut counters = Vec::with_capacity(shards.len());
+        for shard in shards {
+            let mut writer = BitrotWriter::new(Vec::new(), frame_size, HashAlgorithm::HighwayHash256S);
+            for frame in shard[slice_offset..slice_offset + slice_length].chunks(frame_size) {
+                writer.write(frame).await.expect("quantized fixture frame must write");
+            }
+            let mut encoded = writer.into_inner();
+            if corrupt_shard == Some(readers.len()) {
+                *encoded.last_mut().expect("fixture has a frame payload") ^= 0x80;
+            }
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            readers.push(Some(BitrotReader::new_with_frame_size(
+                CountingShardReader {
+                    inner: Cursor::new(encoded),
+                    bytes_read: Arc::clone(&bytes_read),
+                },
+                erasure.shard_size(),
+                frame_size,
+                HashAlgorithm::HighwayHash256S,
+                false,
+            )));
+            counters.push(bytes_read);
+        }
+        (readers, counters)
+    }
+
+    #[tokio::test]
+    async fn quantized_direct_reads_only_the_requested_authenticated_data_shard() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        let (readers, counters) = quantized_counting_readers(&erasure, data, 4, 0, 4, None).await;
+        let mut output = Vec::new();
+        let outcome = erasure
+            .decode_quantized_range_with_stripe_handles_and_reopeners(
+                &mut output,
+                readers,
+                5,
+                2,
+                4,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await;
+
+        assert!(outcome.error.is_none(), "authenticated direct range must succeed: {:?}", outcome.error);
+        assert_eq!(outcome.written, 2);
+        assert_eq!(output, &data[9..11]);
+        assert_eq!(outcome.frame_count, 1);
+        assert_eq!(outcome.read_dispatch_count, 1);
+        assert!(!outcome.repair.needed(true), "healthy reads must not report a repair");
+        for (index, counter) in counters.iter().enumerate() {
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                if index == 1 {
+                    HashAlgorithm::HighwayHash256S.size() + 4
+                } else {
+                    0
+                },
+                "healthy direct range must not read unrequested shard {index}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_direct_can_be_disabled_without_changing_range_bytes() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        let (readers, counters) = quantized_counting_readers(&erasure, data, 4, 0, 4, None).await;
+        let mut output = Vec::new();
+        let outcome = erasure
+            .decode_quantized_range_with_stripe_handles_and_reopeners(
+                &mut output,
+                readers,
+                5,
+                2,
+                4,
+                None,
+                Vec::new(),
+                Vec::new(),
+                false,
+            )
+            .await;
+
+        assert!(outcome.error.is_none(), "quorum decoder range must succeed: {:?}", outcome.error);
+        assert_eq!(output, &data[9..11]);
+        assert!(counters[0].load(Ordering::SeqCst) > 0, "disabled direct path must read the data quorum");
+        assert!(
+            counters[1].load(Ordering::SeqCst) > 0,
+            "disabled direct path must read the requested data shard"
+        );
+        assert_eq!(counters[2].load(Ordering::SeqCst), 0);
+        assert_eq!(counters[3].load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn quantized_direct_verifies_every_frame_before_emitting_and_recovers_corruption() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        for corrupt in [false, true] {
+            let (readers, counters) = quantized_counting_readers(&erasure, data, 4, 0, 8, corrupt.then_some(0)).await;
+            let mut output = Vec::new();
+            let outcome = erasure
+                .decode_quantized_range_with_stripe_handles_and_reopeners(
+                    &mut output,
+                    readers,
+                    2,
+                    6,
+                    8,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                )
+                .await;
+
+            assert_eq!(
+                outcome.written, 6,
+                "corrupt={corrupt}: authenticated or reconstructed range must complete"
+            );
+            assert_eq!(output, &data[2..8], "corrupt={corrupt}: no corrupt prefix may reach the writer");
+            assert_eq!(
+                outcome.repair.needed(false),
+                corrupt,
+                "observed corruption must survive successful reconstruction"
+            );
+            assert_eq!(
+                counters[0].load(Ordering::SeqCst),
+                2 * (HashAlgorithm::HighwayHash256S.size() + 4),
+                "target must authenticate both frames exactly once, including the failing second frame"
+            );
+            if !corrupt {
+                assert_eq!(outcome.frame_count, 2);
+                assert_eq!(counters[1].load(Ordering::SeqCst), 0);
+            } else {
+                assert!(
+                    counters[1].load(Ordering::SeqCst) > 0,
+                    "reconstruction must read the remaining data shard"
+                );
+                assert!(counters[2].load(Ordering::SeqCst) + counters[3].load(Ordering::SeqCst) > 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_direct_missing_target_reconstructs_the_same_slice() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        let (mut readers, counters) = quantized_counting_readers(&erasure, data, 4, 4, 4, None).await;
+        readers[1] = None;
+        let mut output = Vec::new();
+        let outcome = erasure
+            .decode_quantized_range_with_stripe_handles_and_reopeners(
+                &mut output,
+                readers,
+                5,
+                2,
+                4,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await;
+
+        assert_eq!(outcome.written, 2, "missing target must reconstruct from a read quorum");
+        assert_eq!(output, &data[13..15], "fallback must remain aligned to the nonzero q slice");
+        assert_eq!(counters[1].load(Ordering::SeqCst), 0);
+        assert!(counters[0].load(Ordering::SeqCst) > 0);
+        assert!(counters[2].load(Ordering::SeqCst) + counters[3].load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn quantized_direct_unrecoverable_corruption_emits_no_bytes() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        let (mut readers, _) = quantized_counting_readers(&erasure, data, 4, 0, 4, Some(0)).await;
+        readers[1] = None;
+        readers[3] = None;
+        let mut output = Vec::new();
+        let outcome = erasure
+            .decode_quantized_range_with_stripe_handles_and_reopeners(
+                &mut output,
+                readers,
+                1,
+                2,
+                4,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await;
+
+        assert!(outcome.error.is_some(), "insufficient reconstruction quorum must fail");
+        assert_eq!(outcome.written, 0);
+        assert!(output.is_empty(), "unverified data must never be emitted");
+        assert!(outcome.repair.needed(false), "failed direct read must retain corruption evidence");
+    }
+
+    #[tokio::test]
+    async fn quantized_direct_preserves_writer_failure() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        let (readers, _) = quantized_counting_readers(&erasure, data, 4, 0, 4, None).await;
+        let outcome = erasure
+            .decode_quantized_range_with_stripe_handles_and_reopeners(
+                &mut FailingEmitWriter,
+                readers,
+                1,
+                2,
+                4,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await;
+
+        assert_eq!(outcome.error.expect("writer failure must escape").kind(), ErrorKind::BrokenPipe);
+        assert_eq!(outcome.written, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn quantized_direct_stalled_target_recovers_without_waiting_for_disk_timeout() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        let (readers, _) = quantized_counting_readers(&erasure, data, 4, 4, 4, None).await;
+        let slow_until = TokioInstant::now() + Duration::from_secs(60);
+        let readers = readers
+            .into_iter()
+            .enumerate()
+            .map(|(index, reader)| {
+                let bytes = reader.expect("fixture reader").inner_ref().inner.get_ref().clone();
+                let source = if index == 1 {
+                    TestShardReader::ReadyAt {
+                        cursor: Cursor::new(bytes),
+                        ready_at: slow_until,
+                        sleep: None,
+                    }
+                } else {
+                    TestShardReader::Ready(Cursor::new(bytes))
+                };
+                Some(BitrotReader::new_with_frame_size(
+                    source,
+                    erasure.shard_size(),
+                    4,
+                    HashAlgorithm::HighwayHash256S,
+                    false,
+                ))
+            })
+            .collect();
+        let mut output = Vec::new();
+        let started = TokioInstant::now();
+        let outcome = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_DISK_READ_TIMEOUT, Some("30"))], async {
+            erasure
+                .decode_quantized_range_with_stripe_handles_and_reopeners(
+                    &mut output,
+                    readers,
+                    5,
+                    2,
+                    4,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                )
+                .await
+        })
+        .await;
+
+        assert_eq!(outcome.written, 2, "fast parity must recover the stalled q slice");
+        assert_eq!(output, &data[13..15], "timeout recovery must retain the original q offset");
+        assert!(!outcome.repair.needed(true), "a hedged healthy target is not a missing storage shard");
+        assert!(
+            started.elapsed() <= Duration::from_millis(150),
+            "direct attempt must admit reconstruction by the existing 100 ms hedge, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn quantized_direct_pending_healthy_target_survives_missing_or_corrupt_parity() {
+        let data = b"abcdefghijklmnop";
+        let erasure = Erasure::new(2, 2, data.len());
+        for corrupt_parity in [false, true] {
+            let (readers, _) = quantized_counting_readers(&erasure, data, 4, 4, 4, None).await;
+            let started = TokioInstant::now();
+            let ready_at = started + Duration::from_millis(200);
+            let readers = readers
+                .into_iter()
+                .enumerate()
+                .map(|(index, reader)| {
+                    let mut bytes = reader.expect("fixture reader").inner_ref().inner.get_ref().clone();
+                    if index >= erasure.data_shards {
+                        if !corrupt_parity {
+                            return None;
+                        }
+                        *bytes.last_mut().expect("parity payload") ^= 0x80;
+                    }
+                    let source = if index == 1 {
+                        TestShardReader::ReadyAt {
+                            cursor: Cursor::new(bytes),
+                            ready_at,
+                            sleep: None,
+                        }
+                    } else {
+                        TestShardReader::Ready(Cursor::new(bytes))
+                    };
+                    Some(BitrotReader::new_with_frame_size(
+                        source,
+                        erasure.shard_size(),
+                        4,
+                        HashAlgorithm::HighwayHash256S,
+                        false,
+                    ))
+                })
+                .collect();
+            let mut output = Vec::new();
+            let outcome = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_DISK_READ_TIMEOUT, Some("30"))], async {
+                erasure
+                    .decode_quantized_range_with_stripe_handles_and_reopeners(
+                        &mut output,
+                        readers,
+                        5,
+                        2,
+                        4,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        true,
+                    )
+                    .await
+            })
+            .await;
+
+            assert!(
+                outcome.error.is_none(),
+                "corrupt_parity={corrupt_parity}: healthy target must remain eligible"
+            );
+            assert_eq!(outcome.written, 2);
+            assert_eq!(output, &data[13..15], "a failed competing quorum must not emit or duplicate range bytes");
+            assert!(
+                started.elapsed() >= Duration::from_millis(200) && started.elapsed() <= Duration::from_millis(250),
+                "corrupt_parity={corrupt_parity}: wait for the healthy target, not the 30 s disk deadline"
+            );
+            assert_eq!(
+                outcome.repair.needed(false),
+                corrupt_parity,
+                "actual observed parity corruption must survive a successful direct winner"
+            );
         }
     }
 
@@ -3207,16 +4440,27 @@ mod tests {
         let defaulted: ParallelReader<Cursor<Vec<u8>>> =
             ParallelReader::new_with_metrics_path_and_reconstruction_verification(vec![None, None, None], erasure, 0, 64, None);
 
-        assert_eq!(defaulted.read_costs, vec![ShardReadCost::Unknown; 3]);
+        assert!(defaulted.read_costs.is_empty());
+        assert_eq!(shard_read_launch_order(&defaulted.read_costs, 3, true), [0, 1, 2]);
         assert!(defaulted.verify_reconstruction);
+
+        let quantized: ParallelReader<Cursor<Vec<u8>>> =
+            ParallelReader::new_for_quantized_decode(vec![None, None, None], Erasure::new(2, 1, 64), 16, None, None);
+        assert!(quantized.verify_reconstruction);
+        assert!(quantized.demand_bound_lockstep);
+        assert_eq!(quantized.engaged.as_slice(), &[true, true, false]);
     }
 
     #[tokio::test]
     async fn test_write_data_blocks_writes_range_across_blocks() {
-        let blocks = vec![Some(vec![1, 2, 3, 4]), Some(vec![5, 6, 7]), Some(vec![8, 9])];
+        let mut blocks = vec![
+            Some(ShardBuf::from(vec![1, 2, 3, 4])),
+            Some(ShardBuf::from(vec![5, 6, 7])),
+            Some(ShardBuf::from(vec![8, 9])),
+        ];
         let mut out = Vec::new();
 
-        let written = write_data_blocks(&mut out, &blocks, 3, 2, 5).await.unwrap();
+        let written = write_data_blocks(&mut out, &mut blocks, 3, 2, 5).await.unwrap();
 
         assert_eq!(written, 5);
         assert_eq!(out, vec![3, 4, 5, 6, 7]);
@@ -3224,10 +4468,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_data_blocks_rejects_short_data_after_offset() {
-        let blocks = vec![Some(vec![1, 2, 3, 4]), Some(vec![5, 6, 7])];
+        let mut blocks = vec![Some(ShardBuf::from(vec![1, 2, 3, 4])), Some(ShardBuf::from(vec![5, 6, 7]))];
         let mut out = Vec::new();
 
-        let err = write_data_blocks(&mut out, &blocks, 2, 3, 5).await.unwrap_err();
+        let err = write_data_blocks(&mut out, &mut blocks, 2, 3, 5).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
         assert!(out.is_empty());
@@ -3235,10 +4479,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_data_blocks_rejects_invalid_data_block_count() {
-        let blocks = vec![Some(vec![1, 2, 3, 4])];
+        let mut blocks = vec![Some(ShardBuf::from(vec![1, 2, 3, 4]))];
         let mut out = Vec::new();
 
-        let err = write_data_blocks(&mut out, &blocks, 2, 0, 1).await.unwrap_err();
+        let err = write_data_blocks(&mut out, &mut blocks, 2, 0, 1).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(out.is_empty());
@@ -3246,10 +4490,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_data_blocks_rejects_offset_length_overflow() {
-        let blocks = vec![Some(vec![1, 2, 3, 4])];
+        let mut blocks = vec![Some(ShardBuf::from(vec![1, 2, 3, 4]))];
         let mut out = Vec::new();
 
-        let err = write_data_blocks(&mut out, &blocks, 1, usize::MAX, 1).await.unwrap_err();
+        let err = write_data_blocks(&mut out, &mut blocks, 1, usize::MAX, 1).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(out.is_empty());
@@ -3257,10 +4501,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_data_blocks_rejects_missing_data_shard_even_when_total_bytes_are_available() {
-        let blocks = vec![None, Some(vec![1, 2, 3, 4])];
+        let mut blocks = vec![None, Some(ShardBuf::from(vec![1, 2, 3, 4]))];
         let mut out = Vec::new();
 
-        let err = write_data_blocks(&mut out, &blocks, 2, 0, 1).await.unwrap_err();
+        let err = write_data_blocks(&mut out, &mut blocks, 2, 0, 1).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
         assert!(out.is_empty());
@@ -3268,10 +4512,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_data_blocks_propagates_writer_emit_failure() {
-        let blocks = vec![Some(vec![1, 2, 3, 4])];
+        let mut blocks = vec![Some(ShardBuf::from(vec![1, 2, 3, 4]))];
         let mut writer = FailingEmitWriter;
 
-        let err = write_data_blocks(&mut writer, &blocks, 1, 0, 4)
+        let err = write_data_blocks(&mut writer, &mut blocks, 1, 0, 4)
             .await
             .expect_err("writer failure must fail the decoded emit path");
 
@@ -3558,6 +4802,37 @@ mod tests {
             assert!(error.is_none(), "legacy={uses_legacy}: late shard loss should recover: {error:?}");
             assert_eq!(written, payload.len());
             assert_eq!(output, payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_parity_full_and_prefix_reads_reject_an_incomplete_stripe_before_output() {
+        let block_size = 64;
+        for data_shards in [1, 4] {
+            let erasure = Erasure::new(data_shards, 0, block_size);
+            let shard_size = erasure.shard_size();
+            for length in [block_size, shard_size / 2] {
+                let mut output = Vec::new();
+                let readers = make_test_readers(data_shards, shard_size, 1, &HashAlgorithm::HighwayHash256, &[], &[]).await;
+                let (written, error) = erasure.decode(&mut output, readers, 0, length, block_size).await;
+                assert!(error.is_none(), "complete stripe: {error:?}");
+                assert_eq!(written, length);
+                assert_eq!(output.len(), length);
+
+                let last = [data_shards - 1];
+                for (missing, corrupt) in [(&last[..], &[][..]), (&[][..], &last[..])] {
+                    output.clear();
+                    let readers =
+                        make_test_readers(data_shards, shard_size, 1, &HashAlgorithm::HighwayHash256, missing, corrupt).await;
+                    let (written, error) = erasure.decode(&mut output, readers, 0, length, block_size).await;
+                    assert_eq!(
+                        error.expect("incomplete stripe must fail").to_string(),
+                        Error::ErasureReadQuorum.to_string()
+                    );
+                    assert_eq!(written, 0);
+                    assert!(output.is_empty());
+                }
+            }
         }
     }
 
@@ -4367,9 +5642,9 @@ mod tests {
         .await;
     }
 
-    /// Compatibility lock: with the gate off (default), the lockstep path
-    /// keeps the pre-backlog#923 behavior and reads every live shard —
-    /// including parity — on every stripe.
+    /// Compatibility lock: with the gate off (default), raw `Erasure::decode`
+    /// without deferred parity handles keeps the pre-backlog#923 behavior and
+    /// reads every live shard — including parity — on every stripe.
     #[tokio::test]
     #[serial_test::serial]
     async fn test_lockstep_default_reads_all_shards_per_stripe() {
@@ -4458,7 +5733,7 @@ mod tests {
         assert!(err.to_string().contains("inconsistent read source shards"), "{context}: {err}");
     }
 
-    #[cfg(feature = "rio-v2")]
+    #[cfg(feature = "m-compatible")]
     #[tokio::test]
     async fn test_erasure_decode_preserves_compressed_stream_near_block_boundary() {
         const DATA_SHARDS: usize = 2;
@@ -4658,6 +5933,16 @@ mod tests {
 
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), false), vec![0, 1, 2, 3, 4]);
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), true), vec![1, 3, 0, 4, 2]);
+        assert_eq!(
+            shard_read_launch_order(&[ShardReadCost::Remote, ShardReadCost::Local], 4, true),
+            [1, 0, 2, 3]
+        );
+        let wide_order = shard_read_launch_order(&read_costs, INLINE_LOCALITY_READER_SLOTS + 1, true);
+        let expected: Vec<_> = [1, 3, 0, 4, 2]
+            .into_iter()
+            .chain(read_costs.len()..=INLINE_LOCALITY_READER_SLOTS)
+            .collect();
+        assert_eq!(wide_order, expected);
     }
 
     #[test]
@@ -5417,7 +6702,11 @@ mod tests {
             erasure
                 .decode_data_with_reconstruction_verification(&mut shards)
                 .expect("recover the stripe after peer loss");
-            let actual: Vec<u8> = shards[..DATA_SHARDS].iter().flatten().flatten().copied().collect();
+            let actual: Vec<u8> = shards[..DATA_SHARDS]
+                .iter()
+                .flatten()
+                .flat_map(|shard| shard.iter().copied())
+                .collect();
             assert_eq!(actual, data[stripe * BLOCK_SIZE..(stripe + 1) * BLOCK_SIZE]);
         }
         assert_eq!(
@@ -6054,6 +7343,19 @@ mod tests {
         assert_eq!(shard_read_hedge_delay(Duration::ZERO), None);
         assert_eq!(shard_read_hedge_delay(Duration::from_millis(50)), Some(Duration::from_millis(50)));
         assert_eq!(shard_read_hedge_delay(Duration::from_secs(60)), Some(Duration::from_millis(100)));
+        assert_eq!(verification_quorum_straggler_grace(Duration::ZERO), None);
+        assert_eq!(
+            verification_quorum_straggler_grace(Duration::from_secs(1)),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(
+            verification_quorum_straggler_grace(Duration::from_secs(10)),
+            Some(Duration::from_millis(350))
+        );
+        assert_eq!(
+            verification_quorum_straggler_grace(Duration::from_secs(60)),
+            Some(Duration::from_millis(350))
+        );
 
         temp_env::with_var(ENV_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT, None::<&str>, || {
             assert_eq!(get_decode_stripe_prefetch_count(), DEFAULT_RUSTFS_GET_DECODE_STRIPE_PREFETCH_COUNT);
@@ -6067,6 +7369,546 @@ mod tests {
         temp_env::with_var(ENV_RUSTFS_GET_BITROT_DECODE_OVERLAP_ENABLE, Some("true"), || {
             assert!(is_bitrot_decode_overlap_enabled());
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_lockstep_verification_quorum_straggler_grace_settles_at_decode_quorum_and_skips_reopen() {
+        const DATA_SHARDS: usize = 2;
+        const PARITY_SHARDS: usize = 2;
+        const BLOCK_SIZE: usize = 64;
+        const SHARD_SIZE: usize = BLOCK_SIZE / DATA_SHARDS;
+        const NUM_STRIPES: usize = 3;
+
+        let erasure = Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE);
+        let data: Vec<u8> = (0..(BLOCK_SIZE * NUM_STRIPES) as u8).collect();
+        let mut shard_bytes = vec![Vec::new(); DATA_SHARDS + PARITY_SHARDS];
+        for block in data.chunks(BLOCK_SIZE) {
+            for (bytes, encoded) in shard_bytes
+                .iter_mut()
+                .zip(erasure.encode_data(block).expect("encode test stripe"))
+            {
+                bytes.extend_from_slice(&encoded);
+            }
+        }
+
+        // Simulate 1 full slow node holding both a data shard (slot 0) and a
+        // parity shard (slot 3); the other 2 shards (slots 1 and 2) are healthy.
+        let readers = vec![
+            Some(BitrotReader::new(TestShardReader::Parked, SHARD_SIZE, HashAlgorithm::None, false)),
+            Some(BitrotReader::new(
+                TestShardReader::Ready(Cursor::new(shard_bytes[1].clone())),
+                SHARD_SIZE,
+                HashAlgorithm::None,
+                false,
+            )),
+            Some(BitrotReader::new(
+                TestShardReader::Ready(Cursor::new(shard_bytes[2].clone())),
+                SHARD_SIZE,
+                HashAlgorithm::None,
+                false,
+            )),
+            Some(BitrotReader::new(TestShardReader::Parked, SHARD_SIZE, HashAlgorithm::None, false)),
+        ];
+        let reopen_calls = Arc::new(AtomicUsize::new(0));
+        let mut reopeners: Vec<Option<DeferredReaderReopener<TestShardReader>>> = vec![None; readers.len()];
+        for slow_idx in [0usize, 3usize] {
+            let reopened_bytes = shard_bytes[slow_idx].clone();
+            let calls = Arc::clone(&reopen_calls);
+            reopeners[slow_idx] = Some(Arc::new(move |stripe| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let remaining = reopened_bytes.get(stripe * SHARD_SIZE..)?.to_vec();
+                Some(BitrotReader::new(
+                    TestShardReader::Ready(Cursor::new(remaining)),
+                    SHARD_SIZE,
+                    HashAlgorithm::None,
+                    false,
+                ))
+            }));
+        }
+
+        let mut reader = ParallelReader::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+            readers,
+            erasure.clone(),
+            0,
+            data.len(),
+            None,
+            vec![ShardReadCost::Unknown; 4],
+            Duration::from_secs(10),
+            true,
+        )
+        .with_deferred_parity_reopeners(reopeners);
+
+        // Stripe 0: settles at decode quorum after hedge + straggler grace
+        // (100ms + 350ms = 450ms, well below the 3333ms body-stall cutoff).
+        let started = TokioInstant::now();
+        let (mut first, errs) = reader.read().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "straggler grace should settle below body stall, got {elapsed:?}"
+        );
+        assert_eq!(first.iter().flatten().count(), DATA_SHARDS);
+        assert!(matches!(&errs[0], Some(DiskError::Io(e)) if e.kind() == ErrorKind::TimedOut));
+        assert!(matches!(&errs[3], Some(DiskError::Io(e)) if e.kind() == ErrorKind::TimedOut));
+        assert!(reader.readers[0].is_none() && reader.readers[3].is_none());
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 0);
+        erasure
+            .decode_data_with_reconstruction_verification(&mut first)
+            .expect("stripe 0 decode at decode quorum");
+
+        // Stripe 1: surviving fast shards complete immediately with zero reopen calls.
+        let (mut second, _) = reader.read().await;
+        assert_eq!(second.iter().flatten().count(), DATA_SHARDS);
+        assert_eq!(
+            reopen_calls.load(Ordering::SeqCst),
+            0,
+            "subsequent healthy stripes must not reopen hedged slow peers while decode quorum holds"
+        );
+        erasure
+            .decode_data_with_reconstruction_verification(&mut second)
+            .expect("stripe 1 decode at decode quorum");
+
+        // Stripe 2: losing one healthy shard drops below decode quorum, so the
+        // hedged peer reopener rescues the stripe.
+        reader.readers[1] = Some(BitrotReader::new(
+            TestShardReader::TerminalFileNotFound,
+            SHARD_SIZE,
+            HashAlgorithm::None,
+            false,
+        ));
+        let (mut third, _) = reader.read().await;
+        assert_eq!(third.iter().flatten().count(), DATA_SHARDS);
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 1);
+        erasure
+            .decode_data_with_reconstruction_verification(&mut third)
+            .expect("stripe 2 decode via reopened hedged peer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_lockstep_reopens_setup_skipped_shard_only_when_quorum_drops_below_data_shards() {
+        const DATA_SHARDS: usize = 2;
+        const PARITY_SHARDS: usize = 2;
+        const BLOCK_SIZE: usize = 64;
+        const SHARD_SIZE: usize = BLOCK_SIZE / DATA_SHARDS;
+        const NUM_STRIPES: usize = 2;
+
+        let erasure = Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE);
+        let data: Vec<u8> = (0..(BLOCK_SIZE * NUM_STRIPES) as u8).collect();
+        let mut shard_bytes = vec![Vec::new(); DATA_SHARDS + PARITY_SHARDS];
+        for block in data.chunks(BLOCK_SIZE) {
+            for (bytes, encoded) in shard_bytes
+                .iter_mut()
+                .zip(erasure.encode_data(block).expect("encode test stripe"))
+            {
+                bytes.extend_from_slice(&encoded);
+            }
+        }
+
+        // Slots 0 and 3 were skipped during reader setup (None reader + Some reopener).
+        let readers = vec![
+            None,
+            Some(BitrotReader::new(
+                TestShardReader::Ready(Cursor::new(shard_bytes[1].clone())),
+                SHARD_SIZE,
+                HashAlgorithm::None,
+                false,
+            )),
+            Some(BitrotReader::new(
+                TestShardReader::Ready(Cursor::new(shard_bytes[2].clone())),
+                SHARD_SIZE,
+                HashAlgorithm::None,
+                false,
+            )),
+            None,
+        ];
+        let reopen_calls = Arc::new(AtomicUsize::new(0));
+        let mut reopeners: Vec<Option<DeferredReaderReopener<TestShardReader>>> = vec![None; readers.len()];
+        for skipped_idx in [0usize, 3usize] {
+            let reopened_bytes = shard_bytes[skipped_idx].clone();
+            let calls = Arc::clone(&reopen_calls);
+            reopeners[skipped_idx] = Some(Arc::new(move |stripe| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let remaining = reopened_bytes.get(stripe * SHARD_SIZE..)?.to_vec();
+                Some(BitrotReader::new(
+                    TestShardReader::Ready(Cursor::new(remaining)),
+                    SHARD_SIZE,
+                    HashAlgorithm::None,
+                    false,
+                ))
+            }));
+        }
+
+        let mut reader = ParallelReader::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+            readers,
+            erasure.clone(),
+            0,
+            data.len(),
+            None,
+            vec![ShardReadCost::Unknown; 4],
+            Duration::from_secs(10),
+            true,
+        )
+        .with_deferred_parity_reopeners(reopeners);
+
+        let (mut first, _) = reader.read().await;
+        assert_eq!(first.iter().flatten().count(), DATA_SHARDS);
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 0);
+        erasure
+            .decode_data_with_reconstruction_verification(&mut first)
+            .expect("stripe 0 should decode from fast healthy shards");
+
+        reader.readers[1] = Some(BitrotReader::new(
+            TestShardReader::TerminalFileNotFound,
+            SHARD_SIZE,
+            HashAlgorithm::None,
+            false,
+        ));
+        let (mut second, _) = reader.read().await;
+        assert_eq!(second.iter().flatten().count(), DATA_SHARDS);
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 1);
+        erasure
+            .decode_data_with_reconstruction_verification(&mut second)
+            .expect("stripe 1 should decode after reopening setup-skipped shard");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_lockstep_deferred_parity_engages_substitute_when_preferred_parity_fails_and_stays_engaged() {
+        use crate::io_support::bitrot::create_deferred_bitrot_reader_with_stripe_handle;
+
+        const DATA_SHARDS: usize = 2;
+        const PARITY_SHARDS: usize = 3;
+        const BLOCK_SIZE: usize = 64;
+        const SHARD_SIZE: usize = BLOCK_SIZE / DATA_SHARDS;
+        const NUM_STRIPES: usize = 3;
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, None::<&str>)], async {
+            let erasure = Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE);
+            let data: Vec<u8> = (0..(BLOCK_SIZE * NUM_STRIPES) as u8).collect();
+            let mut shard_bytes = vec![Vec::new(); DATA_SHARDS + PARITY_SHARDS];
+            for block in data.chunks(BLOCK_SIZE) {
+                for (bytes, encoded) in shard_bytes
+                    .iter_mut()
+                    .zip(erasure.encode_data(block).expect("encode test stripe"))
+                {
+                    bytes.extend_from_slice(&encoded);
+                }
+            }
+
+            let mut readers: Vec<Option<BitrotReader<BoxedShardReader>>> = Vec::with_capacity(DATA_SHARDS + PARITY_SHARDS);
+            let mut handles: Vec<Option<DeferredReaderStripeHandle>> = vec![None; DATA_SHARDS + PARITY_SHARDS];
+            for (i, buf) in shard_bytes.iter().enumerate() {
+                if i < DATA_SHARDS {
+                    readers.push(Some(BitrotReader::new(
+                        crate::io_support::bitrot::ShardReader::Stream(Box::new(Cursor::new(buf.clone()))),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                    )));
+                } else if i == DATA_SHARDS {
+                    // Preferred local parity slot fails immediately on stripe 0 while all data shards succeed.
+                    let (_placeholder, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+                        Some(bytes::Bytes::from(buf.clone())),
+                        None,
+                        "test-bucket",
+                        "test-object",
+                        0,
+                        buf.len(),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                        false,
+                    );
+                    readers.push(Some(BitrotReader::new(
+                        crate::io_support::bitrot::ShardReader::Stream(Box::new(TestShardReader::TerminalFileNotFound)),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                    )));
+                    handles[i] = Some(handle);
+                } else {
+                    let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+                        Some(bytes::Bytes::from(buf.clone())),
+                        None,
+                        "test-bucket",
+                        "test-object",
+                        0,
+                        buf.len(),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                        false,
+                    );
+                    readers.push(Some(reader));
+                    handles[i] = Some(handle);
+                }
+            }
+
+            let read_costs = vec![
+                ShardReadCost::Local,
+                ShardReadCost::Remote,
+                ShardReadCost::Local,
+                ShardReadCost::Remote,
+                ShardReadCost::Remote,
+            ];
+            let mut reader = ParallelReader::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+                readers,
+                erasure.clone(),
+                0,
+                data.len(),
+                None,
+                read_costs,
+                Duration::from_secs(10),
+                true,
+            )
+            .with_deferred_parity_handles(handles);
+
+            assert!(reader.engaged[2], "preferred local parity must start engaged");
+            assert!(!reader.engaged[3], "extra parity slot 3 must start deferred");
+            assert!(!reader.engaged[4], "extra parity slot 4 must start deferred");
+
+            // Stripe 0: preferred parity fails, all data shards succeed -> must engage deferred parity 3 for RS verification.
+            let (mut first, errs0) = reader.read().await;
+            assert!(errs0[2].is_some(), "preferred parity error should be recorded");
+            assert!(reader.readers[2].is_none(), "failed preferred parity must be retired");
+            assert!(reader.engaged[3], "deferred parity 3 must be engaged on stripe 0");
+            assert!(!reader.engaged[4], "deferred parity 4 should remain deferred until needed");
+            assert_eq!(first.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(first[3].is_some());
+            let bad0 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut first, SHARD_SIZE, 8)
+                .expect("stripe 0 RS verification must pass with deferred parity 3");
+            assert!(bad0.is_empty());
+
+            // Stripe 1: retire engaged parity 3 while all data shards remain live (`missing_data_readers == 0`) ->
+            // up-front engagement must engage deferred parity 4 aligned to stripe 1 in parallel with data shards.
+            reader.readers[3] = None;
+            let (mut second, _) = reader.read().await;
+            assert!(reader.engaged[4], "deferred parity 4 must be engaged up front on stripe 1");
+            assert_eq!(second.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(second[4].is_some());
+            let bad1 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut second, SHARD_SIZE, 8)
+                .expect("stripe 1 RS verification must pass with deferred parity 4");
+            assert!(bad1.is_empty());
+
+            // Stripe 2: parity 4 stays engaged and aligned for the remainder of the object.
+            let (mut third, _) = reader.read().await;
+            assert_eq!(third.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(third[4].is_some());
+            let bad2 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut third, SHARD_SIZE, 8)
+                .expect("stripe 2 RS verification must pass with deferred parity 4");
+            assert!(bad2.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn test_lockstep_deferred_parity_engages_substitute_when_preferred_parity_hits_hedge() {
+        use crate::io_support::bitrot::create_deferred_bitrot_reader_with_stripe_handle;
+
+        const DATA_SHARDS: usize = 2;
+        const PARITY_SHARDS: usize = 2;
+        const BLOCK_SIZE: usize = 64;
+        const SHARD_SIZE: usize = BLOCK_SIZE / DATA_SHARDS;
+        const NUM_STRIPES: usize = 2;
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, None::<&str>)], async {
+            let erasure = Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE);
+            let data: Vec<u8> = (0..(BLOCK_SIZE * NUM_STRIPES) as u8).collect();
+            let mut shard_bytes = vec![Vec::new(); DATA_SHARDS + PARITY_SHARDS];
+            for block in data.chunks(BLOCK_SIZE) {
+                for (bytes, encoded) in shard_bytes
+                    .iter_mut()
+                    .zip(erasure.encode_data(block).expect("encode test stripe"))
+                {
+                    bytes.extend_from_slice(&encoded);
+                }
+            }
+
+            let mut readers: Vec<Option<BitrotReader<BoxedShardReader>>> = Vec::with_capacity(DATA_SHARDS + PARITY_SHARDS);
+            let mut handles: Vec<Option<DeferredReaderStripeHandle>> = vec![None; DATA_SHARDS + PARITY_SHARDS];
+            for (i, buf) in shard_bytes.iter().enumerate() {
+                if i < DATA_SHARDS {
+                    readers.push(Some(BitrotReader::new(
+                        crate::io_support::bitrot::ShardReader::Stream(Box::new(Cursor::new(buf.clone()))),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                    )));
+                } else if i == DATA_SHARDS {
+                    let (_placeholder, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+                        Some(bytes::Bytes::from(buf.clone())),
+                        None,
+                        "test-bucket",
+                        "test-object",
+                        0,
+                        buf.len(),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                        false,
+                    );
+                    readers.push(Some(BitrotReader::new(
+                        crate::io_support::bitrot::ShardReader::Stream(Box::new(TestShardReader::Parked)),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                    )));
+                    handles[i] = Some(handle);
+                } else {
+                    let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+                        Some(bytes::Bytes::from(buf.clone())),
+                        None,
+                        "test-bucket",
+                        "test-object",
+                        0,
+                        buf.len(),
+                        SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                        false,
+                    );
+                    readers.push(Some(reader));
+                    handles[i] = Some(handle);
+                }
+            }
+
+            let read_costs = vec![
+                ShardReadCost::Local,
+                ShardReadCost::Remote,
+                ShardReadCost::Local,
+                ShardReadCost::Remote,
+            ];
+            let mut reader = ParallelReader::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+                readers,
+                erasure.clone(),
+                0,
+                data.len(),
+                None,
+                read_costs,
+                Duration::from_secs(10),
+                true,
+            )
+            .with_deferred_parity_handles(handles);
+
+            assert!(reader.engaged[2] && !reader.engaged[3]);
+
+            // Stripe 0: parked preferred parity hits the 100ms hedge while data shards finish immediately.
+            // Lockstep hedges slot 2 and substitutes deferred parity slot 3 so RS verification stays active.
+            let started = TokioInstant::now();
+            let (mut first, errs0) = reader.read().await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "hedging slow preferred parity with deferred substitute should finish near 100ms, got {elapsed:?}"
+            );
+            assert!(matches!(&errs0[2], Some(DiskError::Io(e)) if e.kind() == ErrorKind::TimedOut));
+            assert!(reader.readers[2].is_none());
+            assert!(reader.engaged[3]);
+            assert_eq!(first.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(first[3].is_some());
+            let bad0 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut first, SHARD_SIZE, 8)
+                .expect("stripe 0 RS verification must pass via substituted deferred parity");
+            assert!(bad0.is_empty());
+
+            // Stripe 1: substituted parity 3 stays engaged and completes immediately without another hedge.
+            let started1 = TokioInstant::now();
+            let (mut second, _) = reader.read().await;
+            assert!(started1.elapsed() < Duration::from_millis(50));
+            assert_eq!(second.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(second[3].is_some());
+            let bad1 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut second, SHARD_SIZE, 8)
+                .expect("stripe 1 RS verification must pass via retained parity 3");
+            assert!(bad1.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn test_lockstep_sole_verification_parity_waits_straggler_grace_at_hedge() {
+        const DATA_SHARDS: usize = 2;
+        const PARITY_SHARDS: usize = 1;
+        const BLOCK_SIZE: usize = 64;
+        const SHARD_SIZE: usize = BLOCK_SIZE / DATA_SHARDS;
+        const NUM_STRIPES: usize = 2;
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, None::<&str>)], async {
+            let erasure = Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE);
+            let data: Vec<u8> = (0..(BLOCK_SIZE * NUM_STRIPES) as u8).collect();
+            let mut shard_bytes = vec![Vec::new(); DATA_SHARDS + PARITY_SHARDS];
+            for block in data.chunks(BLOCK_SIZE) {
+                for (bytes, encoded) in shard_bytes
+                    .iter_mut()
+                    .zip(erasure.encode_data(block).expect("encode test stripe"))
+                {
+                    bytes.extend_from_slice(&encoded);
+                }
+            }
+
+            // Sole verification parity resolves at 200ms (past the 100ms hedge, inside the 350ms straggler grace).
+            let parity_ready_at = TokioInstant::now() + Duration::from_millis(200);
+            let readers = vec![
+                Some(BitrotReader::new(
+                    TestShardReader::Ready(Cursor::new(shard_bytes[0].clone())),
+                    SHARD_SIZE,
+                    HashAlgorithm::None,
+                    false,
+                )),
+                Some(BitrotReader::new(
+                    TestShardReader::Ready(Cursor::new(shard_bytes[1].clone())),
+                    SHARD_SIZE,
+                    HashAlgorithm::None,
+                    false,
+                )),
+                Some(BitrotReader::new(
+                    TestShardReader::ReadyAt {
+                        cursor: Cursor::new(shard_bytes[2].clone()),
+                        ready_at: parity_ready_at,
+                        sleep: None,
+                    },
+                    SHARD_SIZE,
+                    HashAlgorithm::None,
+                    false,
+                )),
+            ];
+
+            let mut reader = ParallelReader::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+                readers,
+                erasure.clone(),
+                0,
+                data.len(),
+                None,
+                vec![ShardReadCost::Unknown; DATA_SHARDS + PARITY_SHARDS],
+                Duration::from_secs(10),
+                true,
+            );
+
+            let (mut first, errs0) = reader.read().await;
+            assert!(errs0.iter().all(Option::is_none));
+            assert_eq!(first.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(first[2].is_some(), "sole verification parity must not be dropped at 100ms hedge");
+            assert!(reader.readers[2].is_some(), "sole verification parity must stay alive for later stripes");
+            let bad0 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut first, SHARD_SIZE, 8)
+                .expect("stripe 0 RS verification must pass");
+            assert!(bad0.is_empty());
+
+            let (mut second, errs1) = reader.read().await;
+            assert!(errs1.iter().all(Option::is_none));
+            assert_eq!(second.iter().flatten().count(), DATA_SHARDS + 1);
+            assert!(second[2].is_some());
+            let bad1 = erasure
+                .verify_and_localize_corrupt_shard_buffers_with_budget(&mut second, SHARD_SIZE, 8)
+                .expect("stripe 1 RS verification must pass");
+            assert!(bad1.is_empty());
+        })
+        .await;
     }
 
     async fn create_reader(

@@ -13,10 +13,13 @@
 // limitations under the License.
 
 use moka::future::Cache;
+use moka::policy::EvictionPolicy;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
+
+use super::config::console_session_duration_secs;
 
 const OIDC_STATE_CAPACITY: u64 = 10_000;
 const OIDC_STATE_CAPACITY_WARNING: u64 = 9_000;
@@ -38,6 +41,7 @@ pub(super) struct OidcAuthSession {
 pub(super) struct OidcLogoutSession {
     pub(super) provider_id: String,
     pub(super) id_token: String,
+    pub(super) callback_origin: url::Origin,
 }
 
 /// TTL cache for OIDC auth state (PKCE verifiers + nonces) during the authorization flow.
@@ -51,13 +55,23 @@ pub(super) struct OidcStateStore {
 
 impl OidcStateStore {
     pub(super) fn new() -> Self {
+        // Both stores hold random, single-use keys that are never read before `take`, so all keys
+        // have identical access frequency. Moka's default TinyLFU admission filter rejects new
+        // insertions once the cache reaches capacity because candidate frequency is never greater
+        // than victim frequency, starving new logins until abandoned entries expire. LRU always
+        // admits the newest entry and evicts the oldest pending one instead.
         let cache = Cache::builder()
             .max_capacity(OIDC_STATE_CAPACITY)
+            .eviction_policy(EvictionPolicy::lru())
             .time_to_live(Duration::from_secs(300)) // 5 minute TTL
             .build();
         let logout_cache = Cache::builder()
             .max_capacity(OIDC_STATE_CAPACITY)
-            .time_to_live(Duration::from_secs(3600)) // 1 hour TTL to match console OIDC sessions
+            .eviction_policy(EvictionPolicy::lru())
+            // Keep the logout token alive for as long as the credentials it belongs to: if it
+            // expired sooner, a session longer than the old hard-coded hour could no longer
+            // trigger RP-initiated logout.
+            .time_to_live(Duration::from_secs(console_session_duration_secs() as u64))
             .build();
         Self {
             cache,
@@ -140,6 +154,8 @@ impl Default for OidcStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustfs_config::ENV_CONSOLE_OIDC_SESSION_DURATION;
+    use serial_test::serial;
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
@@ -199,6 +215,69 @@ mod tests {
         for i in 0..5 {
             assert!(store.take(&format!("state_{i}")).await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn full_state_store_evicts_oldest_pending_login_and_keeps_new_one() {
+        let store = OidcStateStore::new();
+        let session = OidcAuthSession {
+            provider_id: "corp".to_string(),
+            pkce_verifier: "verifier".to_string(),
+            nonce: "nonce".to_string(),
+            redirect_after: None,
+        };
+
+        for i in 0..OIDC_STATE_CAPACITY {
+            store.insert(format!("abandoned_{i}"), session.clone()).await;
+        }
+        store.cache.run_pending_tasks().await;
+        assert_eq!(store.cache.entry_count(), OIDC_STATE_CAPACITY);
+
+        store.insert("new_login".to_string(), session).await;
+        store.cache.run_pending_tasks().await;
+
+        assert_eq!(store.cache.entry_count(), OIDC_STATE_CAPACITY, "the store must stay bounded");
+        assert!(store.take("new_login").await.is_some(), "a full store must admit the newest login state");
+        assert!(
+            store.take("abandoned_0").await.is_none(),
+            "the oldest pending login state must be evicted to make room"
+        );
+    }
+
+    // Serial because the logout TTL is read from the environment, which
+    // `logout_retention_follows_the_bounded_session_duration` lowers to one second.
+    #[tokio::test]
+    #[serial]
+    async fn full_logout_store_evicts_oldest_session_and_keeps_new_one() {
+        let store = OidcStateStore::new();
+        let session = OidcLogoutSession {
+            provider_id: "corp".to_string(),
+            id_token: "jwt-token".to_string(),
+            callback_origin: url::Url::parse("https://console.example.test/callback").unwrap().origin(),
+        };
+
+        for i in 0..OIDC_STATE_CAPACITY {
+            store.insert_logout(format!("older_{i}"), session.clone()).await;
+        }
+        store.logout_cache.run_pending_tasks().await;
+        assert_eq!(store.logout_cache.entry_count(), OIDC_STATE_CAPACITY);
+
+        store.insert_logout("new_session".to_string(), session).await;
+        store.logout_cache.run_pending_tasks().await;
+
+        assert_eq!(
+            store.logout_cache.entry_count(),
+            OIDC_STATE_CAPACITY,
+            "the logout store must stay bounded"
+        );
+        assert!(
+            store.take_logout("new_session").await.is_some(),
+            "a full logout store must admit the newest logout handle"
+        );
+        assert!(
+            store.take_logout("older_0").await.is_none(),
+            "the oldest logout handle must be evicted to make room"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -289,6 +368,7 @@ mod tests {
         let session = OidcLogoutSession {
             provider_id: "okta".to_string(),
             id_token: "jwt-token".to_string(),
+            callback_origin: url::Url::parse("https://console.example.test/callback").unwrap().origin(),
         };
 
         store.insert_logout("logout_abc".to_string(), session.clone()).await;
@@ -301,5 +381,27 @@ mod tests {
         assert_eq!(retrieved.id_token, "jwt-token");
 
         assert!(store.take_logout("logout_abc").await.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn logout_retention_follows_the_bounded_session_duration() {
+        for (configured, expected_seconds) in [
+            (None, 3600),
+            (Some("1"), 1),
+            (Some("7200"), 7200),
+            (Some("604801"), 604_800),
+            (Some("18446744073709551615"), 604_800),
+        ] {
+            temp_env::with_var(ENV_CONSOLE_OIDC_SESSION_DURATION, configured, || {
+                let store = OidcStateStore::new();
+                assert_eq!(
+                    store.logout_cache.policy().time_to_live(),
+                    Some(Duration::from_secs(expected_seconds)),
+                    "logout retention for {configured:?} must match the issued session"
+                );
+                assert_eq!(store.cache.policy().time_to_live(), Some(Duration::from_secs(300)));
+            });
+        }
     }
 }

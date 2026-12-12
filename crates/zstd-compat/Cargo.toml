@@ -1,0 +1,46 @@
+[package]
+name = "zstd"
+version = "0.13.4"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "RustFS internal adapter for zstd 0.13 consumers using the fixed codec"
+
+[dependencies]
+zstd_fixed = { package = "zstd", version = "=0.14.5", default-features = false }
+
+[features]
+default = ["legacy", "arrays", "zdict_builder"]
+arrays = ["zstd_fixed/arrays"]
+bindgen = ["zstd_fixed/bindgen"]
+debug = ["zstd_fixed/debug"]
+doc-cfg = ["zstd_fixed/doc-cfg"]
+experimental = ["zstd_fixed/experimental"]
+fat-lto = ["zstd_fixed/fat-lto"]
+legacy = ["zstd_fixed/legacy"]
+no_asm = ["zstd_fixed/no_asm"]
+pkg-config = ["zstd_fixed/pkg-config"]
+thin = ["zstd_fixed/thin"]
+thin-lto = ["zstd_fixed/thin-lto"]
+wasm = ["zstd_fixed/wasm"]
+zdict_builder = ["zstd_fixed/zdict_builder"]
+zstdmt = ["zstd_fixed/zstdmt"]
+
+[dev-dependencies]
+# Enables zstd-safe's `seekable` feature for tests/security.rs. The test imports
+# `zstd_safe::seekable` directly so cargo-shear treats this as a used dependency.
+zstd-safe = { version = "8.4.0", features = ["seekable"] }
+toml = "1.2.3"
+semver = "1.0.28"
+apache-avro.workspace = true
+arrow-array = "59.3.3"
+arrow-ipc = { version = "59.3.3", features = ["zstd"] }
+arrow-schema = "59.3.3"
+parquet = { version = "59.3.3", default-features = false, features = ["arrow", "zstd"] }
+kafka-protocol = { version = "0.18.0", default-features = false, features = ["zstd"] }
+bytes.workspace = true
+
+[lints]
+workspace = true

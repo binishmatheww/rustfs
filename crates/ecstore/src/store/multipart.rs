@@ -17,11 +17,85 @@ use crate::core::pools::{DecommissionCapacityOwner, ensure_decommission_capacity
 use crate::multipart_listing::paginate_multipart_listing;
 use crate::set_disk::get_lock_acquire_timeout;
 use crate::storage_api_contracts::multipart::MultipartOperations as _;
+use crate::storage_api_contracts::multipart::MultipartOwner;
 use crate::storage_api_contracts::object::ObjectOperations as _;
 use futures::{StreamExt, stream};
+use rustfs_utils::path::encode_dir_object_ref;
 use std::collections::HashSet;
 
 const MULTIPART_LIST_SET_CONCURRENCY: usize = 4;
+
+#[async_trait::async_trait]
+impl crate::storage_api_contracts::multipart::MultipartUploadInspection for ECStore {
+    type Error = Error;
+
+    async fn ensure_no_multipart_uploads(&self, bucket: &str) -> Result<()> {
+        let (_, lifecycle_guard) = self
+            .guard_multipart_bucket_incarnation(bucket, &ObjectOptions::default())
+            .await?;
+        self.ensure_no_multipart_uploads_on_sets(bucket).await?;
+        ensure_multipart_bucket_lifecycle_guard_held(lifecycle_guard.as_ref(), bucket, "")
+    }
+}
+
+impl ECStore {
+    async fn ensure_no_multipart_uploads_on_sets(&self, bucket: &str) -> Result<()> {
+        for pool in &self.pools {
+            for set in &pool.disk_set {
+                set.ensure_no_multipart_uploads(bucket).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn ensure_no_multipart_uploads_under_lifecycle(
+        &self,
+        bucket: &str,
+        lifecycle: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<()> {
+        super::bucket::await_bucket_namespace_operation(
+            Some(lifecycle),
+            bucket,
+            "managed bucket multipart inspection",
+            self.ensure_no_multipart_uploads_on_sets(bucket),
+        )
+        .await
+    }
+}
+
+impl ECStore {
+    /// Scan staged multipart part sizes for `bucket` across every pool and erasure
+    /// set without acquiring object or upload locks, stopping early once `limit`
+    /// is exceeded.
+    pub(crate) async fn scan_bucket_staged_multipart_parts(
+        &self,
+        bucket: &str,
+        expected_incarnation_id: Option<Uuid>,
+        bucket_lifecycle_lock_fence: Option<&crate::object_api::NamespaceLockFence>,
+        limit: u64,
+    ) -> Result<(HashMap<String, HashMap<usize, u64>>, bool)> {
+        let mut uploads = HashMap::new();
+        let mut total = 0_u64;
+        for pool in &self.pools {
+            for set in &pool.disk_set {
+                let exceeded = set
+                    .scan_set_staged_multipart_parts(
+                        bucket,
+                        expected_incarnation_id,
+                        bucket_lifecycle_lock_fence,
+                        limit,
+                        &mut uploads,
+                        &mut total,
+                    )
+                    .await?;
+                if exceeded {
+                    return Ok((uploads, true));
+                }
+            }
+        }
+        Ok((uploads, false))
+    }
+}
 
 #[cfg(test)]
 static DATA_MOVEMENT_MULTIPART_DISCOVERY_COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Uuid, usize>>> =
@@ -68,33 +142,74 @@ async fn pause_orphan_multipart_cleanup(bucket: &str) {
     }
 }
 
+/// Why a decommission multipart cleanup cannot decide whether its staged
+/// identity reached the target pool. These are identity proofs, not free-space
+/// decisions, so they stay out of the capacity-blocked error and its minimum
+/// free drive wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DecommissionMultipartTargetProofError {
+    #[error("decommission multipart cleanup cannot prove exact target absence without a modification time")]
+    MissingModTime,
+    #[error("decommission multipart cleanup exact target version id is invalid")]
+    InvalidVersionId,
+    #[error("decommission multipart cleanup found the staged version id with a different modification time")]
+    AmbiguousVersion,
+    #[error("decommission multipart cleanup found the exact staged target without its ownership proof")]
+    UnownedExactTarget,
+}
+
+impl From<DecommissionMultipartTargetProofError> for Error {
+    fn from(err: DecommissionMultipartTargetProofError) -> Self {
+        Error::other(err)
+    }
+}
+
+/// Decide whether the cleanup of a staged decommission upload may clear the
+/// mutation's pending capacity intent, from the exact-version lookup of the
+/// staged identity on the target pool.
+///
+/// The staged upload itself is already proven absent. `true` means its
+/// identity is not published on the target either: no target, or a target that
+/// is a different object. A different version id is a different object. A null
+/// version has one slot per key, so a null target with another modification
+/// time replaced whatever was there: a newer unversioned write that superseded
+/// the source, or an object the staged copy never reached. In those cases the
+/// staged copy holds no bytes on the target. `false` means the exact staged
+/// identity is published and owned, so its pending intent stays for the commit
+/// to charge. A versioned target with the staged version id but another
+/// modification time cannot be told apart and fails closed.
+///
+/// Known residual: a metadata-only self-copy (CopyObject with REPLACE) keeps
+/// an object's data and only moves its modification time. If the staged copy
+/// was already published but not yet charged (an adopted completion, or a
+/// pending intent left by an ambiguous commit) and is then rewritten that way,
+/// this cleanup releases its marker and one object's bytes stay uncharged. That
+/// is a bounded estimate error with no data loss; failing closed here instead
+/// stalled the decommission for good, so no fence is added for it.
 fn decommission_multipart_target_clear_pending(opts: &ObjectOptions, target: Option<&ObjectInfo>) -> Result<bool> {
-    let expected_mod_time = opts.mod_time.ok_or_else(|| Error::DecommissionCapacityBlocked {
-        message: "multipart cleanup cannot prove exact target absence without a modification time".to_string(),
-    })?;
+    let expected_mod_time = opts.mod_time.ok_or(DecommissionMultipartTargetProofError::MissingModTime)?;
     let expected_version_id = opts
         .version_id
         .as_deref()
         .map(Uuid::parse_str)
         .transpose()
-        .map_err(|err| Error::DecommissionCapacityBlocked {
-            message: format!("multipart cleanup exact target version is invalid: {err}"),
-        })?
+        .map_err(|_| DecommissionMultipartTargetProofError::InvalidVersionId)?
         .filter(|version_id| !version_id.is_nil());
     let Some(target) = target else {
         return Ok(true);
     };
-    if target.version_id.filter(|version_id| !version_id.is_nil()) != expected_version_id
-        || target.mod_time != Some(expected_mod_time)
-    {
-        return Err(Error::DecommissionCapacityBlocked {
-            message: "multipart cleanup found a target but cannot prove the exact staged identity is absent".to_string(),
-        });
+    let target_version_id = target.version_id.filter(|version_id| !version_id.is_nil());
+    if target_version_id != expected_version_id {
+        return Ok(true);
+    }
+    if target.mod_time != Some(expected_mod_time) {
+        if expected_version_id.is_none() {
+            return Ok(true);
+        }
+        return Err(DecommissionMultipartTargetProofError::AmbiguousVersion.into());
     }
     if !crate::data_movement::is_owned_data_movement_target(target) {
-        return Err(Error::DecommissionCapacityBlocked {
-            message: "multipart cleanup found an exact target without its ownership proof".to_string(),
-        });
+        return Err(DecommissionMultipartTargetProofError::UnownedExactTarget.into());
     }
     Ok(false)
 }
@@ -128,11 +243,11 @@ fn map_multipart_namespace_lock_error(
 }
 
 fn ensure_multipart_bucket_lifecycle_guard_held(
-    guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    guard: Option<&super::BucketIncarnationFenceGuard>,
     bucket: &str,
     object: &str,
 ) -> Result<()> {
-    if guard.is_some_and(rustfs_lock::NamespaceLockGuard::is_lock_lost) {
+    if guard.is_some_and(super::BucketIncarnationFenceGuard::is_lock_lost) {
         return Err(StorageError::NamespaceLockQuorumUnavailable {
             mode: "multipart_bucket_generation",
             bucket: bucket.to_string(),
@@ -214,6 +329,28 @@ async fn pause_data_movement_multipart_before_selected_completion(bucket: &str) 
     }
 }
 
+async fn pool_has_multipart_upload_for_key(
+    pool: &crate::core::sets::Sets,
+    bucket: &str,
+    object: &str,
+    expected_incarnation_id: Option<Uuid>,
+) -> Result<bool> {
+    let results = stream::iter(pool.disk_set.iter().cloned())
+        .map(|set| async move {
+            set.has_multipart_upload_for_key(bucket, object, expected_incarnation_id)
+                .await
+        })
+        .buffer_unordered(MULTIPART_LIST_SET_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut found = false;
+    for result in results {
+        // Preserve errors from every set instead of hiding them behind a hit.
+        found |= result?;
+    }
+    Ok(found)
+}
+
 async fn list_pool_multipart_uploads_for_incarnation(
     pool: &crate::core::sets::Sets,
     bucket: &str,
@@ -250,11 +387,15 @@ async fn list_pool_multipart_uploads_for_incarnation(
         source_truncated |= page.is_truncated;
     }
 
+    // Each set page is already filtered by the request markers; re-applying them
+    // here would compare a timestamp-less marker's upload ID against pages ordered
+    // by creation time and drop uploads made after the marker. The aggregate only
+    // re-orders and re-caps the union.
     let page = paginate_multipart_listing(
         uploads,
         common_prefixes.into_iter().collect(),
-        request.key_marker.as_deref(),
-        request.key_marker.as_ref().and(request.upload_id_marker.as_deref()),
+        None,
+        None,
         request.max_uploads,
         source_truncated,
     );
@@ -308,21 +449,22 @@ impl ECStore {
     }
 
     async fn existing_multipart_pool_order(&self) -> Vec<usize> {
-        // A draining source must not hide a valid UploadID in an active target,
-        // while physical order within each phase preserves fail-closed errors.
+        // Prefer active targets over draining or rebalancing sources. User uploads
+        // on a rebalancing source still have their original owner there.
         let mut active = Vec::with_capacity(self.pools.len());
         let mut draining = Vec::new();
+        let mut rebalancing = Vec::new();
         for (idx, pool) in self.pools.iter().enumerate() {
             if self.is_pool_rebalancing(pool.pool_idx).await {
-                continue;
-            }
-            if self.is_suspended(pool.pool_idx).await {
+                rebalancing.push(idx);
+            } else if self.is_suspended(pool.pool_idx).await {
                 draining.push(idx);
             } else {
                 active.push(idx);
             }
         }
         active.extend(draining);
+        active.extend(rebalancing);
         active
     }
 
@@ -371,31 +513,35 @@ impl ECStore {
 
     /// Multipart lock order is bucket lifecycle, generation validation, then
     /// object/upload locks in the selected set.
-    async fn guard_multipart_bucket_incarnation(
+    pub(super) async fn guard_multipart_bucket_incarnation(
         &self,
         bucket: &str,
         opts: &ObjectOptions,
-    ) -> Result<(ObjectOptions, Option<rustfs_lock::NamespaceLockGuard>)> {
+    ) -> Result<(ObjectOptions, Option<super::BucketIncarnationFenceGuard>)> {
         let mut opts = opts.clone();
         if is_meta_bucketname(bucket) {
             return Ok((opts, None));
         }
-        if opts.expected_bucket_incarnation_id.is_none() {
-            opts.expected_bucket_incarnation_id = Some(self.bucket_incarnation_id(bucket).await?);
-        }
-        let guard = if opts.bucket_lifecycle_lock_fence.is_some() {
-            None
-        } else {
-            Some(self.acquire_bucket_lifecycle_read_lock(bucket).await?)
+        let expected = match opts.expected_bucket_incarnation_id {
+            Some(expected) => expected,
+            None => {
+                let expected = self.bucket_incarnation_id(bucket).await?;
+                opts.expected_bucket_incarnation_id = Some(expected);
+                expected
+            }
         };
-        if let Some(guard) = guard.as_ref() {
-            opts.add_bucket_lifecycle_lock_guard(guard);
+        if opts.bucket_lifecycle_lock_fence.is_some() {
+            let current = crate::bucket::metadata_sys::get_bucket_incarnation_id_for_options_in(&self.ctx, bucket, &opts).await?;
+            if current != expected {
+                return Err(StorageError::BucketNotFound(bucket.to_owned()));
+            }
+            return Ok((opts, None));
         }
-        let current = crate::bucket::metadata_sys::get_bucket_incarnation_id_for_options_in(&self.ctx, bucket, &opts).await?;
-        if opts.expected_bucket_incarnation_id != Some(current) {
-            return Err(StorageError::BucketNotFound(bucket.to_string()));
-        }
-        Ok((opts, guard))
+        let guard = self
+            .acquire_bucket_incarnation_fence_with_options(bucket, expected, Some(&opts))
+            .await?;
+        guard.attach_to_object_options(&mut opts);
+        Ok((opts, Some(guard)))
     }
 
     async fn acquire_list_parts_read_lock(
@@ -416,7 +562,7 @@ impl ECStore {
             .map_err(|err| map_multipart_namespace_lock_error(bucket, object, "read", err))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_object_parts(
         &self,
         bucket: &str,
@@ -427,6 +573,8 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<ListPartsInfo> {
         check_list_parts_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
         let opts = &opts;
 
@@ -457,7 +605,7 @@ impl ECStore {
         Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_multipart_uploads(
         &self,
         bucket: &str,
@@ -537,7 +685,7 @@ impl ECStore {
         })
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_new_multipart_upload(
         &self,
         bucket: &str,
@@ -556,7 +704,9 @@ impl ECStore {
         opts: &ObjectOptions,
         mutation_fence: Option<&ObjectLockDiagGuard>,
     ) -> Result<(MultipartUploadResult, usize, Option<Uuid>)> {
-        check_new_multipart_args(bucket, object)?;
+        check_new_object_args(bucket, object, opts.data_movement)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         let (mut opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
 
         if self.single_pool() {
@@ -564,6 +714,12 @@ impl ECStore {
                 .await;
             let result = self.pools[0].new_multipart_upload(bucket, object, &opts).await?;
             return Ok((result, 0, opts.expected_bucket_incarnation_id));
+        }
+        if opts.http_preconditions.is_some()
+            && !opts.data_movement
+            && let Some(err) = self.check_write_precondition(bucket, object, &opts).await
+        {
+            return Err(err);
         }
 
         let capacity_owner = DecommissionCapacityOwner::from_options(&opts);
@@ -589,25 +745,24 @@ impl ECStore {
             return Ok((res, idx, opts.expected_bucket_incarnation_id));
         }
 
+        if self.single_pool() && !self.is_suspended(0).await && !self.is_pool_rebalancing(0).await {
+            self.apply_decommission_target_mutation_fence(0, object, &mut opts, mutation_fence)
+                .await;
+            let expected_bucket_incarnation_id = opts.expected_bucket_incarnation_id;
+            let lock_object = encode_dir_object(object);
+            let res = self
+                .run_external_decommission_capacity_object_mutation(0, bucket, &lock_object, object, opts, |opts| async move {
+                    self.pools[0].new_multipart_upload(bucket, object, &opts).await
+                })
+                .await?;
+            return Ok((res, 0, expected_bucket_incarnation_id));
+        }
+
         for (idx, pool) in self.pools.iter().enumerate() {
             if self.is_suspended(idx).await || self.is_pool_rebalancing(idx).await {
                 continue;
             }
-            let res = list_pool_multipart_uploads_for_incarnation(
-                pool,
-                bucket,
-                &MultipartUploadListRequest {
-                    prefix: object.to_string(),
-                    key_marker: None,
-                    upload_id_marker: None,
-                    delimiter: None,
-                    max_uploads: MAX_UPLOADS_LIST,
-                    expected_incarnation_id: opts.expected_bucket_incarnation_id,
-                },
-            )
-            .await?;
-
-            if !res.uploads.is_empty() {
+            if pool_has_multipart_upload_for_key(pool, bucket, object, opts.expected_bucket_incarnation_id).await? {
                 self.apply_decommission_target_mutation_fence(idx, object, &mut opts, mutation_fence)
                     .await;
                 let expected_bucket_incarnation_id = opts.expected_bucket_incarnation_id;
@@ -655,7 +810,7 @@ impl ECStore {
         Ok((res, idx, expected_bucket_incarnation_id))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_copy_object_part(
         &self,
@@ -678,7 +833,7 @@ impl ECStore {
         Err(StorageError::NotImplemented)
     }
 
-    #[instrument(skip(self, data))]
+    #[instrument(level = "trace", skip(self, data))]
     #[hotpath::measure(impl_type = "ECStore")]
     pub(super) async fn handle_put_object_part(
         &self,
@@ -690,6 +845,8 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<PartInfo> {
         check_put_object_part_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         let (mut opts, bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
         if let Some(guard) = bucket_lifecycle_guard {
             opts.bucket_lifecycle_lock_owner = Some(Arc::new(guard));
@@ -706,6 +863,9 @@ impl ECStore {
         }
 
         let pool_idx = self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await?;
+        if self.is_pool_rebalancing(pool_idx).await {
+            return Err(StorageError::SlowDown);
+        }
         self.pools[pool_idx]
             .put_object_part(bucket, object, upload_id, part_id, data, opts)
             .await
@@ -724,6 +884,8 @@ impl ECStore {
             .part_number
             .ok_or_else(|| Error::other("targeted multipart upload requires a part number"))?;
         check_put_object_part_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         if !opts.data_movement {
             return Err(Error::other("targeted multipart upload requires data_movement options"));
         }
@@ -747,7 +909,96 @@ impl ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    /// Observe active upload metadata and its recorded owner from the same storage snapshot.
+    ///
+    /// A missing or inconsistent recorded owner is returned as `None`. This observation
+    /// does not reserve the upload or authorize a later write. The lookup is read-only;
+    /// cancellation leaves storage unchanged, and callers may retry.
+    ///
+    /// The caller must retain any supplied lifecycle guard. With `opts.no_lock`, the
+    /// caller is responsible for the upload lock normally held during the observation.
+    ///
+    /// # Errors
+    /// Preserves argument, bucket lifetime, access, lock, I/O and quorum errors from
+    /// the ordinary active-upload lookup.
+    pub async fn lookup_multipart_part_binding(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<(MultipartInfo, Option<MultipartOwner>)> {
+        check_list_parts_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
+        // Lock order: bucket lifecycle before the selected set's upload lock.
+        let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+        if self.single_pool() {
+            return self.pools[0]
+                .get_disks_by_key(object)
+                .lookup_multipart_part_binding(bucket, object, upload_id, &opts)
+                .await;
+        }
+
+        for pool_idx in self.existing_multipart_pool_order().await {
+            match self.pools[pool_idx]
+                .get_disks_by_key(object)
+                .lookup_multipart_part_binding(bucket, object, upload_id, &opts)
+                .await
+            {
+                Ok(binding) => return Ok(binding),
+                Err(err) if is_err_invalid_upload_id(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
+    }
+
+    /// Observe an upload's original namespace without recovering or acknowledging it.
+    ///
+    /// Only ordinary active metadata is returned for application preflight. This
+    /// observation grants no right to publish; completion revalidates under its locks.
+    /// Cancellation leaves storage unchanged, and callers may retry this lookup.
+    ///
+    /// # Errors
+    /// Preserves argument, bucket lifetime, access, I/O and quorum errors. Fallback
+    /// discovery runs only after every ordinary probe reports InvalidUploadID.
+    pub async fn lookup_multipart_completion_binding(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<Option<crate::object_api::MultipartCompletionBinding>> {
+        check_list_parts_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
+        let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+        let order = if self.single_pool() {
+            vec![0]
+        } else {
+            self.existing_multipart_pool_order().await
+        };
+        for &index in &order {
+            match self.pools[index].get_multipart_info(bucket, object, upload_id, &opts).await {
+                Ok(info) => return Ok(Some(crate::object_api::MultipartCompletionBinding::active(info))),
+                Err(error) if is_err_invalid_upload_id(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for index in order {
+            if let Some(binding) = self.pools[index]
+                .get_disks_by_key(object)
+                .lookup_recorded_multipart_completion(bucket, object, upload_id, &opts)
+                .await?
+            {
+                return Ok(Some(binding));
+            }
+        }
+        Ok(None)
+    }
+
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_get_multipart_info(
         &self,
         bucket: &str,
@@ -756,6 +1007,8 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<MultipartInfo> {
         check_list_parts_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
         let opts = &opts;
         if self.single_pool() {
@@ -780,7 +1033,7 @@ impl ECStore {
         Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_abort_multipart_upload(
         &self,
         bucket: &str,
@@ -789,21 +1042,19 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<()> {
         check_abort_multipart_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         let (opts, bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
 
         for pool_idx in self.existing_multipart_pool_order().await {
-            let pool = &self.pools[pool_idx];
-
-            let err = match pool.abort_multipart_upload(bucket, object, upload_id, &opts).await {
-                Ok(_) => return Ok(()),
-                Err(err) => {
-                    //
-                    if is_err_invalid_upload_id(&err) { None } else { Some(err) }
-                }
-            };
-
-            if let Some(er) = err {
-                return Err(er);
+            let result = self.pools[pool_idx]
+                .get_disks_by_key(object)
+                .abort_multipart_upload_with_store(bucket, object, upload_id, &opts, Some(self))
+                .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) if is_err_invalid_upload_id(&err) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -817,10 +1068,11 @@ impl ECStore {
         object: &str,
         upload_id: &str,
         opts: ObjectOptions,
-        bucket_lifecycle_guard: Option<rustfs_lock::NamespaceLockGuard>,
+        bucket_lifecycle_guard: Option<super::BucketIncarnationFenceGuard>,
     ) -> Result<()> {
         let invalid_upload = || StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned());
-        if self.ctx.lock_manager().is_disabled() {
+        // Without upload metadata this path has no recorded owner to authorize.
+        if opts.multipart_abort_authorization.is_some() || self.ctx.lock_manager().is_disabled() {
             return Err(invalid_upload());
         }
         let Some(bucket_lifecycle_guard) = bucket_lifecycle_guard else {
@@ -970,6 +1222,8 @@ impl ECStore {
         for upload_id in upload_ids {
             check_abort_multipart_args(bucket, object, upload_id)?;
         }
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         if !opts.data_movement {
             return Err(Error::other("targeted multipart abort requires data_movement options"));
         }
@@ -1056,8 +1310,11 @@ impl ECStore {
                         let mut lookup_opts = ObjectOptions {
                             versioned: delete_opts.versioned,
                             version_suspended: delete_opts.version_suspended,
-                            version_id: delete_opts.version_id.clone(),
-                            metadata_chg: delete_opts.version_id.is_some(),
+                            // The abort options keep an id-less null version as
+                            // `None` for the upload identity; the target proof
+                            // must still look up that exact version.
+                            version_id: Some(delete_opts.version_id.clone().unwrap_or_else(|| Uuid::nil().to_string())),
+                            metadata_chg: true,
                             no_lock: true,
                             ..Default::default()
                         };
@@ -1087,7 +1344,16 @@ impl ECStore {
         Ok(())
     }
 
-    #[instrument(skip(self))]
+    async fn check_write_precondition(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Option<StorageError> {
+        let mut lookup_opts = opts.clone();
+        let http_preconditions = lookup_opts.http_preconditions?;
+        lookup_opts.http_preconditions = None;
+        lookup_opts.no_lock = true;
+        let oi = self.get_object_info_for_delete(bucket, object, &lookup_opts).await;
+        crate::set_disk::SetDisks::evaluate_write_precondition(oi, &http_preconditions, bucket, object, opts)
+    }
+
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -1097,45 +1363,99 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
         check_complete_multipart_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
         let (mut opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+        if !is_meta_bucketname(bucket) {
+            // Capture the metadata-transaction snapshot before SetDisks acquires
+            // the object namespace write lock so both the Object Lock check on
+            // the version being replaced (null or staged version id) and
+            // reservation::begin reuse it without taking new_ns_lock(bucket, bucket).
+            let expected_incarnation_id = opts
+                .expected_bucket_incarnation_id
+                .ok_or_else(|| Error::other("multipart completion is missing its bucket incarnation"))?;
+            let lifecycle_fence = opts
+                .bucket_lifecycle_lock_fence
+                .as_ref()
+                .ok_or_else(|| Error::other("multipart completion is missing its bucket lifecycle fence"))?;
+            let snapshot = match opts.object_lock_config_snapshot.as_ref() {
+                Some(snapshot) => Arc::clone(snapshot),
+                None => {
+                    self.object_lock_config_snapshot_under_lifecycle_fence(bucket, lifecycle_fence)
+                        .await?
+                }
+            };
+            if !snapshot.is_valid_for_destructive_put(self.id, bucket, expected_incarnation_id) {
+                return Err(Error::other(
+                    "Object Lock snapshot does not hold valid target bucket generation and configuration fences",
+                ));
+            }
+            snapshot.add_lock_fences(&mut opts);
+            opts.object_lock_config_snapshot = Some(snapshot);
+        }
         if !self.single_pool() {
             opts.decommission_capacity_admission = crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await;
         }
         let opts = &opts;
 
         if self.single_pool() {
-            return self.pools[0]
+            let result = self.pools[0]
                 .clone()
                 .complete_multipart_upload(bucket, object, upload_id, uploaded_parts, opts)
                 .await;
+            return enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, opts).await;
+        }
+        let uses_multipool_commit = !opts.skip_decommissioned
+            && !opts.skip_rebalancing
+            && !opts.restore_copyback
+            && !opts.is_inbound_multipart_replica()
+            && self.uses_multipool_put_commit(bucket, object, opts).await?;
+        if !uses_multipool_commit
+            && opts.http_preconditions.is_some()
+            && !opts.data_movement
+            && let Some(err) = self.check_write_precondition(bucket, object, opts).await
+        {
+            return Err(err);
         }
 
-        match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
-            Ok(pool_idx) => {
-                self.pools[pool_idx]
-                    .clone()
-                    .complete_multipart_upload(bucket, object, upload_id, uploaded_parts, opts)
-                    .await
-            }
+        let complete = |pool_idx: usize, parts| {
+            self.pools[pool_idx]
+                .get_disks_by_key(object)
+                .complete_multipart_upload_with_store(
+                    bucket,
+                    object,
+                    upload_id,
+                    parts,
+                    opts,
+                    Some((self.as_ref(), uses_multipool_commit)),
+                )
+                .boxed()
+        };
+        let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
+            Ok(pool_idx) => complete(pool_idx, uploaded_parts).await,
             // The staging upload is already gone. The completed object lives on
             // the pool that published it; other pools answer InvalidUploadID.
             Err(err) if is_err_invalid_upload_id(&err) => {
                 let mut missing = err;
+                let mut found = None;
                 for pool_idx in self.existing_multipart_pool_order().await {
-                    match self.pools[pool_idx]
-                        .clone()
-                        .complete_multipart_upload(bucket, object, upload_id, uploaded_parts.clone(), opts)
-                        .await
-                    {
-                        Ok(info) => return Ok(info),
+                    match complete(pool_idx, uploaded_parts.clone()).await {
+                        Ok(info) => {
+                            found = Some(Ok(info));
+                            break;
+                        }
                         Err(err) if is_err_invalid_upload_id(&err) => missing = err,
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            found = Some(Err(err));
+                            break;
+                        }
                     }
                 }
-                Err(missing)
+                found.unwrap_or(Err(missing))
             }
             Err(err) => Err(err),
-        }
+        };
+        enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, opts).await
     }
 
     #[cfg(all(test, feature = "test-util"))]
@@ -1186,110 +1506,118 @@ impl ECStore {
         opts: &ObjectOptions,
         publication_fence: Option<RemoteTuplePublicationFence>,
     ) -> Result<ObjectInfo> {
-        let request_opts = opts;
-        let (target_pool_idx, mutation_fence) = target;
-        check_complete_multipart_args(bucket, object, upload_id)?;
-        if !opts.data_movement {
-            return Err(Error::other("targeted multipart completion requires data_movement options"));
-        }
-        let (mut opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
-        ensure_decommission_capacity_mutation_id(bucket, object, &mut opts);
-        if opts.overwrites_existing_version() && !is_meta_bucketname(bucket) {
-            let expected_incarnation_id = opts
-                .expected_bucket_incarnation_id
-                .ok_or_else(|| Error::other("data movement completion is missing its bucket incarnation"))?;
-            let lifecycle_fence = opts
-                .bucket_lifecycle_lock_fence
-                .as_ref()
-                .ok_or_else(|| Error::other("data movement completion is missing its bucket lifecycle fence"))?;
-            let snapshot = match opts.object_lock_config_snapshot.as_ref() {
-                Some(snapshot) => Arc::clone(snapshot),
-                None => {
-                    self.object_lock_config_snapshot_under_lifecycle_fence(bucket, lifecycle_fence)
-                        .await?
-                }
-            };
-            if !snapshot.is_valid_for_destructive_put(self.id, bucket, expected_incarnation_id) {
-                return Err(Error::other(
-                    "data movement Object Lock snapshot does not match the target bucket generation",
-                ));
+        async move {
+            let request_opts = opts;
+            let (target_pool_idx, mutation_fence) = target;
+            check_complete_multipart_args(bucket, object, upload_id)?;
+            let encoded_object = encode_dir_object_ref(object);
+            let object = encoded_object.as_ref();
+            if !opts.data_movement {
+                return Err(Error::other("targeted multipart completion requires data_movement options"));
             }
-            snapshot.add_lock_fences(&mut opts);
-            opts.object_lock_config_snapshot = Some(snapshot);
-        }
-        let fixed_read_anchor = publication_fence
-            .as_ref()
-            .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
-        self.apply_decommission_target_mutation_fence(target_pool_idx, object, &mut opts, mutation_fence.or(fixed_read_anchor))
-            .await;
-        // NewMultipart/UploadPart are staging only. Acquire and consume the
-        // non-cloneable publication capability immediately before Complete,
-        // then retain its guards until Complete has drained the commit path.
-        let publication_object = encode_dir_object(object);
-        let publication_guard = match publication_fence {
-            Some(publication_fence) => {
-                let guard = publication_fence
-                    .into_commit_guard(target_pool_idx, bucket, &publication_object)
-                    .await?;
-                guard.add_namespace_lock_fence(&mut opts);
-                opts.no_lock = true;
-                Some(guard)
-            }
-            None => {
-                if rustfs_utils::http::metadata_compat::contains_key_str(
-                    &opts.user_defined,
-                    rustfs_utils::http::SUFFIX_TRANSITION_STATUS,
-                ) {
+            let (mut opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+            ensure_decommission_capacity_mutation_id(bucket, object, &mut opts);
+            if !is_meta_bucketname(bucket) {
+                let expected_incarnation_id = opts
+                    .expected_bucket_incarnation_id
+                    .ok_or_else(|| Error::other("data movement completion is missing its bucket incarnation"))?;
+                let lifecycle_fence = opts
+                    .bucket_lifecycle_lock_fence
+                    .as_ref()
+                    .ok_or_else(|| Error::other("data movement completion is missing its bucket lifecycle fence"))?;
+                let snapshot = match opts.object_lock_config_snapshot.as_ref() {
+                    Some(snapshot) => Arc::clone(snapshot),
+                    None => {
+                        self.object_lock_config_snapshot_under_lifecycle_fence(bucket, lifecycle_fence)
+                            .await?
+                    }
+                };
+                if !snapshot.is_valid_for_destructive_put(self.id, bucket, expected_incarnation_id) {
                     return Err(Error::other(
-                        "data movement multipart completion cannot publish transition ownership without a publication capability",
+                        "data movement Object Lock snapshot does not match the target bucket generation",
                     ));
                 }
-                None
+                snapshot.add_lock_fences(&mut opts);
+                opts.object_lock_config_snapshot = Some(snapshot);
             }
-        };
-        #[cfg(test)]
-        pause_data_movement_multipart_before_selected_completion(bucket).await;
-        let pool = self
-            .pools
-            .get(target_pool_idx)
-            .ok_or_else(|| Error::other(format!("data movement target pool {target_pool_idx} is out of range")))?
-            .clone();
-        // Data movement already owns the pool-meta write lease. Forward its
-        // loss signal into SetDisks so commit fencing observes the same lease
-        // without trying to reacquire the namespace.
-        let result = self
-            .run_decommission_capacity_admitted_mutation_with_capacity_lease(
-                target_pool_idx,
-                DecommissionCapacityOwner::from_options(&opts),
-                opts.capacity_expected_data_bytes(),
-                |capacity_lease| async move {
-                    if let Some(capacity_lease) = capacity_lease {
-                        opts.add_namespace_lock_lost_signal(capacity_lease);
+            let fixed_read_anchor = publication_fence
+                .as_ref()
+                .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
+            self.apply_decommission_target_mutation_fence(target_pool_idx, object, &mut opts, mutation_fence.or(fixed_read_anchor))
+                .await;
+            // NewMultipart/UploadPart are staging only. Acquire and consume the
+            // non-cloneable publication capability immediately before Complete,
+            // then retain its guards until Complete has drained the commit path.
+            let publication_object = encode_dir_object(object);
+            let publication_guard = match publication_fence {
+                Some(publication_fence) => {
+                    let guard = publication_fence
+                        .into_commit_guard(target_pool_idx, bucket, &publication_object)
+                        .await?;
+                    guard.add_namespace_lock_fence(&mut opts);
+                    opts.no_lock = true;
+                    Some(guard)
+                }
+                None => {
+                    if rustfs_utils::http::metadata_compat::contains_key_str(
+                        &opts.user_defined,
+                        rustfs_utils::http::SUFFIX_TRANSITION_STATUS,
+                    ) {
+                        return Err(Error::other(
+                            "data movement multipart completion cannot publish transition ownership without a publication capability",
+                        ));
                     }
-                    pool.complete_multipart_upload(bucket, object, upload_id, uploaded_parts, &opts)
-                        .await
-                },
-            )
-            .await;
-        drop(publication_guard);
-        let result =
-            enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, request_opts).await;
-        if result.is_ok() {
-            list_objects::observe_list_objects_mutation(self.as_ref(), bucket).await;
+                    None
+                }
+            };
+            #[cfg(test)]
+            pause_data_movement_multipart_before_selected_completion(bucket).await;
+            let pool = self
+                .pools
+                .get(target_pool_idx)
+                .ok_or_else(|| Error::other(format!("data movement target pool {target_pool_idx} is out of range")))?
+                .clone();
+            // Data movement already owns the pool-meta write lease. Forward its
+            // loss signal into SetDisks so commit fencing observes the same lease
+            // without trying to reacquire the namespace.
+            let mut transition_opts = opts.clone();
+            let result = self
+                .run_decommission_capacity_admitted_mutation_with_capacity_lease(
+                    target_pool_idx,
+                    DecommissionCapacityOwner::from_options(&opts),
+                    opts.capacity_expected_data_bytes(),
+                    |capacity_lease| async move {
+                        if let Some(capacity_lease) = capacity_lease {
+                            opts.add_namespace_lock_lost_signal(capacity_lease);
+                        }
+                        pool.complete_multipart_upload(bucket, object, upload_id, uploaded_parts, &opts)
+                            .await
+                    },
+                )
+                .await;
+            drop(publication_guard);
+            transition_opts.no_lock = request_opts.no_lock;
+            let result =
+                enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, &transition_opts).await;
+            if result.is_ok() {
+                list_objects::observe_scanner_namespace_mutations(bucket, 1);
+            }
+            result
         }
-        result
+        .boxed()
+        .await
     }
 }
 
 /// Merges per-pool `ListMultipartUploads` pages into a single globally paginated
 /// page.
 ///
-/// Each pool independently applies the `max_uploads` cap, so the concatenated
-/// input can hold up to `pools * max_uploads` entries and is unordered across
-/// pools. This re-sorts the union by `(key, upload_id)` — the order S3 clients
-/// page through — caps it to `max_uploads`, and derives the truncation markers
-/// from the first overflow element (used only as a probe, never returned) so a
-/// bucket whose uploads span pools can be paged without loss or duplication.
+/// Each pool independently applies the `max_uploads` cap and the request markers,
+/// so the concatenated input can hold up to `pools * max_uploads` entries and is
+/// unordered across pools. This re-sorts the union by `(key, creation time,
+/// upload_id)` — the order S3 clients page through — caps it to `max_uploads`, and
+/// derives the truncation markers from the last returned entry so a bucket whose
+/// uploads span pools can be paged without loss or duplication.
 fn merge_multipart_upload_pages(
     uploads: Vec<MultipartInfo>,
     common_prefixes: Vec<String>,
@@ -1307,6 +1635,418 @@ mod tests {
         format::FormatV3,
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn create_multipart_pool_selection_uses_only_an_exact_key_upload() {
+        use crate::bucket::metadata_sys::init_bucket_metadata_sys;
+        use crate::runtime::instance::InstanceContext;
+
+        let mut dirs = Vec::new();
+        let mut pools = Vec::new();
+        for pool_index in 0..2 {
+            let mut endpoints = Vec::new();
+            for disk_index in 0..4 {
+                let directory = tempfile::tempdir().expect("temporary disk");
+                let mut endpoint = Endpoint::try_from(directory.path().to_str().expect("disk path")).expect("local endpoint");
+                endpoint.set_pool_index(pool_index);
+                endpoint.set_set_index(0);
+                endpoint.set_disk_index(disk_index);
+                dirs.push(directory);
+                endpoints.push(endpoint);
+            }
+            pools.push(PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                drives_per_set: 4,
+                endpoints: Endpoints::from(endpoints),
+                cmd_line: format!("exact-multipart-pool-{pool_index}"),
+                platform: "test".to_owned(),
+            });
+        }
+        let endpoints = EndpointServerPools(pools);
+        let ctx = Arc::new(InstanceContext::new());
+        crate::store::init_local_disks_with_instance_ctx(&ctx, endpoints.clone())
+            .await
+            .expect("initialize local disks");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let store = ECStore::new_with_instance_ctx("127.0.0.1:0".parse().expect("test address"), endpoints, cancel.clone(), ctx)
+            .await
+            .expect("initialize two pools");
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        let bucket = "exact-pool-selection";
+        let other_bucket = "other-pool-selection";
+        for bucket in [bucket, other_bucket] {
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+        }
+        for (upload_bucket, key) in [(bucket, "report-long"), (bucket, "report/"), (other_bucket, "report")] {
+            let (opts, _guard) = store
+                .guard_multipart_bucket_incarnation(upload_bucket, &ObjectOptions::default())
+                .await
+                .expect("pin upload incarnation");
+            store.pools[0]
+                .new_multipart_upload(upload_bucket, &encode_dir_object(key), &opts)
+                .await
+                .expect("seed nonmatching upload in first pool");
+        }
+        let (opts, _guard) = store
+            .guard_multipart_bucket_incarnation(bucket, &ObjectOptions::default())
+            .await
+            .expect("pin target incarnation");
+        assert!(
+            !pool_has_multipart_upload_for_key(&store.pools[0], bucket, "report", opts.expected_bucket_incarnation_id)
+                .await
+                .expect("first pool contains only other keys")
+        );
+        store.pools[1]
+            .new_multipart_upload(bucket, "report", &opts)
+            .await
+            .expect("seed exact upload in second pool");
+        let (created, pool_index, incarnation) = store
+            .handle_new_multipart_upload_with_pool_idx(bucket, "report", &ObjectOptions::default(), None)
+            .await
+            .expect("create another upload for the exact key");
+        assert_eq!(pool_index, 1, "prefix matches in the first pool must not change placement");
+        assert_eq!(incarnation, opts.expected_bucket_incarnation_id);
+        assert!(!created.upload_id.is_empty());
+        assert!(
+            !pool_has_multipart_upload_for_key(&store.pools[0], bucket, "report", incarnation)
+                .await
+                .expect("new upload must not appear in first pool")
+        );
+        assert!(
+            !pool_has_multipart_upload_for_key(&store.pools[1], bucket, "report", Some(Uuid::new_v4()))
+                .await
+                .expect("old bucket incarnations must not affect placement")
+        );
+
+        let directory = "binding directory/";
+        let encoded = encode_dir_object(directory);
+        let upload = store.pools[1]
+            .new_multipart_upload(bucket, &encoded, &opts)
+            .await
+            .expect("create directory upload in second pool");
+        let object_lock = store
+            .handle_new_ns_lock(bucket, &encoded)
+            .await
+            .expect("create object namespace lock");
+        let _object_writer = object_lock
+            .get_write_lock(Duration::from_secs(5))
+            .await
+            .expect("hold the object write lock");
+        let (info, owner) = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.lookup_multipart_part_binding(bucket, directory, &upload.upload_id, &opts),
+        )
+        .await
+        .expect("binding must not acquire the object lock")
+        .expect("find the directory upload in the second pool");
+        assert_eq!((info.bucket.as_str(), info.object.as_str()), (bucket, directory));
+        assert_eq!(info.upload_id, upload.upload_id);
+        let owner = owner.expect("owner from the active upload");
+        assert_eq!((owner.bucket.as_str(), owner.object.as_str()), (bucket, directory));
+
+        let mut lost_opts = opts.clone();
+        lost_opts.bucket_lifecycle_lock_fence = Some(crate::object_api::NamespaceLockFence::lost_for_test());
+        assert!(matches!(
+            store.pools[1]
+                .get_disks_by_key(&encoded)
+                .lookup_multipart_part_binding(bucket, &encoded, &upload.upload_id, &lost_opts)
+                .await,
+            Err(StorageError::NamespaceLockQuorumUnavailable { .. })
+        ));
+        let mut stale_opts = opts.clone();
+        stale_opts.expected_bucket_incarnation_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            store
+                .lookup_multipart_part_binding(bucket, directory, &upload.upload_id, &stale_opts)
+                .await,
+            Err(StorageError::BucketNotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .lookup_multipart_part_binding(bucket, directory, "/invalid", &opts)
+                .await,
+            Err(StorageError::MalformedUploadID(_))
+        ));
+        assert!(matches!(
+            store
+                .lookup_multipart_part_binding(bucket, "different/", &upload.upload_id, &opts)
+                .await,
+            Err(StorageError::InvalidUploadID(..))
+        ));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn multipart_directory_keys_preserve_the_bare_object_and_round_trip() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+        use sha2::Digest;
+        use tokio::io::AsyncReadExt;
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        for versioned in [false, true] {
+            let bucket = if versioned {
+                "directory-mpu-versioned"
+            } else {
+                "directory-mpu-unversioned"
+            };
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            if versioned {
+                store
+                    .update_bucket_metadata_config(
+                        bucket,
+                        "versioning.xml",
+                        br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#.to_vec(),
+                    )
+                    .await
+                    .expect("enable versioning");
+            }
+            let opts = ObjectOptions {
+                versioned,
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            let original = store
+                .put_object(
+                    bucket,
+                    "protected",
+                    &mut PutObjReader::from_vec(b"private original".to_vec()),
+                    &ObjectOptions {
+                        user_defined: HashMap::from([(
+                            rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.to_string(),
+                            "classification=secret".to_string(),
+                        )]),
+                        ..opts.clone()
+                    },
+                )
+                .await
+                .expect("write protected bare object");
+            let upload = store
+                .new_multipart_upload(bucket, "protected/", &opts)
+                .await
+                .expect("create directory upload");
+            let part = store
+                .put_object_part(
+                    bucket,
+                    "protected/",
+                    &upload.upload_id,
+                    1,
+                    &mut PutObjReader::from_vec(b"directory payload".to_vec()),
+                    &opts,
+                )
+                .await
+                .expect("write directory part");
+            store
+                .put_object_part(
+                    bucket,
+                    "protected/",
+                    &upload.upload_id,
+                    2,
+                    &mut PutObjReader::from_vec(b"unselected private bytes".to_vec()),
+                    &opts,
+                )
+                .await
+                .expect("write an unselected part");
+            let upload_sha = hex_simd::encode_to_string(
+                sha2::Sha256::digest(format!("{bucket}/protected__XLDIR__").as_bytes()),
+                hex_simd::AsciiCase::Lower,
+            );
+            let upload_uuid = crate::runtime::sources::upload_uuid_suffix(&upload.upload_id);
+            for dir in &dirs {
+                let staging = dir
+                    .path()
+                    .join(crate::disk::RUSTFS_META_MULTIPART_BUCKET)
+                    .join(&upload_sha)
+                    .join(&upload_uuid);
+                let metadata = rustfs_filemeta::FileMeta::load(&std::fs::read(staging.join("xl.meta")).expect("upload metadata"))
+                    .expect("decode upload metadata");
+                let versions = metadata
+                    .get_file_info_versions(bucket, "protected__XLDIR__", true)
+                    .expect("upload file info");
+                let data_dir = versions
+                    .versions
+                    .first()
+                    .expect("upload version")
+                    .data_dir
+                    .expect("staging data directory");
+                assert!(
+                    staging.join(data_dir.to_string()).join("part.2").is_file(),
+                    "unselected part exists before completion"
+                );
+            }
+            assert_eq!(
+                store
+                    .get_multipart_info(bucket, "protected/", &upload.upload_id, &opts)
+                    .await
+                    .expect("upload info")
+                    .object,
+                "protected/"
+            );
+            assert_eq!(
+                store
+                    .list_object_parts(bucket, "protected/", &upload.upload_id, None, 10, &opts)
+                    .await
+                    .expect("list parts")
+                    .object,
+                "protected/"
+            );
+            let uploads = store
+                .list_multipart_uploads(bucket, "protected/", None, None, None, 10)
+                .await
+                .expect("list logical prefix");
+            assert_eq!(uploads.uploads.len(), 1);
+            assert_eq!(uploads.uploads[0].object, "protected/");
+            assert_eq!(crate::runtime::sources::upload_uuid_suffix(&uploads.uploads[0].upload_id), upload_uuid,);
+            let completed = store
+                .clone()
+                .complete_multipart_upload(
+                    bucket,
+                    "protected/",
+                    &upload.upload_id,
+                    vec![CompletePart {
+                        part_num: part.part_num,
+                        etag: part.etag,
+                        ..Default::default()
+                    }],
+                    &opts,
+                )
+                .await
+                .expect("complete directory upload");
+            assert_eq!(completed.name, "protected/");
+            for (key, expected) in [
+                ("protected", b"private original".as_slice()),
+                ("protected/", b"directory payload".as_slice()),
+            ] {
+                let mut reader = store
+                    .get_object_reader(bucket, key, None, HeaderMap::new(), &ObjectOptions::default())
+                    .await
+                    .expect("read distinct object");
+                let mut bytes = Vec::new();
+                reader.stream.read_to_end(&mut bytes).await.expect("read body");
+                assert_eq!(bytes, expected);
+            }
+            let preserved = store
+                .get_object_info(bucket, "protected", &ObjectOptions::default())
+                .await
+                .expect("bare metadata");
+            assert_eq!(preserved.version_id, original.version_id);
+            assert_eq!(preserved.etag, original.etag);
+            assert_eq!(preserved.user_tags.as_str(), "classification=secret");
+            for dir in &dirs {
+                assert!(dir.path().join(bucket).join("protected/xl.meta").is_file());
+                assert!(dir.path().join(bucket).join("protected__XLDIR__/xl.meta").is_file());
+                let data = dir
+                    .path()
+                    .join(bucket)
+                    .join("protected__XLDIR__")
+                    .join(completed.data_dir.expect("multipart data directory").to_string());
+                assert!(data.join("part.1").is_file());
+                assert!(!data.join("part.2").exists(), "unselected part must never be published");
+                assert!(
+                    !dir.path()
+                        .join(crate::disk::RUSTFS_META_MULTIPART_BUCKET)
+                        .join(&upload_sha)
+                        .join(&upload_uuid)
+                        .exists(),
+                    "original staging must be cleaned"
+                );
+            }
+            let abandoned = store
+                .new_multipart_upload(bucket, "protected/", &opts)
+                .await
+                .expect("create abort control");
+            store
+                .abort_multipart_upload(bucket, "protected/", &abandoned.upload_id, &opts)
+                .await
+                .expect("abort encoded upload");
+            assert!(
+                store
+                    .get_multipart_info(bucket, "protected/", &abandoned.upload_id, &opts)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .get_object_info(bucket, "protected/", &ObjectOptions::default())
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn new_control_character_keys_are_rejected_without_trapping_legacy_objects() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+        use tokio::io::AsyncReadExt;
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        let bucket = "xml-key-admission";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        for byte in (1u8..32).filter(|byte| !matches!(byte, 9 | 10 | 13)) {
+            let key = format!("bad-{}", char::from(byte));
+            assert!(
+                store
+                    .put_object(bucket, &key, &mut PutObjReader::from_vec(b"body".to_vec()), &ObjectOptions::default())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .new_multipart_upload(bucket, &key, &ObjectOptions::default())
+                    .await
+                    .is_err()
+            );
+            for dir in &dirs {
+                assert!(!dir.path().join(bucket).join(&key).exists());
+            }
+        }
+        let legacy_key = "legacy-\u{1}";
+        store.pools[0]
+            .get_disks_by_key(legacy_key)
+            .put_object(
+                bucket,
+                legacy_key,
+                &mut PutObjReader::from_vec(b"legacy payload".to_vec()),
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed a pre-upgrade object below new-key admission");
+        let mut reader = store
+            .get_object_reader(bucket, legacy_key, None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("legacy GET stays usable");
+        let mut bytes = Vec::new();
+        reader.stream.read_to_end(&mut bytes).await.expect("legacy bytes");
+        assert_eq!(bytes, b"legacy payload");
+        drop(reader);
+        store
+            .delete_object(bucket, legacy_key, ObjectOptions::default())
+            .await
+            .expect("legacy DELETE stays usable");
+        assert!(
+            store
+                .get_object_info(bucket, legacy_key, &ObjectOptions::default())
+                .await
+                .is_err()
+        );
+    }
 
     fn mp(object: &str, upload_id: &str) -> MultipartInfo {
         MultipartInfo {
@@ -1348,34 +2088,104 @@ mod tests {
                 .expect("an exact owned target should preserve pending capacity")
         );
 
+        let assert_proof_error = |result: Result<bool>, expected: DecommissionMultipartTargetProofError| {
+            let err = result.expect_err("an unprovable target identity must fail closed");
+            assert!(
+                !matches!(err, Error::DecommissionCapacityBlocked { .. }),
+                "a target identity proof is not a capacity block: {err}"
+            );
+            assert!(!err.to_string().contains("minimum free drive"), "{err}");
+            let Error::Io(io_err) = &err else {
+                panic!("the target proof error must stay typed: {err:?}");
+            };
+            assert_eq!(
+                io_err
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<DecommissionMultipartTargetProofError>()),
+                Some(&expected)
+            );
+        };
+
         let missing_identity = ObjectOptions {
             mod_time: None,
             ..opts.clone()
         };
-        assert!(matches!(
+        assert_proof_error(
             decommission_multipart_target_clear_pending(&missing_identity, None),
-            Err(Error::DecommissionCapacityBlocked { .. })
-        ));
+            DecommissionMultipartTargetProofError::MissingModTime,
+        );
 
-        let mismatched_target = ObjectInfo {
+        let other_version_target = ObjectInfo {
             version_id: Some(Uuid::new_v4()),
             mod_time: Some(mod_time),
             ..Default::default()
         };
-        assert!(matches!(
-            decommission_multipart_target_clear_pending(&opts, Some(&mismatched_target)),
-            Err(Error::DecommissionCapacityBlocked { .. })
-        ));
+        assert!(
+            decommission_multipart_target_clear_pending(&opts, Some(&other_version_target))
+                .expect("another version is not the staged identity")
+        );
+
+        let rewritten_version_target = ObjectInfo {
+            version_id: Some(version_id),
+            mod_time: Some(mod_time + time::Duration::seconds(1)),
+            ..Default::default()
+        };
+        assert_proof_error(
+            decommission_multipart_target_clear_pending(&opts, Some(&rewritten_version_target)),
+            DecommissionMultipartTargetProofError::AmbiguousVersion,
+        );
 
         let unowned_target = ObjectInfo {
             version_id: Some(version_id),
             mod_time: Some(mod_time),
             ..Default::default()
         };
-        assert!(matches!(
+        assert_proof_error(
             decommission_multipart_target_clear_pending(&opts, Some(&unowned_target)),
-            Err(Error::DecommissionCapacityBlocked { .. })
-        ));
+            DecommissionMultipartTargetProofError::UnownedExactTarget,
+        );
+    }
+
+    /// A null version has one slot per key: a null target with another
+    /// modification time is a different object, such as a newer unversioned
+    /// write that superseded the source, so the staged copy holds nothing on
+    /// the target (rustfs/backlog#2873).
+    #[test]
+    fn decommission_multipart_cleanup_clears_pending_for_a_replaced_null_target() {
+        let mod_time = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(7);
+        for version_id in [None, Some(Uuid::nil().to_string())] {
+            let opts = ObjectOptions {
+                version_id: version_id.clone(),
+                mod_time: Some(mod_time),
+                ..Default::default()
+            };
+            for target_version_id in [None, Some(Uuid::nil())] {
+                for target_mod_time in [mod_time + time::Duration::seconds(1), mod_time - time::Duration::seconds(1)] {
+                    let replaced = ObjectInfo {
+                        version_id: target_version_id,
+                        mod_time: Some(target_mod_time),
+                        ..Default::default()
+                    };
+                    assert!(
+                        decommission_multipart_target_clear_pending(&opts, Some(&replaced))
+                            .expect("a replaced null target is not the staged identity"),
+                        "version_id={version_id:?} target_version_id={target_version_id:?} target_mod_time={target_mod_time}"
+                    );
+                }
+            }
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_DATA_MOVED, "true".to_string());
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_DATA_MOVED_TAGS, "v1:".to_string());
+            let staged = ObjectInfo {
+                mod_time: Some(mod_time),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            };
+            assert!(
+                !decommission_multipart_target_clear_pending(&opts, Some(&staged))
+                    .expect("the exact owned null target keeps its pending intent")
+            );
+        }
     }
 
     /// Models a single pool's `list_multipart_uploads`: returns uploads strictly
@@ -1430,11 +2240,11 @@ mod tests {
     }
 
     #[test]
-    fn merge_multipart_upload_pages_paginates_across_pools_without_loss() {
+    fn merge_multipart_upload_pages_paginates_unique_uploads_across_pools() {
         // Uploads for the same bucket spread across two pools, together exceeding
         // the cap, so pagination must span multiple pages.
         let pool0 = vec![mp("a", "u1"), mp("a", "u3"), mp("c", "u1"), mp("e", "u1")];
-        let pool1 = vec![mp("a", "u2"), mp("b", "u1"), mp("d", "u1"), mp("f", "u1")];
+        let pool1 = vec![mp("a", "u2"), mp("a", "u3"), mp("b", "u1"), mp("d", "u1"), mp("f", "u1")];
 
         let mut expected: Vec<(String, String)> = pool0
             .iter()
@@ -1442,6 +2252,7 @@ mod tests {
             .map(|u| (u.object.clone(), u.upload_id.clone()))
             .collect();
         expected.sort();
+        expected.dedup();
 
         let max_uploads = 3;
         let mut key_marker: Option<String> = None;
@@ -1524,9 +2335,10 @@ mod tests {
             rebalance_meta: RwLock::new(None),
             decommission_cancelers: RwLock::new(Vec::new()),
             start_gate: Mutex::new(()),
-            pool_meta_save_gate: Mutex::default(),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx: crate::runtime::instance::bootstrap_ctx(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         }
     }
 

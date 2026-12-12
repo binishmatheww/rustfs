@@ -30,6 +30,160 @@ use storage_api::integration::{
     WriteCommitGuard, WriteCompletion,
 };
 
+async fn complete_fixture_replicas(env: &TestECStoreEnv, bucket: &str, object: &str) {
+    // TailDrained completes fan-out, but a successful quorum write may still
+    // have minority failures. Fault injection needs a fully repaired baseline.
+    let result = ECStoreHealStorage::new(env.ecstore.clone())
+        .heal_object_with_receipt(
+            bucket,
+            object,
+            None,
+            &HealOpts {
+                scan_mode: HealScanMode::Deep,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("complete protected fixture replicas before fault injection");
+    assert!(result.error.is_none(), "fixture repair failed: {:?}", result.error);
+    assert_eq!(result.item.after.drives.len(), env.disk_paths.len());
+    assert!(
+        result.item.after.drives.iter().all(|drive| drive.state == "ok"),
+        "fixture requires every replica, not only read/write quorum: {:?}",
+        result.item.after.drives
+    );
+    assert!(result.item.integrity_verified, "fixture must retain protected payload verification");
+}
+
+#[tokio::test]
+#[serial]
+async fn mixed_batch_fixture_repairs_a_missing_minority_replica() {
+    let root = tempfile::tempdir().expect("minority replica fixture");
+    let env = TestECStoreEnv::builder().base_dir(root.path()).build().await;
+    let bucket = "mixed-fixture-baseline";
+    let object = "object";
+    env.make_bucket(bucket, false).await;
+    let expected = vec![0x5a; 1024 * 1024 + 123];
+    env.ecstore
+        .put_object(
+            bucket,
+            object,
+            &mut PutObjReader::from_vec(expected.clone()),
+            &ObjectOptions {
+                shard_integrity_write_mode: Some(ShardIntegrityWriteMode::Protected),
+                write_completion: WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("quorum commit fixture");
+    // Guarantee a minority failure regardless of whether the original write
+    // succeeded on every disk, then repair it before any test fault is applied.
+    let replica = env.disk_paths[0].join(bucket).join(object);
+    if replica.exists() {
+        tokio::fs::remove_dir_all(&replica)
+            .await
+            .expect("remove one complete replica");
+    }
+    complete_fixture_replicas(&env, bucket, object).await;
+    let disks = env.ecstore.pools[0].get_disks(0);
+    for disk in disks.disks.read().await.iter().flatten() {
+        disk.read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("every fixture replica has metadata after completion");
+    }
+    let mut reader = env
+        .ecstore
+        .get_object_reader(bucket, object, None, Default::default(), &ObjectOptions::default())
+        .await
+        .expect("read the completed fixture");
+    let mut actual = Vec::new();
+    reader.stream.read_to_end(&mut actual).await.expect("completed fixture body");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn disabled_lock_reports_only_quorum_selection_and_deep_check_observations() {
+    const CHILD_ENV: &str = "RUSTFS_TEST_DISABLED_LOCK_HEAL_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg("disabled_lock_reports_only_quorum_selection_and_deep_check_observations")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("RUSTFS_LOCK_ENABLED", "false")
+            .output()
+            .expect("run disabled-lock test in an isolated process");
+        assert!(
+            output.status.success(),
+            "disabled-lock child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("disabled-lock test runtime")
+        .block_on(async {
+            let root = tempfile::tempdir().expect("disabled-lock fixture");
+            let env = TestECStoreEnv::builder().base_dir(root.path()).build().await;
+            let bucket = "disabled-lock-heal";
+            let object = "object";
+            env.make_bucket(bucket, false).await;
+            let lock = env.ecstore.new_ns_lock(bucket, object).await.expect("fixture namespace lock");
+            let guard = lock.get_write_lock(Duration::from_secs(30)).await.expect("disabled guard");
+            assert!(
+                matches!(guard, rustfs_lock::NamespaceLockGuard::Fast(ref guard) if guard.is_disabled()),
+                "the fixture must use the real disabled lock manager"
+            );
+            drop(guard);
+
+            let guard = WriteCommitGuard::acquire(&lock, Duration::from_secs(30))
+                .await
+                .expect("fixture write owner");
+            let mut opts = ObjectOptions {
+                shard_integrity_write_mode: Some(ShardIntegrityWriteMode::Protected),
+                write_completion: WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            opts.add_write_commit_guard(&guard);
+            let written = env
+                .ecstore
+                .put_object(bucket, object, &mut PutObjReader::from_vec(vec![0x42; 1024 * 1024 + 123]), &opts)
+                .await
+                .expect("write protected object");
+            drop(opts);
+            drop(guard);
+            let selected = written.data_dir.expect("fixture data directory");
+
+            let storage = ECStoreHealStorage::new(env.ecstore.clone());
+            for no_lock in [false, true] {
+                let result = storage
+                    .heal_object_with_receipt(
+                        bucket,
+                        object,
+                        None,
+                        &HealOpts {
+                            no_lock,
+                            scan_mode: HealScanMode::Deep,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("Deep scan with disabled locking");
+                assert!(result.error.is_none(), "{:?}", result.error);
+                assert!(result.item.integrity_verified, "the Deep check path must complete");
+                assert_eq!(result.item.quorum_selected_data_dir, Some(*selected.as_bytes()));
+                let receipt = result.receipt.expect("Deep scan result receipt");
+                assert_eq!(receipt.quorum_selected_data_dir, Some(selected));
+                assert!(receipt.deep_check_observed);
+            }
+        });
+}
+
 #[tokio::test]
 #[serial]
 async fn legacy_repair_reports_execution_without_strong_receipt() {
@@ -196,7 +350,6 @@ async fn receipt_requires_independent_deep_verification() {
                 &object,
                 None,
                 &HealOpts {
-                    no_lock: true,
                     scan_mode: HealScanMode::Normal,
                     ..Default::default()
                 },
@@ -209,13 +362,19 @@ async fn receipt_requires_independent_deep_verification() {
             HealObjectDisposition::MetadataHealthy,
             "a presence scan must not be promoted to payload VerifiedHealthy"
         );
+        assert!(
+            normal_receipt
+                .quorum_selected_data_dir
+                .is_some_and(|generation| !generation.is_nil()),
+            "the Normal scan must report the quorum-selected data directory"
+        );
+        assert!(!normal_receipt.deep_check_observed);
         let result = storage
             .heal_object_with_receipt(
                 bucket,
                 &object,
                 None,
                 &HealOpts {
-                    no_lock: true,
                     scan_mode: HealScanMode::Deep,
                     ..Default::default()
                 },
@@ -224,11 +383,32 @@ async fn receipt_requires_independent_deep_verification() {
         if corrupt_count == 1 {
             let result = result.expect("recoverable repair");
             assert!(result.error.is_none());
+            let receipt = result.receipt.expect("verified repair receipt");
             assert_eq!(
-                result.receipt.expect("verified repair receipt").disposition,
+                receipt.disposition,
                 HealObjectDisposition::Repaired,
                 "presence alone must not produce VerifiedHealthy"
             );
+            assert!(receipt.deep_check_observed, "Deep repair completed the protected-shard check path");
+            let selected = receipt.quorum_selected_data_dir.expect("quorum-selected data directory");
+            let unowned = storage
+                .heal_object_with_receipt(
+                    bucket,
+                    &object,
+                    None,
+                    &HealOpts {
+                        no_lock: true,
+                        scan_mode: HealScanMode::Deep,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("unowned Deep inspection");
+            assert!(unowned.item.integrity_verified, "the storage scan completed its Deep check path");
+            assert_eq!(unowned.item.quorum_selected_data_dir, Some(*selected.as_bytes()));
+            let unowned_receipt = unowned.receipt.expect("unowned result receipt");
+            assert_eq!(unowned_receipt.quorum_selected_data_dir, Some(selected));
+            assert!(unowned_receipt.deep_check_observed);
         } else if let Ok(result) = result {
             assert!(result.error.is_some(), "below quorum cannot be a success");
             assert!(result.receipt.is_none(), "no completion receipt without authoritative sources");
@@ -357,6 +537,10 @@ fn admin_pool_set_repairs_five_shards_and_retains_exact_terminal_after_restart()
                             .find(|receipt| receipt.identity.bucket == *bucket && receipt.identity.object == *object)
                             .expect("one receipt per exact fault");
                         assert_eq!(receipt.disposition, HealObjectDisposition::Repaired);
+                        assert!(
+                            !receipt.deep_check_observed,
+                            "erasure-set checkpoint outcomes do not retain the local Deep observation"
+                        );
                         assert_eq!((receipt.identity.pool_index, receipt.identity.set_index), (Some(0), Some(0)));
                         assert!(receipt.identity.version_id.is_some());
                         assert_eq!(
@@ -528,6 +712,7 @@ fn admin_normal_protected_repairs_report_repaired_for_data_and_parity() {
                             .find(|receipt| receipt.identity.bucket == bucket && receipt.identity.object == *object)
                             .expect("one receipt per repaired object");
                         assert_eq!(receipt.disposition, HealObjectDisposition::Repaired);
+                        assert!(!receipt.deep_check_observed, "Normal repair has no Deep check observation");
                         assert_eq!((receipt.identity.pool_index, receipt.identity.set_index), (Some(0), Some(0)));
                         assert!(receipt.identity.version_id.is_some());
                         assert_eq!(
@@ -549,4 +734,167 @@ fn admin_normal_protected_repairs_report_repaired_for_data_and_parity() {
         .expect("heal fixture thread")
         .join()
         .expect("heal fixture result");
+}
+
+#[test]
+#[serial]
+fn admin_mixed_batch_retains_repairs_after_object_retry_exhaustion() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mixed batch runtime")
+                .block_on(async {
+                    use rustfs_heal::heal::{
+                        manager::{HealConfig, HealManager},
+                        outcome::{HealExecutionOutcome, HealFailureClass, HealTraversalCoverage},
+                        task::{HealOptions, HealPriority, HealRequest, HealTaskStatus, HealType},
+                    };
+                    use rustfs_heal_contracts::heal_channel::HealRequestSource;
+                    use std::sync::Arc;
+
+                    let root = tempfile::tempdir().expect("mixed batch fixture");
+                    let env = TestECStoreEnv::builder().base_dir(root.path()).build().await;
+                    let bucket = "admin-mixed-batch";
+                    env.make_bucket(bucket, false).await;
+                    let set = env.ecstore.pools[0].get_disks(0);
+                    let disks = set.disks.read().await.iter().flatten().cloned().collect::<Vec<_>>();
+                    let mut originals = Vec::new();
+                    for (object, missing, byte) in [("healthy", 0, 0x11), ("repaired", 1, 0x52), ("failed", 3, 0xa3)] {
+                        env.ecstore
+                            .put_object(
+                                bucket,
+                                object,
+                                &mut PutObjReader::from_vec(vec![byte; 5 * 1024 * 1024 + 123]),
+                                &ObjectOptions {
+                                    shard_integrity_write_mode: Some(ShardIntegrityWriteMode::Protected),
+                                    write_completion: WriteCompletion::TailDrained,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .expect("commit complete fixture");
+                        complete_fixture_replicas(&env, bucket, object).await;
+                        for (slot, disk) in disks.iter().enumerate() {
+                            let meta = disk
+                                .read_version("", bucket, object, "", &ReadOptions::default())
+                                .await
+                                .expect("fixture metadata");
+                            assert_eq!(meta.erasure.data_blocks, 2, "failed fixture must retain R-1 shards");
+                            let path = env.disk_paths[slot]
+                                .join(bucket)
+                                .join(object)
+                                .join(meta.data_dir.expect("external shard").to_string())
+                                .join("part.1");
+                            let bytes = tokio::fs::read(&path).await.expect("original part");
+                            if slot < missing {
+                                tokio::fs::remove_file(&path).await.expect("inject missing part");
+                            }
+                            originals.push((object, path, bytes, slot < missing));
+                        }
+                    }
+                    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+                    let manager = HealManager::new(
+                        storage.clone(),
+                        Some(HealConfig {
+                            enable_auto_heal: false,
+                            ..Default::default()
+                        }),
+                    );
+                    manager.start().await.expect("start mixed batch manager");
+                    let mut request = HealRequest::new(
+                        HealType::Bucket {
+                            bucket: bucket.to_owned(),
+                        },
+                        HealOptions {
+                            recursive: true,
+                            scan_mode: HealScanMode::Deep,
+                            pool_index: Some(0),
+                            set_index: Some(0),
+                            timeout: Some(Duration::from_secs(150)),
+                            ..Default::default()
+                        },
+                        HealPriority::High,
+                    );
+                    request.source = HealRequestSource::Admin;
+                    let token = request.id.clone();
+                    manager.submit_heal_request(request).await.expect("admit original mixed task");
+                    let report = tokio::time::timeout(Duration::from_secs(150), async {
+                        loop {
+                            let report = manager.get_task_report(&token).await.expect("same-token report");
+                            if matches!(
+                                report.status,
+                                HealTaskStatus::Completed | HealTaskStatus::Failed { .. } | HealTaskStatus::Timeout
+                            ) {
+                                break report;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .expect("mixed task terminal deadline");
+                    manager.stop().await.expect("stop mixed task manager");
+                    for (object, path, original, missing) in originals {
+                        if object == "failed" && missing {
+                            assert!(!path.exists(), "below-R failure must not invent a shard");
+                        } else {
+                            assert_eq!(tokio::fs::read(&path).await.expect("preserved or repaired shard"), original);
+                        }
+                    }
+                    assert!(matches!(report.status, HealTaskStatus::Failed { .. }), "{report:?}");
+                    let outcome = report.outcome.as_ref().expect("canonical mixed outcome");
+                    assert_eq!(outcome.execution, HealExecutionOutcome::CompletedWithErrors);
+                    assert_eq!(outcome.coverage, HealTraversalCoverage::Complete);
+                    assert_eq!(
+                        (
+                            outcome.counters.processed,
+                            outcome.counters.healed,
+                            outcome.counters.unchanged,
+                            outcome.counters.failed,
+                            outcome.counters.skipped,
+                            outcome.counters.unknown,
+                            outcome.counters.attempt_failures
+                        ),
+                        (3, 1, 1, 1, 0, 0, 4),
+                        "{outcome:?}"
+                    );
+                    for (object, disposition) in [
+                        ("healthy", HealObjectDisposition::VerifiedHealthy),
+                        ("repaired", HealObjectDisposition::Repaired),
+                        ("failed", HealObjectDisposition::Failed(HealFailureClass::RetryExhausted)),
+                    ] {
+                        let receipt = outcome
+                            .objects
+                            .iter()
+                            .find(|item| item.identity.object == object)
+                            .expect("exact object receipt");
+                        assert_eq!(receipt.disposition, disposition);
+                    }
+                    drop(manager);
+                    let restarted = HealManager::new(
+                        storage,
+                        Some(HealConfig {
+                            enable_auto_heal: false,
+                            ..Default::default()
+                        }),
+                    );
+                    restarted.start().await.expect("restart with retained failed batch");
+                    let restored = restarted.get_task_report(&token).await.expect("original token after restart");
+                    assert_eq!(restored.status, report.status);
+                    // Quorum and Deep observations are local and never persisted.
+                    let mut expected_outcome = report.outcome.as_deref().cloned().expect("mixed batch outcome");
+                    for object in &mut expected_outcome.objects {
+                        object.quorum_selected_data_dir = None;
+                        object.deep_check_observed = false;
+                    }
+                    assert_eq!(restored.outcome.as_deref(), Some(&expected_outcome));
+                    assert_eq!(restarted.get_queue_length().await, 0, "terminal batch must not replay");
+                    restarted.stop().await.expect("stop restarted mixed batch manager");
+                });
+        })
+        .expect("mixed batch thread")
+        .join()
+        .expect("mixed batch result");
 }

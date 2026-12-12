@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::error::{HealErrorClass, classify_heal_error};
 use crate::heal::{
-    DiskError, EcstoreError, ErasureSetHealer, HealDiskExt as _,
+    DiskError, ErasureSetHealer, HealDiskExt as _,
     erasure_healer::target_outcomes_complete,
     outcome::{
         HealAbortReason, HealDeferredReason, HealExecutionOutcome, HealFailureClass, HealObjectDisposition, HealObjectIdentity,
-        HealObjectKind, HealObjectOutcome, HealObjectReceipt, HealTaskOutcome,
+        HealObjectKind, HealObjectOutcome, HealObjectReceipt, HealObjectReceiptExt, HealTaskOutcome,
     },
     progress::HealProgress,
     resume::{
@@ -25,6 +26,7 @@ use crate::heal::{
     },
     storage::{HealBucketUsageBaseline, HealStorageAPI, next_heal_listing_token},
 };
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use crate::{Error, Result};
 use metrics::{counter, histogram};
 use rustfs_common::trace_bus::{TraceEvent, TraceFunc, TraceKind, trace_emit};
@@ -36,10 +38,10 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
@@ -57,6 +59,19 @@ pub(crate) struct OutcomeFinishTestHook {
 #[cfg(test)]
 pub(crate) static OUTCOME_FINISH_TEST_HOOK: std::sync::LazyLock<tokio::sync::Mutex<Option<Arc<OutcomeFinishTestHook>>>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+#[cfg(test)]
+static STORAGE_RECEIPT_TEST_HOOK: std::sync::LazyLock<tokio::sync::Mutex<Option<Arc<OutcomeFinishTestHook>>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+#[cfg(test)]
+async fn pause_storage_receipt(task_id: &str) {
+    let hook = STORAGE_RECEIPT_TEST_HOOK.lock().await.clone();
+    if let Some(hook) = hook.filter(|hook| hook.task_id == task_id) {
+        hook.reached.notify_one();
+        hook.release.notified().await;
+    }
+}
 
 #[cfg(test)]
 async fn pause_outcome_finish(task_id: &str) {
@@ -140,6 +155,10 @@ pub enum HealType {
 }
 
 impl HealType {
+    pub(crate) fn is_automatic_replacement(&self, source: HealRequestSource, endpoints: &[String]) -> bool {
+        source == HealRequestSource::AutoHeal && matches!(self, Self::ErasureSet { .. }) && !endpoints.is_empty()
+    }
+
     pub(crate) fn kind_label(&self) -> &'static str {
         match self {
             Self::Cluster => "cluster",
@@ -150,6 +169,35 @@ impl HealType {
             Self::Metadata { .. } => "metadata",
             Self::ECDecode { .. } => "ec_decode",
             Self::DeleteMarkerPurge { .. } => "delete_marker_purge",
+        }
+    }
+
+    /// The bucket, object and version a failure belongs to.
+    ///
+    /// Aggregate tasks are not tied to one key; they report empty bucket and
+    /// object fields and no version so scheduler failure events keep a stable
+    /// shape for every heal type.
+    pub(crate) fn failure_identity(&self) -> (&str, &str, Option<&str>) {
+        match self {
+            Self::Object {
+                bucket,
+                object,
+                version_id,
+            }
+            | Self::ECDecode {
+                bucket,
+                object,
+                version_id,
+            } => (bucket, object, version_id.as_deref()),
+            Self::Metadata { bucket, object } => (bucket, object, None),
+            Self::DeleteMarkerPurge {
+                bucket,
+                object,
+                version_id,
+                ..
+            } => (bucket, object, Some(version_id)),
+            Self::Bucket { bucket } | Self::Prefix { bucket, .. } => (bucket, "", None),
+            Self::ErasureSet { .. } | Self::Cluster => ("", "", None),
         }
     }
 
@@ -167,17 +215,10 @@ impl HealType {
     }
 }
 
-fn is_object_level_not_found_error(err: &Error) -> bool {
-    match err {
-        Error::Disk(DiskError::FileNotFound | DiskError::FileVersionNotFound) => true,
-        Error::Storage(EcstoreError::FileNotFound | EcstoreError::FileVersionNotFound) => true,
-        Error::Other(message) => matches!(message.as_str(), "File not found" | "File version not found"),
-        _ => false,
-    }
-}
-
+/// A trailing-slash object-dir candidate whose locked storage read found no
+/// object is a listing artifact, not a missing object.
 pub(crate) fn is_missing_object_dir_heal_result(object: &str, err: &Error) -> bool {
-    object.ends_with(SLASH_SEPARATOR) && is_object_level_not_found_error(err)
+    object.ends_with(SLASH_SEPARATOR) && err.is_object_absent()
 }
 
 /// Sample cap for per-object failure logs during a sweep: returns true (and
@@ -273,6 +314,34 @@ impl HealOptions {
     pub(crate) fn set_metric_label(&self) -> String {
         self.set_key().unwrap_or_else(|| "global".to_string())
     }
+
+    /// Combine two option sets keeping the strongest repair semantics for a
+    /// coalesced follow-up rescan pass.
+    pub fn merge_strongest(&self, incoming: &Self) -> Self {
+        let scan_mode = match (self.scan_mode, incoming.scan_mode) {
+            (HealScanMode::Deep, _) | (_, HealScanMode::Deep) => HealScanMode::Deep,
+            (HealScanMode::Normal, _) | (_, HealScanMode::Normal) => HealScanMode::Normal,
+            (HealScanMode::Unknown, HealScanMode::Unknown) => HealScanMode::Unknown,
+        };
+        let timeout = match (self.timeout, incoming.timeout) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
+        Self {
+            scan_mode,
+            remove_corrupted: self.remove_corrupted || incoming.remove_corrupted,
+            recreate_missing: self.recreate_missing || incoming.recreate_missing,
+            update_parity: self.update_parity || incoming.update_parity,
+            recursive: self.recursive || incoming.recursive,
+            dry_run: self.dry_run && incoming.dry_run,
+            no_lock: self.no_lock || incoming.no_lock,
+            timeout,
+            pool_index: self.pool_index.or(incoming.pool_index),
+            set_index: self.set_index.or(incoming.set_index),
+        }
+    }
 }
 
 /// Heal task status
@@ -284,7 +353,7 @@ pub enum HealTaskStatus {
     Running,
     /// Retrying after a recoverable failure
     Retrying { error: String, retry_attempt: u32 },
-    /// Completed
+    /// Execution completed; the outcome and durable MRF ledger retain any unverified responsibility.
     Completed,
     /// Failed
     Failed { error: String },
@@ -350,9 +419,31 @@ pub struct HealRequest {
 
 impl HealRequest {
     pub fn new(heal_type: HealType, options: HealOptions, priority: HealPriority) -> Self {
+        Self::with_id(Uuid::new_v4().to_string(), heal_type, options, priority)
+    }
+
+    pub fn new_with_runtime(heal_type: HealType, options: HealOptions, priority: HealPriority, runtime: &HealRuntime) -> Self {
+        let now = runtime.now_system();
+        Self {
+            id: runtime.gen_uuid_v4().to_string(),
+            heal_type,
+            bucket_incarnation_id: None,
+            expected_mrf_bucket_incarnation_id: None,
+            options,
+            priority,
+            source: HealRequestSource::Internal,
+            force_start: false,
+            retry_attempts: 0,
+            heal_endpoints: Vec::new(),
+            created_at: now,
+            enqueued_at: now,
+        }
+    }
+
+    pub(crate) fn with_id(id: String, heal_type: HealType, options: HealOptions, priority: HealPriority) -> Self {
         let now = SystemTime::now();
         Self {
-            id: Uuid::new_v4().to_string(),
+            id,
             heal_type,
             bucket_incarnation_id: None,
             expected_mrf_bucket_incarnation_id: None,
@@ -415,6 +506,22 @@ pub struct HealResultWindow {
     pub lagged: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RescanPhase {
+    #[default]
+    Pending,
+    Running,
+    RescanRequested,
+    Closed,
+}
+
+#[derive(Debug, Default)]
+struct RescanState {
+    phase: RescanPhase,
+    pending_options: Option<HealOptions>,
+    active_options: Option<HealOptions>,
+}
+
 #[derive(Clone)]
 pub struct HealTask {
     /// Task ID
@@ -433,6 +540,7 @@ pub struct HealTask {
     pub retry_attempts: u32,
     /// Endpoints of the disks being rebuilt (see `HealRequest::heal_endpoints`).
     pub heal_endpoints: Vec<String>,
+    pub(crate) unclean_pool_metadata_disks: Vec<(String, Uuid)>,
     /// Durable resume anchor injected by the manager for an existing automatic
     /// replacement generation.
     replacement_resume_endpoint: Option<String>,
@@ -440,6 +548,11 @@ pub struct HealTask {
     replacement_execution: Arc<RwLock<Option<Arc<super::storage::ReplacementExecution>>>>,
     replacement_running: Arc<AtomicBool>,
     replacement_start_retry_count: Arc<AtomicU32>,
+    /// Set when the locked storage read classified the single target as absent.
+    object_absent: Arc<AtomicBool>,
+    /// The first resolved incarnation belongs to this task even if storage
+    /// fails or the bucket is recreated before its terminal outcome is recorded.
+    single_object_incarnation: Arc<OnceLock<Option<Uuid>>>,
     /// Task status
     pub status: Arc<RwLock<HealTaskStatus>>,
     /// Progress tracking
@@ -468,12 +581,19 @@ pub struct HealTask {
     /// Completed time
     pub completed_at: Arc<RwLock<Option<SystemTime>>>,
     /// Task start instant for timeout calculation (monotonic)
-    task_start_instant: Arc<RwLock<Option<Instant>>>,
+    task_start_instant: Arc<RwLock<Option<HealInstant>>>,
+    /// Zero-overhead clock/timer/RNG runtime facade.
+    runtime: HealRuntime,
     /// Cancel token
     pub cancel_token: tokio_util::sync::CancellationToken,
     /// Storage layer interface
     pub storage: Arc<dyn HealStorageAPI>,
-    mainline_pacer: Option<Arc<super::pacing::MainlinePacer>>,
+    mainline_pacer: Option<super::pacing::ForegroundPacing>,
+    /// Set when an overlapping admin request merges into this active task and
+    /// requires a coalesced follow-up rescan pass before completion.
+    rescan_requested: Arc<AtomicBool>,
+    /// Strongest merged options for the pending / active coalesced rescan pass.
+    rescan_state: Arc<Mutex<RescanState>>,
 }
 
 impl HealTask {
@@ -506,11 +626,14 @@ impl HealTask {
             source: request.source,
             retry_attempts: request.retry_attempts,
             heal_endpoints: request.heal_endpoints,
+            unclean_pool_metadata_disks: Vec::new(),
             replacement_resume_endpoint: None,
             replacement_resume_disk: Arc::new(RwLock::new(None)),
             replacement_execution: Arc::new(RwLock::new(None)),
             replacement_running: Arc::new(AtomicBool::new(false)),
             replacement_start_retry_count: Arc::new(AtomicU32::new(0)),
+            object_absent: Arc::new(AtomicBool::new(false)),
+            single_object_incarnation: Arc::new(OnceLock::new()),
             status: Arc::new(RwLock::new(HealTaskStatus::Pending)),
             progress: Arc::new(RwLock::new(HealProgress::new())),
             result_items: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_RETAINED_HEAL_RESULT_ITEMS))),
@@ -526,9 +649,108 @@ impl HealTask {
             started_at: Arc::new(RwLock::new(None)),
             completed_at: Arc::new(RwLock::new(None)),
             task_start_instant: Arc::new(RwLock::new(None)),
+            runtime: HealRuntime::default(),
             cancel_token: tokio_util::sync::CancellationToken::new(),
             storage,
             mainline_pacer: None,
+            rescan_requested: Arc::new(AtomicBool::new(false)),
+            rescan_state: Arc::new(Mutex::new(RescanState::default())),
+        }
+    }
+
+    /// Request a coalesced follow-up rescan pass on this active task using the
+    /// strongest combined options from the current task and `incoming`.
+    /// Returns `false` if the task is already cancelled or closed for terminal
+    /// publication so a merged request never races a terminal receipt.
+    pub fn request_rescan(&self, incoming: &HealOptions) -> bool {
+        let mut state = self.rescan_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.phase == RescanPhase::Closed || self.cancel_token.is_cancelled() {
+            return false;
+        }
+        let base = state
+            .pending_options
+            .as_ref()
+            .or(state.active_options.as_ref())
+            .unwrap_or(&self.options);
+        state.pending_options = Some(base.merge_strongest(incoming));
+        if matches!(state.phase, RescanPhase::Running | RescanPhase::RescanRequested) {
+            state.phase = RescanPhase::RescanRequested;
+        }
+        self.rescan_requested.store(true, Ordering::Release);
+        true
+    }
+
+    /// Request a follow-up rescan on an active bucket heal using its current options.
+    #[cfg(test)]
+    pub(in crate::heal) fn request_bucket_rescan(&self) -> bool {
+        if !matches!(&self.heal_type, HealType::Bucket { .. }) {
+            return false;
+        }
+        self.request_rescan(&self.options)
+    }
+
+    /// Lock-free check for whether a coalesced follow-up rescan pass is pending.
+    pub fn is_rescan_requested(&self) -> bool {
+        self.rescan_requested.load(Ordering::Acquire)
+    }
+
+    fn begin_pass_and_take_rescan_options(&self) -> Option<HealOptions> {
+        let mut state = self.rescan_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.phase = RescanPhase::Running;
+        let next = state.pending_options.take();
+        self.rescan_requested.store(false, Ordering::Release);
+        if let Some(ref opts) = next {
+            state.active_options = Some(opts.clone());
+        }
+        next
+    }
+
+    /// Atomically clear `rescan_requested` and return the merged options for
+    /// the next coalesced rescan pass, if one was requested.
+    pub fn take_rescan_options(&self) -> Option<HealOptions> {
+        let mut state = self.rescan_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = state.pending_options.take();
+        self.rescan_requested.store(false, Ordering::Release);
+        if let Some(ref opts) = next {
+            state.active_options = Some(opts.clone());
+            if state.phase == RescanPhase::RescanRequested {
+                state.phase = RescanPhase::Running;
+            }
+        }
+        next
+    }
+
+    /// Atomically decide whether the scheduler must re-enter execution for a
+    /// pending coalesced rescan or close the rescan gate before terminal
+    /// publication.
+    pub(crate) fn should_reenter_or_close_rescan(&self, last_pass_ok: bool) -> bool {
+        let mut state = self.rescan_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last_pass_ok
+            && !self.cancel_token.is_cancelled()
+            && (state.phase == RescanPhase::RescanRequested || state.pending_options.is_some())
+        {
+            return true;
+        }
+        state.phase = RescanPhase::Closed;
+        state.pending_options = None;
+        self.rescan_requested.store(false, Ordering::Release);
+        false
+    }
+
+    fn close_rescan(&self) {
+        let mut state = self.rescan_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.phase = RescanPhase::Closed;
+        state.pending_options = None;
+        self.rescan_requested.store(false, Ordering::Release);
+    }
+
+    fn effective_options(&self) -> HealOptions {
+        let state = self.rescan_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (&state.pending_options, &state.active_options) {
+            (Some(pending), Some(active)) => active.merge_strongest(pending),
+            (Some(pending), None) => self.options.merge_strongest(pending),
+            (None, Some(active)) => active.clone(),
+            (None, None) => self.options.clone(),
         }
     }
 
@@ -538,26 +760,28 @@ impl HealTask {
             heal_type: self.heal_type.clone(),
             bucket_incarnation_id: self.bucket_incarnation_id,
             expected_mrf_bucket_incarnation_id: self.expected_mrf_bucket_incarnation_id,
-            options: self.options.clone(),
+            options: self.effective_options(),
             priority: self.priority,
             source: self.source,
             force_start: false,
             retry_attempts: self.retry_attempts.saturating_add(1),
             heal_endpoints: self.heal_endpoints.clone(),
             created_at: self.created_at,
-            enqueued_at: SystemTime::now(),
+            enqueued_at: self.runtime.now_system(),
         }
     }
 
     #[cfg(test)]
     pub(crate) async fn set_execution_elapsed_for_test(&self, elapsed: Duration) {
-        *self.task_start_instant.write().await = Some(Instant::now() - elapsed);
+        *self.task_start_instant.write().await = Some(self.runtime.now_instant() - elapsed);
     }
 
     pub(crate) async fn retry_request_with_remaining_timeout(&self) -> Result<HealRequest> {
         let mut request = self.retry_request();
-        if self.options.timeout.is_some() {
-            request.options.timeout = self.remaining_timeout().await?;
+        if request.options.timeout.is_some() {
+            let mut task_with_opts = self.clone();
+            task_with_opts.options.timeout = request.options.timeout;
+            request.options.timeout = task_with_opts.remaining_timeout().await?;
         }
         Ok(request)
     }
@@ -572,9 +796,18 @@ impl HealTask {
         task
     }
 
-    pub(crate) fn with_mainline_pacer(mut self, pacer: Option<Arc<super::pacing::MainlinePacer>>) -> Self {
+    pub(crate) fn with_mainline_pacer(mut self, pacer: Option<super::pacing::ForegroundPacing>) -> Self {
         self.mainline_pacer = pacer;
         self
+    }
+
+    pub fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    pub fn runtime(&self) -> &HealRuntime {
+        &self.runtime
     }
 
     pub(crate) fn with_admin_recovery(mut self, recovery: Arc<super::manager::root_recovery::RootHealRecovery>) -> Self {
@@ -605,6 +838,16 @@ impl HealTask {
         self.outcome.read().await.clone()
     }
 
+    /// Record that the locked storage read found the single target absent.
+    pub(crate) fn mark_object_absent(&self) {
+        self.object_absent.store(true, Ordering::Release);
+    }
+
+    /// Whether this task's single target was classified absent.
+    pub(crate) fn object_absent(&self) -> bool {
+        self.object_absent.load(Ordering::Acquire)
+    }
+
     fn outcome_identity(
         &self,
         bucket: &str,
@@ -626,6 +869,16 @@ impl HealTask {
             bucket_incarnation_id: None,
             pool_index,
             set_index,
+        }
+    }
+
+    async fn bucket_incarnation_for_repair(&self, bucket: &str) -> Result<Option<Uuid>> {
+        match self.bucket_incarnation_id {
+            None if self.source == HealRequestSource::Admin && !self.options.dry_run && !self.options.no_lock => self
+                .await_with_control(self.storage.admit_bucket_heal(bucket, true))
+                .await
+                .map(Some),
+            incarnation => Ok(incarnation),
         }
     }
 
@@ -662,12 +915,14 @@ impl HealTask {
             } => (bucket, object, Some(version_id.as_str())),
             _ => return None,
         };
-        Some(self.outcome_identity(bucket, object, version, self.options.pool_index, self.options.set_index))
+        let mut identity = self.outcome_identity(bucket, object, version, self.options.pool_index, self.options.set_index);
+        identity.bucket_incarnation_id = self.single_object_incarnation.get().copied().flatten();
+        Some(identity)
     }
 
     pub(super) async fn record_verified_storage_receipt(
         &self,
-        expected: HealObjectIdentity,
+        expected: &HealObjectIdentity,
         receipt: Option<HealObjectReceipt>,
     ) -> bool {
         if self.options.dry_run || self.cancel_token.is_cancelled() {
@@ -676,14 +931,23 @@ impl HealTask {
         let Some(receipt) = receipt else {
             return false;
         };
-        if !receipt.verified_for(&expected) {
+        if !receipt.verified_for(expected) {
             return false;
         }
+        let quorum_selected_data_dir = receipt.quorum_selected_data_dir.filter(|generation| !generation.is_nil());
+        let deep_check_observed = receipt.deep_check_observed
+            && quorum_selected_data_dir.is_some()
+            && matches!(
+                receipt.disposition,
+                HealObjectDisposition::Repaired | HealObjectDisposition::VerifiedHealthy
+            );
         let mut outcome = self.outcome.write().await;
         outcome.record(HealObjectOutcome {
             identity: receipt.identity,
             disposition: receipt.disposition,
             detail: None,
+            quorum_selected_data_dir,
+            deep_check_observed,
         });
         true
     }
@@ -693,6 +957,8 @@ impl HealTask {
             let mut outcome = self.outcome.write().await;
             outcome.attempt_failed();
             outcome.record(HealObjectOutcome {
+                deep_check_observed: false,
+                quorum_selected_data_dir: None,
                 identity,
                 disposition: HealObjectDisposition::Deferred {
                     reason,
@@ -800,7 +1066,7 @@ impl HealTask {
         if let Some(total) = self.options.timeout {
             let start_instant = { *self.task_start_instant.read().await };
             if let Some(started_at) = start_instant {
-                let elapsed = started_at.elapsed();
+                let elapsed = self.runtime.elapsed(started_at);
                 if elapsed >= total {
                     return Err(Error::TaskTimeout);
                 }
@@ -843,7 +1109,7 @@ impl HealTask {
             let mut fut = Box::pin(fut);
             tokio::select! {
                 _ = cancel_token.cancelled() => Err(Error::TaskCancelled),
-                _ = tokio::time::sleep(remaining) => Err(Error::TaskTimeout),
+                _ = self.runtime.sleep(remaining) => Err(Error::TaskTimeout),
                 result = &mut fut => result,
             }
         } else {
@@ -885,20 +1151,7 @@ impl HealTask {
     }
 
     fn is_transient_lock_or_timeout_error(err: &Error) -> bool {
-        // Typed-first (backlog#1845): trust the lock taxonomy and timeout
-        // variants before falling back to message needles for errors whose
-        // typed identity was stringified upstream.
-        if let Error::Storage(EcstoreError::Lock(lock_err)) = err {
-            return lock_err.is_retryable() || matches!(lock_err, rustfs_lock::LockError::QuorumNotReached { .. });
-        }
-        if matches!(err, Error::Disk(DiskError::Timeout) | Error::Storage(EcstoreError::Timeout)) {
-            return true;
-        }
-        let message = err.to_string().to_ascii_lowercase();
-        message.contains("lock acquisition timeout")
-            || message.contains("lock acquisition failed")
-            || message.contains("timed out")
-            || message.contains("deadline has elapsed")
+        matches!(classify_heal_error(err), HealErrorClass::LockContention)
     }
 
     fn should_skip_data_usage_cache_heal_error(bucket: &str, object: &str, err: &Error) -> bool {
@@ -910,32 +1163,7 @@ impl HealTask {
     }
 
     fn is_no_heal_required_error(err: &Error) -> bool {
-        match err {
-            Error::Storage(EcstoreError::NoHealRequired) | Error::Disk(DiskError::NoHealRequired) => true,
-            Error::Other(message) => matches!(message.as_str(), "No heal required" | "No healing is required"),
-            _ => matches!(err.to_string().as_str(), "No heal required" | "No healing is required"),
-        }
-    }
-
-    fn is_object_not_found_heal_error(err: &Error) -> bool {
-        match err {
-            Error::Disk(DiskError::FileNotFound | DiskError::FileVersionNotFound) => true,
-            Error::Storage(
-                EcstoreError::FileNotFound
-                | EcstoreError::FileVersionNotFound
-                | EcstoreError::ObjectNotFound(_, _)
-                | EcstoreError::VersionNotFound(_, _, _),
-            ) => true,
-            Error::Other(message) => {
-                message.contains("File not found")
-                    || message.contains("file not found")
-                    || message.contains("File version not found")
-                    || message.contains("file version not found")
-                    || message.contains("Object not found")
-                    || message.contains("object not found")
-            }
-            _ => false,
-        }
+        matches!(classify_heal_error(err), HealErrorClass::NoHealRequired)
     }
 
     pub(super) fn bucket_object_retry_delay(task_id: &str, retry_attempt: u32) -> Duration {
@@ -946,8 +1174,44 @@ impl HealTask {
         Duration::from_millis(jitter_seed % 500).saturating_add(base)
     }
 
+    pub(crate) fn should_log_failure(&self, error: &Error) -> bool {
+        if error.is_slow_down() && self.source == HealRequestSource::Scanner {
+            return false;
+        }
+        if !matches!(error, Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)) {
+            return true;
+        }
+        let (bucket, object, version_id) = match &self.heal_type {
+            HealType::Object {
+                bucket,
+                object,
+                version_id,
+            }
+            | HealType::ECDecode {
+                bucket,
+                object,
+                version_id,
+            } => (bucket.as_str(), object.as_str(), version_id.as_deref()),
+            HealType::Metadata { bucket, object } => (bucket.as_str(), object.as_str(), None),
+            HealType::DeleteMarkerPurge {
+                bucket,
+                object,
+                version_id,
+                ..
+            } => (bucket.as_str(), object.as_str(), Some(version_id.as_str())),
+            _ => return true,
+        };
+        crate::heal::failure_logging::log_legacy_ambiguity(
+            bucket,
+            object,
+            version_id,
+            self.options.pool_index,
+            self.options.set_index,
+        )
+    }
+
     fn should_return_typed_heal_error(err: &Error) -> bool {
-        matches!(err, Error::Storage(_) | Error::Disk(_))
+        matches!(err, Error::Storage(_) | Error::Disk(_) | Error::TransientSkip { .. })
     }
 
     async fn skip_data_usage_cache_heal_error(&self, bucket: &str, object: &str, err: &Error) -> bool {
@@ -983,6 +1247,8 @@ impl HealTask {
             let mut outcome = self.outcome.write().await;
             outcome.attempt_failed();
             outcome.record(HealObjectOutcome {
+                deep_check_observed: false,
+                quorum_selected_data_dir: None,
                 identity,
                 disposition: HealObjectDisposition::Deferred {
                     reason: HealDeferredReason::RetiredMarkerProof,
@@ -1000,8 +1266,11 @@ impl HealTask {
             return false;
         }
 
-        self.record_deferred_object(HealDeferredReason::DanglingDeleteGrace, err.dangling_delete_retry_not_before())
-            .await;
+        self.record_deferred_object(
+            HealDeferredReason::DanglingDeleteGrace,
+            err.dangling_delete_retry_not_before_at(self.runtime.now_system()),
+        )
+        .await;
 
         warn!(
             target: "rustfs::heal::task",
@@ -1022,122 +1291,177 @@ impl HealTask {
         true
     }
 
-    async fn skip_scanner_synthetic_object_dir_missing(&self, bucket: &str, object: &str, err: &Error) -> bool {
-        if self.source != HealRequestSource::Scanner || !is_missing_object_dir_heal_result(object, err) {
-            return false;
-        }
-
-        debug!(
-            target: "rustfs::heal::task",
-            event = EVENT_HEAL_OBJECT_RESULT,
-            component = LOG_COMPONENT_HEAL,
-            subsystem = LOG_SUBSYSTEM_OBJECT,
-            task_id = %self.id,
-            bucket,
-            object,
-            source = self.source.as_str(),
-            result = "synthetic_object_dir_missing",
-            error = %err,
-            "Heal recreate skipped scanner synthetic object-dir candidate after object-level not-found"
-        );
-        let mut progress = self.progress.write().await;
-        progress.set_current_object(Some(format!("skipped: {bucket}/{object}")));
-        progress.update_stage(4, 4);
-        true
-    }
-
     #[tracing::instrument(skip(self), fields(task_id = %self.id, heal_type = ?self.heal_type))]
     #[hotpath::measure]
     pub async fn execute(&self) -> Result<()> {
-        if self.source == HealRequestSource::AutoHeal
-            && !self.heal_endpoints.is_empty()
-            && matches!(self.heal_type, HealType::ErasureSet { .. })
-        {
+        self.execute_with_owner(None).await
+    }
+
+    #[tracing::instrument(name = "execute", skip(self, parent), fields(task_id = %self.id, heal_type = ?self.heal_type))]
+    #[hotpath::measure]
+    pub(super) async fn execute_owned(&self, parent: Option<super::manager::HealWork>) -> Result<()> {
+        self.execute_with_owner(parent).await
+    }
+
+    async fn execute_with_owner(&self, parent: Option<super::manager::HealWork>) -> Result<()> {
+        if self.heal_type.is_automatic_replacement(self.source, &self.heal_endpoints) {
             // The waiter may be cancelled or dropped while storage owns a
             // blocking write. Keep the entire executor, including its leases,
             // alive until that write and failure persistence have finished.
             let task = self.clone();
-            return tokio::spawn(async move { task.execute_inner().await })
-                .await
-                .map_err(|error| Error::other(format!("replacement executor failed: {error}")))?;
+            return super::manager::spawn_heal_work(
+                parent.as_ref(),
+                move |parent| async move { task.execute_inner(parent).await },
+            )
+            .await
+            .map_err(|error| Error::other(format!("replacement executor failed: {error}")))?;
         }
-        self.execute_inner().await
+        self.execute_inner(parent).await
     }
 
-    async fn execute_inner(&self) -> Result<()> {
+    async fn execute_inner(&self, parent: Option<super::manager::HealWork>) -> Result<()> {
         self.outcome.write().await.start();
         // update status and timestamps atomically to avoid race conditions
-        let now = SystemTime::now();
-        let start_instant = Instant::now();
+        let now = self.runtime.now_system();
+        let start_instant = self.runtime.now_instant();
         let queue_delay = now.duration_since(self.enqueued_at).unwrap_or_default();
         let type_label = self.metric_type_label().to_string();
         let set_label = self.metric_set_label();
-        {
+        let mut is_rescan_pass = {
             let mut status = self.status.write().await;
             let mut started_at = self.started_at.write().await;
             let mut task_start_instant = self.task_start_instant.write().await;
+            let rescan = started_at.is_some();
             *status = HealTaskStatus::Running;
-            *started_at = Some(now);
-            *task_start_instant = Some(start_instant);
+            started_at.get_or_insert(now);
+            task_start_instant.get_or_insert(start_instant);
+            rescan
+        };
+        if is_rescan_pass {
+            *self.completed_at.write().await = None;
+            let mut progress = self.progress.write().await;
+            if progress.ledger_complete {
+                progress.ledger_complete = false;
+                progress.refresh_progress_percentage();
+            }
         }
 
-        histogram!(
-            "rustfs_heal_queue_delay_seconds",
-            "type" => type_label.clone(),
-            "set" => set_label.clone()
-        )
-        .record(queue_delay.as_secs_f64());
-        counter!(
-            "rustfs_heal_task_start_total",
-            "type" => type_label,
-            "set" => set_label
-        )
-        .increment(1);
+        // Consume any pending rescan options AFTER publishing `Running` so
+        // concurrent `get_status()` callers never observe a spurious
+        // `Completed` between clearing `rescan_requested` and entering
+        // `Running`. Also ensures scheduler TOCTOU re-entry runs once instead
+        // of double-running, and marks the pass as Running so pre-start merges
+        // reuse the first pass instead of scheduling an unnecessary second pass.
+        let mut current_task = self.clone();
+        if let Some(pending_opts) = self.begin_pass_and_take_rescan_options() {
+            current_task.options = current_task.options.merge_strongest(&pending_opts);
+        } else {
+            current_task.options = self.effective_options();
+        }
 
-        demote_to_debug_when!(self.heal_type.is_per_object(), info, target: "rustfs::heal::task", {
-            event = EVENT_HEAL_TASK_STATE,
-            component = LOG_COMPONENT_HEAL,
-            subsystem = LOG_SUBSYSTEM_TASK,
-            task_id = %self.id,
-            heal_type = self.heal_type.kind_label(),
-            state = "started",
-            queue_delay = ?queue_delay,
-            "Heal task started"
-        });
-        self.emit_trace_task_state("started", Duration::ZERO, None);
+        if !is_rescan_pass {
+            histogram!(
+                "rustfs_heal_queue_delay_seconds",
+                "type" => type_label.clone(),
+                "set" => set_label.clone()
+            )
+            .record(queue_delay.as_secs_f64());
+            counter!(
+                "rustfs_heal_task_start_total",
+                "type" => type_label,
+                "set" => set_label
+            )
+            .increment(1);
 
-        let result = async {
-            if self.heal_type.is_per_object() {
-                self.pace_mainline().await?;
+            demote_to_debug_when!(self.heal_type.is_per_object(), info, target: "rustfs::heal::task", {
+                event = EVENT_HEAL_TASK_STATE,
+                component = LOG_COMPONENT_HEAL,
+                subsystem = LOG_SUBSYSTEM_TASK,
+                task_id = %self.id,
+                heal_type = self.heal_type.kind_label(),
+                state = "started",
+                queue_delay = ?queue_delay,
+                "Heal task started"
+            });
+            self.emit_trace_task_state("started", Duration::ZERO, None);
+        } else {
+            debug!(
+                target: "rustfs::heal::task",
+                event = EVENT_HEAL_TASK_STATE,
+                component = LOG_COMPONENT_HEAL,
+                subsystem = LOG_SUBSYSTEM_TASK,
+                task_id = %self.id,
+                heal_type = self.heal_type.kind_label(),
+                state = "rescanning",
+                "Heal task re-entered execution for coalesced rescan"
+            );
+        }
+
+        let result = loop {
+            if is_rescan_pass && matches!(current_task.heal_type, HealType::Cluster) {
+                // On a coalesced rescan pass, bypass the Pass-1 cluster scope
+                // checkpoint (whose next_bucket_index may already have reached
+                // buckets.len()) so every bucket is genuinely re-scanned.
+                current_task.admin_recovery = None;
             }
-            match &self.heal_type {
-                HealType::Cluster => self.heal_cluster().await,
-                HealType::Object {
-                    bucket,
-                    object,
-                    version_id,
-                } => self.heal_object(bucket, object, version_id.as_deref()).await,
-                HealType::Bucket { bucket } => self.heal_bucket(bucket).await,
-                HealType::Prefix { bucket, prefix } => self.heal_prefix(bucket, prefix).await,
+            let pass_result = async {
+                if current_task.heal_type.is_per_object() {
+                    current_task.pace_mainline().await?;
+                }
+                match &current_task.heal_type {
+                    HealType::Cluster => current_task.heal_cluster().await,
+                    HealType::Object {
+                        bucket,
+                        object,
+                        version_id,
+                    } => current_task.heal_object(bucket, object, version_id.as_deref()).await,
+                    HealType::Bucket { bucket } => current_task.heal_bucket(bucket).await,
+                    HealType::Prefix { bucket, prefix } => current_task.heal_prefix(bucket, prefix).await,
 
-                HealType::Metadata { bucket, object } => self.heal_metadata(bucket, object).await,
-                HealType::ECDecode {
-                    bucket,
-                    object,
-                    version_id,
-                } => self.heal_ec_decode(bucket, object, version_id.as_deref()).await,
-                HealType::DeleteMarkerPurge {
-                    bucket,
-                    object,
-                    version_id,
-                    purge,
-                } => self.heal_delete_marker_purge(bucket, object, version_id, purge).await,
-                HealType::ErasureSet { buckets, set_disk_id } => {
-                    self.heal_erasure_set(buckets.clone(), set_disk_id.clone()).await
+                    HealType::Metadata { bucket, object } => current_task.heal_metadata(bucket, object).await,
+                    HealType::ECDecode {
+                        bucket,
+                        object,
+                        version_id,
+                    } => current_task.heal_ec_decode(bucket, object, version_id.as_deref()).await,
+                    HealType::DeleteMarkerPurge {
+                        bucket,
+                        object,
+                        version_id,
+                        purge,
+                    } => current_task.heal_delete_marker_purge(bucket, object, version_id, purge).await,
+                    HealType::ErasureSet { buckets, set_disk_id } => {
+                        current_task
+                            .heal_erasure_set_owned(buckets.clone(), set_disk_id.clone(), parent.as_ref())
+                            .await
+                    }
                 }
             }
-        }
-        .await;
+            .await;
+
+            if pass_result.is_ok()
+                && !self.cancel_token.is_cancelled()
+                && let Some(next_opts) = self.take_rescan_options()
+            {
+                current_task.options = current_task.options.merge_strongest(&next_opts);
+                is_rescan_pass = true;
+                debug!(
+                    target: "rustfs::heal::task",
+                    event = EVENT_HEAL_TASK_STATE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_TASK,
+                    task_id = %self.id,
+                    heal_type = self.heal_type.kind_label(),
+                    state = "rescanning",
+                    "Heal task starting coalesced follow-up rescan pass"
+                );
+                continue;
+            }
+            if pass_result.is_err() || self.cancel_token.is_cancelled() {
+                self.close_rescan();
+            }
+            break pass_result;
+        };
 
         self.replacement_running.store(false, Ordering::Release);
         let result = self.persist_replacement_result(result).await;
@@ -1151,7 +1475,7 @@ impl HealTask {
                 && let Some(identity) = self.single_object_identity()
             {
                 let disposition = match &result {
-                    Ok(()) if self.options.dry_run => HealObjectDisposition::DryRunObserved,
+                    Ok(()) if current_task.options.dry_run => HealObjectDisposition::DryRunObserved,
                     Ok(()) => HealObjectDisposition::Unknown,
                     Err(Error::TaskCancelled) => HealObjectDisposition::Cancelled,
                     Err(Error::TaskTimeout) => HealObjectDisposition::Deferred {
@@ -1168,6 +1492,8 @@ impl HealTask {
                     }
                 };
                 outcome.record(HealObjectOutcome {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
                     identity,
                     disposition,
                     detail: result.as_ref().err().map(ToString::to_string),
@@ -1185,7 +1511,7 @@ impl HealTask {
         // update completed time and status
         {
             let mut completed_at = self.completed_at.write().await;
-            *completed_at = Some(SystemTime::now());
+            *completed_at = Some(self.runtime.now_system());
         }
 
         match &result {
@@ -1205,6 +1531,22 @@ impl HealTask {
                     state = "completed",
                     "Heal task completed"
                 });
+            }
+            Err(Error::LegacyMrfUnverified { .. }) => {
+                // The qualified Deep attempt finished, but its Unknown outcome
+                // cannot discharge the separately owned durable responsibility.
+                self.progress.write().await.mark_completed();
+                *self.status.write().await = HealTaskStatus::Completed;
+                debug!(
+                    target: "rustfs::heal::task",
+                    event = EVENT_HEAL_TASK_STATE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_TASK,
+                    state = "verification_unavailable",
+                    task_id = %self.id,
+                    heal_type = self.heal_type.kind_label(),
+                    "Heal attempt completed without independent verification"
+                );
             }
             Err(Error::TaskCancelled) => {
                 let mut status = self.status.write().await;
@@ -1255,11 +1597,16 @@ impl HealTask {
 
         let terminal_state = match &result {
             Ok(_) => "completed",
+            Err(Error::LegacyMrfUnverified { .. }) => "verification_unavailable",
             Err(Error::TaskCancelled) => "cancelled",
             Err(Error::TaskTimeout) => "timed_out",
             Err(_) => "failed",
         };
-        self.emit_trace_task_state(terminal_state, start_instant.elapsed(), result.as_ref().err());
+        let terminal_error = result
+            .as_ref()
+            .err()
+            .filter(|error| !matches!(error, Error::LegacyMrfUnverified { .. }));
+        self.emit_trace_task_state(terminal_state, self.runtime.elapsed(start_instant), terminal_error);
 
         result
     }
@@ -1284,7 +1631,22 @@ impl HealTask {
                 .load(Ordering::Acquire)
                 .max(self.retry_attempts)
                 .saturating_add(1);
-            manager.record_replacement_failure(&failure, attempt).await
+            // A deletion can race any stage, including hidden-transaction recovery.
+            // Only a successful complete inventory may reclassify that failure;
+            // lookup/quorum failures remain the original storage failure.
+            if manager.get_state().await.replacement_bucket_incarnations.is_some()
+                && !matches!(failure, Error::TaskCancelled | Error::TaskTimeout)
+                && matches!(
+                    manager.verify_replacement_bucket_pass(self.storage.as_ref()).await,
+                    Err(Error::ReplacementNamespaceChanged)
+                )
+            {
+                manager
+                    .record_replacement_failure(&Error::ReplacementNamespaceChanged, attempt)
+                    .await
+            } else {
+                manager.record_replacement_failure(&failure, attempt).await
+            }
         }
         .await;
         match persisted {
@@ -1316,7 +1678,12 @@ impl HealTask {
     }
 
     pub async fn get_status(&self) -> HealTaskStatus {
-        self.status.read().await.clone()
+        let status = self.status.read().await;
+        if *status == HealTaskStatus::Completed && self.is_rescan_requested() {
+            HealTaskStatus::Running
+        } else {
+            status.clone()
+        }
     }
 
     pub async fn get_progress(&self) -> HealProgress {
@@ -1411,3 +1778,146 @@ mod heal_object;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rescan_tests {
+    use super::*;
+    use crate::heal::storage::HealListItem;
+    use crate::heal::storage_api::status::BucketInfo;
+    use crate::heal::storage_api::storage::DiskSetSelector;
+    use crate::heal::{DiskStore, storage::HealObjectInfo};
+
+    struct DummyRescanStorage;
+
+    #[async_trait::async_trait]
+    impl HealStorageAPI for DummyRescanStorage {
+        async fn get_object_meta(&self, _bucket: &str, _object: &str) -> Result<Option<HealObjectInfo>> {
+            Ok(None)
+        }
+        async fn ec_decode_rebuild(&self, _bucket: &str, _object: &str) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        async fn get_bucket_info(&self, _bucket: &str) -> Result<Option<BucketInfo>> {
+            Ok(None)
+        }
+        async fn list_buckets(&self) -> Result<Vec<BucketInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_buckets_for_admin_heal(&self, _selector: Option<DiskSetSelector>) -> Result<Vec<BucketInfo>> {
+            Ok(Vec::new())
+        }
+        async fn object_exists(&self, _bucket: &str, _object: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn heal_object(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            _version_id: Option<&str>,
+            _opts: &HealOpts,
+        ) -> Result<(HealResultItem, Option<Error>)> {
+            Ok((HealResultItem::default(), None))
+        }
+        async fn heal_bucket(&self, _bucket: &str, _opts: &HealOpts) -> Result<HealResultItem> {
+            Ok(HealResultItem::default())
+        }
+        async fn heal_format(&self, _dry_run: bool) -> Result<(HealResultItem, Option<Error>)> {
+            Ok((HealResultItem::default(), None))
+        }
+        async fn heal_replacement_format(
+            &self,
+            _dry_run: bool,
+            _pool_index: usize,
+            _set_index: usize,
+            _targets: &[String],
+        ) -> Result<(HealResultItem, Option<Error>)> {
+            Ok((HealResultItem::default(), None))
+        }
+        async fn list_objects_for_heal_page(
+            &self,
+            _bucket: &str,
+            _prefix: &str,
+            _continuation_token: Option<&str>,
+            _include_lifecycle_object_info: bool,
+        ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+            Ok((Vec::new(), None, false))
+        }
+        async fn get_disk_for_resume(&self, _set_disk_id: &str) -> Result<DiskStore> {
+            Err(Error::other("unused"))
+        }
+        async fn get_replacement_resume_disk(
+            &self,
+            _set_disk_id: &str,
+            _task_id: &str,
+            _excluded_targets: &[String],
+        ) -> Result<crate::heal::storage::ReplacementResumeDisk> {
+            Err(Error::other("unused"))
+        }
+    }
+
+    #[test]
+    fn heal_options_merge_strongest_preserves_strongest_flags() {
+        let weak = HealOptions {
+            scan_mode: HealScanMode::Normal,
+            remove_corrupted: false,
+            recreate_missing: false,
+            update_parity: false,
+            recursive: false,
+            dry_run: true,
+            no_lock: false,
+            timeout: Some(Duration::from_secs(30)),
+            pool_index: Some(0),
+            set_index: None,
+        };
+        let strong = HealOptions {
+            scan_mode: HealScanMode::Deep,
+            remove_corrupted: true,
+            recreate_missing: true,
+            update_parity: true,
+            recursive: true,
+            dry_run: false,
+            no_lock: true,
+            timeout: Some(Duration::from_secs(60)),
+            pool_index: None,
+            set_index: Some(2),
+        };
+        let merged = weak.merge_strongest(&strong);
+        assert_eq!(merged.scan_mode, HealScanMode::Deep);
+        assert!(merged.remove_corrupted);
+        assert!(merged.recreate_missing);
+        assert!(merged.update_parity);
+        assert!(merged.recursive);
+        assert!(!merged.dry_run);
+        assert!(merged.no_lock);
+        assert_eq!(merged.timeout, Some(Duration::from_secs(60)));
+        assert_eq!(merged.pool_index, Some(0));
+        assert_eq!(merged.set_index, Some(2));
+    }
+
+    #[tokio::test]
+    async fn get_status_reports_running_while_rescan_is_pending() {
+        let mut req = HealRequest::bucket("bitrot-bucket".to_string());
+        req.options.scan_mode = HealScanMode::Normal;
+        req.options.dry_run = true;
+        let task = HealTask::from_request(req, Arc::new(DummyRescanStorage));
+        *task.status.write().await = HealTaskStatus::Completed;
+
+        let incoming = HealOptions {
+            scan_mode: HealScanMode::Deep,
+            recursive: true,
+            dry_run: false,
+            ..HealOptions::default()
+        };
+        task.request_rescan(&incoming);
+        assert!(task.is_rescan_requested());
+        assert_eq!(task.get_status().await, HealTaskStatus::Running);
+
+        let taken = task.take_rescan_options().expect("pending rescan options should be returned");
+        assert_eq!(taken.scan_mode, HealScanMode::Deep);
+        assert!(taken.recursive);
+        assert!(!taken.dry_run);
+        assert!(!task.is_rescan_requested());
+        assert!(task.take_rescan_options().is_none());
+        assert_eq!(task.get_status().await, HealTaskStatus::Completed);
+    }
+}

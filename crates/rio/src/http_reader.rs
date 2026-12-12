@@ -30,9 +30,9 @@ use std::io::{self, Error};
 use std::net::IpAddr;
 use std::ops::Not as _;
 use std::pin::Pin;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -404,7 +404,21 @@ enum InternodeHttpProxyMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InternodeHttpProtocol {
+    Http1,
+    Auto,
+}
+
+fn parse_internode_http_protocol(value: Option<&str>) -> InternodeHttpProtocol {
+    match value {
+        Some(value) if value.trim().eq_ignore_ascii_case("auto") => InternodeHttpProtocol::Auto,
+        _ => InternodeHttpProtocol::Http1,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct InternodeHttpClientTuning {
+    protocol: InternodeHttpProtocol,
     profile: InternodeHttpTuningProfile,
     pool_max_idle_per_host: Option<usize>,
     pool_idle_timeout_secs: Option<u64>,
@@ -430,18 +444,21 @@ impl InternodeHttpClientTuning {
     fn from_env() -> Self {
         let profile =
             parse_internode_http_tuning_profile(get_env_opt_str(rustfs_config::ENV_INTERNODE_HTTP_TUNING_PROFILE).as_deref());
-        Self::from_values(
-            profile,
-            get_env_opt_usize(rustfs_config::ENV_INTERNODE_HTTP_POOL_MAX_IDLE_PER_HOST),
-            get_env_opt_u64(rustfs_config::ENV_INTERNODE_HTTP_POOL_IDLE_TIMEOUT_SECS),
-            get_env_opt_u64(rustfs_config::ENV_INTERNODE_HTTP2_INITIAL_STREAM_WINDOW_SIZE),
-            get_env_opt_u64(rustfs_config::ENV_INTERNODE_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE),
-            get_env_bool(
-                rustfs_config::ENV_INTERNODE_HTTP2_ADAPTIVE_WINDOW,
-                profile.default_http2_adaptive_window(),
-            ),
-            get_env_opt_str(rustfs_config::ENV_INTERNODE_HTTP_PROXY).as_deref(),
-        )
+        Self {
+            protocol: parse_internode_http_protocol(get_env_opt_str(rustfs_config::ENV_INTERNODE_HTTP_PROTOCOL).as_deref()),
+            ..Self::from_values(
+                profile,
+                get_env_opt_usize(rustfs_config::ENV_INTERNODE_HTTP_POOL_MAX_IDLE_PER_HOST),
+                get_env_opt_u64(rustfs_config::ENV_INTERNODE_HTTP_POOL_IDLE_TIMEOUT_SECS),
+                get_env_opt_u64(rustfs_config::ENV_INTERNODE_HTTP2_INITIAL_STREAM_WINDOW_SIZE),
+                get_env_opt_u64(rustfs_config::ENV_INTERNODE_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE),
+                get_env_bool(
+                    rustfs_config::ENV_INTERNODE_HTTP2_ADAPTIVE_WINDOW,
+                    profile.default_http2_adaptive_window(),
+                ),
+                get_env_opt_str(rustfs_config::ENV_INTERNODE_HTTP_PROXY).as_deref(),
+            )
+        }
     }
 
     fn from_values(
@@ -458,6 +475,7 @@ impl InternodeHttpClientTuning {
         let h2_tuning_explicit =
             stream_window_size.is_some() || connection_window_size.is_some() || profile != InternodeHttpTuningProfile::Legacy;
         Self {
+            protocol: InternodeHttpProtocol::Http1,
             profile,
             pool_max_idle_per_host: pool_max_idle_per_host.or_else(|| profile.default_pool_max_idle_per_host()),
             pool_idle_timeout_secs: pool_idle_timeout_secs.or_else(|| profile.default_pool_idle_timeout_secs()),
@@ -544,12 +562,17 @@ fn clamp_http2_window(value: Option<u64>) -> Option<u32> {
 ///
 /// IMPORTANT (backlog#805-C3): the HTTP/2 window settings only
 /// take effect when the internode connection actually negotiates HTTP/2, which
-/// happens via TLS-ALPN. Over plaintext internode transport the connection is
-/// HTTP/1.1 and every `http2_*` knob here is silently inert. Enable internode
-/// TLS to use them.
+/// requires both the `auto` protocol policy and TLS-ALPN. With the default
+/// `http1` policy or plaintext transport, the HTTP/2 window settings are inert.
 /// `should_warn_h2_inert` emits a one-time warning when explicitly-configured
 /// h2 tuning is observed to be inert on a live connection.
 fn apply_http_client_tuning(mut builder: reqwest::ClientBuilder, tuning: InternodeHttpClientTuning) -> reqwest::ClientBuilder {
+    // A paused shard response must not consume receive credit needed by another
+    // shard on the same peer. HTTP/1.1 isolates active bodies while retaining
+    // idle connection reuse and TLS session support.
+    if tuning.protocol == InternodeHttpProtocol::Http1 {
+        builder = builder.http1_only();
+    }
     if let Some(pool_max_idle_per_host) = tuning.pool_max_idle_per_host {
         builder = builder.pool_max_idle_per_host(pool_max_idle_per_host);
     }
@@ -583,7 +606,7 @@ fn apply_http_data_plane_liveness(builder: reqwest::ClientBuilder) -> reqwest::C
         .http2_keep_alive_interval(None::<std::time::Duration>)
 }
 
-async fn build_http_client(
+async fn build_http_client<const DIRECT: bool>(
     disable_proxy: bool,
     tuning: InternodeHttpClientTuning,
     outbound_tls: &rustfs_tls_runtime::GlobalPublishedOutboundTlsState,
@@ -591,6 +614,11 @@ async fn build_http_client(
     let mut builder = apply_http_data_plane_liveness(Client::builder().connect_timeout(std::time::Duration::from_secs(5)));
     builder = apply_http_client_tuning(builder, tuning);
 
+    if DIRECT {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
     if disable_proxy {
         builder = builder.no_proxy();
     }
@@ -669,7 +697,43 @@ fn should_disable_proxy_for_url(url: &str, tuning: InternodeHttpClientTuning) ->
     }
 }
 
-async fn get_http_client(url: &str) -> io::Result<Client> {
+const fn http_client_cache<const DIRECT: bool>() -> &'static arc_swap::ArcSwapOption<CachedClients> {
+    #[cfg(feature = "internode-transport")]
+    if DIRECT {
+        static DIRECT_CLIENT_CACHE: arc_swap::ArcSwapOption<CachedClients> = arc_swap::ArcSwapOption::const_empty();
+        return &DIRECT_CLIENT_CACHE;
+    }
+    &CLIENT_CACHE
+}
+
+/// Sends one internode request with the pooled internode client and returns
+/// its status, headers and body. Meant for small control exchanges whose data
+/// moves out of band (for example over NIXL); large bodies use `HttpReader`.
+pub async fn internode_http_request(
+    url: &str,
+    method: Method,
+    headers: HeaderMap,
+    timeout: Option<Duration>,
+) -> io::Result<(reqwest::StatusCode, HeaderMap, Bytes)> {
+    let client = get_http_client::<false>(url).await?;
+    let mut request = client.request(method.clone(), url).headers(headers);
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|err| io::Error::other(format!("internode {method} request failed: {err}")))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| io::Error::other(format!("internode {method} response body failed: {err}")))?;
+    Ok((status, headers, body))
+}
+
+async fn get_http_client<const DIRECT: bool>(url: &str) -> io::Result<Client> {
     let tuning = internode_http_client_tuning();
     // Reuse HTTP connection pools while honoring the configured internode proxy
     // policy. The legacy profile only bypasses loopback URLs to preserve defaults.
@@ -679,7 +743,8 @@ async fn get_http_client(url: &str) -> io::Result<Client> {
     // the full PEM + identity bytes when the TLS state hasn't changed.
     let generation = crate::http_runtime_sources::outbound_tls_generation();
 
-    let previous = CLIENT_CACHE.load_full();
+    let cache = const { http_client_cache::<DIRECT>() };
+    let previous = cache.load_full();
     if let Some(cached) = previous.as_ref() {
         if cached.generation == generation {
             return Ok(cached.client_for(disable_proxy));
@@ -690,8 +755,8 @@ async fn get_http_client(url: &str) -> io::Result<Client> {
     // Cache miss or stale generation — load full outbound TLS state.
     let outbound_tls = crate::http_runtime_sources::outbound_tls_state().await;
 
-    let built = match build_http_client(false, tuning, &outbound_tls).await {
-        Ok(client) => match build_http_client(true, tuning, &outbound_tls).await {
+    let built = match build_http_client::<DIRECT>(false, tuning, &outbound_tls).await {
+        Ok(client) => match build_http_client::<DIRECT>(true, tuning, &outbound_tls).await {
             Ok(no_proxy_client) => Ok((client, no_proxy_client)),
             Err(err) => Err(err),
         },
@@ -702,7 +767,7 @@ async fn get_http_client(url: &str) -> io::Result<Client> {
         Err(err) => {
             // Prefer serving with the previous TLS generation over failing the
             // request outright; the stale-generation metric already fired above.
-            if let Some(cached) = previous {
+            if !DIRECT && let Some(cached) = previous {
                 warn!(
                     error = %err,
                     stale_generation = cached.generation,
@@ -723,7 +788,7 @@ async fn get_http_client(url: &str) -> io::Result<Client> {
     // Guard against races: only overwrite the cache if it is empty or contains an
     // older generation, so a slower task cannot regress the TLS state after a
     // faster task already cached a newer generation.
-    CLIENT_CACHE.rcu(|current| match current {
+    cache.rcu(|current| match current {
         Some(existing) if existing.generation > generation => Some(existing.clone()),
         _ => Some(cached.clone()),
     });
@@ -734,7 +799,7 @@ async fn get_fresh_http_client(url: &str) -> io::Result<Client> {
     let tuning = internode_http_client_tuning();
     let disable_proxy = should_disable_proxy_for_url(url, tuning);
     let outbound_tls = crate::http_runtime_sources::outbound_tls_state().await;
-    build_http_client(disable_proxy, tuning, &outbound_tls).await
+    build_http_client::<false>(disable_proxy, tuning, &outbound_tls).await
 }
 
 fn internode_request_context(method: &Method, url: &str, operation: Option<&'static str>) -> InternodeHttpRequestContext {
@@ -764,7 +829,8 @@ fn internode_request_context(method: &Method, url: &str, operation: Option<&'sta
 /// 3. Only for connect-phase failures with no typed kind do we consult the
 ///    DNS string heuristic, then default to `ConnectionRefused`.
 /// 4. Body-phase failures map to `BodyStreamAborted`.
-/// 5. Anything else is `Unknown`.
+/// 5. A close before response headers maps to `ConnectionReset`.
+/// 6. Anything else is `Unknown`.
 fn classify_transport_error(
     err: &(dyn std::error::Error + 'static),
     is_timeout: bool,
@@ -775,7 +841,7 @@ fn classify_transport_error(
         return InternodeHttpErrorKind::ConnectTimeout;
     }
 
-    if let Some(kind) = find_transport_error_kind_in_chain(err) {
+    if let Some(kind) = find_transport_error_kind_in_chain(err, !is_connect && !is_body) {
         return kind;
     }
 
@@ -793,32 +859,162 @@ fn classify_transport_error(
     InternodeHttpErrorKind::Unknown
 }
 
+/// Classify transient Unix socket/descriptor exhaustion errors that surface as
+/// `io::ErrorKind::Other` into a retryable transport disruption rather than an
+/// opaque `Unknown` error. Memory exhaustion (`ENOMEM`) is intentionally excluded
+/// so OOM pressure is not amplified by retries.
+#[cfg(unix)]
+fn classify_unix_os_error(raw: i32) -> Option<InternodeHttpErrorKind> {
+    match raw {
+        libc::ENOBUFS | libc::EMFILE | libc::ENFILE => Some(InternodeHttpErrorKind::ConnectionReset),
+        _ => None,
+    }
+}
+
+/// True when an `io::Error` reflects local memory exhaustion or `HttpWriter`
+/// memory-admission backpressure (`WouldBlock`, `OutOfMemory`, or Unix `ENOMEM`).
+/// These must remain non-retryable `Unknown` before hyper classifications and
+/// connect/body phase fallbacks so retries never amplify local resource pressure.
+fn is_local_pressure_io_error(io_err: &io::Error) -> bool {
+    if matches!(io_err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory) {
+        return true;
+    }
+    #[cfg(unix)]
+    if io_err.raw_os_error() == Some(libc::ENOMEM) {
+        return true;
+    }
+    false
+}
+
+fn chain_contains_local_pressure_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(err);
+    for _ in 0..64 {
+        let Some(current) = source else { break };
+        if let Some(io_err) = current.downcast_ref::<io::Error>()
+            && is_local_pressure_io_error(io_err)
+        {
+            return true;
+        }
+        source = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| current.source());
+    }
+    false
+}
+
 /// Map typed I/O failures and HTTP EOFs from the error source chain.
-fn find_transport_error_kind_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<InternodeHttpErrorKind> {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(current) = source {
+fn find_transport_error_kind_in_chain(
+    err: &(dyn std::error::Error + 'static),
+    before_headers: bool,
+) -> Option<InternodeHttpErrorKind> {
+    if chain_contains_local_pressure_error(err) {
+        return Some(InternodeHttpErrorKind::Unknown);
+    }
+
+    let mut source = Some(err);
+    let mut request_closed = false;
+    for _ in 0..64 {
+        let Some(current) = source else { break };
         if let Some(io_err) = current.downcast_ref::<io::Error>() {
             match io_err.kind() {
-                io::ErrorKind::ConnectionRefused => return Some(InternodeHttpErrorKind::ConnectionRefused),
-                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted => {
+                io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::AddrInUse
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable => {
+                    return Some(InternodeHttpErrorKind::ConnectionRefused);
+                }
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::WriteZero => {
                     return Some(InternodeHttpErrorKind::ConnectionReset);
                 }
                 io::ErrorKind::TimedOut => return Some(InternodeHttpErrorKind::ConnectTimeout),
-                io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => {
-                    return Some(InternodeHttpErrorKind::ConnectionRefused);
+                io::ErrorKind::UnexpectedEof => request_closed |= before_headers,
+                _ =>
+                {
+                    #[cfg(unix)]
+                    if let Some(kind) = io_err.raw_os_error().and_then(classify_unix_os_error) {
+                        return Some(kind);
+                    }
                 }
-                _ => {}
             }
         }
-        if current
-            .downcast_ref::<hyper::Error>()
-            .is_some_and(hyper::Error::is_incomplete_message)
-        {
-            return Some(InternodeHttpErrorKind::ConnectionReset);
+        if let Some(hyper_err) = current.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_body_write_aborted() {
+                return Some(InternodeHttpErrorKind::BodyStreamAborted);
+            }
+            if hyper_err.is_timeout() {
+                return Some(InternodeHttpErrorKind::ConnectTimeout);
+            }
+            if hyper_err.is_incomplete_message() || hyper_err.is_shutdown() {
+                return Some(InternodeHttpErrorKind::ConnectionReset);
+            }
+            request_closed |= before_headers && (hyper_err.is_closed() || hyper_err.is_canceled());
         }
-        source = current.source();
+        source = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| current.source());
     }
-    None
+    request_closed.then_some(InternodeHttpErrorKind::ConnectionReset)
+}
+
+/// Summarize only allowlisted typed properties of an error's inner source chain
+/// for warning diagnostics when an internode request falls through to `Unknown`.
+/// Arbitrary error `Display`/`Debug` payloads are replaced with `<redacted>` so
+/// URLs, query parameters, paths, or credentials never leak into logs.
+fn summarize_error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut source = err.source();
+    for _ in 0..16 {
+        let Some(current) = source else { break };
+        let summary = if let Some(io_err) = current.downcast_ref::<io::Error>() {
+            format!("io(kind={:?}, os={:?})", io_err.kind(), io_err.raw_os_error())
+        } else if let Some(hyper_err) = current.downcast_ref::<hyper::Error>() {
+            format!(
+                "hyper(parse={}, user={}, canceled={}, closed={}, incomplete={}, body_write_aborted={}, shutdown={}, timeout={})",
+                hyper_err.is_parse(),
+                hyper_err.is_user(),
+                hyper_err.is_canceled(),
+                hyper_err.is_closed(),
+                hyper_err.is_incomplete_message(),
+                hyper_err.is_body_write_aborted(),
+                hyper_err.is_shutdown(),
+                hyper_err.is_timeout(),
+            )
+        } else if let Some(internode_err) = current.downcast_ref::<InternodeHttpError>() {
+            format!("internode(kind={:?}, op={:?})", internode_err.kind(), internode_err.context().operation())
+        } else if let Some(reqwest_err) = current.downcast_ref::<reqwest::Error>() {
+            format!(
+                "reqwest(timeout={}, connect={}, body={}, request={}, decode={}, status={:?})",
+                reqwest_err.is_timeout(),
+                reqwest_err.is_connect(),
+                reqwest_err.is_body(),
+                reqwest_err.is_request(),
+                reqwest_err.is_decode(),
+                reqwest_err.status().map(|s| s.as_u16()),
+            )
+        } else {
+            "<redacted>".to_string()
+        };
+        parts.push(summary);
+        source = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| current.source());
+    }
+    if parts.is_empty() {
+        "<no source>".to_string()
+    } else {
+        parts.join(" -> ")
+    }
 }
 
 /// The SOLE remaining string heuristic, gated behind `is_connect`: reqwest and
@@ -883,9 +1079,14 @@ fn classify_http_response(
     ClassifiedHttpResponse { kind, remote_disk_error }
 }
 
-fn internode_reqwest_error(method: &Method, url: &str, operation: Option<&'static str>, err: reqwest::Error) -> io::Error {
+fn internode_reqwest_error(
+    method: &Method,
+    url: &str,
+    operation: Option<&'static str>,
+    classified: InternodeHttpErrorKind,
+    err: reqwest::Error,
+) -> io::Error {
     let context = internode_request_context(method, url, operation);
-    let classified = classify_reqwest_error(&err);
     InternodeHttpError::with_source(classified, context, err).into_io_error()
 }
 
@@ -939,6 +1140,7 @@ pub type ChunkReaderBox = Box<dyn ChunkReader>;
 
 struct HttpReaderInit {
     stream: HttpByteStream,
+    response_headers: HeaderMap,
     track_internode_metrics: bool,
     internode_operation: Option<&'static str>,
     stall_timeout: Option<Duration>,
@@ -950,6 +1152,7 @@ pin_project! {
         url:String,
         method: Method,
         headers: HeaderMap,
+        response_headers: HeaderMap,
         track_internode_metrics: bool,
         internode_operation: Option<&'static str>,
         stall_timeout: Option<Duration>,
@@ -963,6 +1166,7 @@ pin_project! {
 
 pin_project! {
     pub struct HttpChunkReader {
+        response_headers: HeaderMap,
         track_internode_metrics: bool,
         internode_operation: Option<&'static str>,
         stall_timeout: Option<Duration>,
@@ -974,6 +1178,14 @@ pin_project! {
         inner: HttpByteStream,
         current: Option<Bytes>,
     }
+}
+
+#[derive(Clone, Copy)]
+enum ReaderConnection {
+    Pooled,
+    Fresh,
+    #[cfg(feature = "internode-transport")]
+    Direct,
 }
 
 impl HttpReader {
@@ -992,6 +1204,36 @@ impl HttpReader {
         Self::with_capacity_and_stall_timeout(url, method, headers, body, 0, stall_timeout).await
     }
 
+    /// Send one authenticated POST without HTTP redirects or automatic resubmission.
+    /// Uses the current internode TLS configuration and a pooled connection for the selected peer.
+    #[cfg(feature = "internode-transport")]
+    pub async fn post_without_redirects(
+        url: String,
+        headers: HeaderMap,
+        body: Vec<u8>,
+        stall_timeout: Duration,
+    ) -> io::Result<Self> {
+        let method = Method::POST;
+        let init = Self::open(&url, &method, &headers, Some(body), Some(stall_timeout), ReaderConnection::Direct).await?;
+        Ok(Self::from_response(url, method, headers, init))
+    }
+
+    fn from_response(url: String, method: Method, headers: HeaderMap, init: HttpReaderInit) -> Self {
+        Self {
+            inner: StreamReader::new(init.stream),
+            url,
+            method,
+            headers,
+            response_headers: init.response_headers,
+            track_internode_metrics: init.track_internode_metrics,
+            internode_operation: init.internode_operation,
+            stall_timer: None,
+            stall_timeout: init.stall_timeout,
+            request_started: init.request_started,
+            duration_recorded: false,
+        }
+    }
+
     pub async fn new_fresh_connection_with_stall_timeout(
         url: String,
         method: Method,
@@ -999,19 +1241,8 @@ impl HttpReader {
         body: Option<Vec<u8>>,
         stall_timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let init = Self::open(&url, &method, &headers, body, stall_timeout, true).await?;
-        Ok(Self {
-            inner: StreamReader::new(init.stream),
-            url,
-            method,
-            headers,
-            track_internode_metrics: init.track_internode_metrics,
-            internode_operation: init.internode_operation,
-            stall_timer: None,
-            stall_timeout: init.stall_timeout,
-            request_started: init.request_started,
-            duration_recorded: false,
-        })
+        let init = Self::open(&url, &method, &headers, body, stall_timeout, ReaderConnection::Fresh).await?;
+        Ok(Self::from_response(url, method, headers, init))
     }
 
     /// Create a new HttpReader from a URL. The request is performed immediately.
@@ -1033,19 +1264,8 @@ impl HttpReader {
         _read_buf_size: usize,
         stall_timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let init = Self::open(&url, &method, &headers, body, stall_timeout, false).await?;
-        Ok(Self {
-            inner: StreamReader::new(init.stream),
-            url,
-            method,
-            headers,
-            track_internode_metrics: init.track_internode_metrics,
-            internode_operation: init.internode_operation,
-            stall_timer: None,
-            stall_timeout: init.stall_timeout,
-            request_started: init.request_started,
-            duration_recorded: false,
-        })
+        let init = Self::open(&url, &method, &headers, body, stall_timeout, ReaderConnection::Pooled).await?;
+        Ok(Self::from_response(url, method, headers, init))
     }
 
     async fn open(
@@ -1054,14 +1274,15 @@ impl HttpReader {
         headers: &HeaderMap,
         body: Option<Vec<u8>>,
         stall_timeout: Option<Duration>,
-        force_fresh_connection: bool,
+        connection: ReaderConnection,
     ) -> io::Result<HttpReaderInit> {
         let track_internode_metrics = is_internode_rpc_url(url);
         let internode_operation = internode_rpc_operation(url);
-        let client = if force_fresh_connection {
-            get_fresh_http_client(url).await
-        } else {
-            get_http_client(url).await
+        let client = match connection {
+            ReaderConnection::Fresh => get_fresh_http_client(url).await,
+            ReaderConnection::Pooled => get_http_client::<false>(url).await,
+            #[cfg(feature = "internode-transport")]
+            ReaderConnection::Direct => get_http_client::<true>(url).await,
         }
         .inspect_err(|_| {
             record_internode_error(track_internode_metrics, internode_operation);
@@ -1094,8 +1315,9 @@ impl HttpReader {
         let resp = send_result.map_err(|e| {
             record_internode_operation_duration(track_internode_metrics, internode_operation, request_started.elapsed());
             record_internode_error(track_internode_metrics, internode_operation);
-            record_internode_classified_error(track_internode_metrics, internode_operation, classify_reqwest_error(&e));
-            internode_reqwest_error(method, url, internode_operation, e)
+            let classified = classify_reqwest_error(&e);
+            record_internode_classified_error(track_internode_metrics, internode_operation, classified);
+            internode_reqwest_error(method, url, internode_operation, classified, e)
         })?;
 
         record_internode_http_version(track_internode_metrics, internode_operation, http_version_metric_label(resp.version()));
@@ -1110,6 +1332,7 @@ impl HttpReader {
 
         record_internode_outgoing_request(track_internode_metrics, internode_operation);
 
+        let response_headers = resp.headers().clone();
         let stream_error_url = url.to_owned();
         let stream_error_method = method.clone();
         let stream = resp.bytes_stream().map_err(move |e| {
@@ -1121,6 +1344,7 @@ impl HttpReader {
 
         Ok(HttpReaderInit {
             stream: Box::pin(stream),
+            response_headers,
             track_internode_metrics,
             internode_operation,
             stall_timeout,
@@ -1135,6 +1359,9 @@ impl HttpReader {
     }
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+    pub fn response_headers(&self) -> &HeaderMap {
+        &self.response_headers
     }
 }
 
@@ -1198,9 +1425,10 @@ impl HttpChunkReader {
         body: Option<Vec<u8>>,
         stall_timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let init = HttpReader::open(&url, &method, &headers, body, stall_timeout, false).await?;
+        let init = HttpReader::open(&url, &method, &headers, body, stall_timeout, ReaderConnection::Pooled).await?;
         Ok(Self {
             inner: init.stream,
+            response_headers: init.response_headers,
             current: None,
             track_internode_metrics: init.track_internode_metrics,
             internode_operation: init.internode_operation,
@@ -1219,9 +1447,10 @@ impl HttpChunkReader {
         body: Option<Vec<u8>>,
         stall_timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let init = HttpReader::open(&url, &method, &headers, body, stall_timeout, true).await?;
+        let init = HttpReader::open(&url, &method, &headers, body, stall_timeout, ReaderConnection::Fresh).await?;
         Ok(Self {
             inner: init.stream,
+            response_headers: init.response_headers,
             current: None,
             track_internode_metrics: init.track_internode_metrics,
             internode_operation: init.internode_operation,
@@ -1231,6 +1460,10 @@ impl HttpChunkReader {
             duration_recorded: false,
             consecutive_empty_chunks: 0,
         })
+    }
+
+    pub fn response_headers(&self) -> &HeaderMap {
+        &self.response_headers
     }
 }
 
@@ -1386,6 +1619,24 @@ impl Stream for ReceiverStream {
     }
 }
 
+/// Owns a caller's memory reservation until the associated allocation is freed.
+pub type HttpWriterMemoryReservation = Box<dyn Send + Sync + 'static>;
+
+/// Reserves a full buffer capacity before the writer allocates or copies data.
+pub type HttpWriterMemoryReserver = Arc<dyn Fn(usize) -> io::Result<HttpWriterMemoryReservation> + Send + Sync + 'static>;
+
+struct ReservedHttpBytes {
+    // Release the allocation before its reservation, including its last slice.
+    bytes: Bytes,
+    _reservation: Arc<HttpWriterMemoryReservation>,
+}
+
+impl AsRef<[u8]> for ReservedHttpBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 // Not pin-projected: every field is `Unpin` and the `AsyncWrite` impl accesses
 // them through `get_mut()`, so a plain struct lets us add a manual `Drop`
 // (pin-project forbids one) to abort the background HTTP task — see below.
@@ -1393,11 +1644,12 @@ pub struct HttpWriter {
     url: String,
     method: Method,
     headers: HeaderMap,
-    err_rx: tokio::sync::oneshot::Receiver<std::io::Error>,
     start_tx: Option<tokio::sync::oneshot::Sender<()>>,
     sender: PollSender<Option<Bytes>>,
-    handle: tokio::task::JoinHandle<std::io::Result<()>>,
+    handle: Option<tokio::task::JoinHandle<io::Result<()>>>,
     pending_chunk: BytesMut,
+    pending_reservation: Option<Arc<HttpWriterMemoryReservation>>,
+    memory_reserver: Option<HttpWriterMemoryReserver>,
     finish: bool,
     track_internode_metrics: bool,
     internode_operation: Option<&'static str>,
@@ -1409,6 +1661,32 @@ const HTTP_WRITER_BUFFER_SIZE: usize = 1024 * 1024;
 impl HttpWriter {
     /// Create a new HttpWriter for the given URL. The HTTP request is performed in the background.
     pub async fn new(url: String, method: Method, headers: HeaderMap) -> io::Result<Self> {
+        Self::with_memory_reserver(url, method, headers, None).await
+    }
+
+    /// Keep each pending and queued allocation charged through its last byte slice.
+    pub async fn new_with_memory_reserver(
+        url: String,
+        method: Method,
+        headers: HeaderMap,
+        memory_reserver: HttpWriterMemoryReserver,
+    ) -> io::Result<Self> {
+        Self::with_memory_reserver(url, method, headers, Some(memory_reserver)).await
+    }
+
+    async fn with_memory_reserver(
+        url: String,
+        method: Method,
+        headers: HeaderMap,
+        memory_reserver: Option<HttpWriterMemoryReserver>,
+    ) -> io::Result<Self> {
+        // A rejected reservation must not leave an HTTP task or payload allocation.
+        let pending_reservation = memory_reserver
+            .as_ref()
+            .map(|reserve| reserve(HTTP_WRITER_BUFFER_SIZE))
+            .transpose()?
+            .map(Arc::new);
+        let pending_chunk = BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE);
         // http_log!("[HttpWriter::new] url: {url}, method: {method:?}, headers: {headers:?}");
         let url_clone = url.clone();
         let method_clone = method.clone();
@@ -1417,7 +1695,6 @@ impl HttpWriter {
         let internode_operation = internode_rpc_operation(&url);
 
         let (sender, receiver) = tokio::sync::mpsc::channel::<Option<Bytes>>(HTTP_WRITER_CHANNEL_CAPACITY);
-        let (err_tx, err_rx) = tokio::sync::oneshot::channel::<io::Error>();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
 
         let handle = tokio::spawn(async move {
@@ -1436,17 +1713,16 @@ impl HttpWriter {
             //     "[HttpWriter::spawn] sending HTTP request: url={url_clone}, method={method_clone:?}, headers={headers_clone:?}"
             // );
 
-            let client = match get_http_client(&url_clone).await {
+            let client = match get_http_client::<false>(&url_clone).await {
                 Ok(client) => client,
                 Err(err) => {
                     record_internode_error(track_internode_metrics, internode_operation);
-                    let _ = err_tx.send(Error::new(err.kind(), err.to_string()));
                     return Err(err);
                 }
             };
             let request = client
-                .request(method_clone.clone(), url_clone.clone())
-                .headers(headers_clone.clone())
+                .request(method_clone.clone(), url_clone.as_str())
+                .headers(headers_clone)
                 .body(body);
 
             // Hold the request until the shutdown signal is received
@@ -1471,19 +1747,29 @@ impl HttpWriter {
                             classify_http_status(resp.status()),
                         );
                         let status = resp.status();
-                        let io_err = internode_status_error(&method_clone, &url_clone, internode_operation, status);
-                        let _ = err_tx.send(internode_status_error(&method_clone, &url_clone, internode_operation, status));
-                        return Err(io_err);
+                        return Err(internode_status_error(&method_clone, &url_clone, internode_operation, status));
                     }
                 }
                 Err(e) => {
                     record_internode_operation_duration(track_internode_metrics, internode_operation, request_started.elapsed());
                     record_internode_error(track_internode_metrics, internode_operation);
                     let classified = classify_reqwest_error(&e);
+                    if classified == InternodeHttpErrorKind::Unknown {
+                        warn!(
+                            operation = internode_operation.unwrap_or("unknown"),
+                            method = %method_clone,
+                            is_timeout = e.is_timeout(),
+                            is_connect = e.is_connect(),
+                            is_body = e.is_body(),
+                            is_request = e.is_request(),
+                            is_decode = e.is_decode(),
+                            is_status = e.is_status(),
+                            source_chain = %summarize_error_source_chain(&e),
+                            "Unclassified internode HTTP request error"
+                        );
+                    }
                     record_internode_classified_error(track_internode_metrics, internode_operation, classified);
-                    let _ = err_tx.send(internode_kind_error(&method_clone, &url_clone, internode_operation, classified));
-                    let io_err = internode_reqwest_error(&method_clone, &url_clone, internode_operation, e);
-                    return Err(io_err);
+                    return Err(internode_reqwest_error(&method_clone, &url_clone, internode_operation, classified, e));
                 }
             }
 
@@ -1496,11 +1782,12 @@ impl HttpWriter {
             url,
             method,
             headers,
-            err_rx,
             start_tx: Some(start_tx),
             sender: PollSender::new(sender),
-            handle,
-            pending_chunk: BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE),
+            handle: Some(handle),
+            pending_chunk,
+            pending_reservation,
+            memory_reserver,
             finish: false,
             track_internode_metrics,
             internode_operation,
@@ -1635,20 +1922,30 @@ static H2_INERT_WARNED: AtomicBool = AtomicBool::new(false);
 /// explicitly configured h2 tuning, and we have not warned before. HTTP/2 for
 /// internode is negotiated via TLS-ALPN; over plaintext the connection is
 /// HTTP/1.1 and the h2 window knobs are silently ignored.
-fn should_warn_h2_inert(negotiated_is_http2: bool, h2_tuning_explicit: bool, already_warned: bool) -> bool {
-    !negotiated_is_http2 && h2_tuning_explicit && !already_warned
+fn should_warn_h2_inert(
+    protocol: InternodeHttpProtocol,
+    negotiated_is_http2: bool,
+    h2_tuning_explicit: bool,
+    already_warned: bool,
+) -> bool {
+    protocol == InternodeHttpProtocol::Auto && !negotiated_is_http2 && h2_tuning_explicit && !already_warned
 }
 
 /// Emit a single process-lifetime warning if explicitly-configured HTTP/2
-/// tuning is inert because the observed internode connection negotiated a
-/// non-HTTP/2 protocol (i.e. HTTP/1.1 over plaintext). See backlog#805-C3.
+/// tuning is inert under the `auto` policy because the observed internode
+/// connection negotiated HTTP/1.1. The default `http1` policy deliberately
+/// disables HTTP/2, so it does not need a warning. See backlog#805-C3.
 fn maybe_warn_h2_inert(negotiated_version: Version) {
     let negotiated_is_http2 = negotiated_version == Version::HTTP_2;
     let tuning = internode_http_client_tuning();
-    if should_warn_h2_inert(negotiated_is_http2, tuning.h2_tuning_explicit, H2_INERT_WARNED.load(Ordering::Relaxed))
-        && H2_INERT_WARNED
-            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+    if should_warn_h2_inert(
+        tuning.protocol,
+        negotiated_is_http2,
+        tuning.h2_tuning_explicit,
+        H2_INERT_WARNED.load(Ordering::Relaxed),
+    ) && H2_INERT_WARNED
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
     {
         warn!(
             "internode connection negotiated HTTP/1.1 while HTTP/2 tuning is configured; the HTTP/2 window settings apply only over internode TLS (h2 is negotiated via ALPN) — enable internode TLS to use them."
@@ -1676,26 +1973,71 @@ fn record_internode_write_shutdown_error(track: bool, operation: Option<&'static
     }
 }
 
-fn poll_send_error_to_io<T>(err: tokio_util::sync::PollSendError<T>, context: &str) -> io::Error {
-    Error::other(format!("{context}: {err}"))
-}
-
-fn send_error_to_io<T>(err: tokio_util::sync::PollSendError<T>, context: &str) -> io::Error {
-    Error::other(format!("{context}: {err}"))
-}
-
 impl HttpWriter {
+    fn ensure_pending_capacity(&mut self) -> io::Result<()> {
+        if let Some(reserve) = &self.memory_reserver {
+            if self.pending_reservation.is_some() {
+                if self.pending_chunk.capacity() != 0 || self.pending_chunk.try_reclaim(HTTP_WRITER_BUFFER_SIZE) {
+                    return Ok(());
+                }
+                // Outstanding output still owns this allocation. Release the
+                // empty tail before its guard, then reserve separate storage.
+                self.pending_chunk = BytesMut::new();
+                self.pending_reservation = None;
+            }
+            let reservation = reserve(HTTP_WRITER_BUFFER_SIZE)?;
+            self.pending_chunk = BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE);
+            self.pending_reservation = Some(Arc::new(reservation));
+        }
+        Ok(())
+    }
+
+    fn take_pending_chunk(&mut self) -> io::Result<Bytes> {
+        if self.memory_reserver.is_none() {
+            return Ok(self.pending_chunk.split().freeze());
+        }
+        let reservation = self
+            .pending_reservation
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| io::Error::other("HTTP writer buffer has no memory reservation"))?;
+        let bytes = self.pending_chunk.split().freeze();
+        // The tail keeps this allocation charged until it can be reclaimed
+        // without allocating, or is dropped before requesting new storage.
+        Ok(Bytes::from_owner(ReservedHttpBytes {
+            bytes,
+            _reservation: reservation,
+        }))
+    }
+
+    fn pending_capacity(&self) -> usize {
+        if self.memory_reserver.is_some() {
+            self.pending_chunk.capacity()
+        } else {
+            HTTP_WRITER_BUFFER_SIZE
+        }
+    }
+
     fn start_request(&mut self) {
         if let Some(start_tx) = self.start_tx.take() {
             let _ = start_tx.send(());
         }
     }
 
-    fn take_background_error(&mut self) -> io::Result<()> {
-        match self.err_rx.try_recv() {
-            Ok(err) => Err(err),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty | tokio::sync::oneshot::error::TryRecvError::Closed) => Ok(()),
-        }
+    fn poll_upload_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(handle) = self.handle.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = ready!(Pin::new(handle).poll(cx));
+        self.handle = None;
+        Poll::Ready(result.map_err(io::Error::other)?)
+    }
+
+    fn poll_upload_after_body_closed<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+        // Hyper may drop the request body before the HTTP task publishes its
+        // response. Preserve the transport error or peer status for quorum.
+        ready!(self.poll_upload_response(cx))?;
+        Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed the upload body early")))
     }
 
     fn poll_send_pending_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1705,13 +2047,13 @@ impl HttpWriter {
 
         match self.sender.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
-                let chunk = self.pending_chunk.split().freeze();
-                self.sender
-                    .send_item(Some(chunk))
-                    .map_err(|e| send_error_to_io(e, "HttpWriter send error"))?;
+                let chunk = self.take_pending_chunk()?;
+                if self.sender.send_item(Some(chunk)).is_err() {
+                    return self.poll_upload_after_body_closed(cx);
+                }
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(poll_send_error_to_io(e, "HttpWriter send error"))),
+            Poll::Ready(Err(_)) => self.poll_upload_after_body_closed(cx),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -1726,11 +2068,8 @@ impl AsyncWrite for HttpWriter {
         //     buf.len()
         // );
         let this = self.as_mut().get_mut();
-        if let Err(err) = this.take_background_error() {
-            return Poll::Ready(Err(err));
-        }
 
-        if this.pending_chunk.len() >= HTTP_WRITER_BUFFER_SIZE {
+        if !this.pending_chunk.is_empty() && this.pending_chunk.len() >= this.pending_capacity() {
             match this.poll_send_pending_chunk(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -1741,19 +2080,33 @@ impl AsyncWrite for HttpWriter {
         if buf.len() >= HTTP_WRITER_BUFFER_SIZE && this.pending_chunk.is_empty() {
             match this.sender.poll_reserve(cx) {
                 Poll::Ready(Ok(())) => {
-                    this.sender
-                        .send_item(Some(Bytes::copy_from_slice(&buf[..HTTP_WRITER_BUFFER_SIZE])))
-                        .map_err(|e| send_error_to_io(e, "HttpWriter send error"))?;
+                    let (chunk, written) = if this.memory_reserver.is_some() {
+                        if let Err(error) = this.ensure_pending_capacity() {
+                            this.sender.abort_send();
+                            return Poll::Ready(Err(error));
+                        }
+                        let written = buf.len().min(this.pending_capacity());
+                        this.pending_chunk.extend_from_slice(&buf[..written]);
+                        (this.take_pending_chunk()?, written)
+                    } else {
+                        (Bytes::copy_from_slice(&buf[..HTTP_WRITER_BUFFER_SIZE]), HTTP_WRITER_BUFFER_SIZE)
+                    };
+                    if this.sender.send_item(Some(chunk)).is_err() {
+                        return this.poll_upload_after_body_closed(cx);
+                    }
                     this.start_request();
-                    return Poll::Ready(Ok(HTTP_WRITER_BUFFER_SIZE));
+                    return Poll::Ready(Ok(written));
                 }
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(poll_send_error_to_io(err, "HttpWriter send error"))),
+                Poll::Ready(Err(_)) => return this.poll_upload_after_body_closed(cx),
                 Poll::Pending => return Poll::Pending,
             }
         }
 
         // A slot bounds memory only when every queued and pending chunk is bounded.
-        let written = buf.len().min(HTTP_WRITER_BUFFER_SIZE - this.pending_chunk.len());
+        if !buf.is_empty() {
+            this.ensure_pending_capacity()?;
+        }
+        let written = buf.len().min(this.pending_capacity() - this.pending_chunk.len());
         this.pending_chunk.extend_from_slice(&buf[..written]);
         if written > 0 {
             this.start_request();
@@ -1764,9 +2117,6 @@ impl AsyncWrite for HttpWriter {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         let this = self.as_mut().get_mut();
-        if let Err(err) = this.take_background_error() {
-            return Poll::Ready(Err(err));
-        }
 
         this.poll_send_pending_chunk(cx)
     }
@@ -1776,11 +2126,8 @@ impl AsyncWrite for HttpWriter {
             return self.poll_write(cx, &bufs[0]);
         }
         let this = self.as_mut().get_mut();
-        if let Err(err) = this.take_background_error() {
-            return Poll::Ready(Err(err));
-        }
 
-        if this.pending_chunk.len() >= HTTP_WRITER_BUFFER_SIZE {
+        if !this.pending_chunk.is_empty() && this.pending_chunk.len() >= this.pending_capacity() {
             match this.poll_send_pending_chunk(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -1788,10 +2135,16 @@ impl AsyncWrite for HttpWriter {
             }
         }
 
-        let available = HTTP_WRITER_BUFFER_SIZE - this.pending_chunk.len();
+        if this.memory_reserver.is_some() && bufs.iter().any(|buf| !buf.is_empty()) {
+            this.ensure_pending_capacity()?;
+        }
+        let available = this.pending_capacity() - this.pending_chunk.len();
         let mut written = 0;
         for buf in bufs {
             let len = buf.len().min(available - written);
+            if len > 0 {
+                this.ensure_pending_capacity()?;
+            }
             this.pending_chunk.extend_from_slice(&buf[..len]);
             written += len;
             if written == available {
@@ -1809,75 +2162,32 @@ impl AsyncWrite for HttpWriter {
         true
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        // let url = self.url.clone();
-        // let method = self.method.clone();
-
-        self.as_mut().get_mut().start_request();
-        if let Err(err) = self.as_mut().get_mut().take_background_error() {
-            record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-            return Poll::Ready(Err(err));
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        this.start_request();
+        let result = ready!(this.poll_finish_upload(cx));
+        if result.is_err() {
+            record_internode_write_shutdown_error(this.track_internode_metrics, this.internode_operation);
         }
+        Poll::Ready(result)
+    }
+}
 
-        match self.as_mut().get_mut().poll_send_pending_chunk(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => {
-                record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-                return Poll::Ready(Err(err));
-            }
-            Poll::Pending => return Poll::Pending,
-        }
-
+impl HttpWriter {
+    fn poll_finish_upload(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_send_pending_chunk(cx))?;
         if !self.finish {
-            // http_log!("[HttpWriter::poll_shutdown] url: {}, method: {:?}", url, method);
-            let this = self.as_mut().get_mut();
-            match this.sender.poll_reserve(cx) {
-                Poll::Ready(Ok(())) => {
-                    this.sender.send_item(None).map_err(|e| {
-                        record_internode_write_shutdown_error(this.track_internode_metrics, this.internode_operation);
-                        send_error_to_io(e, "HttpWriter shutdown error")
-                    })?;
-                }
-                Poll::Ready(Err(err)) => {
-                    record_internode_write_shutdown_error(this.track_internode_metrics, this.internode_operation);
-                    return Poll::Ready(Err(poll_send_error_to_io(err, "HttpWriter shutdown error")));
-                }
-                Poll::Pending => return Poll::Pending,
+            if ready!(self.sender.poll_reserve(cx)).is_err() || self.sender.send_item(None).is_err() {
+                return self.poll_upload_after_body_closed(cx);
             }
-            // http_log!(
-            //     "[HttpWriter::poll_shutdown] sent shutdown signal to HTTP request, url: {}, method: {:?}",
-            //     url,
-            //     method
-            // );
-
             self.finish = true;
-        }
-        // Wait for the HTTP request to complete
-        use futures::FutureExt;
-        match Pin::new(&mut self.as_mut().get_mut().handle).poll_unpin(cx) {
-            Poll::Ready(Ok(Ok(()))) => {
-                // http_log!(
-                //     "[HttpWriter::poll_shutdown] HTTP request finished successfully, url: {}, method: {:?}",
-                //     url,
-                //     method
-                // );
-            }
-            Poll::Ready(Ok(Err(err))) => {
-                record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-                return Poll::Ready(Err(err));
-            }
-            Poll::Ready(Err(e)) => {
-                record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-                // http_log!("[HttpWriter::poll_shutdown] HTTP request failed: {e}, url: {}, method: {:?}", url, method);
-                return Poll::Ready(Err(Error::other(format!("HTTP request failed: {e}"))));
-            }
-            Poll::Pending => {
-                // http_log!("[HttpWriter::poll_shutdown] HTTP request pending, url: {}, method: {:?}", url, method);
-                return Poll::Pending;
+            if self.memory_reserver.is_some() {
+                // EOF has been queued, so this writer no longer needs its tail.
+                self.pending_chunk = BytesMut::new();
+                self.pending_reservation = None;
             }
         }
-
-        Poll::Ready(Ok(()))
+        self.poll_upload_response(cx)
     }
 }
 
@@ -1891,7 +2201,9 @@ impl Drop for HttpWriter {
     /// already handed to the transport: those land only in the upload's unique
     /// tmp path and are reclaimed by tmp GC, never touching a committed object.
     fn drop(&mut self) {
-        self.handle.abort();
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
     }
 }
 
@@ -1964,6 +2276,8 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             io::ErrorKind::BrokenPipe,
             io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::NotConnected,
         ] {
             let err = WrapperError::new("transport", Some(io_source(io_kind)));
             assert_eq!(
@@ -1972,6 +2286,102 @@ mod tests {
                 "{io_kind:?} should map to ConnectionReset"
             );
         }
+    }
+
+    #[test]
+    fn classify_io_addr_not_available_maps_to_refused() {
+        let err = WrapperError::new("ephemeral port exhausted", Some(io_source(io::ErrorKind::AddrNotAvailable)));
+        assert_eq!(
+            classify_transport_error(&err, false, false, false),
+            InternodeHttpErrorKind::ConnectionRefused
+        );
+    }
+
+    #[tokio::test]
+    async fn http_writer_waits_for_peer_status_after_upload_queue_closes() {
+        for operation in ["write", "flush", "shutdown"] {
+            let (mut writer, receiver) = paused_http_writer();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            writer
+                .handle
+                .replace(tokio::spawn(async move {
+                    wait.await.expect("test should release HTTP response");
+                    Err(new_test_internode_http_io_error(InternodeHttpErrorKind::HttpStatus(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )))
+                }))
+                .expect("paused writer task")
+                .abort();
+            if operation == "flush" {
+                writer
+                    .write_all(b"buffered shard")
+                    .await
+                    .expect("small write should buffer bytes");
+            }
+            drop(receiver);
+
+            let payload = vec![0; HTTP_WRITER_BUFFER_SIZE];
+            let mut operation = Box::pin(async {
+                match operation {
+                    "write" => writer.write_all(&payload).await,
+                    "flush" => writer.flush().await,
+                    "shutdown" => writer.shutdown().await,
+                    _ => unreachable!(),
+                }
+            });
+            assert!(futures::poll!(&mut operation).is_pending());
+            release.send(()).expect("HTTP response task should be active");
+            let error = operation.await.expect_err("failed upload must surface the peer status");
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<InternodeHttpError>())
+                    .map(InternodeHttpError::kind),
+                Some(InternodeHttpErrorKind::HttpStatus(StatusCode::SERVICE_UNAVAILABLE))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_503_during_streaming_upload_remains_retryable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("peer listener should bind");
+        let address = listener.local_addr().expect("peer address should be available");
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("peer should accept");
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await.expect("peer should read initial headers");
+            let _ = socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let mut writer =
+            HttpWriter::new(format!("http://{address}/rustfs/rpc/put_file_stream_v1"), Method::PUT, HeaderMap::new())
+                .await
+                .expect("internode writer should be created");
+        let payload = vec![b'x'; 4 * 1024 * 1024];
+        let error = time::timeout(Duration::from_secs(5), async {
+            writer.write_all(&payload).await?;
+            writer.shutdown().await
+        })
+        .await
+        .expect("peer status should complete the upload")
+        .expect_err("early 503 close must fail streaming upload");
+        let source = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<InternodeHttpError>())
+            .expect("streaming failure must preserve InternodeHttpError");
+        assert!(
+            source.kind().is_retryable(),
+            "expected retryable classification on early 503 body abort, got {:?}",
+            source.kind()
+        );
+        peer.await.expect("peer should finish");
     }
 
     #[test]
@@ -2146,6 +2556,95 @@ mod tests {
             classify_transport_error(&err, false, true, false),
             InternodeHttpErrorKind::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn classify_transient_io_and_unix_resource_exhaustion_errors() {
+        let write_zero = WrapperError::new("transport write failure", Some(io_source(io::ErrorKind::WriteZero)));
+        assert_eq!(
+            classify_transport_error(&write_zero, false, false, false),
+            InternodeHttpErrorKind::ConnectionReset,
+            "WriteZero must classify as retryable ConnectionReset"
+        );
+
+        let addr_in_use = WrapperError::new("local port exhausted", Some(io_source(io::ErrorKind::AddrInUse)));
+        assert_eq!(
+            classify_transport_error(&addr_in_use, false, false, false),
+            InternodeHttpErrorKind::ConnectionRefused
+        );
+
+        // Local memory-admission backpressure (WouldBlock) and memory exhaustion (OutOfMemory)
+        // must remain non-retryable Unknown even during connect/body phases so retries do not
+        // amplify pressure.
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
+            let err = WrapperError::new("non-retryable local pressure", Some(io_source(kind)));
+            for (is_connect, is_body) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(
+                    classify_transport_error(&err, false, is_connect, is_body),
+                    InternodeHttpErrorKind::Unknown,
+                    "{kind:?} (connect={is_connect}, body={is_body}) must remain non-retryable Unknown"
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            for raw in [libc::ENOBUFS, libc::EMFILE, libc::ENFILE] {
+                let err = WrapperError::new("unix socket exhaustion", Some(Box::new(io::Error::from_raw_os_error(raw))));
+                assert_eq!(
+                    classify_transport_error(&err, false, false, false),
+                    InternodeHttpErrorKind::ConnectionReset,
+                    "raw os error {raw} must classify as retryable ConnectionReset"
+                );
+            }
+
+            // ENOMEM and non-transport OS errors must remain Unknown (including during connect/body).
+            let enomem = WrapperError::new("unix enomem", Some(Box::new(io::Error::from_raw_os_error(libc::ENOMEM))));
+            for (is_connect, is_body) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(
+                    classify_transport_error(&enomem, false, is_connect, is_body),
+                    InternodeHttpErrorKind::Unknown,
+                    "ENOMEM (connect={is_connect}, body={is_body}) must remain non-retryable Unknown"
+                );
+            }
+            let perm = WrapperError::new("permission denied", Some(io_source(io::ErrorKind::PermissionDenied)));
+            assert_eq!(classify_transport_error(&perm, false, false, false), InternodeHttpErrorKind::Unknown);
+        }
+    }
+
+    #[test]
+    fn summarize_error_source_chain_redacts_nested_sensitive_details() {
+        let sensitive_inner = WrapperError::new(
+            "secret-url https://alice:super-secret-token@node0:9000/bucket/key?X-Amz-Signature=deadbeef",
+            Some(Box::new(io::Error::new(io::ErrorKind::BrokenPipe, "sensitive /private/key/path"))),
+        );
+        let middle_io = io::Error::other(sensitive_inner);
+        let outer = WrapperError::new("outer wrapper with token=should-not-leak", Some(Box::new(middle_io)));
+
+        let summary = summarize_error_source_chain(&outer);
+        assert!(summary.contains("io(kind=Other, os=None)"), "expected typed io summary, got: {summary}");
+        assert!(
+            summary.contains("<redacted>"),
+            "expected redacted placeholder for unknown source type, got: {summary}"
+        );
+        assert!(
+            summary.contains("io(kind=BrokenPipe, os=None)"),
+            "expected nested typed io summary, got: {summary}"
+        );
+        for forbidden in [
+            "alice",
+            "super-secret-token",
+            "X-Amz-Signature",
+            "deadbeef",
+            "/private/key/path",
+            "should-not-leak",
+            "secret-url",
+        ] {
+            assert!(
+                !summary.contains(forbidden),
+                "summary must redact sensitive token {forbidden:?}, got: {summary}"
+            );
+        }
     }
 
     #[test]
@@ -2638,6 +3137,7 @@ mod tests {
             request_started: Instant::now(),
             duration_recorded: false,
             consecutive_empty_chunks: 0,
+            response_headers: HeaderMap::new(),
             inner,
             current: None,
         };
@@ -2910,22 +3410,536 @@ mod tests {
     }
 
     fn paused_http_writer() -> (HttpWriter, tokio::sync::mpsc::Receiver<Option<Bytes>>) {
+        paused_http_writer_with_memory(None).expect("unrestricted writer")
+    }
+
+    fn paused_http_writer_with_memory(
+        memory_reserver: Option<HttpWriterMemoryReserver>,
+    ) -> io::Result<(HttpWriter, tokio::sync::mpsc::Receiver<Option<Bytes>>)> {
+        let pending_reservation = memory_reserver
+            .as_ref()
+            .map(|reserve| reserve(HTTP_WRITER_BUFFER_SIZE))
+            .transpose()?
+            .map(Arc::new);
         let (sender, receiver) = tokio::sync::mpsc::channel(HTTP_WRITER_CHANNEL_CAPACITY);
-        let (_, err_rx) = tokio::sync::oneshot::channel();
         let writer = HttpWriter {
             url: "http://127.0.0.1/paused".to_string(),
             method: Method::PUT,
             headers: HeaderMap::new(),
-            err_rx,
             start_tx: None,
             sender: PollSender::new(sender),
-            handle: tokio::spawn(std::future::pending()),
+            handle: Some(tokio::spawn(std::future::pending())),
             pending_chunk: BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE),
+            pending_reservation,
+            memory_reserver,
             finish: false,
             track_internode_metrics: false,
             internode_operation: None,
         };
-        (writer, receiver)
+        Ok((writer, receiver))
+    }
+
+    struct HttpWriterTestMemory {
+        limit: AtomicUsize,
+        used: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    struct HttpWriterTestReservation {
+        memory: Arc<HttpWriterTestMemory>,
+        capacity: usize,
+    }
+
+    impl Drop for HttpWriterTestReservation {
+        fn drop(&mut self) {
+            self.memory.used.fetch_sub(self.capacity, Ordering::SeqCst);
+        }
+    }
+
+    impl HttpWriterTestMemory {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                limit: AtomicUsize::new(limit),
+                used: AtomicUsize::new(0),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn reserver(self: &Arc<Self>) -> HttpWriterMemoryReserver {
+            let memory = self.clone();
+            Arc::new(move |capacity| {
+                assert_eq!(capacity, HTTP_WRITER_BUFFER_SIZE, "reserve full allocation capacity");
+                memory.calls.fetch_add(1, Ordering::SeqCst);
+                memory
+                    .used
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                        used.checked_add(capacity)
+                            .filter(|next| *next <= memory.limit.load(Ordering::SeqCst))
+                    })
+                    .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+                Ok(Box::new(HttpWriterTestReservation {
+                    memory: memory.clone(),
+                    capacity,
+                }) as HttpWriterMemoryReservation)
+            })
+        }
+
+        fn used(&self) -> usize {
+            self.used.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn http_writer_memory_denial_precedes_runtime_or_allocation() {
+        use std::future::Future;
+
+        for limit in [0, HTTP_WRITER_BUFFER_SIZE - 1] {
+            let memory = HttpWriterTestMemory::new(limit);
+            let mut create = Box::pin(HttpWriter::new_with_memory_reserver(
+                "http://127.0.0.1/unpolled".to_owned(),
+                Method::PUT,
+                HeaderMap::new(),
+                memory.reserver(),
+            ));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            // Spawning before admission would panic without a Tokio runtime.
+            assert!(
+                matches!(create.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(memory.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_tracks_pending_and_last_output_slice() {
+        let memory = HttpWriterTestMemory::new(2 * HTTP_WRITER_BUFFER_SIZE);
+        let (mut writer, mut receiver) = paused_http_writer_with_memory(Some(memory.reserver())).expect("reserved writer");
+        assert_eq!(writer.pending_chunk.capacity(), HTTP_WRITER_BUFFER_SIZE);
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        memory.limit.store(0, Ordering::SeqCst);
+        writer.write_all(b"first").await.expect("pending payload");
+        writer.flush().await.expect("emit partial allocation");
+        assert_eq!(writer.pending_chunk.capacity(), HTTP_WRITER_BUFFER_SIZE - 5);
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE, "the empty tail still owns this allocation");
+        let frame = receiver.recv().await.expect("queued frame").expect("payload");
+        let clone = frame.clone();
+        let last = frame.slice(4..);
+        memory.limit.store(2 * HTTP_WRITER_BUFFER_SIZE, Ordering::SeqCst);
+        writer
+            .write_all(b"next")
+            .await
+            .expect("reuse the allocation's remaining tail");
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        drop(frame);
+        drop(clone);
+        drop(writer);
+        assert_eq!(last.as_ref(), b"t");
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        drop(last);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_shrink_rejects_new_scalar_and_vectored_storage() {
+        for mode in ["scalar", "fast", "vectored"] {
+            let memory = HttpWriterTestMemory::new(2 * HTTP_WRITER_BUFFER_SIZE);
+            let (mut writer, mut receiver) = paused_http_writer_with_memory(Some(memory.reserver())).expect("reserved writer");
+            writer
+                .write_all(&vec![0x5a; HTTP_WRITER_BUFFER_SIZE])
+                .await
+                .expect("fill the first allocation");
+            writer
+                .flush()
+                .await
+                .expect("first allocation transferred without a remaining tail");
+            let retained = receiver.recv().await.expect("first frame").expect("payload");
+            memory.limit.store(0, Ordering::SeqCst);
+            let error = match mode {
+                "vectored" => writer.write_vectored(&[IoSlice::new(b"lost"), IoSlice::new(b"bytes")]).await,
+                "fast" => writer.write(&vec![0xff; HTTP_WRITER_BUFFER_SIZE]).await,
+                _ => writer.write(b"lost bytes").await,
+            }
+            .expect_err("new storage must be rejected after shrink");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(writer.pending_chunk.capacity(), 0);
+            assert!(receiver.try_recv().is_err(), "rejected bytes must not be queued");
+            assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+            let calls = memory.calls.load(Ordering::SeqCst);
+            assert_eq!(writer.write(&[]).await.expect("empty write"), 0);
+            assert_eq!(memory.calls.load(Ordering::SeqCst), calls);
+            memory.limit.store(2 * HTTP_WRITER_BUFFER_SIZE, Ordering::SeqCst);
+            writer.write_all(b"accepted").await.expect("restored capacity");
+            writer.flush().await.expect("emit accepted bytes");
+            let accepted = receiver.recv().await.expect("accepted frame").expect("payload");
+            assert_eq!(accepted.as_ref(), b"accepted");
+            drop(writer);
+            drop(retained);
+            drop(accepted);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_full_queue_keeps_backpressure_and_capacity() {
+        for vectored in [false, true] {
+            let memory = HttpWriterTestMemory::new((HTTP_WRITER_CHANNEL_CAPACITY + 1) * HTTP_WRITER_BUFFER_SIZE);
+            let (mut writer, mut receiver) = paused_http_writer_with_memory(Some(memory.reserver())).expect("reserved writer");
+            let payload = vec![0xa5; HTTP_WRITER_BUFFER_SIZE];
+            for _ in 0..HTTP_WRITER_CHANNEL_CAPACITY {
+                let written = if vectored {
+                    writer
+                        .write_vectored(&[IoSlice::new(&payload[..32]), IoSlice::new(&payload[32..])])
+                        .await
+                } else {
+                    writer.write(&payload).await
+                }
+                .expect("free queue slot");
+                assert_eq!(written, HTTP_WRITER_BUFFER_SIZE);
+                writer.flush().await.expect("queue the complete allocation");
+            }
+            assert_eq!(memory.used(), HTTP_WRITER_CHANNEL_CAPACITY * HTTP_WRITER_BUFFER_SIZE);
+            assert_eq!(writer.pending_chunk.capacity(), 0);
+            if vectored {
+                let written = writer
+                    .write_vectored(&[IoSlice::new(&payload[..32]), IoSlice::new(&payload[32..])])
+                    .await
+                    .expect("one bounded pending allocation beside the full queue");
+                assert_eq!(written, HTTP_WRITER_BUFFER_SIZE);
+                assert_eq!(memory.used(), (HTTP_WRITER_CHANNEL_CAPACITY + 1) * HTTP_WRITER_BUFFER_SIZE);
+            }
+            let calls = memory.calls.load(Ordering::SeqCst);
+            {
+                let write = writer.write(&payload);
+                tokio::pin!(write);
+                assert!(
+                    futures::poll!(&mut write).is_pending(),
+                    "a full queue must not accept another large write"
+                );
+            }
+            assert_eq!(
+                memory.calls.load(Ordering::SeqCst),
+                calls,
+                "backpressure must not allocate a fast-path copy"
+            );
+            if !vectored {
+                drop(receiver.recv().await.expect("free a queue slot"));
+                assert_eq!(writer.write(&payload).await.expect("resumed write"), HTTP_WRITER_BUFFER_SIZE);
+            }
+            drop(writer);
+            assert_eq!(memory.used(), HTTP_WRITER_CHANNEL_CAPACITY * HTTP_WRITER_BUFFER_SIZE);
+            while let Ok(frame) = receiver.try_recv() {
+                let frame = frame.expect("payload");
+                assert_eq!(frame.as_ref(), payload.as_slice());
+            }
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn http_writer_memory_cancellation_and_runtime_shutdown_release_queued_storage() {
+        for cancel_writer in [false, true] {
+            let memory = HttpWriterTestMemory::new(2 * HTTP_WRITER_BUFFER_SIZE);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("writer runtime");
+            let writer = runtime.block_on(async {
+                let (mut writer, receiver) = paused_http_writer_with_memory(Some(memory.reserver())).expect("reserved writer");
+                writer
+                    .handle
+                    .replace(tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(receiver);
+                        Ok(())
+                    }))
+                    .expect("paused task")
+                    .abort();
+                writer.write_all(b"queued").await.expect("pending bytes");
+                writer.flush().await.expect("queued allocation");
+                writer
+            });
+            assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+            if cancel_writer {
+                drop(writer);
+                runtime.block_on(tokio::task::yield_now());
+                assert_eq!(memory.used(), 0, "cancelled task must release its queue");
+                drop(runtime);
+            } else {
+                drop(runtime);
+                assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE, "the writer still owns the shared tail");
+                drop(writer);
+                assert_eq!(memory.used(), 0, "the final pending owner releases its allocation");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_short_flushes_share_the_pending_allocation() {
+        let memory = HttpWriterTestMemory::new(2 * HTTP_WRITER_BUFFER_SIZE);
+        let (mut writer, mut receiver) =
+            paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the shared short-frame allocation");
+        let base = writer.pending_chunk.as_ptr();
+        for index in 0..16 {
+            writer
+                .write_all(&[0x37; 4096])
+                .await
+                .expect("write a short frame into the existing tail");
+            writer
+                .flush()
+                .await
+                .expect("flush a short frame without replacing its allocation");
+            let frame = receiver
+                .recv()
+                .await
+                .expect("receive the short frame")
+                .expect("short frame payload");
+            assert_eq!(frame.as_ptr(), base.wrapping_add(index * 4096), "split the original payload allocation");
+            assert_eq!(frame.as_ref(), &[0x37; 4096]);
+            drop(frame);
+            assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE, "the pending tail remains a real owner");
+        }
+        assert_eq!(memory.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(writer.pending_chunk.capacity(), HTTP_WRITER_BUFFER_SIZE - 16 * 4096);
+        drop(writer);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_consumed_full_frames_reclaim_without_a_new_reservation() {
+        let memory = HttpWriterTestMemory::new(HTTP_WRITER_BUFFER_SIZE);
+        let (mut writer, mut receiver) =
+            paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the reclaimable allocation");
+        let base = writer.pending_chunk.as_ptr();
+        let payload = vec![0x37; HTTP_WRITER_BUFFER_SIZE];
+        memory.limit.store(0, Ordering::SeqCst);
+        for _ in 0..16 {
+            assert_eq!(
+                writer
+                    .write(&payload)
+                    .await
+                    .expect("reuse charged storage after the cap closes"),
+                payload.len()
+            );
+            writer.flush().await.expect("flush a complete reusable allocation");
+            let frame = receiver
+                .recv()
+                .await
+                .expect("receive the complete frame")
+                .expect("complete frame payload");
+            assert_eq!(frame.as_ptr(), base, "try_reclaim must reuse the allocation in place");
+            assert_eq!(frame.as_ref(), payload.as_slice());
+            drop(frame);
+            assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        }
+        assert_eq!(memory.calls.load(Ordering::SeqCst), 1, "reusing old storage is allowed after shrink");
+        drop(writer);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_last_slice_prevents_reclaim_and_keeps_both_allocations_charged() {
+        let memory = HttpWriterTestMemory::new(2 * HTTP_WRITER_BUFFER_SIZE);
+        let (mut writer, mut receiver) =
+            paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the first retained allocation");
+        writer
+            .write_all(&vec![0x5a; HTTP_WRITER_BUFFER_SIZE])
+            .await
+            .expect("queue the complete first allocation");
+        let first = receiver
+            .recv()
+            .await
+            .expect("receive the retained first frame")
+            .expect("first frame payload");
+        let last = first.slice(0..1);
+        drop(first);
+        memory.limit.store(0, Ordering::SeqCst);
+        let error = writer
+            .write(b"n")
+            .await
+            .expect_err("a live slice prevents reclaim under the closed cap");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(writer.pending_chunk.capacity(), 0);
+        assert!(writer.pending_reservation.is_none(), "failed reclaim drops the empty view and its guard");
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        memory.limit.store(2 * HTTP_WRITER_BUFFER_SIZE, Ordering::SeqCst);
+        writer
+            .write_all(b"new")
+            .await
+            .expect("reserve a separate allocation beside the live slice");
+        writer.flush().await.expect("queue bytes from the second allocation");
+        let second = receiver
+            .recv()
+            .await
+            .expect("receive the second frame")
+            .expect("second frame payload");
+        assert_ne!(second.as_ptr(), last.as_ptr(), "a live slice prevents storage reuse");
+        assert_eq!(memory.used(), 2 * HTTP_WRITER_BUFFER_SIZE);
+        drop(last);
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        drop(second);
+        assert_eq!(
+            memory.used(),
+            HTTP_WRITER_BUFFER_SIZE,
+            "new pending tail still owns the second allocation"
+        );
+        drop(writer);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_half_full_tail_bounds_scalar_fast_and_vectored_writes() {
+        for mode in ["scalar", "fast", "vectored"] {
+            let memory = HttpWriterTestMemory::new(2 * HTTP_WRITER_BUFFER_SIZE);
+            let (mut writer, mut receiver) =
+                paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the half-filled allocation");
+            let prefix = vec![0x11; HTTP_WRITER_BUFFER_SIZE / 2];
+            writer.write_all(&prefix).await.expect("fill half of the original allocation");
+            writer.flush().await.expect("split off the first half and retain the tail");
+            let first = receiver
+                .recv()
+                .await
+                .expect("receive the first half")
+                .expect("first half payload");
+            assert_eq!(writer.pending_chunk.capacity(), HTTP_WRITER_BUFFER_SIZE / 2);
+            memory.limit.store(0, Ordering::SeqCst);
+            let payload = vec![0x5a; HTTP_WRITER_BUFFER_SIZE];
+            let written = match mode {
+                "fast" => writer.write(&payload).await,
+                "vectored" => {
+                    writer
+                        .write_vectored(&[IoSlice::new(&payload[..32]), IoSlice::new(&payload[32..])])
+                        .await
+                }
+                _ => writer.write(&payload[..payload.len() - 1]).await,
+            }
+            .expect("the half-capacity tail remains usable after the budget shrinks");
+            assert_eq!(written, HTTP_WRITER_BUFFER_SIZE / 2, "bound {mode} writes by actual tail capacity");
+            writer
+                .flush()
+                .await
+                .expect("flush the full remaining half without growing storage");
+            let tail = receiver
+                .recv()
+                .await
+                .expect("receive the remaining half")
+                .expect("tail payload");
+            assert_eq!(tail.as_ref(), &payload[..written]);
+            assert_eq!(tail.as_ptr(), first.as_ptr().wrapping_add(prefix.len()));
+            assert_eq!(memory.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+            let error = writer
+                .write(b"new storage")
+                .await
+                .expect_err("exhausted shared storage needs a new reservation");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(receiver.try_recv().is_err(), "rejected bytes must not be queued");
+            drop(writer);
+            drop(first);
+            assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+            drop(tail);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_short_queue_keeps_backpressure_and_one_allocation() {
+        let memory = HttpWriterTestMemory::new(HTTP_WRITER_BUFFER_SIZE);
+        let (mut writer, mut receiver) =
+            paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the shared queued allocation");
+        for _ in 0..HTTP_WRITER_CHANNEL_CAPACITY {
+            writer.write_all(&[0x37; 4096]).await.expect("write one short queued frame");
+            writer.flush().await.expect("occupy one available queue slot");
+        }
+        assert_eq!(memory.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        let large = vec![0x37; HTTP_WRITER_BUFFER_SIZE];
+        {
+            let blocked = writer.write(&large);
+            tokio::pin!(blocked);
+            assert!(futures::poll!(&mut blocked).is_pending());
+        }
+        assert_eq!(memory.calls.load(Ordering::SeqCst), 1, "full queue cannot allocate a fast path");
+        writer
+            .write_all(b"pending")
+            .await
+            .expect("the charged tail accepts one pending short write");
+        {
+            let blocked = writer.flush();
+            tokio::pin!(blocked);
+            assert!(futures::poll!(&mut blocked).is_pending());
+        }
+        drop(writer);
+        for remaining in (0..HTTP_WRITER_CHANNEL_CAPACITY).rev() {
+            let frame = receiver
+                .recv()
+                .await
+                .expect("drain a queued short frame")
+                .expect("queued short payload");
+            assert_eq!(frame.as_ref(), &[0x37; 4096]);
+            drop(frame);
+            assert_eq!(memory.used(), if remaining == 0 { 0 } else { HTTP_WRITER_BUFFER_SIZE });
+        }
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_clean_shutdown_releases_only_its_unused_tail() {
+        let memory = HttpWriterTestMemory::new(HTTP_WRITER_BUFFER_SIZE);
+        let (mut writer, mut receiver) =
+            paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the shutdown body allocation");
+        writer
+            .handle
+            .replace(tokio::spawn(async { Ok(()) }))
+            .expect("paused task")
+            .abort();
+        writer.write_all(b"body").await.expect("buffer the final body bytes");
+        writer
+            .shutdown()
+            .await
+            .expect("send the body and EOF, then join the completed request");
+        assert_eq!(writer.pending_chunk.capacity(), 0);
+        assert!(writer.pending_reservation.is_none());
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE, "queued body still owns this allocation");
+        let frame = receiver
+            .recv()
+            .await
+            .expect("receive the final body frame")
+            .expect("final body payload");
+        let last = frame.slice(1..2);
+        drop(frame);
+        assert!(receiver.recv().await.expect("receive the queued EOF").is_none());
+        drop(writer);
+        assert_eq!(memory.used(), HTTP_WRITER_BUFFER_SIZE);
+        drop(last);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_writer_memory_round_trip_preserves_vectored_body_and_shutdown() {
+        let state = TestState::default();
+        let (url, handle) = start_test_server(state.clone()).await.expect("memory writer test server");
+        let memory = HttpWriterTestMemory::new((HTTP_WRITER_CHANNEL_CAPACITY + 1) * HTTP_WRITER_BUFFER_SIZE);
+        let header = [0x11; 32];
+        let payload = vec![0xa5; 3 * HTTP_WRITER_BUFFER_SIZE + 17];
+        let mut writer = HttpWriter::new_with_memory_reserver(url, Method::PUT, HeaderMap::new(), memory.reserver())
+            .await
+            .expect("reserved HTTP writer");
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(&header), IoSlice::new(&payload)];
+        let mut remaining = slices.as_mut_slice();
+        while remaining.iter().any(|slice| !slice.is_empty()) {
+            let written = writer.write_vectored(remaining).await.expect("reserved vectored write");
+            assert!(written > 0 && written <= HTTP_WRITER_BUFFER_SIZE);
+            IoSlice::advance_slices(&mut remaining, written);
+        }
+        writer.flush().await.expect("flush final reserved allocation");
+        writer.shutdown().await.expect("complete reserved HTTP request");
+        let bodies = state.put_bodies.lock().await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(&bodies[0][..header.len()], &header);
+        assert_eq!(&bodies[0][header.len()..], payload.as_slice());
+        assert_eq!(memory.used(), 0, "completed transport retains no payload reservation");
+        handle.abort();
     }
 
     #[tokio::test]
@@ -3116,7 +4130,7 @@ mod tests {
 
         // Observe the background task via its abort handle; it must still be
         // running before the drop, then be aborted (finished) after it.
-        let task = writer.handle.abort_handle();
+        let task = writer.handle.as_ref().expect("upload task should be active").abort_handle();
         assert!(!task.is_finished(), "background task should still be running before drop");
 
         drop(writer);
@@ -3567,17 +4581,18 @@ mod tests {
 
     #[test]
     fn should_warn_h2_inert_truth_table() {
+        assert!(!should_warn_h2_inert(InternodeHttpProtocol::Http1, false, true, false));
         // HTTP/1.1 + explicit tuning + not yet warned -> warn.
-        assert!(should_warn_h2_inert(false, true, false));
+        assert!(should_warn_h2_inert(InternodeHttpProtocol::Auto, false, true, false));
         // Negotiated HTTP/2 -> tuning is actually active, never warn.
-        assert!(!should_warn_h2_inert(true, true, false));
+        assert!(!should_warn_h2_inert(InternodeHttpProtocol::Auto, true, true, false));
         // No explicit tuning -> nothing to warn about.
-        assert!(!should_warn_h2_inert(false, false, false));
+        assert!(!should_warn_h2_inert(InternodeHttpProtocol::Auto, false, false, false));
         // Already warned -> never warn again (Once semantics).
-        assert!(!should_warn_h2_inert(false, true, true));
+        assert!(!should_warn_h2_inert(InternodeHttpProtocol::Auto, false, true, true));
         // HTTP/2 and already warned combinations stay false too.
-        assert!(!should_warn_h2_inert(true, false, false));
-        assert!(!should_warn_h2_inert(true, true, true));
+        assert!(!should_warn_h2_inert(InternodeHttpProtocol::Auto, true, false, false));
+        assert!(!should_warn_h2_inert(InternodeHttpProtocol::Auto, true, true, true));
     }
 
     #[test]
@@ -3617,3 +4632,6 @@ mod tests {
         assert!(balanced.h2_tuning_explicit);
     }
 }
+
+#[cfg(test)]
+mod protocol_tests;
